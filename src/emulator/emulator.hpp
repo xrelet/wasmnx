@@ -1,0 +1,165 @@
+#pragma once
+
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "common/abi.hpp"
+#include "common/types.hpp"
+#include "firmware/firmware.hpp"
+#include "gpu/nvn/nvn_dispatcher.hpp"
+#include "interpose/interpose_registry.hpp"
+#include "loader/nso.hpp"
+#include "recompiler/recompiler.hpp"
+#include "runtime/fs/nsp.hpp"
+#include "runtime/host_helpers.hpp"
+#include "runtime/kernel/kernel.hpp"
+#include "runtime/memory.hpp"
+#include "runtime/process_loader.hpp"
+#include "runtime/services/services.hpp"
+
+namespace wasmnx::emulator {
+
+struct LoadedRecompiledModule {
+    std::string name;
+    VAddr base_va = 0;
+    u64 image_size = 0;
+    std::vector<u8> raw_nso_bytes;
+    recompiler::RecompileResult recompiled;
+};
+
+struct TrampolineEntry {
+    u32 table_slot = 0;
+    u32 hook_id = 0;
+    VAddr synthetic_pc = 0;
+    std::string export_name;
+};
+
+struct TrampolineModule {
+    std::vector<u8> wasm_binary;
+    std::vector<TrampolineEntry> entries;
+    u32 next_free_slot = 1;
+};
+
+// Unified WasmNX full-stack emulator engine.
+// Combines GuestMemory (zero-copy WASM64 ram + mirrored pt), HorizonKernel, HorizonServices
+// (with Track B audren DSP + Track C firmware SharedFont), NvnDispatcher (with Track A Yuzu
+// shader_wgsl + SIMD128 block_linear), Track E libc/NVN interpose, and the multi-value
+// AArch64-to-WASM64 AOT recompiler.
+class WasmNxEmulator {
+public:
+    explicit WasmNxEmulator(
+        u64 ram_bytes = 256ULL * 1024 * 1024,
+        runtime::ServiceProfile service_profile = runtime::ServiceProfile::Application);
+    ~WasmNxEmulator();
+
+    WasmNxEmulator(const WasmNxEmulator&) = delete;
+    WasmNxEmulator& operator=(const WasmNxEmulator&) = delete;
+
+    // Accessors
+    runtime::GuestMemory& Memory() { return memory_; }
+    runtime::HorizonKernel& Kernel() { return kernel_; }
+    runtime::HorizonServices& Services() { return services_; }
+    gpu::NvnDispatcher& Gpu() { return gpu_; }
+    const runtime::LoadedProcessInfo& ProcessInfo() const { return proc_info_; }
+
+    // Configure optional firmware ZIP (extracts SharedFonts -> attaches to pl:u)
+    bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
+
+    // Load a single standalone NSO (e.g. Track D guest test NSOs)
+    bool LoadSingleNso(std::string_view name, std::span<const u8> nso_bytes,
+                       u64 stack_size = 0x100000ULL);
+
+    // Load a retail Base NSP + optional Update NSP (in-memory buffers or paths)
+    bool LoadNspFiles(const std::string& base_nsp_path,
+                      const std::string& update_nsp_path,
+                      const std::string& prod_keys_path,
+                      const std::string& title_keys_path);
+    bool LoadNspBuffers(std::span<const u8> base_nsp,
+                        std::span<const u8> update_nsp,
+                        std::string_view prod_keys_text,
+                        std::string_view title_keys_text);
+
+    // Build tiny WASM64 module containing multi-value trampolines for slot 0 (fallback) +
+    // every NVN proc & libc hook, and register their synthetic PCs in pc_to_slot_.
+    TrampolineModule BuildInterposeTrampolines();
+
+    // Recompile loaded NSO index [0..ModuleCount()-1] to WASM64
+    const LoadedRecompiledModule* RecompileModule(u32 module_index,
+                                                  bool interpose_libc = false);
+    u32 ModuleCount() const { return static_cast<u32>(modules_.size()); }
+    const LoadedRecompiledModule* GetModule(u32 idx) const {
+        return idx < modules_.size() ? &modules_[idx] : nullptr;
+    }
+
+    // Register a guest PC -> env.dispatch table slot mapping
+    void RegisterDispatchSlot(VAddr guest_pc, u32 table_slot);
+
+    // All 18 HostImport implementations matching src/common/abi.hpp
+    void HandleSvc(abi::CpuContext* ctx, u32 imm);
+    i32  ResolvePc(VAddr pc) const;
+    void HandleInterpose(abi::CpuContext* ctx, u32 hook_id);
+    u64  MemReadSlow(abi::CpuContext* ctx, VAddr va, u32 size);
+    void MemWriteSlow(abi::CpuContext* ctx, VAddr va, u64 val, u32 size);
+    runtime::U128 MemRead128(abi::CpuContext* ctx, VAddr va);
+    void MemWrite128(abi::CpuContext* ctx, VAddr va, u64 lo, u64 hi);
+    u64  ExclRead(abi::CpuContext* ctx, VAddr va, u32 size);
+    u32  ExclWrite(abi::CpuContext* ctx, VAddr va, u64 val, u32 size);
+    runtime::U128 ExclRead128(abi::CpuContext* ctx, VAddr va);
+    u32  ExclWrite128(abi::CpuContext* ctx, VAddr va, u64 lo, u64 hi);
+    void ExclClear(abi::CpuContext* ctx);
+    u64  GetCntpct(abi::CpuContext* ctx);
+    void DataCacheOp(abi::CpuContext* ctx, VAddr va, u32 op);
+    void ExceptionRaised(abi::CpuContext* ctx, VAddr pc, u32 exc);
+    void FallbackBlock(abi::CpuContext* ctx, VAddr pc);
+    u64  FpHelper(abi::CpuContext* ctx, u32 op, u64 a, u64 b, u64 c);
+    void VecHelper(abi::CpuContext* ctx, u32 op, u32 rd, u32 rn, u32 rm, u32 imm);
+
+    // GPU & Audio drains
+    std::vector<u8> DrainGpuCommands() { return gpu_.DrainCommandStream(); }
+    u32 DrainAudioFramesF32(f32* out_lr, u32 max_frames) {
+        return services_.AudioRing().PopFramesF32(out_lr, max_frames);
+    }
+
+    // Main thread entry info
+    abi::CpuContext* MainThreadContext();
+    VAddr EntryPc() const { return proc_info_.entry_pc; }
+    u64 SvcCount() const { return svc_count_; }
+    u64 InterposeCount() const { return interpose_count_; }
+    const std::string& LastError() const { return last_error_; }
+
+private:
+    bool LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,
+                               const std::vector<std::vector<u8>>& raw_nsos,
+                               u64 program_id, u64 stack_size);
+    void ApplyMultiNsoDynamicRelocations();
+
+    runtime::GuestMemory memory_;
+    runtime::HorizonKernel kernel_;
+    runtime::HorizonServices services_;
+    gpu::NvnDispatcher gpu_;
+    gpu::GuestMemCallbacks gpu_mem_cb_{};
+    interpose::MemoryAccessor libc_mem_acc_{};
+
+    runtime::fs::KeyStore keys_;
+    runtime::fs::NspPackage nsp_;
+    std::unique_ptr<firmware::FirmwarePackage> firmware_;
+
+    runtime::LoadedProcessInfo proc_info_;
+    std::vector<LoadedRecompiledModule> modules_;
+
+    // Guest PC -> env.dispatch table slot (0 = fallback)
+    std::unordered_map<VAddr, u32> pc_to_slot_;
+    // hook_id -> env.dispatch table slot
+    std::unordered_map<u32, u32> hook_to_slot_;
+    u32 next_dispatch_slot_ = 1;
+
+    u64 svc_count_ = 0;
+    u64 interpose_count_ = 0;
+    std::string last_error_;
+};
+
+}  // namespace wasmnx::emulator

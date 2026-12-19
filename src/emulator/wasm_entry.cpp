@@ -1,0 +1,291 @@
+#ifdef __EMSCRIPTEN__
+
+#include <emscripten.h>
+#include <wasm_simd128.h>
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/abi.hpp"
+#include "emulator/emulator.hpp"
+
+namespace {
+
+std::unique_ptr<wasmnx::emulator::WasmNxEmulator> g_emu;
+wasmnx::emulator::TrampolineModule g_trampolines;
+std::string g_trampolines_json;
+std::vector<wasmnx::u8> g_last_gpu_stream;
+std::string g_last_log;
+std::vector<wasmnx::f32> g_audio_scratch;
+
+// JS hook writing biased PTEs directly into the external shared Memory 1 ("pt")
+EM_JS(void, js_write_pt_u64, (uint64_t page_index, uint64_t biased_pte), {
+    if (Module._ptView) {
+        Module._ptView[Number(page_index)] = biased_pte;
+    }
+});
+
+void EmscriptenPteMirror(void*, wasmnx::u64 page_index, wasmnx::u64 biased_pte) {
+    js_write_pt_u64(page_index, biased_pte);
+}
+
+}  // namespace
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_create(uint64_t ram_bytes, uint32_t system_applet_profile) {
+    auto profile = system_applet_profile
+                       ? wasmnx::runtime::ServiceProfile::SystemApplet
+                       : wasmnx::runtime::ServiceProfile::Application;
+    g_emu = std::make_unique<wasmnx::emulator::WasmNxEmulator>(ram_bytes, profile);
+    const auto ram_bias = reinterpret_cast<wasmnx::u64>(g_emu->Memory().RamData());
+    g_emu->Memory().SetPteMirror(&EmscriptenPteMirror, nullptr, ram_bias);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
+    g_trampolines = {};
+    g_trampolines_json.clear();
+    g_last_gpu_stream.clear();
+    g_emu.reset();
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_ram_base_ptr() {
+    return g_emu ? reinterpret_cast<uint64_t>(g_emu->Memory().RamData()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_main_ctx_ptr() {
+    if (!g_emu) return 0;
+    auto* ctx = g_emu->MainThreadContext();
+    return ctx ? reinterpret_cast<uint64_t>(ctx) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_entry_pc() {
+    return g_emu ? g_emu->EntryPc() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_nso(const char* name, const uint8_t* bytes, uint64_t len, uint64_t stack_size) {
+    if (!g_emu || !bytes || len == 0) return 0;
+    return g_emu->LoadSingleNso(name ? name : "main", {bytes, static_cast<size_t>(len)},
+                                stack_size ? stack_size : 0x100000ULL)
+               ? 1
+               : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_nsp(const uint8_t* base_bytes, uint64_t base_len,
+                                             const uint8_t* upd_bytes, uint64_t upd_len,
+                                             const char* prod_keys, const char* title_keys) {
+    if (!g_emu || !base_bytes || base_len == 0) return 0;
+    std::span<const wasmnx::u8> base{base_bytes, static_cast<size_t>(base_len)};
+    std::span<const wasmnx::u8> upd;
+    if (upd_bytes && upd_len > 0) upd = {upd_bytes, static_cast<size_t>(upd_len)};
+    return g_emu->LoadNspBuffers(base, upd,
+                                 prod_keys ? prod_keys : "",
+                                 title_keys ? title_keys : "")
+               ? 1
+               : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint64_t zip_len,
+                                                  const char* prod_keys) {
+    if (!g_emu || !zip_bytes || zip_len == 0) return 0;
+    return g_emu->LoadFirmwareZip({zip_bytes, static_cast<size_t>(zip_len)},
+                                  prod_keys ? prod_keys : "")
+               ? 1
+               : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_count() {
+    return g_emu ? g_emu->ModuleCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_build_trampolines() {
+    if (!g_emu) return 0;
+    g_trampolines = g_emu->BuildInterposeTrampolines();
+    g_trampolines_json = "{\"next_free_slot\":";
+    g_trampolines_json += std::to_string(g_trampolines.next_free_slot);
+    g_trampolines_json += ",\"entries\":[";
+    for (size_t i = 0; i < g_trampolines.entries.size(); ++i) {
+        if (i > 0) g_trampolines_json.push_back(',');
+        const auto& e = g_trampolines.entries[i];
+        g_trampolines_json += "{\"slot\":";
+        g_trampolines_json += std::to_string(e.table_slot);
+        g_trampolines_json += ",\"hook_id\":";
+        g_trampolines_json += std::to_string(e.hook_id);
+        g_trampolines_json += ",\"export\":\"";
+        g_trampolines_json += e.export_name;
+        g_trampolines_json += "\"}";
+    }
+    g_trampolines_json += "]}";
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_trampolines_ptr() {
+    return g_trampolines.wasm_binary.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_trampolines_size() {
+    return static_cast<uint32_t>(g_trampolines.wasm_binary.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_trampolines_json() {
+    return g_trampolines_json.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_recompile_module(uint32_t mod_idx, int interpose_libc) {
+    if (!g_emu) return 0;
+    return g_emu->RecompileModule(mod_idx, interpose_libc != 0) != nullptr ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_module_wasm_ptr(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? m->recompiled.wasm_binary.data() : nullptr;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_wasm_size(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? static_cast<uint32_t>(m->recompiled.wasm_binary.size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_module_meta_json(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? m->recompiled.metadata_json.c_str() : "";
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_register_dispatch(uint64_t guest_pc, uint32_t table_slot) {
+    if (g_emu) g_emu->RegisterDispatchSlot(guest_pc, table_slot);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_gpu_cmds() {
+    if (!g_emu) return 0;
+    g_last_gpu_stream = g_emu->DrainGpuCommands();
+    return static_cast<uint32_t>(g_last_gpu_stream.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_gpu_cmds_ptr() {
+    return g_last_gpu_stream.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_audio_f32(uint32_t max_frames) {
+    if (!g_emu || max_frames == 0) return 0;
+    g_audio_scratch.resize(static_cast<size_t>(max_frames) * 2);
+    return g_emu->DrainAudioFramesF32(g_audio_scratch.data(), max_frames);
+}
+
+EMSCRIPTEN_KEEPALIVE const float* wasmnx_emu_audio_ptr() {
+    return g_audio_scratch.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {
+    return g_emu ? static_cast<uint32_t>(g_emu->Kernel().Logs().size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_get_log(uint32_t idx) {
+    if (!g_emu) return "";
+    const auto& logs = g_emu->Kernel().Logs();
+    if (idx >= logs.size()) return "";
+    g_last_log = logs[idx];
+    return g_last_log.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_last_error() {
+    return g_emu ? g_emu->LastError().c_str() : "not initialized";
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_svc_count() {
+    return g_emu ? g_emu->SvcCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_interpose_count() {
+    return g_emu ? g_emu->InterposeCount() : 0;
+}
+
+// ============================================================================
+// Direct WASM-to-WASM HostImport Exports (all 18 functions from abi.hpp!)
+// Wired directly into recompiled NSO .wasm `env` imports — ZERO JS crossing!
+// ============================================================================
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_svc(wasmnx::abi::CpuContext* ctx, uint32_t imm) {
+    if (g_emu) g_emu->HandleSvc(ctx, imm);
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t wasmnx_host_resolve_pc(uint64_t pc) {
+    return g_emu ? g_emu->ResolvePc(pc) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_interpose(wasmnx::abi::CpuContext* ctx, uint32_t hook_id) {
+    if (g_emu) g_emu->HandleInterpose(ctx, hook_id);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_mem_read_slow(wasmnx::abi::CpuContext* ctx, uint64_t va, uint32_t size) {
+    return g_emu ? g_emu->MemReadSlow(ctx, va, size) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_mem_write_slow(wasmnx::abi::CpuContext* ctx, uint64_t va, uint64_t val, uint32_t size) {
+    if (g_emu) g_emu->MemWriteSlow(ctx, va, val, size);
+}
+
+EMSCRIPTEN_KEEPALIVE v128_t wasmnx_host_mem_read_128(wasmnx::abi::CpuContext* ctx, uint64_t va) {
+    if (!g_emu) return wasm_i64x2_splat(0);
+    auto v = g_emu->MemRead128(ctx, va);
+    return wasm_i64x2_make(static_cast<int64_t>(v.lo), static_cast<int64_t>(v.hi));
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_mem_write_128(wasmnx::abi::CpuContext* ctx, uint64_t va, v128_t val) {
+    if (!g_emu) return;
+    const uint64_t lo = static_cast<uint64_t>(wasm_i64x2_extract_lane(val, 0));
+    const uint64_t hi = static_cast<uint64_t>(wasm_i64x2_extract_lane(val, 1));
+    g_emu->MemWrite128(ctx, va, lo, hi);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_excl_read(wasmnx::abi::CpuContext* ctx, uint64_t va, uint32_t size) {
+    return g_emu ? g_emu->ExclRead(ctx, va, size) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_host_excl_write(wasmnx::abi::CpuContext* ctx, uint64_t va, uint64_t val, uint32_t size) {
+    return g_emu ? g_emu->ExclWrite(ctx, va, val, size) : 1;
+}
+
+EMSCRIPTEN_KEEPALIVE v128_t wasmnx_host_excl_read_128(wasmnx::abi::CpuContext* ctx, uint64_t va) {
+    if (!g_emu) return wasm_i64x2_splat(0);
+    auto v = g_emu->ExclRead128(ctx, va);
+    return wasm_i64x2_make(static_cast<int64_t>(v.lo), static_cast<int64_t>(v.hi));
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_host_excl_write_128(wasmnx::abi::CpuContext* ctx, uint64_t va, uint64_t lo, uint64_t hi) {
+    return g_emu ? g_emu->ExclWrite128(ctx, va, lo, hi) : 1;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_excl_clear(wasmnx::abi::CpuContext* ctx) {
+    if (g_emu) g_emu->ExclClear(ctx);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_get_cntpct(wasmnx::abi::CpuContext* ctx) {
+    return g_emu ? g_emu->GetCntpct(ctx) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_data_cache_op(wasmnx::abi::CpuContext* ctx, uint64_t va, uint32_t op) {
+    if (g_emu) g_emu->DataCacheOp(ctx, va, op);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_exception_raised(wasmnx::abi::CpuContext* ctx, uint64_t pc, uint32_t exc) {
+    if (g_emu) g_emu->ExceptionRaised(ctx, pc, exc);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_fallback_block(wasmnx::abi::CpuContext* ctx, uint64_t pc) {
+    if (g_emu) g_emu->FallbackBlock(ctx, pc);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_fp_helper(wasmnx::abi::CpuContext* ctx, uint32_t op, uint64_t a, uint64_t b, uint64_t c) {
+    return g_emu ? g_emu->FpHelper(ctx, op, a, b, c) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_host_vec_helper(wasmnx::abi::CpuContext* ctx, uint32_t op, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t imm) {
+    if (g_emu) g_emu->VecHelper(ctx, op, rd, rn, rm, imm);
+}
+
+}  // extern "C"
+
+#endif  // __EMSCRIPTEN__

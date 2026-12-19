@@ -19,8 +19,11 @@ GuestMemory::GuestMemory(u64 ram_bytes) {
     // Ensure at least 2 MiB so reserved metadata + guest pages fit
     ram_size_ = std::max<u64>(ram_bytes, abi::kGuestPhysAllocBase + abi::kPageSize * 256);
     ram_size_ = (ram_size_ + abi::kPageMask) & ~abi::kPageMask;
-    owned_ram_.resize(static_cast<std::size_t>(ram_size_), 0);
-    ram_ = owned_ram_.data();
+    // Guarantee 4 KiB page alignment of ram_ so PTE base bias stays page-aligned in WASM64 linear memory
+    owned_ram_.resize(static_cast<std::size_t>(ram_size_ + abi::kPageSize), 0);
+    const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(owned_ram_.data());
+    const std::uintptr_t aligned_addr = (raw_addr + abi::kPageMask) & ~static_cast<std::uintptr_t>(abi::kPageMask);
+    ram_ = reinterpret_cast<u8*>(aligned_addr);
 
     pt_entries_ = abi::kPageTableEntries;
     owned_pt_.resize(static_cast<std::size_t>(pt_entries_), 0);
@@ -84,17 +87,47 @@ bool GuestMemory::IsValidVaRange(VAddr va, u64 size) {
     return true;
 }
 
+void GuestMemory::SetPteMirror(PteMirrorFn fn, void* user, u64 ram_base_bias) {
+    std::lock_guard lock(mutex_);
+    pte_mirror_fn_ = fn;
+    pte_mirror_user_ = user;
+    pte_ram_bias_ = ram_base_bias & abi::kPteAddrMask;
+    if (pte_mirror_fn_) {
+        for (const auto& [base, reg] : regions_) {
+            const u64 pages = reg.size >> abi::kPageShift;
+            for (u64 i = 0; i < pages; ++i) {
+                const u64 idx = (base >> abi::kPageShift) + i;
+                if (idx >= pt_entries_) break;
+                const u64 e = pt_[idx];
+                if (e != 0) {
+                    const u64 biased = ((pte_ram_bias_ + (e & abi::kPteAddrMask)) & abi::kPteAddrMask) |
+                                       (e & abi::kPageMask);
+                    pte_mirror_fn_(pte_mirror_user_, idx, biased);
+                }
+            }
+        }
+    }
+}
+
 void GuestMemory::SetPte(VAddr page_va, PAddr pa, MemoryPermission perm, bool valid) {
     u64 idx = page_va >> abi::kPageShift;
     if (idx >= pt_entries_) return;
     u64 entry = (pa & abi::kPteAddrMask) | PermToPteBits(perm) | (valid ? abi::kPteValid : 0ULL);
     pt_[idx] = entry;
+    if (pte_mirror_fn_) {
+        const u64 biased = ((pte_ram_bias_ + (pa & abi::kPteAddrMask)) & abi::kPteAddrMask) |
+                           (entry & abi::kPageMask);
+        pte_mirror_fn_(pte_mirror_user_, idx, biased);
+    }
 }
 
 void GuestMemory::ClearPte(VAddr page_va) {
     u64 idx = page_va >> abi::kPageShift;
     if (idx < pt_entries_) {
         pt_[idx] = 0;
+        if (pte_mirror_fn_) {
+            pte_mirror_fn_(pte_mirror_user_, idx, 0);
+        }
     }
 }
 

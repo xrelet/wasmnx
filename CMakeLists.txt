@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(EMSCRIPTEN)
-    add_compile_options(-sMEMORY64=1 -msimd128 -mrelaxed-simd -fwasm-exceptions)
+    add_compile_options(-sMEMORY64=1 -matomics -mbulk-memory -msimd128 -mrelaxed-simd -fwasm-exceptions)
     add_link_options(-sMEMORY64=1 -fwasm-exceptions)
 endif()
 
@@ -19,3 +19,4 @@ add_subdirectory(src/recompiler)
 add_subdirectory(src/gpu)
 add_subdirectory(src/interpose)
 add_subdirectory(src/firmware)
+add_subdirectory(src/emulator)

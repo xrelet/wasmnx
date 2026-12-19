@@ -90,7 +90,7 @@ uint64_t main(uint64_t arg0, uint64_t arg1) {
         }
     }
     if (src_words[0] != 0xAABBCCDD00000000ULL ||
-        src_words[512] != (0xAABBCCDD00000000ULL ^ (512ULL * 0x9E37u))) {
+        src_words[513] != (0xAABBCCDD00000000ULL ^ (513ULL * 0x9E37u))) {
         return fail_step(9, 0);
     }
 

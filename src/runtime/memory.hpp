@@ -133,6 +133,12 @@ public:
     const u64* PageTableData() const { return pt_; }
     u64 PageTableEntries() const { return pt_entries_; }
 
+    // Optional PTE mirror callback for zero-copy WASM64 multi-memory sharing:
+    // Every SetPte/ClearPte mirrors ((ram_base_bias + pa) & ~0xFFF) | flags to an external env.pt memory.
+    using PteMirrorFn = void (*)(void* user, u64 page_index, u64 biased_pte);
+    void SetPteMirror(PteMirrorFn fn, void* user, u64 ram_base_bias);
+    u64 PteRamBaseBias() const { return pte_ram_bias_; }
+
     // Per-thread CpuContext stored inside Memory 0 ("ram")
     abi::CpuContext* GetCpuContext(u32 slot);
     PAddr GetCpuContextOffset(u32 slot) const;
@@ -259,6 +265,11 @@ private:
 
     // Global exclusive-store generation counter for LL/SC validation
     u64 global_write_epoch_ = 0;
+
+    // Optional external page-table mirror (for WASM64 Memory 1 "pt")
+    PteMirrorFn pte_mirror_fn_ = nullptr;
+    void* pte_mirror_user_ = nullptr;
+    u64 pte_ram_bias_ = 0;
 
     mutable std::recursive_mutex mutex_;
 };

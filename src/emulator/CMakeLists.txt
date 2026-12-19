@@ -1,0 +1,41 @@
+add_library(wasmnx_emulator_lib STATIC
+    emulator.cpp
+)
+
+target_include_directories(wasmnx_emulator_lib PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+)
+target_compile_features(wasmnx_emulator_lib PUBLIC cxx_std_20)
+target_link_libraries(wasmnx_emulator_lib PUBLIC
+    wasmnx_runtime
+    wasmnx_recompiler
+    wasmnx_gpu
+    wasmnx_interpose
+    wasmnx_firmware
+)
+
+if(EMSCRIPTEN)
+    add_executable(wasmnx_emulator
+        wasm_entry.cpp
+    )
+    set_target_properties(wasmnx_emulator PROPERTIES
+        SUFFIX ".mjs"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    target_link_libraries(wasmnx_emulator PRIVATE wasmnx_emulator_lib)
+    target_link_options(wasmnx_emulator PRIVATE
+        -sMEMORY64=1
+        -pthread
+        -sPTHREAD_POOL_SIZE=0
+        -sMODULARIZE=1
+        -sEXPORT_ES6=1
+        -sALLOW_MEMORY_GROWTH=1
+        -sINITIAL_MEMORY=268435456
+        -sMAXIMUM_MEMORY=4294967296
+        -sSTACK_SIZE=2097152
+        -fwasm-exceptions
+        --no-entry
+        "-sEXPORTED_RUNTIME_METHODS=['wasmExports','wasmMemory','HEAPU8','HEAPU32','HEAPF32','UTF8ToString','stringToUTF8','lengthBytesUTF8']"
+        "-sEXPORTED_FUNCTIONS=['_malloc','_free','_wasmnx_emu_create','_wasmnx_emu_destroy','_wasmnx_emu_ram_base_ptr','_wasmnx_emu_main_ctx_ptr','_wasmnx_emu_entry_pc','_wasmnx_emu_load_nso','_wasmnx_emu_load_nsp','_wasmnx_emu_load_firmware','_wasmnx_emu_module_count','_wasmnx_emu_build_trampolines','_wasmnx_emu_trampolines_ptr','_wasmnx_emu_trampolines_size','_wasmnx_emu_trampolines_json','_wasmnx_emu_recompile_module','_wasmnx_emu_module_wasm_ptr','_wasmnx_emu_module_wasm_size','_wasmnx_emu_module_meta_json','_wasmnx_emu_register_dispatch','_wasmnx_emu_drain_gpu_cmds','_wasmnx_emu_gpu_cmds_ptr','_wasmnx_emu_drain_audio_f32','_wasmnx_emu_audio_ptr','_wasmnx_emu_log_count','_wasmnx_emu_get_log','_wasmnx_emu_last_error','_wasmnx_emu_svc_count','_wasmnx_emu_interpose_count','_wasmnx_host_svc','_wasmnx_host_resolve_pc','_wasmnx_host_interpose','_wasmnx_host_mem_read_slow','_wasmnx_host_mem_write_slow','_wasmnx_host_mem_read_128','_wasmnx_host_mem_write_128','_wasmnx_host_excl_read','_wasmnx_host_excl_write','_wasmnx_host_excl_read_128','_wasmnx_host_excl_write_128','_wasmnx_host_excl_clear','_wasmnx_host_get_cntpct','_wasmnx_host_data_cache_op','_wasmnx_host_exception_raised','_wasmnx_host_fallback_block','_wasmnx_host_fp_helper','_wasmnx_host_vec_helper']"
+    )
+endif()
