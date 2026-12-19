@@ -83,11 +83,12 @@ public:
 };
 
 // ============================================================================
-// nvdrv / nvdrv:a / nvdrv:s / nvdrv:t (clean stub for SDK bringup around NVN)
+// nvdrv / nvdrv:a / nvdrv:s / nvdrv:t (real Host1x/NVDEC/VIC/nvmap + GPU stub)
 // ============================================================================
 class NvDrvService final : public IService {
 public:
-    explicit NvDrvService(const char* name) : name_(name), event_(KEventPair::Create(true)) {}
+    NvDrvService(const char* name, HorizonServices& services)
+        : name_(name), services_(services), event_(KEventPair::Create(true)) {}
     const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -103,9 +104,55 @@ public:
             case 1:    // Ioctl -> out u32 nv_result
             case 11:   // Ioctl2 -> out u32 nv_result
             case 12: { // Ioctl3 -> out u32 nv_result
-                // Echo input buffer into output buffer if same size, zero otherwise, return NvResult::Success
+                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+                const u32 ioctl_cmd = ctx.req.ReadArgOr<u32>(4, 0);
                 auto in_buf = ctx.ReadInAutoBuffer(0);
-                u64 out_sz = ctx.OutAutoBufferSize(0);
+                const u64 out_sz = ctx.OutAutoBufferSize(0);
+
+                auto it = open_fds_.find(fd);
+                if (it != open_fds_.end() && video::VideoSubsystem::HandlesDevicePath(it->second)) {
+                    const std::size_t arg_sz = std::max<std::size_t>(in_buf.size(), static_cast<std::size_t>(out_sz));
+                    std::vector<u8> args(arg_sz, 0);
+                    if (!in_buf.empty()) {
+                        std::memcpy(args.data(), in_buf.data(), in_buf.size());
+                    }
+
+                    std::vector<u8> inline_in;
+                    if (ctx.req.command_id == 11) {
+                        if (ctx.req.send_buffers.size() > 1 && ctx.req.send_buffers[1].size > 0) {
+                            inline_in = ctx.ReadInBuffer(1);
+                        } else if (ctx.req.send_statics.size() > 1 && ctx.req.send_statics[1].size > 0) {
+                            inline_in = ctx.ReadInPointer(1);
+                        } else if (!ctx.req.send_buffers.empty() && ctx.req.send_buffers[0].size > 0 &&
+                                   !ctx.req.send_statics.empty() && ctx.req.send_statics[0].size > 0) {
+                            inline_in = ctx.ReadInPointer(0);
+                        }
+                    }
+
+                    std::vector<u8> inline_out;
+                    u64 inline_out_sz = 0;
+                    if (ctx.req.command_id == 12) {
+                        inline_out_sz = ctx.OutAutoBufferSize(1);
+                        if (inline_out_sz > 0) {
+                            inline_out.assign(static_cast<std::size_t>(inline_out_sz), 0);
+                        }
+                    }
+
+                    const u32 nv_res = services_.Video().HandleIoctl(
+                        it->second, ioctl_cmd, args.data(), args.size(), inline_in, inline_out);
+
+                    if (out_sz > 0 && !args.empty()) {
+                        ctx.WriteOutAutoBuffer(args.data(),
+                                               std::min<std::size_t>(args.size(), static_cast<std::size_t>(out_sz)), 0);
+                    }
+                    if (ctx.req.command_id == 12 && !inline_out.empty()) {
+                        ctx.WriteOutAutoBuffer(inline_out.data(), inline_out.size(), 1);
+                    }
+                    ctx.resp.Push<u32>(nv_res);
+                    return svc_result::kSuccess;
+                }
+
+                // Existing GPU/unknown device passthrough stub (keeps NVN/Sonic Mania unaffected)
                 if (out_sz > 0) {
                     std::vector<u8> out(static_cast<std::size_t>(out_sz), 0);
                     if (!in_buf.empty()) {
@@ -150,6 +197,7 @@ public:
 
 private:
     const char* name_;
+    HorizonServices& services_;
     i32 next_fd_ = 1;
     std::unordered_map<i32, std::string> open_fds_;
     KEventPair event_;
@@ -384,7 +432,7 @@ private:
 void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& services) {
     // Application SAC services (lean retail surface)
     kernel.RegisterService("lm",       []() { return std::make_shared<LmService>(); });
-    kernel.RegisterService("nvdrv",    []() { return std::make_shared<NvDrvService>("nvdrv"); });
+    kernel.RegisterService("nvdrv",    [&services]() { return std::make_shared<NvDrvService>("nvdrv", services); });
     kernel.RegisterService("aoc:u",    []() { return std::make_shared<AocService>(); });
     kernel.RegisterService("pctl",     []() { return std::make_shared<PctlFactoryService>(); });
     kernel.RegisterService("friend:u", []() { return std::make_shared<FriendFactoryService>(); });
@@ -399,9 +447,9 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
 
     if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("nvdrv:a",  []() { return std::make_shared<NvDrvService>("nvdrv:a"); });
-        kernel.RegisterService("nvdrv:s",  []() { return std::make_shared<NvDrvService>("nvdrv:s"); });
-        kernel.RegisterService("nvdrv:t",  []() { return std::make_shared<NvDrvService>("nvdrv:t"); });
+        kernel.RegisterService("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });
+        kernel.RegisterService("nvdrv:s",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:s", services); });
+        kernel.RegisterService("nvdrv:t",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:t", services); });
         kernel.RegisterService("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
         kernel.RegisterService("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
         kernel.RegisterService("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });

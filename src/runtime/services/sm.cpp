@@ -117,7 +117,14 @@ HorizonServices::HorizonServices(HorizonKernel& kernel, ServiceProfile profile)
       save_fs_(std::make_shared<VirtualFileSystem>()),
       sd_fs_(std::make_shared<VirtualFileSystem>()),
       vsync_event_(KEventPair::Create(true)),
-      buffer_free_event_(KEventPair::Create(true)) {
+      buffer_free_event_(KEventPair::Create(true)),
+      video_(std::make_unique<video::VideoSubsystem>(
+          [&kernel](VAddr va, void* dst, std::size_t sz) -> bool {
+              return kernel.Memory().ReadBytes(va, dst, sz);
+          },
+          [&kernel](VAddr va, const void* src, std::size_t sz) -> bool {
+              return kernel.Memory().WriteBytes(va, src, sz);
+          })) {
     hid_shmem_ = kernel_.CreateSharedMemory(0x40000, MemoryPermission::ReadWrite, MemoryPermission::Read);
     RegisterAll();
 }

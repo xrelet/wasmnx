@@ -59,6 +59,62 @@ export function deswizzleTegraBlockLinear(
   return out;
 }
 
+export function swizzleTegraBlockLinear(
+  linear: Uint8Array,
+  widthBlocks: number,
+  heightBlocks: number,
+  bytesPerBlock: number,
+  gobHeightLog2: number,
+  srcRowStride = widthBlocks * bytesPerBlock,
+): Uint8Array {
+  const rowBytes = widthBlocks * bytesPerBlock;
+  const clampedGobLog2 = Math.min(Math.max(gobHeightLog2, 0), 5);
+  let blockHeightGobs = 1 << clampedGobLog2;
+  while (blockHeightGobs > 1 && (blockHeightGobs >> 1) * GOB_HEIGHT_ROWS >= heightBlocks) {
+    blockHeightGobs >>= 1;
+  }
+
+  const gobsX = Math.ceil(rowBytes / GOB_WIDTH_BYTES);
+  const blockHeightRows = blockHeightGobs * GOB_HEIGHT_ROWS;
+  const blocksY = Math.ceil(heightBlocks / blockHeightRows);
+  const blockSizeBytes = blockHeightGobs * GOB_SIZE_BYTES;
+  const rowOfBlocksBytes = gobsX * blockSizeBytes;
+  const out = new Uint8Array(blocksY * rowOfBlocksBytes);
+
+  for (let y = 0; y < heightBlocks; y += 1) {
+    const blockY = Math.floor(y / blockHeightRows);
+    const inBlockY = y % blockHeightRows;
+    const gobY = inBlockY >> 3;
+    const yInGob = y & 7;
+    const rowSrcOffset = y * srcRowStride;
+
+    for (let x = 0; x < widthBlocks; x += 1) {
+      const byteX = x * bytesPerBlock;
+      const gobX = byteX >> 6;
+      const xInGob = byteX & 63;
+
+      const intraGob =
+        ((xInGob & 0x3f) >> 5) * 256 +
+        ((yInGob & 7) >> 1) * 64 +
+        ((xInGob & 0x1f) >> 4) * 32 +
+        (yInGob & 1) * 16 +
+        (xInGob & 0x0f);
+
+      const dstOffset =
+        blockY * rowOfBlocksBytes + gobX * blockSizeBytes + gobY * GOB_SIZE_BYTES + intraGob;
+      const srcOffset = rowSrcOffset + byteX;
+
+      if (srcOffset + bytesPerBlock <= linear.byteLength && dstOffset + bytesPerBlock <= out.byteLength) {
+        for (let b = 0; b < bytesPerBlock; b += 1) {
+          out[dstOffset + b] = linear[srcOffset + b]!;
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
 export function convert16BitToRgba8(
   src: Uint8Array,
   pixelCount: number,

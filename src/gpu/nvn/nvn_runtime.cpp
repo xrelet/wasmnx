@@ -91,6 +91,34 @@ const CompiledWgslShader* NvnRuntime::GetCompiledShader(u32 shader_id) const {
     return it != compiled_shaders_.end() ? &it->second : nullptr;
 }
 
+u32 NvnRuntime::FindTextureIdAtGuestVa(VAddr guest_va) const {
+    if (guest_va == 0) return 0;
+    for (const auto& [tid, tex] : textures_) {
+        if (tex.cpu_va == guest_va || tex.gpu_va == guest_va) {
+            return tid;
+        }
+        if (tex.pool_id != 0) {
+            auto pit = pools_.find(tex.pool_id);
+            if (pit != pools_.end()) {
+                const auto& pool = pit->second;
+                if ((pool.cpu_va != 0 && pool.cpu_va + tex.pool_offset == guest_va) ||
+                    (pool.gpu_va != 0 && pool.gpu_va + tex.pool_offset == guest_va)) {
+                    return tid;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void NvnRuntime::MarkTextureHostVideoOwned(u32 tex_id) {
+    auto it = textures_.find(tex_id);
+    if (it != textures_.end()) {
+        it->second.dirty_upload = false;
+        it->second.host_video_owned = true;
+    }
+}
+
 std::optional<NvnRuntime::ResolvedBuffer> NvnRuntime::ResolveGpuAddress(u64 gpu_va) const {
     if (gpu_va == 0) return std::nullopt;
     for (const auto& [id, p] : pools_) {
@@ -338,7 +366,7 @@ void NvnRuntime::MemoryPoolFlushMappedRange(const GuestMemCallbacks& mem, VAddr 
         it->second.dirty_ranges.push_back({offset, clamped});
         const u64 flush_end = offset + clamped;
         for (auto& [tid, tex] : textures_) {
-            if (tex.pool_id == pool_id && tex.storage_size > 0) {
+            if (tex.pool_id == pool_id && tex.storage_size > 0 && !tex.host_video_owned) {
                 const u64 tex_start = tex.pool_offset;
                 const u64 tex_end = tex.pool_offset + tex.storage_size;
                 if (tex_start < flush_end && offset < tex_end) {
@@ -855,6 +883,7 @@ void NvnRuntime::TextureWriteTexels(
         mem.WriteBytes(info.cpu_va, bl.data(), bl.size());
     }
 
+    info.host_video_owned = false;
     info.dirty_upload = true;
 }
 
@@ -2158,7 +2187,7 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
         pool.dirty_ranges.clear();
     }
     for (auto& [tid, tex] : textures_) {
-        if (tex.dirty_upload && tex.storage_size > 0) {
+        if (tex.dirty_upload && !tex.host_video_owned && tex.storage_size > 0) {
             VAddr tex_cpu_va = 0;
             if (auto pit = pools_.find(tex.pool_id); pit != pools_.end() && pit->second.cpu_va != 0) {
                 tex_cpu_va = pit->second.cpu_va + tex.pool_offset;

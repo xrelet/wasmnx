@@ -39,6 +39,13 @@ export interface GpuSyncCallback {
   (syncId: number, value: bigint): void;
 }
 
+export interface VideoCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 interface PoolEntry {
   id: number;
   buffer: GPUBuffer;
@@ -171,6 +178,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+const EXTERNAL_VIDEO_BLIT_WGSL = /* wgsl */ `
+struct VideoBlitParams {
+  uv_rect: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: VideoBlitParams;
+@group(0) @binding(1) var src_video: texture_external;
+@group(0) @binding(2) var src_sampler: sampler;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+  );
+  var uvs = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 1.0),
+    vec2<f32>(2.0, 1.0),
+    vec2<f32>(0.0, -1.0),
+  );
+  var out: VsOut;
+  out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+  out.uv = params.uv_rect.xy + uvs[vid] * params.uv_rect.zw;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleBaseClampToEdge(src_video, src_sampler, in.uv);
+}
+`;
+
 const SELF_TEST_VS_WGSL = /* wgsl */ `
 struct VsIn {
   @location(0) pos: vec2<f32>,
@@ -282,6 +327,10 @@ export class WebGpuExecutor {
   #blitUniformBuffer: GPUBuffer | null = null;
   #blitSampler: GPUSampler | null = null;
   #blitParamsScratch = new Float32Array(4);
+  #videoBlitModule: GPUShaderModule | null = null;
+  #videoBlitUniformBuffer: GPUBuffer | null = null;
+  #videoBlitPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
+  #videoBlitParamsScratch = new Float32Array(4);
   #uploadScratch = new Uint8Array(0);
   #textDecoder = new TextDecoder('utf-8');
 
@@ -419,6 +468,17 @@ export class WebGpuExecutor {
       label: 'wasmnx-blit-params',
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.#videoBlitUniformBuffer = device.createBuffer({
+      label: 'wasmnx-video-blit-params',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.#videoBlitModule = device.createShaderModule({
+      label: 'wasmnx-external-video-blit',
+      code: EXTERNAL_VIDEO_BLIT_WGSL,
     });
 
     const blitModule = device.createShaderModule({
@@ -1786,6 +1846,114 @@ export class WebGpuExecutor {
     }
   }
 
+  blitExternalVideoFrame(
+    dstTexId: number,
+    frame: VideoFrame,
+    crop: VideoCropRect,
+    dstWidth: number,
+    dstHeight: number,
+  ): boolean {
+    const device = this.#device;
+    const dstTex = this.#textures.get(dstTexId);
+    if (!device || !dstTex || dstTex.isDepth || dstTex.isStencil) {
+      return false;
+    }
+
+    const srcW = Math.max(1, frame.displayWidth || frame.codedWidth || 1);
+    const srcH = Math.max(1, frame.displayHeight || frame.codedHeight || 1);
+    const cropX = Math.max(0, Math.min(crop.x, srcW));
+    const cropY = Math.max(0, Math.min(crop.y, srcH));
+    const cropW = crop.width > 0 ? Math.min(crop.width, srcW - cropX) : srcW;
+    const cropH = crop.height > 0 ? Math.min(crop.height, srcH - cropY) : srcH;
+
+    // Zero-copy external texture render pass (supports arbitrary crop + GPU YUV->RGB + scaling)
+    if (
+      typeof device.importExternalTexture === 'function' &&
+      this.#videoBlitModule &&
+      this.#videoBlitUniformBuffer &&
+      this.#blitSampler
+    ) {
+      try {
+        let pipeline = this.#videoBlitPipelines.get(dstTex.webgpuFormat);
+        if (!pipeline) {
+          pipeline = device.createRenderPipeline({
+            label: `wasmnx-vic-blit-${dstTex.webgpuFormat}`,
+            layout: 'auto',
+            vertex: {
+              module: this.#videoBlitModule,
+              entryPoint: 'vs_main',
+            },
+            fragment: {
+              module: this.#videoBlitModule,
+              entryPoint: 'fs_main',
+              targets: [{ format: dstTex.webgpuFormat }],
+            },
+            primitive: {
+              topology: 'triangle-list',
+            },
+          });
+          this.#videoBlitPipelines.set(dstTex.webgpuFormat, pipeline);
+        }
+
+        const externalTex = device.importExternalTexture({ source: frame });
+        this.#videoBlitParamsScratch[0] = cropX / srcW;
+        this.#videoBlitParamsScratch[1] = cropY / srcH;
+        this.#videoBlitParamsScratch[2] = cropW / srcW;
+        this.#videoBlitParamsScratch[3] = cropH / srcH;
+        device.queue.writeBuffer(this.#videoBlitUniformBuffer, 0, this.#videoBlitParamsScratch);
+
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.#videoBlitUniformBuffer } },
+            { binding: 1, resource: externalTex },
+            { binding: 2, resource: this.#blitSampler },
+          ],
+        });
+
+        const encoder = device.createCommandEncoder({ label: 'wasmnx-vic-blit' });
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: dstTex.view,
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            },
+          ],
+        });
+        const vpW = Math.max(1, Math.min(dstWidth || dstTex.width, dstTex.width));
+        const vpH = Math.max(1, Math.min(dstHeight || dstTex.height, dstTex.height));
+        pass.setViewport(0, 0, vpW, vpH, 0, 1);
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        return true;
+      } catch {
+        // Fall through to copyExternalImageToTexture fallback
+      }
+    }
+
+    if (typeof device.queue.copyExternalImageToTexture === 'function') {
+      try {
+        const copyW = Math.max(1, Math.min(cropW, dstWidth || dstTex.width, dstTex.width));
+        const copyH = Math.max(1, Math.min(cropH, dstHeight || dstTex.height, dstTex.height));
+        device.queue.copyExternalImageToTexture(
+          { source: frame, origin: { x: cropX, y: cropY } },
+          { texture: dstTex.texture, origin: { x: 0, y: 0, z: 0 } },
+          { width: copyW, height: copyH },
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
   destroy(): void {
     for (const pool of this.#pools.values()) {
       pool.buffer.destroy();
@@ -1794,12 +1962,14 @@ export class WebGpuExecutor {
       tex.texture.destroy();
     }
     this.#blitUniformBuffer?.destroy();
+    this.#videoBlitUniformBuffer?.destroy();
     this.#pools.clear();
     this.#textures.clear();
     this.#samplers.clear();
     this.#shaders.clear();
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
+    this.#videoBlitPipelines.clear();
     this.#bindGroupCache.clear();
     this.#selfTestInitialized = false;
   }

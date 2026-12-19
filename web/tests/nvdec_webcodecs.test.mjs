@@ -1,0 +1,594 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { deswizzleTegraBlockLinear } from '../src/gpu/tegra_swizzle.ts';
+import { NvdecWebCodecsBridge } from '../src/video/nvdec_webcodecs.ts';
+
+class MockVideoFrame {
+  timestamp;
+  displayWidth;
+  displayHeight;
+  codedWidth;
+  codedHeight;
+  closed = false;
+  closeCount = 0;
+  #pixels;
+
+  constructor({ timestamp, width, height, tag = 0, pixels = null }) {
+    this.timestamp = timestamp;
+    this.displayWidth = width;
+    this.displayHeight = height;
+    this.codedWidth = width;
+    this.codedHeight = height;
+    this.tag = tag;
+    if (pixels) {
+      this.#pixels = pixels;
+    } else {
+      this.#pixels = new Uint8Array(width * height * 4);
+      for (let i = 0; i < width * height; i += 1) {
+        this.#pixels[i * 4 + 0] = (tag + i) & 0xff;
+        this.#pixels[i * 4 + 1] = 0x55;
+        this.#pixels[i * 4 + 2] = 0xaa;
+        this.#pixels[i * 4 + 3] = 0xff;
+      }
+    }
+  }
+
+  allocationSize() {
+    return this.#pixels.byteLength;
+  }
+
+  async copyTo(dst) {
+    dst.set(this.#pixels.subarray(0, dst.byteLength));
+  }
+
+  close() {
+    this.closed = true;
+    this.closeCount += 1;
+  }
+}
+
+class MockEncodedVideoChunk {
+  type;
+  timestamp;
+  data;
+
+  constructor(init) {
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+    this.data = new Uint8Array(init.data);
+  }
+}
+
+function createMockWebCodecsEnv({ deferOrder = null } = {}) {
+  const createdDecoders = [];
+  const createdFrames = [];
+
+  class MockVideoDecoder {
+    state = 'unconfigured';
+    configs = [];
+    chunks = [];
+    flushCount = 0;
+    closed = false;
+    #output;
+    #buffered = [];
+
+    constructor({ output }) {
+      this.#output = output;
+      createdDecoders.push(this);
+    }
+
+    configure(cfg) {
+      this.configs.push(cfg);
+      this.state = 'configured';
+    }
+
+    decode(chunk) {
+      this.chunks.push(chunk);
+      const cfg = this.configs[this.configs.length - 1];
+      const frame = new MockVideoFrame({
+        timestamp: chunk.timestamp,
+        width: cfg.codedWidth,
+        height: cfg.codedHeight,
+        tag: chunk.data[0] ?? 0,
+      });
+      createdFrames.push(frame);
+      if (deferOrder) {
+        this.#buffered.push(frame);
+      } else {
+        this.#output(frame);
+      }
+    }
+
+    async flush() {
+      this.flushCount += 1;
+      if (this.#buffered.length > 0) {
+        const order = deferOrder ? deferOrder(this.#buffered) : this.#buffered;
+        this.#buffered = [];
+        for (const frame of order) {
+          this.#output(frame);
+        }
+      }
+    }
+
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+    }
+  }
+
+  return { MockVideoDecoder, createdDecoders, createdFrames };
+}
+
+function createMockEmu(jobs) {
+  const wasmMemory = new WebAssembly.Memory({ initial: 4 });
+  const heap = new Uint8Array(wasmMemory.buffer);
+  let allocCursor = 1024;
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const queue = [];
+  const guestWrites = [];
+
+  for (const job of jobs) {
+    if (job.kind === 'decode' && job.payloadBytes) {
+      const ptr = allocCursor;
+      heap.set(job.payloadBytes, ptr);
+      allocCursor = (allocCursor + job.payloadBytes.byteLength + 15) & ~15;
+      queue.push({
+        ...job,
+        data_ptr: ptr,
+        data_size: job.payloadBytes.byteLength,
+      });
+    } else {
+      queue.push(job);
+    }
+  }
+
+  const emu = {
+    wasmMemory,
+    guestWrites,
+    _malloc(size) {
+      const p = allocCursor;
+      allocCursor = (allocCursor + size + 15) & ~15;
+      return p;
+    },
+    _free() {},
+    UTF8ToString(ptr) {
+      let end = ptr;
+      while (end < heap.length && heap[end] !== 0) end += 1;
+      return decoder.decode(heap.subarray(ptr, end));
+    },
+    _wasmnx_emu_video_pending_count() {
+      return queue.length;
+    },
+    _wasmnx_emu_video_pop_job_json() {
+      if (queue.length === 0) return 0n;
+      const next = queue.shift();
+      const json = JSON.stringify(next);
+      const bytes = encoder.encode(`${json}\0`);
+      const ptr = emu._malloc(bytes.length);
+      heap.set(bytes, ptr);
+      return BigInt(ptr);
+    },
+    _wasmnx_emu_video_write_guest_bytes(guestVa, srcPtr, size) {
+      const copy = heap.slice(Number(srcPtr), Number(srcPtr) + size);
+      guestWrites.push({ guestVa, bytes: copy });
+      return 1;
+    },
+  };
+
+  return emu;
+}
+
+test('H.264 Annex-B decode + zero-copy GPU VIC blit into NVN texture', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const env = createMockWebCodecsEnv();
+  globalThis.VideoDecoder = env.MockVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const blits = [];
+    let gpuFlushes = 0;
+    const mockGpu = {
+      isReady: true,
+      blitExternalVideoFrame(dstTexId, frame, crop, dstWidth, dstHeight) {
+        blits.push({ dstTexId, frame, crop, dstWidth, dstHeight });
+        return true;
+      },
+    };
+
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: true,
+        surface_key: '0x400430000',
+        luma_va: '0x400430000',
+        chroma_va: '0x400511000',
+        width: 1280,
+        height: 720,
+        output_surface_index: 0,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2a]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x400430000',
+        src_luma_va: '0x400430000',
+        src_chroma_va: '0x400511000',
+        src_width: 1280,
+        src_height: 720,
+        crop_x: 16,
+        crop_y: 8,
+        crop_w: 1248,
+        crop_h: 704,
+        dst_tex_id: 7,
+        dst_va: '0x400011000',
+        dst_chroma_va: '0x0',
+        dst_width: 1280,
+        dst_height: 720,
+        dst_stride: 5120,
+        dst_pixel_format: 31,
+        dst_block_linear: true,
+        dst_gob_height_log2: 4,
+      },
+    ]);
+
+    const bridge = new NvdecWebCodecsBridge();
+    const count = await bridge.drainPending(emu, mockGpu, () => {
+      gpuFlushes += 1;
+    });
+
+    assert.equal(count, 2);
+    assert.equal(env.createdDecoders.length, 1);
+    assert.deepEqual(env.createdDecoders[0].configs[0], {
+      codec: 'avc1.64002a',
+      codedWidth: 1280,
+      codedHeight: 720,
+      optimizeForLatency: true,
+      avc: { format: 'annexb' },
+    });
+    assert.equal(env.createdDecoders[0].chunks.length, 1);
+    assert.equal(env.createdDecoders[0].chunks[0].type, 'key');
+    assert.equal(gpuFlushes, 1);
+    assert.equal(blits.length, 1);
+    assert.equal(blits[0].dstTexId, 7);
+    assert.deepEqual(blits[0].crop, { x: 16, y: 8, width: 1248, height: 704 });
+    assert.equal(blits[0].dstWidth, 1280);
+    assert.equal(blits[0].dstHeight, 720);
+    assert.equal(bridge.getStats().gpuBlits, 1);
+    assert.equal(bridge.getStats().cpuFallbacks, 0);
+
+    bridge.dispose();
+    assert.equal(env.createdFrames[0].closed, true);
+    assert.equal(env.createdDecoders[0].closed, true);
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});
+
+test('Out-of-order B-frame timestamp to surfaceKey mapping and VideoFrame.close lifecycle', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  // Simulate B-frame reordering: decode order [I(slotA), P(slotB), B(slotC)] -> output order [I, B, P]
+  const env = createMockWebCodecsEnv({
+    deferOrder: (frames) => (frames.length === 3 ? [frames[0], frames[2], frames[1]] : frames),
+  });
+  globalThis.VideoDecoder = env.MockVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const blits = [];
+    const mockGpu = {
+      isReady: true,
+      blitExternalVideoFrame(dstTexId, frame) {
+        blits.push({ dstTexId, tag: frame.tag, ts: frame.timestamp });
+        return true;
+      },
+    };
+
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: true,
+        surface_key: '0x1000',
+        luma_va: '0x1000',
+        chroma_va: '0x2000',
+        width: 320,
+        height: 180,
+        output_surface_index: 0,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x11]), // tag = 0x11 (I)
+      },
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: false,
+        surface_key: '0x3000',
+        luma_va: '0x3000',
+        chroma_va: '0x4000',
+        width: 320,
+        height: 180,
+        output_surface_index: 1,
+        frame_index: 2,
+        payloadBytes: new Uint8Array([0x22]), // tag = 0x22 (P)
+      },
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: false,
+        surface_key: '0x5000',
+        luma_va: '0x5000',
+        chroma_va: '0x6000',
+        width: 320,
+        height: 180,
+        output_surface_index: 2,
+        frame_index: 3,
+        payloadBytes: new Uint8Array([0x33]), // tag = 0x33 (B)
+      },
+      // VIC blits B-frame (0x5000) first, then P-frame (0x3000)
+      {
+        kind: 'vic_blit',
+        surface_key: '0x5000',
+        src_luma_va: '0x5000',
+        src_chroma_va: '0x6000',
+        src_width: 320,
+        src_height: 180,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 320,
+        crop_h: 180,
+        dst_tex_id: 9,
+        dst_va: '0x9000',
+        dst_chroma_va: '0x0',
+        dst_width: 320,
+        dst_height: 180,
+        dst_stride: 1280,
+        dst_pixel_format: 31,
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x3000',
+        src_luma_va: '0x3000',
+        src_chroma_va: '0x4000',
+        src_width: 320,
+        src_height: 180,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 320,
+        crop_h: 180,
+        dst_tex_id: 10,
+        dst_va: '0xa000',
+        dst_chroma_va: '0x0',
+        dst_width: 320,
+        dst_height: 180,
+        dst_stride: 1280,
+        dst_pixel_format: 31,
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+    ]);
+
+    const bridge = new NvdecWebCodecsBridge();
+    await bridge.drainPending(emu, mockGpu);
+
+    // Verify B-frame (0x33) went to tex 9 and P-frame (0x22) went to tex 10!
+    assert.equal(blits.length, 2);
+    assert.equal(blits[0].dstTexId, 9);
+    assert.equal(blits[0].tag, 0x33);
+    assert.equal(blits[1].dstTexId, 10);
+    assert.equal(blits[1].tag, 0x22);
+
+    // Overwriting an existing surfaceKey must immediately close the replaced VideoFrame
+    const prevFrameOn1000 = bridge.getSurfaceFrame('0x1000');
+    assert.ok(prevFrameOn1000 && !prevFrameOn1000.closed);
+
+    const replaceEmu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'vp8',
+        codec_str: 'vp8',
+        is_keyframe: true,
+        surface_key: '0x1000',
+        luma_va: '0x1000',
+        chroma_va: '0x2000',
+        width: 320,
+        height: 180,
+        output_surface_index: 3,
+        frame_index: 4,
+        payloadBytes: new Uint8Array([0x44, 0x00, 0x00, 0x9d, 0x01, 0x2a]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x1000',
+        src_luma_va: '0x1000',
+        src_chroma_va: '0x2000',
+        src_width: 320,
+        src_height: 180,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 320,
+        crop_h: 180,
+        dst_tex_id: 11,
+        dst_va: '0xb000',
+        dst_chroma_va: '0x0',
+        dst_width: 320,
+        dst_height: 180,
+        dst_stride: 1280,
+        dst_pixel_format: 31,
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+    ]);
+    await bridge.drainPending(replaceEmu, mockGpu);
+    assert.equal(prevFrameOn1000.closed, true, 'replaced VideoFrame must be closed');
+    assert.equal(blits[2].dstTexId, 11);
+    assert.equal(blits[2].tag, 0x44);
+
+    bridge.dispose();
+    for (const f of env.createdFrames) {
+      assert.equal(f.closed, true, 'every VideoFrame must be closed after dispose()');
+    }
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});
+
+test('CPU writeback fallback when dst_tex_id === 0 writes swizzled pixels into guest RAM', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const env = createMockWebCodecsEnv();
+  globalThis.VideoDecoder = env.MockVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const width = 16;
+    const height = 8;
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'vp8',
+        codec_str: 'vp8',
+        is_keyframe: true,
+        surface_key: '0x500000',
+        luma_va: '0x500000',
+        chroma_va: '0x510000',
+        width,
+        height,
+        output_surface_index: 3,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x20, 0x00, 0x00, 0x9d, 0x01, 0x2a, 16, 0, 8, 0]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x500000',
+        src_luma_va: '0x500000',
+        src_chroma_va: '0x510000',
+        src_width: width,
+        src_height: height,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: width,
+        crop_h: height,
+        dst_tex_id: 0,
+        dst_va: '0x400700000',
+        dst_chroma_va: '0x0',
+        dst_width: width,
+        dst_height: height,
+        dst_stride: 256,
+        dst_pixel_format: 31, // A8B8G8R8 (RGBA8)
+        dst_block_linear: true,
+        dst_gob_height_log2: 0,
+      },
+    ]);
+
+    const bridge = new NvdecWebCodecsBridge();
+    await bridge.drainPending(emu, null);
+
+    assert.equal(bridge.getStats().cpuFallbacks, 1);
+    assert.equal(emu.guestWrites.length, 1);
+    assert.equal(emu.guestWrites[0].guestVa, 0x400700000n);
+    assert.equal(emu.guestWrites[0].bytes.byteLength, 512);
+
+    // Deswizzle back and verify exact pixel round-trip!
+    const linear = deswizzleTegraBlockLinear(emu.guestWrites[0].bytes, width, height, 4, 0);
+    assert.deepEqual([...linear.subarray(0, 4)], [0x20, 0x55, 0xaa, 0xff]);
+    assert.deepEqual([...linear.subarray(4, 8)], [0x21, 0x55, 0xaa, 0xff]);
+
+    bridge.dispose();
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});
+
+test('Gracefully degrades without throwing when VideoDecoder is unavailable', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = undefined;
+  try {
+    const warnings = [];
+    const bridge = new NvdecWebCodecsBridge((level, msg) => {
+      if (level === 'warn') warnings.push(msg);
+    });
+    assert.equal(bridge.isAvailable, false);
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: true,
+        surface_key: '0x1000',
+        luma_va: '0x1000',
+        chroma_va: '0x2000',
+        width: 1280,
+        height: 720,
+        output_surface_index: 0,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x00, 0x00, 0x01, 0x65]),
+      },
+    ]);
+    await bridge.drainPending(emu, null);
+    assert.equal(warnings.length, 1);
+    bridge.dispose();
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+  }
+});
+
+test('Surface cache enforces bounded capacity and closes evicted VideoFrames', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const env = createMockWebCodecsEnv();
+  globalThis.VideoDecoder = env.MockVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const jobs = [];
+    for (let i = 0; i < 36; i += 1) {
+      jobs.push({
+        kind: 'decode',
+        codec: 'vp8',
+        codec_str: 'vp8',
+        is_keyframe: i === 0,
+        surface_key: `0x${(0x100000 + i * 0x1000).toString(16)}`,
+        luma_va: `0x${(0x100000 + i * 0x1000).toString(16)}`,
+        chroma_va: '0x0',
+        width: 64,
+        height: 64,
+        output_surface_index: 3,
+        frame_index: i + 1,
+        payloadBytes: new Uint8Array([i & 0xff, 0x00, 0x00, 0x9d, 0x01, 0x2a]),
+      });
+    }
+    const emu = createMockEmu(jobs);
+    const bridge = new NvdecWebCodecsBridge();
+    await bridge.drainPending(emu, null);
+
+    assert.equal(bridge.getStats().cachedSurfaces, 32);
+    // First 4 frames must have been evicted and closed
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(env.createdFrames[i].closed, true, `evicted frame ${i} must be closed`);
+    }
+    for (let i = 4; i < 36; i += 1) {
+      assert.equal(env.createdFrames[i].closed, false, `live frame ${i} must stay open`);
+    }
+
+    bridge.dispose();
+    for (let i = 0; i < 36; i += 1) {
+      assert.equal(env.createdFrames[i].closed, true, `frame ${i} must be closed on dispose`);
+    }
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});

@@ -29,6 +29,9 @@ if(TARGET wasmnx_audio)
     target_link_libraries(wasmnx_runtime PUBLIC wasmnx_audio)
     target_compile_definitions(wasmnx_runtime PRIVATE WASMNX_HAS_AUDIO_DSP=1)
 endif()
+if(TARGET wasmnx_video)
+    target_link_libraries(wasmnx_runtime PUBLIC wasmnx_video)
+endif()
 
 if(EMSCRIPTEN)
     # Build a standalone WASM64 link check executable to verify zero unresolved symbols on em++

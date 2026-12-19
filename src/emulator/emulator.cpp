@@ -55,6 +55,14 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     gpu_mem_cb_.translate_fn = &GpuMemTranslate;
     gpu_.Runtime().EnableUploadStaging(32ULL * 1024 * 1024);
 
+    services_.Video().SetFindNvnTextureCallback([this](VAddr guest_va) -> u32 {
+        const u32 tex_id = gpu_.Runtime().FindTextureIdAtGuestVa(guest_va);
+        if (tex_id != 0) {
+            gpu_.Runtime().MarkTextureHostVideoOwned(tex_id);
+        }
+        return tex_id;
+    });
+
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
 }
 

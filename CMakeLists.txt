@@ -13,6 +13,7 @@ endif()
 
 add_subdirectory(third_party/dynarmic)
 add_subdirectory(src/audio)
+add_subdirectory(src/video)
 add_subdirectory(src/shader_wgsl)
 add_subdirectory(src/runtime)
 add_subdirectory(src/recompiler)
@@ -20,3 +21,17 @@ add_subdirectory(src/gpu)
 add_subdirectory(src/interpose)
 add_subdirectory(src/firmware)
 add_subdirectory(src/emulator)
+
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
+    add_executable(video_tests
+        tests/video/test_nvdec_vic.cpp
+    )
+    target_link_libraries(video_tests PRIVATE
+        wasmnx_video
+        wasmnx_gpu
+        wasmnx_runtime
+    )
+    target_compile_options(video_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME video_tests COMMAND video_tests)
+    set_tests_properties(video_tests PROPERTIES TIMEOUT 30)
+endif()

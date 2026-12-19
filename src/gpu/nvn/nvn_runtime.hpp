@@ -118,6 +118,7 @@ struct NvnTextureInfo {
     u32 layer_size = 0;
     bool is_pitch = false;
     bool dirty_upload = false;
+    bool host_video_owned = false;
 };
 
 struct NvnSamplerInfo {
@@ -235,6 +236,10 @@ public:
 
     // Inspect compiled WGSL by shader_id (useful for diagnostics & tests)
     const CompiledWgslShader* GetCompiledShader(u32 shader_id) const;
+
+    // Fast lookup of an active NVN texture backed by the given guest VA (for zero-copy VIC GPU blit)
+    u32 FindTextureIdAtGuestVa(VAddr guest_va) const;
+    void MarkTextureHostVideoOwned(u32 tex_id);
 
     // ---- Device ----
     void DeviceBuilderSetDefaults(const GuestMemCallbacks& mem, VAddr builder);

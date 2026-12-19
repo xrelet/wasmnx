@@ -1,6 +1,7 @@
 import { AudrenSink, type AudrenStats } from '../audio/audren_sink';
 import { WebGpuExecutor, type GpuExecutorStats } from '../gpu/webgpu_executor';
 import { HidDriver, type HidInputSnapshot } from '../input/hid_driver';
+import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import {
   AotCache,
   RECOMPILER_CACHE_VERSION,
@@ -133,6 +134,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_gpu_cmds_ptr(): bigint;
   _wasmnx_emu_drain_audio_f32(maxFrames: number): number;
   _wasmnx_emu_audio_ptr(): bigint;
+  _wasmnx_emu_video_pending_count(): number;
+  _wasmnx_emu_video_pop_job_json(): bigint;
+  _wasmnx_emu_video_write_guest_bytes(guestVa: bigint, srcPtr: bigint, size: number): number;
   _wasmnx_emu_log_count(): number;
   _wasmnx_emu_get_log(idx: number): bigint;
   _wasmnx_emu_last_error(): bigint;
@@ -205,6 +209,7 @@ export class EmulatorHost {
   #aotCache = new AotCache();
   #hid = new HidDriver();
   #audio = new AudrenSink();
+  #videoBridge: NvdecWebCodecsBridge;
   #recompilerWorker: Worker | null = null;
 
   #emu: WasmNxEmulatorModule | null = null;
@@ -251,6 +256,9 @@ export class EmulatorHost {
     this.#capabilities = detectPlatformCapabilities();
     this.#gpu = new WebGpuExecutor(canvas, (syncId, value) => {
       this.#appendLog('GPU', 'info', `SignalSync #${syncId} = ${value.toString()}`);
+    });
+    this.#videoBridge = new NvdecWebCodecsBridge((level, msg) => {
+      this.#appendLog('GPU', level, `[nvdec] ${msg}`);
     });
   }
 
@@ -775,15 +783,23 @@ export class EmulatorHost {
           dv.setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
           return undefined;
         }
-        const hr = dv.getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
-        if (hr === 3) {
-          const tIdx = this.#findThreadIdx(ctxBig);
-          return new Promise<void>((resolve) => {
-            this.#emuParkedResolvers.set(tIdx, resolve);
-            this.#scheduleJspiPump();
-          });
+        const maybePark = (): Promise<void> | undefined => {
+          const hr = getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
+          if (hr === 3) {
+            const tIdx = this.#findThreadIdx(ctxBig);
+            return new Promise<void>((resolve) => {
+              this.#emuParkedResolvers.set(tIdx, resolve);
+              this.#scheduleJspiPump();
+            });
+          }
+          return undefined;
+        };
+        if (imm === 0x21 && emu._wasmnx_emu_video_pending_count() > 0) {
+          return this.#videoBridge
+            .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly())
+            .then(() => maybePark());
         }
-        return undefined;
+        return maybePark();
       }) as unknown as WebAssembly.ImportValue;
 
       envImports.interpose = new Suspending((ctxBig: bigint, hookId: number) => {
@@ -991,6 +1007,22 @@ export class EmulatorHost {
     }
   }
 
+  #drainGpuCommandsOnly(): void {
+    const emu = this.#emu;
+    if (!emu || !this.#gpu.isReady) return;
+    const gpuBytes = emu._wasmnx_emu_drain_gpu_cmds();
+    if (gpuBytes > 16) {
+      const gpuPtr = Number(emu._wasmnx_emu_gpu_cmds_ptr());
+      const ramBytes = new Uint8Array(emu.wasmMemory.buffer);
+      try {
+        this.#gpu.executeStream(emu.wasmMemory.buffer, ramBytes, gpuPtr, gpuBytes);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#appendLog('GPU', 'error', `WebGPU executeStream fault: ${msg}`);
+      }
+    }
+  }
+
   #drainGuestOutputs(): void {
     const emu = this.#emu;
     if (!emu) return;
@@ -1125,6 +1157,7 @@ export class EmulatorHost {
   stopGuestThreads(): void {
     this.#emuStopRequested = true;
     this.#wakeAllParked(1);
+    this.#videoBridge.dispose();
     if (this.#emu) {
       try {
         this.#emu._wasmnx_emu_destroy();
@@ -1244,6 +1277,7 @@ export class EmulatorHost {
       this.#rafId = 0;
     }
     this.stopGuestThreads();
+    this.#videoBridge.dispose();
     this.#recompilerWorker?.terminate();
     this.#recompilerWorker = null;
     this.#hid.detach(window);

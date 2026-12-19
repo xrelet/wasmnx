@@ -20,6 +20,8 @@ std::string g_trampolines_json;
 std::vector<wasmnx::u8> g_last_gpu_stream;
 std::string g_last_log;
 std::vector<wasmnx::f32> g_audio_scratch;
+wasmnx::video::VideoJob g_active_video_job;
+std::string g_active_video_job_json;
 
 // JS hook writing biased PTEs directly into the external shared Memory 1 ("pt")
 EM_JS(void, js_write_pt_u64, (uint64_t page_index, uint64_t biased_pte), {
@@ -50,6 +52,8 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_trampolines = {};
     g_trampolines_json.clear();
     g_last_gpu_stream.clear();
+    g_active_video_job = {};
+    g_active_video_job_json.clear();
     g_emu.reset();
 }
 
@@ -204,6 +208,25 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_audio_f32(uint32_t max_frames) {
 
 EMSCRIPTEN_KEEPALIVE const float* wasmnx_emu_audio_ptr() {
     return g_audio_scratch.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_video_pending_count() {
+    return g_emu ? g_emu->Services().Video().PendingJobCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_video_pop_job_json() {
+    if (!g_emu || !g_emu->Services().Video().PopNextJob(g_active_video_job)) {
+        g_active_video_job = {};
+        g_active_video_job_json.clear();
+        return "";
+    }
+    g_active_video_job_json = wasmnx::video::VideoSubsystem::SerializeJobToJson(g_active_video_job);
+    return g_active_video_job_json.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_video_write_guest_bytes(uint64_t guest_va, const uint8_t* src_ptr, uint32_t size) {
+    if (!g_emu || !src_ptr || size == 0) return 0;
+    return g_emu->Memory().WriteBytes(guest_va, src_ptr, size) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {

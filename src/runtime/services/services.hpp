@@ -14,6 +14,7 @@
 #include "runtime/fs/storage.hpp"
 #include "runtime/kernel/k_object.hpp"
 #include "runtime/kernel/kernel.hpp"
+#include "video/video_subsystem.hpp"
 
 namespace wasmnx::runtime {
 
@@ -124,6 +125,10 @@ public:
     AudioRingBuffer& AudioRing() { return audio_ring_; }
     const AudioRingBuffer& AudioRing() const { return audio_ring_; }
 
+    // Video subsystem (NVDEC + VIC + Host1x + nvmap)
+    video::VideoSubsystem& Video() { return *video_; }
+    const video::VideoSubsystem& Video() const { return *video_; }
+
     // Applet state
     u8 OperationMode() const { return operation_mode_; }
     void SetOperationMode(u8 mode) { operation_mode_ = mode; }  // 0=Handheld, 1=Docked
@@ -157,6 +162,7 @@ private:
     std::atomic<u64> queued_frames_{0};
 
     AudioRingBuffer audio_ring_;
+    std::unique_ptr<video::VideoSubsystem> video_;
 
     u8 operation_mode_ = 0;  // 0 = Handheld, 1 = Docked
     u64 language_code_ = 0x00000053552D6E65ULL;  // "en-US" little-endian
