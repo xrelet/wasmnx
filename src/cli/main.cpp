@@ -54,6 +54,7 @@ void PrintUsage(const char* argv0) {
               << "  --interpose-libc          Enable memcpy/memset/memmove/strlen interposition\n"
               << "  --no-interpose-nvn        Disable nvnBootstrapLoader interposition\n"
               << "  --hook <sym>=<id>         Custom symbol interposition hook\n"
+              << "  --hook-addr <hex>=<id>    Interpose function at module-relative offset (e.g. static NVN)\n"
               << "  --meta-out <path.json>    Write metadata JSON to file\n"
               << "  --image-out <path.bin>    Write assembled flat virtual image to file\n"
               << "  --pack-nso <path.nso>     Pack loaded module to LZ4-compressed NSO0 and exit\n"
@@ -132,6 +133,16 @@ int main(int argc, char** argv) {
             }
             opts.interpose.custom_hooks[spec.substr(0, eq)] =
                 static_cast<u32>(std::strtoul(spec.c_str() + eq + 1, nullptr, 0));
+        } else if (arg == "--hook-addr") {
+            std::string spec = need_val("--hook-addr");
+            auto eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                std::cerr << "Invalid --hook-addr syntax, expected hex_offset=id\n";
+                return 1;
+            }
+            const u64 off = std::strtoull(spec.substr(0, eq).c_str(), nullptr, 0);
+            const u32 hid = static_cast<u32>(std::strtoul(spec.c_str() + eq + 1, nullptr, 0));
+            opts.interpose.offset_hooks[off] = hid;
         } else if (arg == "--no-opt") {
             opts.run_optimizations = false;
         } else if (arg == "--stats") {

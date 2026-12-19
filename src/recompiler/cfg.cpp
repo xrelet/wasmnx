@@ -360,8 +360,11 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
         }
     }
 
-    // 6. Explicit extra entry points
+    // 6. Explicit extra entry points & offset-based interpose hooks
     for (u64 off : options.extra_entry_offsets) {
+        add_entry(off, 0, {});
+    }
+    for (const auto& [off, _] : interpose.OffsetHooks()) {
         add_entry(off, 0, {});
     }
 
@@ -402,7 +405,10 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
             fn.limit_offset = text_end;
         }
 
-        if (auto hook = interpose.Lookup(fn.symbol_name)) {
+        if (auto hook = interpose.LookupOffset(fn.offset)) {
+            fn.is_interposed = true;
+            fn.hook_id = *hook;
+        } else if (auto hook = interpose.Lookup(fn.symbol_name)) {
             fn.is_interposed = true;
             fn.hook_id = *hook;
         }

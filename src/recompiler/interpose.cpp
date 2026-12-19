@@ -15,6 +15,7 @@ InterposeTable::InterposeTable(const InterposeConfig& cfg) {
     for (const auto& [sym, hook_id] : cfg.custom_hooks) {
         hooks_[sym] = hook_id;
     }
+    offset_hooks_ = cfg.offset_hooks;
 }
 
 std::optional<u32> InterposeTable::Lookup(std::string_view symbol_name) const {
@@ -23,6 +24,14 @@ std::optional<u32> InterposeTable::Lookup(std::string_view symbol_name) const {
     }
     auto it = hooks_.find(std::string(symbol_name));
     if (it == hooks_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::optional<u32> InterposeTable::LookupOffset(u64 offset) const {
+    auto it = offset_hooks_.find(offset);
+    if (it == offset_hooks_.end()) {
         return std::nullopt;
     }
     return it->second;
