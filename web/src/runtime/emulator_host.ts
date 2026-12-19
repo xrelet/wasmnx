@@ -22,11 +22,51 @@ import {
   probeWasm64SharedMemory,
   probeWasmSimd,
 } from './memory_layout';
+import {
+  TitleLibrary,
+  base64ToBytes,
+  buildMetadataPfs0Slice,
+  normalizeTitleId,
+  readPfs0HeaderFromBlob,
+  type ExtractedTitleMeta,
+  type LibraryScanProgress,
+  type NspMetadataExtractor,
+  type VgcStatus,
+  type VgcTitleRecord,
+} from './title_library';
 import type {
   RecompileNsoResponse,
   RecompileStage,
   RecompileWorkerMessage,
 } from './recompiler_worker';
+
+export type { VgcStatus, VgcTitleRecord };
+
+export interface SystemAppletDescriptor {
+  id: string;
+  programId: bigint;
+  label: string;
+  shortName: string;
+}
+
+export const SYSTEM_APPLETS: readonly SystemAppletDescriptor[] = [
+  { id: 'qlaunch', programId: 0x0100000000001000n, label: 'Home Menu', shortName: 'qlaunch' },
+  { id: 'swkbd', programId: 0x0100000000001008n, label: 'Keyboard (swkbd)', shortName: 'swkbd' },
+  { id: 'miiEdit', programId: 0x0100000000001009n, label: 'Mii Editor', shortName: 'miiEdit' },
+  { id: 'playerSelect', programId: 0x0100000000001007n, label: 'Player Select', shortName: 'playerSelect' },
+  { id: 'controller', programId: 0x0100000000001003n, label: 'Controller', shortName: 'controller' },
+  { id: 'error', programId: 0x0100000000001005n, label: 'Error', shortName: 'error' },
+] as const;
+
+export interface LibrarySnapshot {
+  mountedFolderName: string | null;
+  savedFolderName: string | null;
+  hasSavedFolderHandle: boolean;
+  supportsDirectoryPicker: boolean;
+  scanning: boolean;
+  scanDetail: string | null;
+  titles: readonly VgcTitleRecord[];
+}
 
 export interface PlatformCapabilities {
   webgpu: boolean;
@@ -119,6 +159,7 @@ export interface TelemetrySnapshot {
   hid: HidInputSnapshot;
   bootProgress: BootProgressState;
   vault: VaultSummary;
+  library: LibrarySnapshot;
   dev: DevTelemetrySnapshot;
   loadingMessage: string | null;
   errorMessage: string | null;
@@ -177,6 +218,51 @@ interface WasmNxEmulatorModule {
     titleKeysPtr: bigint,
   ): number;
   _wasmnx_emu_load_firmware(zipPtr: bigint, zipSize: bigint, prodKeysPtr: bigint): number;
+  _wasmnx_emu_load_firmware_applet?(
+    programId: bigint,
+    zipPtr: bigint,
+    zipLen: bigint,
+    prodKeysPtr: bigint,
+  ): number;
+  _wasmnx_emu_register_vgc_title?(
+    titleId: bigint,
+    version: number,
+    inserted: number,
+    namePtr: bigint,
+    authorPtr: bigint,
+    verPtr: bigint,
+    nacpPtr: bigint,
+    nacpLen: number,
+    iconPtr: bigint,
+    iconLen: number,
+  ): number;
+  _wasmnx_emu_register_title?(
+    titleId: bigint,
+    namePtr: bigint,
+    authorPtr: bigint,
+    verPtr: bigint,
+    iconPtr: bigint,
+    iconLen: number,
+  ): number;
+  _wasmnx_emu_register_title_from_nsp?(
+    nspPtr: bigint,
+    nspLen: bigint,
+    prodKeysPtr: bigint,
+  ): number;
+  _wasmnx_emu_clear_titles?(): void;
+  _wasmnx_emu_extract_nsp_metadata?(
+    nspPtr: bigint,
+    nspLen: bigint,
+    prodKeysPtr: bigint,
+  ): number;
+  _wasmnx_emu_extracted_meta_json?(): bigint;
+  _wasmnx_emu_extracted_cnmt_ptr?(): bigint;
+  _wasmnx_emu_extracted_cnmt_size?(): number;
+  _wasmnx_emu_extracted_nacp_ptr?(): bigint;
+  _wasmnx_emu_extracted_nacp_size?(): number;
+  _wasmnx_emu_extracted_icon_ptr?(): bigint;
+  _wasmnx_emu_extracted_icon_size?(): number;
+  _wasmnx_emu_requested_launch_title_id?(): bigint;
   _wasmnx_emu_module_count(): number;
   _wasmnx_emu_module_base_va(idx: number): bigint;
   _wasmnx_emu_module_name(idx: number): bigint;
@@ -290,9 +376,15 @@ export class EmulatorHost {
   #memory: GuestMemorySpace | null = null;
   #aotCache = new AotCache();
   #vault = new KeyVault();
+  #titleLibrary = new TitleLibrary();
   #hid = new HidDriver();
   #audio = new AudrenSink();
   #videoBridge: NvdecWebCodecsBridge;
+
+  #libraryScanning = false;
+  #libraryScanDetail: string | null = null;
+  #pendingLaunchTitleId = 0n;
+  #stagedNspPair: { baseFile: File; updateFile: File | null } | null = null;
 
   #workerPool: Worker[] = [];
   #activeWorkerAbortFns = new Set<() => void>();
@@ -431,6 +523,25 @@ export class EmulatorHost {
     this.#applyHydratedVault(hydrated);
 
     try {
+      await this.#withScanExtractor(async (extractor) => {
+        await this.#titleLibrary.init(extractor);
+      });
+      const initialVgcCount = this.#titleLibrary.getTitles().length;
+      if (initialVgcCount > 0) {
+        const mounted = this.#titleLibrary.getMountedFolderName();
+        this.#appendLog(
+          'SYS',
+          'info',
+          mounted
+            ? `Mounted Game Folder "${mounted}" (${initialVgcCount} Virtual Game Card${initialVgcCount === 1 ? '' : 's'}).`
+            : `Loaded ${initialVgcCount} cached Virtual Game Card${initialVgcCount === 1 ? '' : 's'}.`,
+        );
+      }
+    } catch (err) {
+      this.#appendLog('SYS', 'warn', `Title library initialization skipped: ${this.#formatError(err)}`);
+    }
+
+    try {
       this.#memory = new GuestMemorySpace(64, 512);
       this.#hid.bindSharedMemory(this.#memory.ramMemory.buffer, HID_SHMEM_OFFSET);
       this.#appendLog(
@@ -547,6 +658,15 @@ export class EmulatorHost {
         modules: this.#bootProgress.modules.map((m) => ({ ...m })),
       },
       vault,
+      library: {
+        mountedFolderName: this.#titleLibrary.getMountedFolderName(),
+        savedFolderName: this.#titleLibrary.getSavedFolderName(),
+        hasSavedFolderHandle: this.#titleLibrary.hasSavedFolderHandle(),
+        supportsDirectoryPicker: this.#titleLibrary.supportsDirectoryPicker(),
+        scanning: this.#libraryScanning,
+        scanDetail: this.#libraryScanDetail,
+        titles: this.#titleLibrary.getTitles(),
+      },
       dev: {
         enabled: this.#devMode,
         svcCount: this.#emu ? Number(this.#emu._wasmnx_emu_svc_count()) : 0,
@@ -770,7 +890,476 @@ export class EmulatorHost {
         : `Saved ${res.rootKeyCount} keys from ${file.name} (${res.inputKeyCount} parsed${mkTag}).`,
     );
     this.#emitTelemetry();
+
+    if (
+      this.#titleLibrary.getMountedFolderName() &&
+      this.#titleLibrary.getTitles().some((t) => t.status === 'inserted' && !t.nacpBase64 && !t.iconBase64)
+    ) {
+      void this.rescanMountedFolder();
+    }
     return res.rootKeyCount;
+  }
+
+  getVgcTitles(): VgcTitleRecord[] {
+    return this.#titleLibrary.getTitles();
+  }
+
+  getMountedFolderName(): string | null {
+    return this.#titleLibrary.getMountedFolderName();
+  }
+
+  supportsDirectoryPicker(): boolean {
+    return this.#titleLibrary.supportsDirectoryPicker();
+  }
+
+  async selectNspFolder(): Promise<void> {
+    if (this.#libraryScanning) {
+      return;
+    }
+    this.#errorMessage = null;
+    this.#libraryScanning = true;
+    this.#libraryScanDetail = 'Select your Switch Game Folder...';
+    this.#emitTelemetry();
+    try {
+      const result = await this.#withScanExtractor((extractor) =>
+        this.#titleLibrary.selectDirectory(extractor, (p) => this.#onLibraryScanProgress(p)),
+      );
+      if (result.cancelled) {
+        return;
+      }
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Mounted Game Folder "${result.folderName ?? 'Game Folder'}": ${result.insertedCount} inserted, ${result.ejectedCount} not inserted.`,
+      );
+    } catch (err) {
+      this.#errorMessage = this.#formatError(err);
+      this.#appendLog('SYS', 'error', `Failed to open Game Folder: ${this.#errorMessage}`);
+    } finally {
+      this.#libraryScanning = false;
+      this.#libraryScanDetail = null;
+      this.#emitTelemetry();
+    }
+  }
+
+  async mountNspFolderFiles(files: FileList | File[], folderName?: string): Promise<void> {
+    if (this.#libraryScanning) {
+      return;
+    }
+    this.#errorMessage = null;
+    this.#libraryScanning = true;
+    this.#libraryScanDetail = 'Scanning selected Game Folder...';
+    this.#emitTelemetry();
+    try {
+      const result = await this.#withScanExtractor((extractor) =>
+        this.#titleLibrary.mountFileList(files, folderName, extractor, (p) =>
+          this.#onLibraryScanProgress(p),
+        ),
+      );
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Mounted Game Folder "${result.folderName ?? 'Game Folder'}": ${result.insertedCount} inserted, ${result.ejectedCount} not inserted.`,
+      );
+    } catch (err) {
+      this.#errorMessage = this.#formatError(err);
+      this.#appendLog('SYS', 'error', `Failed to scan Game Folder: ${this.#errorMessage}`);
+    } finally {
+      this.#libraryScanning = false;
+      this.#libraryScanDetail = null;
+      this.#emitTelemetry();
+    }
+  }
+
+  async remountSavedFolder(): Promise<void> {
+    if (this.#libraryScanning) {
+      return;
+    }
+    this.#errorMessage = null;
+    this.#libraryScanning = true;
+    this.#libraryScanDetail = `Remounting ${this.#titleLibrary.getSavedFolderName() ?? 'Game Folder'}...`;
+    this.#emitTelemetry();
+    try {
+      const result = await this.#withScanExtractor((extractor) =>
+        this.#titleLibrary.remountSavedDirectory(extractor, (p) => this.#onLibraryScanProgress(p)),
+      );
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Remounted Game Folder "${result.folderName ?? 'Game Folder'}": ${result.insertedCount} inserted, ${result.ejectedCount} not inserted.`,
+      );
+    } catch (err) {
+      this.#errorMessage = this.#formatError(err);
+      this.#appendLog('SYS', 'warn', `Remount Game Folder failed: ${this.#errorMessage}`);
+    } finally {
+      this.#libraryScanning = false;
+      this.#libraryScanDetail = null;
+      this.#emitTelemetry();
+    }
+  }
+
+  async rescanMountedFolder(): Promise<void> {
+    if (this.#libraryScanning) {
+      return;
+    }
+    this.#errorMessage = null;
+    this.#libraryScanning = true;
+    this.#libraryScanDetail = `Rescanning ${this.#titleLibrary.getMountedFolderName() ?? 'Game Folder'}...`;
+    this.#emitTelemetry();
+    try {
+      const result = await this.#withScanExtractor((extractor) =>
+        this.#titleLibrary.rescanMountedDirectory(extractor, (p) => this.#onLibraryScanProgress(p)),
+      );
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Rescanned "${result.folderName ?? 'Game Folder'}": ${result.insertedCount} inserted, ${result.ejectedCount} not inserted.`,
+      );
+    } catch (err) {
+      this.#errorMessage = this.#formatError(err);
+      this.#appendLog('SYS', 'warn', `Rescan failed: ${this.#errorMessage}`);
+    } finally {
+      this.#libraryScanning = false;
+      this.#libraryScanDetail = null;
+      this.#emitTelemetry();
+    }
+  }
+
+  async clearCachedLibrary(): Promise<void> {
+    await this.#titleLibrary.clear();
+    this.#stagedNspPair = null;
+    this.#appendLog('SYS', 'info', 'Cleared cached Virtual Game Cards and saved folder reference.');
+    this.#emitTelemetry();
+  }
+
+  async bootVgcTitle(titleId: string): Promise<void> {
+    const norm = normalizeTitleId(titleId);
+    if (!norm) {
+      this.#errorMessage = `Invalid title ID: ${titleId}`;
+      this.#emitTelemetry();
+      return;
+    }
+    const record = this.#titleLibrary.getTitle(norm);
+    if (!record || record.status === 'ejected') {
+      this.#errorMessage = `${record ? record.name : norm} is not inserted. Select or remount your Game Folder to launch it.`;
+      this.#appendLog('SYS', 'warn', this.#errorMessage);
+      this.#emitTelemetry();
+      return;
+    }
+    const pair = await this.#titleLibrary.readMountedNspPair(norm);
+    if (!pair) {
+      await this.#titleLibrary.markTitleEjected(norm);
+      this.#errorMessage = `${record.name} could not be read from the Game Folder. Remount your Game Folder to insert it again.`;
+      this.#appendLog('SYS', 'warn', this.#errorMessage);
+      this.#emitTelemetry();
+      return;
+    }
+    await this.#loadNspFiles(pair.updateFile ? [pair.baseFile, pair.updateFile] : [pair.baseFile]);
+  }
+
+  async bootFirmwareApplet(programId: bigint, label: string): Promise<void> {
+    if (!this.#prodKeysText) {
+      this.#errorMessage = `Add prod.keys before launching ${label}.`;
+      this.#appendLog('SYS', 'warn', this.#errorMessage);
+      this.#emitTelemetry();
+      return;
+    }
+    if (!this.#firmwareZipBytes || this.#firmwareZipBytes.byteLength === 0) {
+      this.#errorMessage = `Add a Switch Firmware ZIP archive before launching ${label}.`;
+      this.#appendLog('SYS', 'warn', this.#errorMessage);
+      this.#emitTelemetry();
+      return;
+    }
+
+    const gen = ++this.#bootGeneration;
+    const startedAtMs = performance.now();
+    this.#errorMessage = null;
+    this.#loadingMessage = `Booting ${label}...`;
+    this.#bootProgress = {
+      active: true,
+      title: label,
+      phase: 'reading',
+      detail: `Preparing ${label} (0x${programId.toString(16).padStart(16, '0')})...`,
+      percent: 8,
+      startedAtMs,
+      modules: [],
+    };
+    this.#emitTelemetry();
+    await this.#nextPaint();
+    if (this.#isBootCancelled(gen)) return;
+
+    try {
+      await this.#bootViaWasmNxEmulator(
+        {
+          kind: 'applet',
+          name: label,
+          programId,
+        },
+        gen,
+        startedAtMs,
+      );
+    } catch (err) {
+      if (!this.#isBootCancelled(gen)) {
+        this.#errorMessage = this.#formatError(err);
+        this.#appendLog('SYS', 'error', `Failed to boot ${label}: ${this.#errorMessage}`);
+      }
+    } finally {
+      if (!this.#isBootCancelled(gen)) {
+        this.#bootProgress = createIdleBootProgress();
+        this.#loadingMessage = null;
+        this.#emitTelemetry();
+      }
+    }
+  }
+
+  #onLibraryScanProgress(progress: LibraryScanProgress): void {
+    if (progress.total <= 0) {
+      this.#libraryScanDetail = 'Scanning Game Folder...';
+    } else if (progress.currentFileName) {
+      this.#libraryScanDetail = `Scanning ${progress.scanned}/${progress.total}: ${progress.currentFileName}`;
+    } else {
+      this.#libraryScanDetail = `Scanned ${progress.scanned}/${progress.total} NSP files`;
+    }
+    this.#emitTelemetry();
+  }
+
+  async #withScanExtractor<T>(fn: (extractor: NspMetadataExtractor | undefined) => Promise<T>): Promise<T> {
+    if (!this.#prodKeysText) {
+      return fn(undefined);
+    }
+
+    const state: { emu: WasmNxEmulatorModule | null; unavailable: boolean } = {
+      emu: null,
+      unavailable: false,
+    };
+
+    const extractor: NspMetadataExtractor = async (nspBytes, fileName) => {
+      if (state.unavailable) {
+        return null;
+      }
+      try {
+        if (!state.emu) {
+          const loaded = await this.#loadEmulatorModule();
+          if (typeof loaded._wasmnx_emu_extract_nsp_metadata !== 'function') {
+            state.unavailable = true;
+            return null;
+          }
+          if (loaded._wasmnx_emu_create(16n * 1024n * 1024n, 0) !== 1) {
+            state.unavailable = true;
+            return null;
+          }
+          state.emu = loaded;
+        }
+
+        const emu = state.emu;
+        const nspPtr = this.#allocBytes(emu, nspBytes);
+        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+        let ok = 0;
+        try {
+          ok = emu._wasmnx_emu_extract_nsp_metadata!(
+            BigInt(nspPtr),
+            BigInt(nspBytes.byteLength),
+            BigInt(pkPtr),
+          );
+        } finally {
+          emu._free(nspPtr);
+          emu._free(pkPtr);
+        }
+
+        if (ok !== 1) {
+          return null;
+        }
+        return this.#readExtractedMeta(emu);
+      } catch (err) {
+        this.#appendLog('SYS', 'warn', `Metadata extraction skipped for ${fileName}: ${this.#formatError(err)}`);
+        return null;
+      }
+    };
+
+    try {
+      return await fn(extractor);
+    } finally {
+      if (state.emu) {
+        try {
+          state.emu._wasmnx_emu_destroy();
+        } catch {
+          // Ignore teardown faults on temporary metadata runtime.
+        }
+        state.emu = null;
+      }
+    }
+  }
+
+  #readExtractedMeta(emu: WasmNxEmulatorModule): ExtractedTitleMeta | null {
+    const out: ExtractedTitleMeta = {};
+
+    if (typeof emu._wasmnx_emu_extracted_meta_json === 'function') {
+      const jsonPtr = Number(emu._wasmnx_emu_extracted_meta_json());
+      if (jsonPtr !== 0) {
+        const rawJson = emu.UTF8ToString(jsonPtr);
+        if (rawJson) {
+          try {
+            const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+            const rawTid = parsed.titleId ?? parsed.title_id;
+            if (typeof rawTid === 'string') out.titleId = rawTid;
+            const rawVer = parsed.version;
+            if (typeof rawVer === 'number' && Number.isFinite(rawVer)) out.version = rawVer >>> 0;
+            if (typeof parsed.name === 'string') out.name = parsed.name;
+            if (typeof parsed.author === 'string') out.author = parsed.author;
+            const dispVer = parsed.displayVersion ?? parsed.display_version;
+            if (typeof dispVer === 'string') out.displayVersion = dispVer;
+          } catch {
+            // Ignore malformed metadata JSON.
+          }
+        }
+      }
+    }
+
+    if (
+      typeof emu._wasmnx_emu_extracted_cnmt_ptr === 'function' &&
+      typeof emu._wasmnx_emu_extracted_cnmt_size === 'function'
+    ) {
+      const sz = emu._wasmnx_emu_extracted_cnmt_size();
+      const ptr = Number(emu._wasmnx_emu_extracted_cnmt_ptr());
+      if (ptr !== 0 && sz > 0) {
+        out.cnmtBytes = new Uint8Array(emu.wasmMemory.buffer, ptr, sz).slice();
+      }
+    }
+
+    if (
+      typeof emu._wasmnx_emu_extracted_nacp_ptr === 'function' &&
+      typeof emu._wasmnx_emu_extracted_nacp_size === 'function'
+    ) {
+      const sz = emu._wasmnx_emu_extracted_nacp_size();
+      const ptr = Number(emu._wasmnx_emu_extracted_nacp_ptr());
+      if (ptr !== 0 && sz > 0) {
+        out.nacpBytes = new Uint8Array(emu.wasmMemory.buffer, ptr, sz).slice();
+      }
+    }
+
+    if (
+      typeof emu._wasmnx_emu_extracted_icon_ptr === 'function' &&
+      typeof emu._wasmnx_emu_extracted_icon_size === 'function'
+    ) {
+      const sz = emu._wasmnx_emu_extracted_icon_size();
+      const ptr = Number(emu._wasmnx_emu_extracted_icon_ptr());
+      if (ptr !== 0 && sz > 0) {
+        out.iconBytes = new Uint8Array(emu.wasmMemory.buffer, ptr, sz).slice();
+      }
+    }
+
+    return out;
+  }
+
+  async #registerVgcTitlesOnEmulator(emu: WasmNxEmulatorModule): Promise<void> {
+    if (typeof emu._wasmnx_emu_clear_titles === 'function') {
+      emu._wasmnx_emu_clear_titles();
+    }
+
+    const titles = this.#titleLibrary.getTitles();
+    let registeredCount = 0;
+
+    for (const entry of titles) {
+      const tid = BigInt(`0x${entry.titleId}`);
+      const inserted = entry.status === 'inserted' ? 1 : 0;
+      const nacpBytes = entry.nacpBase64 ? base64ToBytes(entry.nacpBase64) : new Uint8Array(0);
+      const iconBytes = entry.iconBase64 ? base64ToBytes(entry.iconBase64) : new Uint8Array(0);
+
+      const namePtr = this.#allocCString(emu, entry.name || `Title ${entry.titleId}`);
+      const authorPtr = this.#allocCString(emu, entry.author || 'Unknown');
+      const verPtr = this.#allocCString(emu, entry.displayVersion || '1.0.0');
+      const nacpPtr = this.#allocBytes(emu, nacpBytes);
+      const iconPtr = this.#allocBytes(emu, iconBytes);
+      try {
+        if (typeof emu._wasmnx_emu_register_vgc_title === 'function') {
+          if (
+            emu._wasmnx_emu_register_vgc_title(
+              tid,
+              entry.version >>> 0,
+              inserted,
+              BigInt(namePtr),
+              BigInt(authorPtr),
+              BigInt(verPtr),
+              BigInt(nacpPtr),
+              nacpBytes.byteLength,
+              BigInt(iconPtr),
+              iconBytes.byteLength,
+            ) === 1
+          ) {
+            registeredCount += 1;
+          }
+        } else if (typeof emu._wasmnx_emu_register_title === 'function') {
+          if (
+            emu._wasmnx_emu_register_title(
+              tid,
+              BigInt(namePtr),
+              BigInt(authorPtr),
+              BigInt(verPtr),
+              BigInt(iconPtr),
+              iconBytes.byteLength,
+            ) === 1
+          ) {
+            registeredCount += 1;
+          }
+        }
+      } finally {
+        emu._free(namePtr);
+        emu._free(authorPtr);
+        emu._free(verPtr);
+        if (nacpPtr !== 0) emu._free(nacpPtr);
+        if (iconPtr !== 0) emu._free(iconPtr);
+      }
+    }
+
+    // Also register a staged individual Base NSP directly if present and supported.
+    if (
+      this.#stagedNspPair &&
+      this.#prodKeysText &&
+      typeof emu._wasmnx_emu_register_title_from_nsp === 'function'
+    ) {
+      try {
+        const baseFile = this.#stagedNspPair.baseFile;
+        const header = await readPfs0HeaderFromBlob(baseFile);
+        const slice = header ? await buildMetadataPfs0Slice(baseFile, header) : null;
+        if (slice && slice.byteLength > 0) {
+          const nspPtr = this.#allocBytes(emu, slice);
+          const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+          try {
+            emu._wasmnx_emu_register_title_from_nsp(
+              BigInt(nspPtr),
+              BigInt(slice.byteLength),
+              BigInt(pkPtr),
+            );
+          } finally {
+            emu._free(nspPtr);
+            emu._free(pkPtr);
+          }
+        }
+      } catch {
+        // Staged NSP already registered via cached VGC metadata when possible.
+      }
+    }
+
+    if (registeredCount > 0) {
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Synced ${registeredCount} Virtual Game Card${registeredCount === 1 ? '' : 's'} to Home Menu.`,
+      );
+    }
+  }
+
+  async #handleAppletRequestedLaunch(titleIdHex: string): Promise<void> {
+    const record = this.#titleLibrary.getTitle(titleIdHex);
+    if (record && record.status === 'inserted') {
+      await this.bootVgcTitle(titleIdHex);
+      return;
+    }
+    this.#errorMessage = `${
+      record ? `${record.name} (${titleIdHex})` : titleIdHex
+    } is not inserted. Select or remount your Game Folder to launch it.`;
+    this.#appendLog('SYS', 'warn', this.#errorMessage);
+    this.#emitTelemetry();
   }
 
   async #loadFirmwareZipFile(file: File): Promise<void> {
@@ -881,6 +1470,10 @@ export class EmulatorHost {
           this.#appendLog('SYS', 'warn', this.#errorMessage);
           return;
         }
+        this.#stagedNspPair = { baseFile: file, updateFile: null };
+        void this.#withScanExtractor((extractor) =>
+          this.#titleLibrary.registerSingleLoadedNsp(file, null, extractor),
+        ).then(() => this.#emitTelemetry());
         await this.#bootViaWasmNxEmulator(
           {
             kind: 'nsp',
@@ -929,6 +1522,11 @@ export class EmulatorHost {
       baseFile = sorted[0]!;
       updateFile = sorted[1]!;
     }
+
+    this.#stagedNspPair = { baseFile, updateFile };
+    void this.#withScanExtractor((extractor) =>
+      this.#titleLibrary.registerSingleLoadedNsp(baseFile, updateFile, extractor),
+    ).then(() => this.#emitTelemetry());
 
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
@@ -1234,7 +1832,8 @@ export class EmulatorHost {
   async #bootViaWasmNxEmulator(
     target:
       | { kind: 'nso'; name: string; nsoBytes: Uint8Array }
-      | { kind: 'nsp'; name: string; baseNsp: Uint8Array; updateNsp: Uint8Array },
+      | { kind: 'nsp'; name: string; baseNsp: Uint8Array; updateNsp: Uint8Array }
+      | { kind: 'applet'; name: string; programId: bigint },
     gen: number,
     startedAtMs: number,
   ): Promise<void> {
@@ -1274,13 +1873,14 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
     emu._ptView = ptView;
 
-    const ramSize = target.kind === 'nsp' ? GUEST_RAM_BYTES_NSP : GUEST_RAM_BYTES_NSO;
+    const ramSize = target.kind === 'nso' ? GUEST_RAM_BYTES_NSO : GUEST_RAM_BYTES_NSP;
+    const serviceProfile = target.kind === 'applet' ? 1 : 0;
     this.#phaseTimingsMs = {};
     this.#lastErrorDetail = null;
     this.#bootStartedAtMs = performance.now();
     this.#firstPresentLogged = false;
     const tCreate = performance.now();
-    if (emu._wasmnx_emu_create(ramSize, 0) !== 1) {
+    if (emu._wasmnx_emu_create(ramSize, serviceProfile) !== 1) {
       const reason = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error()));
       throw new Error(`wasmnx_emu_create failed: ${reason}`);
     }
@@ -1296,8 +1896,9 @@ export class EmulatorHost {
     this.#emuParkedResolvers.clear();
     this.#emuStartedThreads.clear();
     this.#emuFrameWaiters = [];
+    this.#pendingLaunchTitleId = 0n;
 
-    if (this.#firmwareZipBytes && this.#prodKeysText) {
+    if (target.kind !== 'applet' && this.#firmwareZipBytes && this.#prodKeysText) {
       this.#bootProgress = {
         ...this.#bootProgress,
         phase: 'decrypting',
@@ -1326,9 +1927,11 @@ export class EmulatorHost {
       ...this.#bootProgress,
       phase: 'decrypting',
       detail:
-        target.kind === 'nsp'
-          ? 'Decrypting NSP, NCA sections, ExeFS, and RomFS...'
-          : `Loading NSO image ${target.name}...`,
+        target.kind === 'applet'
+          ? `Extracting ${target.name} from Switch firmware archive...`
+          : target.kind === 'nsp'
+            ? 'Decrypting NSP, NCA sections, ExeFS, and RomFS...'
+            : `Loading NSO image ${target.name}...`,
       percent: 16,
     };
     this.#emitTelemetry();
@@ -1349,6 +1952,44 @@ export class EmulatorHost {
       if (ok !== 1) {
         throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
       }
+    } else if (target.kind === 'applet') {
+      if (typeof emu._wasmnx_emu_load_firmware_applet !== 'function') {
+        throw new Error(
+          'This WASM runtime build does not include firmware applet support. Rebuild wasmnx_emulator.',
+        );
+      }
+      if (!this.#firmwareZipBytes || !this.#prodKeysText) {
+        throw new Error('Both prod.keys and a Switch Firmware ZIP archive are required.');
+      }
+      const fwPtr = this.#allocBytes(emu, this.#firmwareZipBytes);
+      const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+      const tLoad = performance.now();
+      let ok = 0;
+      try {
+        ok = emu._wasmnx_emu_load_firmware_applet(
+          target.programId,
+          BigInt(fwPtr),
+          BigInt(this.#firmwareZipBytes.byteLength),
+          BigInt(pkPtr),
+        );
+      } finally {
+        emu._free(fwPtr);
+        emu._free(pkPtr);
+      }
+      this.#recordPhaseTiming('load_applet', performance.now() - tLoad);
+      if (ok !== 1) {
+        throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
+      }
+
+      this.#bootProgress = {
+        ...this.#bootProgress,
+        phase: 'decrypting',
+        detail: 'Syncing Virtual Game Cards...',
+        percent: 18,
+      };
+      this.#emitTelemetry();
+      await this.#registerVgcTitlesOnEmulator(emu);
+      if (this.#isBootCancelled(gen)) return;
     } else {
       const basePtr = this.#allocBytes(emu, target.baseNsp);
       const updPtr = this.#allocBytes(emu, target.updateNsp);
@@ -2052,6 +2693,7 @@ export class EmulatorHost {
 
   stopGuestThreads(): void {
     this.#emuStopRequested = true;
+    this.#pendingLaunchTitleId = 0n;
     this.#wakeAllParked(1);
     this.#videoBridge.dispose();
     if (this.#emu) {
@@ -2092,6 +2734,16 @@ export class EmulatorHost {
         this.#emu._wasmnx_emu_signal_vsync();
         this.#emu._wasmnx_emu_poll_scheduler(1);
         this.#drainGuestOutputs();
+
+        if (typeof this.#emu._wasmnx_emu_requested_launch_title_id === 'function') {
+          const requestedTid = this.#emu._wasmnx_emu_requested_launch_title_id();
+          if (requestedTid !== 0n && requestedTid !== this.#pendingLaunchTitleId) {
+            this.#pendingLaunchTitleId = requestedTid;
+            const tidHex = requestedTid.toString(16).toUpperCase().padStart(16, '0');
+            this.#appendLog('SYS', 'info', `Home Menu requested launch for title ${tidHex}.`);
+            void this.#handleAppletRequestedLaunch(tidHex);
+          }
+        }
 
         const waiters = this.#emuFrameWaiters;
         this.#emuFrameWaiters = [];

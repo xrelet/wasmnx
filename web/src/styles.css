@@ -11,8 +11,12 @@
   --accent-hover: #f36c5b;
   --text-on-accent: #090b0e;
   --status-ok: #5dd999;
+  --status-ok-bg: #102a1f;
+  --status-ok-border: #2d7a55;
+  --status-muted-text: #b3bfce;
   --status-warn: #f4be55;
   --status-err: #ff7b72;
+  --bg-well: #171d26;
   --font-sans: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
   --radius-sm: 4px;
@@ -165,6 +169,28 @@ body {
 
 .btn-primary:focus-visible {
   outline-color: var(--text-primary);
+}
+
+.btn-home {
+  background: var(--bg-control);
+  border-color: var(--status-warn);
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.btn-home:hover:not(:disabled) {
+  background: var(--bg-control-hover);
+  border-color: var(--status-warn);
+  color: var(--status-warn);
+}
+
+.btn-home:active:not(:disabled) {
+  background: var(--bg-surface);
+}
+
+.btn-home:disabled {
+  border-color: var(--border-control);
+  color: var(--text-secondary);
 }
 
 .btn-quiet {
@@ -356,11 +382,13 @@ body {
   inset: 0;
   z-index: 15;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 20px;
+  padding: 18px 20px;
   background: var(--bg-ground);
   overflow-y: auto;
+  scrollbar-color: var(--border-control) var(--bg-ground);
+  scrollbar-width: thin;
 }
 
 .viewport-overlay[hidden] {
@@ -370,20 +398,21 @@ body {
 /* Idle Launcher Card */
 .launcher-card {
   width: 100%;
-  max-width: 560px;
+  max-width: 680px;
+  margin: auto 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 22px 24px;
+  padding: 20px 22px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .launcher-head {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .launcher-title {
@@ -410,6 +439,208 @@ body {
 .launcher-actions .btn {
   min-height: 36px;
   padding: 8px 14px;
+}
+
+.launcher-hint {
+  margin: -6px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.launcher-hint[hidden] {
+  display: none;
+}
+
+/* Virtual Game Cards Shelf (Launcher) */
+.vgc-shelf {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg-ground);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.vgc-shelf[hidden] {
+  display: none;
+}
+
+.vgc-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vgc-shelf-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.vgc-shelf-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vgc-shelf-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.vgc-shelf-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vgc-scan-banner {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  border: 1px solid var(--status-warn);
+  color: var(--status-warn);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.vgc-scan-banner[hidden] {
+  display: none;
+}
+
+.vgc-shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(138px, 1fr));
+  gap: 8px;
+}
+
+.vgc-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  min-width: 0;
+  text-align: left;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.vgc-card:hover {
+  background: var(--bg-control);
+  border-color: var(--text-primary);
+}
+
+.vgc-card:active {
+  background: var(--bg-well);
+}
+
+.vgc-card[data-status="ejected"] {
+  border-color: var(--border-subtle);
+}
+
+.vgc-card[data-status="ejected"]:hover {
+  border-color: var(--border-control);
+}
+
+.vgc-art {
+  width: 100%;
+  height: 68px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vgc-cover {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.vgc-monogram {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  height: 100%;
+  padding: 6px;
+}
+
+.vgc-monogram-letters {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+
+.vgc-monogram-tid {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.vgc-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vgc-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.vgc-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.vgc-pill.is-inserted {
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
+  color: var(--status-ok);
+}
+
+.vgc-pill.is-ejected {
+  background: var(--bg-control);
+  border: 1px solid var(--border-control);
+  color: var(--status-muted-text);
 }
 
 .vault-strip {
@@ -468,6 +699,7 @@ body {
 .boot-card {
   width: 100%;
   max-width: 600px;
+  margin: auto 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -919,6 +1151,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  scrollbar-color: var(--border-control) var(--bg-surface);
+  scrollbar-width: thin;
 }
 
 .storage-section {
@@ -978,6 +1212,143 @@ body {
 }
 
 .vault-card-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* Virtual Game Cards List & System Applets (Storage Inspector) */
+.vgc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vgc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.vgc-list-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+
+.vgc-thumb {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vgc-thumb-letters {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.vgc-item-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vgc-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vgc-item-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vgc-item-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vgc-item-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.vgc-item-launch {
+  flex-shrink: 0;
+}
+
+.applet-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.applet-btn {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  min-height: 44px;
+  background: var(--bg-ground);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.applet-btn:hover:not(:disabled) {
+  background: var(--bg-control-hover);
+  border-color: var(--text-secondary);
+}
+
+.applet-btn:active:not(:disabled) {
+  background: var(--bg-surface);
+}
+
+.applet-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.applet-btn-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.applet-btn-id {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
@@ -1202,6 +1573,15 @@ body {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .vgc-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .applet-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 /* State 3: Mobile (< 640px) */
@@ -1278,6 +1658,7 @@ body {
 
   .launcher-actions .btn {
     width: 100%;
+    min-height: 44px;
   }
 
   .vault-row {
@@ -1303,13 +1684,40 @@ body {
   .kv-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .vgc-shelf-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vgc-card {
+    min-height: 44px;
+  }
+
+  .vgc-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vgc-list-item {
+    flex-wrap: wrap;
+  }
+
+  .vgc-item-launch {
+    width: 100%;
+  }
+
+  .applet-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .btn,
   .btn-inline,
   .tab,
-  .progress-fill {
+  .progress-fill,
+  .vgc-card,
+  .applet-btn {
     transition: none;
   }
 }
