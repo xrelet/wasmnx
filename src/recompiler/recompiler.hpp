@@ -60,6 +60,7 @@ struct RecompileResult {
     u64 bss_size = 0;
     std::optional<u64> nvn_bootstrap_loader_offset;
     std::optional<u64> nvn_private0_offset;
+    bool static_nvn_detected = false;
 };
 
 // Recompile a pre-loaded NSO/ELF/raw module into a WASM64 binary + metadata

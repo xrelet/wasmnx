@@ -119,6 +119,22 @@ bool IsFontSystemDataProgramId(u64 program_id) {
             program_id <= FirmwarePackage::kSystemUpdateId);
 }
 
+bool IsSystemAppletProgramId(u64 program_id) {
+    return program_id >= FirmwarePackage::kSystemAppletIdMin &&
+           program_id <= FirmwarePackage::kSystemAppletIdMax;
+}
+
+std::string ReadMainNpdmName(const runtime::fs::Nca& nca) {
+    runtime::fs::Pfs0 exefs;
+    if (!nca.OpenExeFs(exefs)) return {};
+    auto npdm = exefs.OpenFile("main.npdm");
+    if (!npdm || npdm->GetSize() < 0x30) return {};
+    std::array<u8, 0x30> hdr{};
+    if (npdm->Read(0, hdr.data(), hdr.size()) != hdr.size()) return {};
+    if (std::memcmp(hdr.data(), "META", 4) != 0) return {};
+    return ReadFixedCString(reinterpret_cast<const char*>(hdr.data() + 0x20), 0x10);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -149,6 +165,8 @@ void FirmwarePackage::Reset() {
     has_timezone_binary_ = false;
     timezones_ = {};
     shared_fonts_.Reset();
+    zip_reader_ = ZipReader{};
+    applets_.clear();
     scanned_nca_count_ = 0;
     decrypted_nca_count_ = 0;
     last_error_.clear();
@@ -180,18 +198,39 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         return false;
     }
 
-    ZipReader zip;
-    if (!zip.Open(std::move(zip_storage))) {
+    if (!zip_reader_.Open(std::move(zip_storage))) {
         last_error_ = "Failed to parse firmware ZIP archive";
         return false;
     }
 
     bool any_font_added = false;
 
-    for (const auto& entry : zip.Entries()) {
+    auto record_applet = [&](u64 pid, std::string name, const std::string& entry_name,
+                             u64 nca_size, bool has_romfs) {
+        for (auto& existing : applets_) {
+            if (existing.program_id == pid) {
+                if (nca_size > existing.nca_size) {
+                    existing.name = std::move(name);
+                    existing.nca_entry = entry_name;
+                    existing.nca_size = nca_size;
+                    existing.has_romfs = has_romfs;
+                }
+                return;
+            }
+        }
+        applets_.push_back(FirmwareAppletInfo{
+            pid,
+            std::move(name),
+            entry_name,
+            nca_size,
+            has_romfs,
+        });
+    };
+
+    for (const auto& entry : zip_reader_.Entries()) {
         if (entry.is_directory) continue;
         if (!EndsWithCaseInsensitive(entry.name, ".nca")) continue;
-        // Skip Content Meta (.cnmt.nca) containers; SystemData payloads live in Data NCAs.
+        // Skip Content Meta (.cnmt.nca) containers; SystemData & Applet payloads live in Data/Program NCAs.
         if (EndsWithCaseInsensitive(entry.name, ".cnmt.nca")) continue;
 
         ++scanned_nca_count_;
@@ -200,7 +239,7 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         if (entry.compression_method == ZipReader::kMethodDeflate) {
             // Peek only the 0xC00-byte NCA header first to avoid inflating irrelevant NCAs.
             std::vector<u8> hdr_prefix;
-            if (!zip.ExtractEntryPrefix(entry, 0xC00, hdr_prefix) || hdr_prefix.size() < 0xC00) {
+            if (!zip_reader_.ExtractEntryPrefix(entry, 0xC00, hdr_prefix) || hdr_prefix.size() < 0xC00) {
                 continue;
             }
             auto hdr_storage = std::make_shared<runtime::fs::MemoryStorage>(
@@ -209,26 +248,61 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
             if (!peek_nca.Open(std::move(hdr_storage), keys)) continue;
             ++decrypted_nca_count_;
 
-            if (peek_nca.ContentType() != runtime::fs::NcaContentType::Data) continue;
+            const auto peek_type = peek_nca.ContentType();
             const u64 peek_pid = peek_nca.ProgramId();
+
+            if (peek_type == runtime::fs::NcaContentType::Program && IsSystemAppletProgramId(peek_pid)) {
+                const bool has_romfs = peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
+                std::string applet_name;
+                const int exefs_idx = peek_nca.FindSectionByType(runtime::fs::NcaFsType::PartitionFs);
+                if (exefs_idx >= 0) {
+                    const auto& sec = peek_nca.Section(exefs_idx);
+                    const u64 need = sec.offset + sec.size;
+                    if (need >= 0xC00 && need <= entry.uncompressed_size && need <= (64ULL << 20)) {
+                        std::vector<u8> exefs_prefix;
+                        if (zip_reader_.ExtractEntryPrefix(entry, static_cast<std::size_t>(need), exefs_prefix) &&
+                            exefs_prefix.size() >= need) {
+                            auto pref_storage = std::make_shared<runtime::fs::MemoryStorage>(
+                                exefs_prefix.data(), exefs_prefix.size());
+                            runtime::fs::Nca exefs_nca;
+                            if (exefs_nca.Open(std::move(pref_storage), keys)) {
+                                applet_name = ReadMainNpdmName(exefs_nca);
+                            }
+                        }
+                    }
+                }
+                record_applet(peek_pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
+                continue;
+            }
+
+            if (peek_type != runtime::fs::NcaContentType::Data) continue;
             if (peek_pid != kSystemVersionProgramId &&
                 peek_pid != kTimeZoneBinaryProgramId &&
                 !IsFontSystemDataProgramId(peek_pid)) {
                 continue;
             }
 
-            auto full_storage = zip.OpenEntryStorage(entry);
+            auto full_storage = zip_reader_.OpenEntryStorage(entry);
             if (!full_storage || !nca.Open(std::move(full_storage), keys)) continue;
         } else {
-            auto nca_storage = zip.OpenEntryStorage(entry);
+            auto nca_storage = zip_reader_.OpenEntryStorage(entry);
             if (!nca_storage) continue;
             if (!nca.Open(std::move(nca_storage), keys)) continue;
             ++decrypted_nca_count_;
         }
 
+        const u64 pid = nca.ProgramId();
+        if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
+            if (IsSystemAppletProgramId(pid)) {
+                const bool has_romfs = nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
+                std::string applet_name = ReadMainNpdmName(nca);
+                record_applet(pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
+            }
+            continue;
+        }
+
         if (nca.ContentType() != runtime::fs::NcaContentType::Data) continue;
 
-        const u64 pid = nca.ProgramId();
         if (pid == kSystemVersionProgramId) {
             runtime::fs::RomFs romfs;
             if (nca.OpenRomFs(romfs)) {
@@ -249,6 +323,11 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         }
     }
 
+    std::sort(applets_.begin(), applets_.end(),
+              [](const FirmwareAppletInfo& a, const FirmwareAppletInfo& b) {
+                  return a.program_id < b.program_id;
+              });
+
     if (any_font_added) {
         if (!shared_fonts_.Pack(/*release_staged=*/true)) {
             last_error_ = "Failed to pack SharedFonts into 0x1100000 SharedMemory image";
@@ -256,11 +335,95 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         }
     }
 
-    if (!has_system_version_ && !has_timezone_binary_ && !any_font_added) {
-        last_error_ = "No recognizable Switch SystemData NCAs found in ZIP archive";
+    if (!has_system_version_ && !has_timezone_binary_ && !any_font_added && applets_.empty()) {
+        last_error_ = "No recognizable Switch SystemData or System Applet NCAs found in ZIP archive";
         return false;
     }
 
+    return true;
+}
+
+const FirmwareAppletInfo* FirmwarePackage::FindApplet(u64 program_id) const {
+    auto it = std::lower_bound(applets_.begin(), applets_.end(), program_id,
+                               [](const FirmwareAppletInfo& info, u64 pid) {
+                                   return info.program_id < pid;
+                               });
+    if (it == applets_.end() || it->program_id != program_id) {
+        return nullptr;
+    }
+    return &(*it);
+}
+
+bool FirmwarePackage::LoadApplet(u64 program_id,
+                                 const runtime::fs::KeyStore& keys,
+                                 FirmwareAppletPackage& out) const {
+    out = FirmwareAppletPackage{};
+    if (!zip_reader_.IsOpen() || !keys.HasHeaderKey()) {
+        return false;
+    }
+    const FirmwareAppletInfo* info = FindApplet(program_id);
+    if (!info) {
+        return false;
+    }
+    const ZipEntry* ze = zip_reader_.FindEntry(info->nca_entry);
+    if (!ze) {
+        return false;
+    }
+    auto nca_storage = zip_reader_.OpenEntryStorage(*ze);
+    if (!nca_storage) {
+        return false;
+    }
+    runtime::fs::Nca nca;
+    if (!nca.Open(std::move(nca_storage), keys)) {
+        return false;
+    }
+
+    runtime::fs::Pfs0 exefs;
+    if (!nca.OpenExeFs(exefs)) {
+        return false;
+    }
+
+    if (auto npdm_st = exefs.OpenFile("main.npdm")) {
+        out.npdm_bytes = npdm_st->ReadAll();
+    }
+
+    static constexpr const char* kLoadOrder[] = {
+        "rtld", "main",
+        "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+        "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
+        "sdk"
+    };
+
+    for (const char* nso_name : kLoadOrder) {
+        const runtime::fs::Pfs0Entry* e = exefs.FindEntry(nso_name);
+        if (!e) continue;
+        auto st = exefs.OpenFile(*e);
+        if (!st) {
+            out = FirmwareAppletPackage{};
+            return false;
+        }
+        auto raw = st->ReadAll();
+        runtime::fs::LoadedNso parsed;
+        if (!runtime::fs::ParseNso(nso_name, raw, parsed)) {
+            out = FirmwareAppletPackage{};
+            return false;
+        }
+        out.nsos.push_back(std::move(parsed));
+        out.raw_nsos.emplace_back(std::string(nso_name), std::move(raw));
+    }
+
+    if (out.nsos.empty()) {
+        out = FirmwareAppletPackage{};
+        return false;
+    }
+
+    out.program_id = info->program_id;
+    out.name = info->name;
+    if (out.name.empty() && out.npdm_bytes.size() >= 0x30 &&
+        std::memcmp(out.npdm_bytes.data(), "META", 4) == 0) {
+        out.name = ReadFixedCString(reinterpret_cast<const char*>(out.npdm_bytes.data() + 0x20), 0x10);
+    }
+    out.romfs_storage = nca.OpenRomFsStorage(nullptr);
     return true;
 }
 

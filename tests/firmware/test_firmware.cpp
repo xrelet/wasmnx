@@ -14,6 +14,13 @@
 #include "firmware/timezone.hpp"
 #include "firmware/zip_reader.hpp"
 #include "runtime/fs/keystore.hpp"
+#include "runtime/fs/romfs.hpp"
+
+#ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
+#include "common/abi.hpp"
+#include "loader/nso.hpp"
+#include "recompiler/recompiler.hpp"
+#endif
 
 using namespace wasmnx;
 using namespace wasmnx::firmware;
@@ -421,6 +428,117 @@ void TestSyntheticTimeZones() {
     CHECK(cal.additional_info.TimeZoneAbbreviation() == "JST");
 }
 
+#ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
+
+void TestSyntheticStaticNvnAutoHook() {
+    // Construct a stripped synthetic NSO0 with ZERO .dynsym symbols containing:
+    //  - .rodata @ 0x1000: "nvnDeviceInitialize\0" @ 0x1010, "nvnDeviceGetProcAddress\0" @ 0x1040
+    //  - .text   @ 0x0000:
+    //      0x00: ADRP X1, 0x1000 ; ADD X1, X1, #0x40 ; BLR X19   (nvnLoadCProcs-style noise, must be ignored)
+    //      0x0C: MOVZ W0, #53 ; MOVZ W1, #308                    (NVN API version hint)
+    //      0x14: ADRP X8, 0x1000 ; ADD X0, X8, #0x40 ; BL 0x40   (bootstrap caller into static stub)
+    //      0x20: RET
+    //      0x40: STP X29, X30, [SP, #-0x10]! ; MOV X1, X0 ; MOV X0, XZR ; LDP X29, X30, [SP], #0x10 ; BR X8
+    loader::LoadedModule synthetic;
+    synthetic.module_name = "synthetic_stripped_nvn";
+    synthetic.text_offset = 0x0000;
+    synthetic.text_size = 0x0080;
+    synthetic.ro_offset = 0x1000;
+    synthetic.ro_size = 0x0100;
+    synthetic.image.assign(0x2000, 0);
+
+    auto emit_u32 = [&](u64 off, u32 insn) {
+        std::memcpy(synthetic.image.data() + off, &insn, 4);
+    };
+
+    emit_u32(0x00, 0xB0000001u);  // ADRP X1, 0x1000
+    emit_u32(0x04, 0x91010021u);  // ADD  X1, X1, #0x40
+    emit_u32(0x08, 0xD63F0260u);  // BLR  X19
+    emit_u32(0x0C, 0x528006A0u);  // MOVZ W0, #53
+    emit_u32(0x10, 0x52802681u);  // MOVZ W1, #308
+    emit_u32(0x14, 0xB0000008u);  // ADRP X8, 0x1000
+    emit_u32(0x18, 0x91010100u);  // ADD  X0, X8, #0x40
+    emit_u32(0x1C, 0x94000009u);  // BL   0x40
+    emit_u32(0x20, 0xD65F03C0u);  // RET
+
+    // Static nvnBootstrapLoader stub at 0x40
+    emit_u32(0x40, 0xA9BF7BFDu);  // STP X29, X30, [SP, #-0x10]!
+    emit_u32(0x44, 0xAA0003E1u);  // MOV X1, X0
+    emit_u32(0x48, 0xAA1F03E0u);  // MOV X0, XZR
+    emit_u32(0x4C, 0xA8C17BFDu);  // LDP X29, X30, [SP], #0x10
+    emit_u32(0x50, 0xD61F0100u);  // BR  X8
+
+    const char* s_init = "nvnDeviceInitialize";
+    const char* s_get  = "nvnDeviceGetProcAddress";
+    std::memcpy(synthetic.image.data() + 0x1010, s_init, std::strlen(s_init) + 1);
+    std::memcpy(synthetic.image.data() + 0x1040, s_get, std::strlen(s_get) + 1);
+
+    const std::vector<u8> raw_nso = loader::BuildNso(synthetic, /*compress=*/true);
+
+    // 1. ParseNso must auto-detect static nvnBootstrapLoader at 0x40 with zero .dynsym symbols
+    loader::LoadedModule parsed;
+    std::string err;
+    CHECK(loader::ParseNso(raw_nso, parsed, &err));
+    CHECK(parsed.symbols.empty());
+    CHECK(parsed.nvn_bootstrap_loader_offset.has_value());
+    CHECK(parsed.nvn_bootstrap_loader_offset.value_or(0) == 0x40ULL);
+    CHECK(parsed.static_nvn_detected);
+    CHECK(parsed.nvn_api_major_hint.has_value() && *parsed.nvn_api_major_hint == 53u);
+    CHECK(parsed.nvn_api_minor_hint.has_value() && *parsed.nvn_api_minor_hint == 308u);
+
+    // 2. RecompileNso with interpose_nvn=true must automatically interpose offset 0x40 -> kHookNvnBootstrapLoader
+    recompiler::RecompileOptions opts;
+    opts.base_vaddr = abi::kCodeRegionBase;
+    opts.interpose.interpose_nvn = true;
+    opts.extra_entry_offsets.push_back(0);
+    auto res = recompiler::RecompileNso(raw_nso, opts);
+    CHECK(res.ok);
+    CHECK(res.static_nvn_detected);
+    CHECK(res.nvn_bootstrap_loader_offset.has_value() && *res.nvn_bootstrap_loader_offset == 0x40ULL);
+    CHECK(!res.wasm_binary.empty());
+
+    bool found_hooked_stub = false;
+    for (const auto& fn : res.functions) {
+        if (fn.offset == 0x40ULL) {
+            found_hooked_stub = true;
+            CHECK(fn.is_interposed);
+            CHECK(fn.hook_id == abi::kHookNvnBootstrapLoader);
+        }
+    }
+    CHECK(found_hooked_stub);
+
+    // 3. RecompileNso with interpose_nvn=false must NOT interpose offset 0x40
+    opts.interpose.interpose_nvn = false;
+    auto res_no_hook = recompiler::RecompileNso(raw_nso, opts);
+    CHECK(res_no_hook.ok);
+    for (const auto& fn : res_no_hook.functions) {
+        if (fn.offset == 0x40ULL) {
+            CHECK(!fn.is_interposed);
+        }
+    }
+
+    // 4. Dynamic-symbol NSO exporting nvnBootstrapLoader must use .dynsym without triggering static detection
+    loader::Symbol dyn_sym{};
+    dyn_sym.name = "nvnBootstrapLoader";
+    dyn_sym.offset = 0x40ULL;
+    dyn_sym.size = 0x14ULL;
+    dyn_sym.type = 2;  // STT_FUNC
+    dyn_sym.bind = 1;  // STB_GLOBAL
+    dyn_sym.shndx = 1;
+    synthetic.symbols.push_back(dyn_sym);
+    const std::vector<u8> dyn_nso = loader::BuildNso(synthetic, /*compress=*/true);
+
+    loader::LoadedModule parsed_dyn;
+    CHECK(loader::ParseNso(dyn_nso, parsed_dyn, &err));
+    CHECK(!parsed_dyn.static_nvn_detected);
+    CHECK(parsed_dyn.nvn_bootstrap_loader_offset.has_value() && *parsed_dyn.nvn_bootstrap_loader_offset == 0x40ULL);
+
+    std::printf("Synthetic stripped NSO static NVN auto-hook test PASSED (stub @ 0x40 -> hook %u)\n",
+                abi::kHookNvnBootstrapLoader);
+}
+
+#endif  // WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
+
 #if !defined(__EMSCRIPTEN__) || defined(WASMNX_TEST_NODERAWFS)
 
 bool FileExists(const std::string& path) {
@@ -608,6 +726,127 @@ void TestRealFirmware23_6_0(const std::string& fw_zip_path, const std::string& p
         CHECK(kol_jan.time.hour == 17 && kol_jan.time.minute == 30);
         CHECK(kol_jan.additional_info.gmt_offset == 19800 && kol_jan.additional_info.is_dst == 0);
     }
+
+    // 4. Verify System Applet Indexing & On-Demand Extraction + Static NVN Auto-Detection
+    CHECK(ms < 500.0);
+    const auto& applets = fw.Applets();
+    std::printf("Indexed %zu System Applets from Firmware 23.6.0:\n", applets.size());
+    for (const auto& app : applets) {
+        std::printf("  pid=%016llX name=%-16s size=%8llu romfs=%s entry=%s\n",
+                    static_cast<unsigned long long>(app.program_id),
+                    app.name.c_str(),
+                    static_cast<unsigned long long>(app.nca_size),
+                    app.has_romfs ? "yes" : "no",
+                    app.nca_entry.c_str());
+    }
+
+    struct ExpectedApplet {
+        u64 pid;
+        const char* name;
+    };
+    const ExpectedApplet expected_applets[] = {
+        {0x0100000000001000ULL, "qlaunch"},
+        {0x0100000000001008ULL, "swkbd"},
+        {0x0100000000001009ULL, "miiEdit"},
+        {0x0100000000001007ULL, "playerSelect"},
+        {0x0100000000001003ULL, "controller"},
+        {0x0100000000001005ULL, "error"},
+        {0x010000000000100CULL, "overlayDisp"},
+    };
+    for (const auto& exp : expected_applets) {
+        const auto* info = fw.FindApplet(exp.pid);
+        CHECK(info != nullptr);
+        if (info) {
+            CHECK(info->name == exp.name);
+            CHECK(info->nca_size > 0);
+            CHECK(!info->nca_entry.empty());
+        }
+    }
+
+    // Verify LoadApplet on qlaunch, swkbd, miiEdit (checking non-empty raw_nsos, npdm_bytes, romfs_storage)
+    const u64 load_check_pids[] = {
+        0x0100000000001000ULL,  // qlaunch
+        0x0100000000001008ULL,  // swkbd
+        0x0100000000001009ULL,  // miiEdit
+    };
+    for (u64 pid : load_check_pids) {
+        FirmwareAppletPackage pkg;
+        CHECK(fw.LoadApplet(pid, keys, pkg));
+        CHECK(pkg.program_id == pid);
+        CHECK(!pkg.name.empty());
+        CHECK(pkg.npdm_bytes.size() >= 0x30);
+        CHECK(!pkg.nsos.empty());
+        CHECK(pkg.nsos.size() == pkg.raw_nsos.size());
+        CHECK(pkg.romfs_storage != nullptr);
+        if (pkg.romfs_storage) {
+            runtime::fs::RomFs romfs;
+            CHECK(romfs.Open(pkg.romfs_storage));
+        }
+    }
+
+#ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
+    // Run loader::ParseNso on EVERY extracted graphical applet's `main` NSO and check static NVN detection
+    struct ExpectedNvnApplet {
+        u64 pid;
+        const char* name;
+        u64 exact_offset;  // 0 means any valid detected offset
+    };
+    const ExpectedNvnApplet nvn_applets[] = {
+        {0x0100000000001000ULL, "qlaunch",      0x3bb070ULL},
+        {0x0100000000001008ULL, "swkbd",        0x2aca60ULL},
+        {0x0100000000001009ULL, "miiEdit",      0x25cd40ULL},
+        {0x0100000000001007ULL, "playerSelect", 0ULL},
+        {0x0100000000001003ULL, "controller",   0ULL},
+        {0x0100000000001005ULL, "error",        0ULL},
+        {0x010000000000100CULL, "overlayDisp",  0ULL},
+        {0x010000000000100DULL, "photoViewer",  0ULL},
+        {0x0100000000001013ULL, "myPage",       0ULL},
+        {0x0100000000001002ULL, "cabinet",      0ULL},
+        {0x0100000000001012ULL, "starter",      0ULL},
+        {0x0100000000001006ULL, "netConnect",   0ULL},
+        {0x0100000000001001ULL, "auth",         0ULL},
+        {0x0100000000001004ULL, "dataErase",    0ULL},
+        {0x0100000000001015ULL, "maintenance",  0ULL},
+    };
+
+    std::printf("Static NVN Bootstrap Detection across Firmware 23.6.0 System Applets:\n");
+    for (const auto& spec : nvn_applets) {
+        if (!fw.FindApplet(spec.pid)) continue;
+        FirmwareAppletPackage pkg;
+        CHECK(fw.LoadApplet(spec.pid, keys, pkg));
+
+        const std::vector<u8>* main_raw = nullptr;
+        for (const auto& [nso_name, bytes] : pkg.raw_nsos) {
+            if (nso_name == "main") {
+                main_raw = &bytes;
+                break;
+            }
+        }
+        CHECK(main_raw != nullptr);
+        if (!main_raw) continue;
+
+        loader::LoadedModule mod;
+        std::string parse_err;
+        CHECK(loader::ParseNso(*main_raw, mod, &parse_err));
+        CHECK(mod.nvn_bootstrap_loader_offset.has_value());
+        CHECK(mod.static_nvn_detected);
+        if (spec.exact_offset != 0) {
+            CHECK(mod.nvn_bootstrap_loader_offset.value_or(0) == spec.exact_offset);
+        }
+
+        std::printf("  %-14s (%016llX): syms=%zu text=0x%llx nvnBootstrapLoader=0x%llx static=%d",
+                    pkg.name.c_str(),
+                    static_cast<unsigned long long>(spec.pid),
+                    mod.symbols.size(),
+                    static_cast<unsigned long long>(mod.text_size),
+                    static_cast<unsigned long long>(mod.nvn_bootstrap_loader_offset.value_or(0)),
+                    mod.static_nvn_detected ? 1 : 0);
+        if (mod.nvn_api_major_hint.has_value() && mod.nvn_api_minor_hint.has_value()) {
+            std::printf(" api_hint=%u.%u", *mod.nvn_api_major_hint, *mod.nvn_api_minor_hint);
+        }
+        std::printf("\n");
+    }
+#endif
 }
 
 #endif  // !defined(__EMSCRIPTEN__) || defined(WASMNX_TEST_NODERAWFS)
@@ -618,6 +857,9 @@ int main(int argc, char** argv) {
     TestCrc32AndInflateAndZip();
     TestSyntheticSharedFontPacker();
     TestSyntheticTimeZones();
+#ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
+    TestSyntheticStaticNvnAutoHook();
+#endif
 
 #if !defined(__EMSCRIPTEN__) || defined(WASMNX_TEST_NODERAWFS)
     const char* env_fw = std::getenv("WASMNX_TEST_FIRMWARE");

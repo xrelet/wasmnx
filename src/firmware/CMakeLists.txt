@@ -41,6 +41,7 @@ else()
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/fs/pfs0.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/fs/romfs.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/fs/nca.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/fs/nsp.cpp"
     )
     target_include_directories(wasmnx_firmware_fs PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/.."
@@ -59,6 +60,10 @@ if(WASMNX_FIRMWARE_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/firmware/test_firmware.cpp"
     )
     target_link_libraries(test_firmware PRIVATE wasmnx_firmware)
+    if(TARGET wasmnx_recompiler)
+        target_link_libraries(test_firmware PRIVATE wasmnx_recompiler)
+        target_compile_definitions(test_firmware PRIVATE WASMNX_FIRMWARE_TEST_HAS_RECOMPILER=1)
+    endif()
     target_compile_features(test_firmware PRIVATE cxx_std_20)
     set_target_properties(test_firmware PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_options(test_firmware PRIVATE -Wall -Wextra -Wpedantic)
