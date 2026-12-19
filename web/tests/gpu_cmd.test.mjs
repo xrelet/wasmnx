@@ -10,6 +10,7 @@ import {
   GPU_CMD_STREAM_HEADER_SIZE,
   GPU_CMD_STREAM_MAGIC,
   GPU_CMD_STREAM_VERSION,
+  GPU_PRESENT_FLAG_FLIP_Y,
   GpuCmdOp,
   GpuCmdStreamBuilder,
   GpuCmdStreamReader,
@@ -19,8 +20,10 @@ import {
   GpuTextureTarget,
   GpuTopology,
   getGpuFormatInfo,
+  gpuFormatToVertexFormat,
 } from '../src/gpu/gpu_cmd_types.ts';
 import { convert16BitToRgba8, deswizzleTegraBlockLinear } from '../src/gpu/tegra_swizzle.ts';
+import { WebGpuExecutor, parseWgslBindings } from '../src/gpu/webgpu_executor.ts';
 import {
   HID_ATTR_IS_CONNECTED,
   HID_LIFO_ENTRY_COUNT,
@@ -127,6 +130,8 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_SIZES.ClearDepthStencil, 24);
   assert.equal(GPU_CMD_SIZES.DrawArrays, 32);
   assert.equal(GPU_CMD_SIZES.DrawElements, 40);
+  assert.equal(GPU_CMD_SIZES.CopyBufferToTexture, 56);
+  assert.equal(GPU_CMD_SIZES.CopyTextureToTexture, 72);
   assert.equal(GPU_CMD_SIZES.Present, 32);
   assert.equal(GPU_CMD_SIZES.SignalSync, 24);
 
@@ -141,8 +146,31 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.size, 0x20);
   assert.equal(GPU_CMD_OFFSETS.ClearColor.r, 0x10);
   assert.equal(GPU_CMD_OFFSETS.DrawElements.indexOffset, 0x20);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcTex, 0x08);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstTex, 0x0c);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcX, 0x10);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcY, 0x14);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcZ, 0x18);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcMip, 0x1c);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcLayer, 0x20);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstX, 0x24);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstY, 0x28);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstZ, 0x2c);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstMip, 0x30);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.dstLayer, 0x34);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.w, 0x38);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.h, 0x3c);
+  assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.d, 0x40);
   assert.equal(GPU_CMD_OFFSETS.Present.cropX, 0x10);
   assert.equal(GPU_CMD_OFFSETS.SignalSync.value, 0x10);
+
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.R32Float), 'float32');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RG32Float), 'float32x2');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGB32Float), 'float32x3');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA32Float), 'float32x4');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA8Unorm), 'unorm8x4');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA16Float), 'float16x4');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.Unknown), 'float32x3');
 });
 
 test('GpuCmdStreamBuilder and GpuCmdStreamReader decode complete binary stream byte-for-byte', () => {
@@ -215,8 +243,8 @@ test('GpuCmdStreamBuilder and GpuCmdStreamReader decode complete binary stream b
   const headerView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   assert.equal(headerView.getUint32(0, true), GPU_CMD_STREAM_MAGIC);
   assert.equal(headerView.getUint32(4, true), GPU_CMD_STREAM_VERSION);
-  assert.equal(headerView.getUint32(8, true), bytes.byteLength);
-  assert.equal(headerView.getUint32(12, true), 22);
+  assert.equal(headerView.getUint32(8, true), 22);
+  assert.equal(headerView.getUint32(12, true), bytes.byteLength);
 
   const reader = new GpuCmdStreamReader(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const view = reader.view;
@@ -280,6 +308,441 @@ test('GpuCmdStreamBuilder and GpuCmdStreamReader decode complete binary stream b
     count8 += 1;
   }
   assert.equal(count8, 22);
+});
+
+test('GpuCmdStreamReader decodes raw C++ GpuCmdStreamHeader with >=16 packets without truncation', () => {
+  // Exact C++ GpuCmdStreamHeader layout: +0 magic, +4 version, +8 packet_count, +12 total_bytes.
+  const pktCount = 24;
+  const pktSize = GPU_CMD_SIZES.CreateBufferPool; // 32 bytes
+  const totalBytes = GPU_CMD_STREAM_HEADER_SIZE + pktCount * pktSize;
+  const buf = new ArrayBuffer(totalBytes);
+  const dv = new DataView(buf);
+  dv.setUint32(0, GPU_CMD_STREAM_MAGIC, true);
+  dv.setUint32(4, GPU_CMD_STREAM_VERSION, true);
+  dv.setUint32(8, pktCount, true);
+  dv.setUint32(12, totalBytes, true);
+
+  for (let i = 0; i < pktCount; i += 1) {
+    const off = GPU_CMD_STREAM_HEADER_SIZE + i * pktSize;
+    dv.setUint16(off + 0, GpuCmdOp.CreateBufferPool, true);
+    dv.setUint16(off + 2, 0, true);
+    dv.setUint32(off + 4, pktSize, true);
+    dv.setUint32(off + 8, i + 1, true);
+    dv.setUint32(off + 12, 0, true);
+    dv.setBigUint64(off + 16, BigInt(i * 4096), true);
+    dv.setBigUint64(off + 24, 4096n, true);
+  }
+
+  const reader = new GpuCmdStreamReader(buf, 0, totalBytes);
+  const pkt = { op: 0, flags: 0, byteSize: 0, offset: 0 };
+  const poolIds = [];
+  while (reader.next(pkt)) {
+    assert.equal(pkt.op, GpuCmdOp.CreateBufferPool);
+    assert.equal(pkt.byteSize, 32);
+    poolIds.push(reader.view.getUint32(pkt.offset + 8, true));
+  }
+  assert.equal(reader.packetCount, pktCount);
+  assert.equal(poolIds.length, pktCount);
+  assert.equal(poolIds[0], 1);
+  assert.equal(poolIds[pktCount - 1], pktCount);
+});
+
+test('parseWgslBindings extracts uniforms, storage buffers, textures, and samplers accurately', () => {
+  const wgsl = `
+    diagnostic(off, derivative_uniformity);
+    // @group(0) @binding(9) var<uniform> commented_out: array<vec4<u32>, 1>;
+    /* @group(0) @binding(10) var<uniform> block_commented: array<vec4<u32>, 1>; */
+    @group(0) @binding(1) var<uniform> cb1: array<vec4<u32>, 1>;
+    @group(0) @binding(3) var<uniform> cb3: array<vec4<u32>, 2>;
+    @binding(16) @group(0) var<storage, read> sb0: array<u32>;
+    @group(0) @binding(17) var<storage, read_write> sb1: array<atomic<u32>>;
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @group(1) @binding(2) var tex1: texture_depth_2d;
+    @group(1) @binding(3) var samp1: sampler_comparison;
+    @group(1) @binding(4) var tex2: texture_cube<f32>;
+    @group(1) @binding(5) var samp2: sampler;
+  `;
+  const parsed = parseWgslBindings(wgsl);
+  assert.deepEqual(parsed, [
+    { group: 0, binding: 1, kind: 'uniform', minBytes: 16 },
+    { group: 0, binding: 3, kind: 'uniform', minBytes: 32 },
+    { group: 0, binding: 16, kind: 'storage', minBytes: 16 },
+    { group: 0, binding: 17, kind: 'storage', minBytes: 16 },
+    {
+      group: 1,
+      binding: 0,
+      kind: 'texture',
+      minBytes: 0,
+      textureDimension: '2d',
+      isDepthTexture: false,
+      isMultisampled: false,
+    },
+    { group: 1, binding: 1, kind: 'sampler', minBytes: 0 },
+    {
+      group: 1,
+      binding: 2,
+      kind: 'texture',
+      minBytes: 0,
+      textureDimension: '2d',
+      isDepthTexture: true,
+      isMultisampled: false,
+    },
+    { group: 1, binding: 3, kind: 'sampler-comparison', minBytes: 0 },
+    {
+      group: 1,
+      binding: 4,
+      kind: 'texture',
+      minBytes: 0,
+      textureDimension: 'cube',
+      isDepthTexture: false,
+      isMultisampled: false,
+    },
+    { group: 1, binding: 5, kind: 'sampler', minBytes: 0 },
+  ]);
+});
+
+test('WebGpuExecutor validates cb1/cb3 reflection, 28->32 padding, unaligned UBO staging, and Present flipY', () => {
+  // Install WebGPU usage flag globals for Node headless test execution.
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const events = [];
+  const bindGroupCalls = [];
+  const bufferWrites = [];
+  const copyB2BCalls = [];
+  const copyT2TCalls = [];
+  const errorListeners = [];
+  let inRenderPass = false;
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener(type, fn) {
+      if (type === 'uncapturederror') errorListeners.push(fn);
+    },
+    createBuffer(desc) {
+      return { label: desc.label ?? 'buf', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        format: desc.format,
+        usage: desc.usage,
+        createView(viewDesc = {}) {
+          return { textureLabel: desc.label ?? 'tex', dimension: viewDesc.dimension ?? '2d' };
+        },
+        destroy() {},
+      };
+    },
+    createSampler(desc) {
+      return { label: desc.label ?? 'samp', compare: desc.compare };
+    },
+    createShaderModule(desc) {
+      return { label: desc.label ?? 'sm', code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      return {
+        label: desc.label ?? 'rp',
+        desc,
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'rp', group };
+        },
+      };
+    },
+    createComputePipeline(desc) {
+      return {
+        label: desc.label ?? 'cp',
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'cp', group };
+        },
+      };
+    },
+    createBindGroup(desc) {
+      // Strictly validate uniform/storage offset 256B alignment and no duplicate bindings!
+      const seen = new Set();
+      for (const entry of desc.entries) {
+        assert.equal(seen.has(entry.binding), false, `duplicate @binding(${entry.binding})`);
+        seen.add(entry.binding);
+        if (entry.resource && typeof entry.resource === 'object' && 'buffer' in entry.resource) {
+          const off = entry.resource.offset ?? 0;
+          assert.equal(off % 256, 0, `unaligned buffer offset ${off} at @binding(${entry.binding})`);
+          if (entry.resource.size !== undefined) {
+            assert.ok(
+              off + entry.resource.size <= entry.resource.buffer.size,
+              `binding range [${off}, ${off + entry.resource.size}) exceeds buffer size ${entry.resource.buffer.size}`,
+            );
+          }
+        }
+      }
+      bindGroupCalls.push(desc);
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer(buf, offset, size) {
+          assert.equal(inRenderPass, false, 'clearBuffer called inside render pass');
+          events.push({ op: 'clearBuffer', label: buf.label, offset, size });
+        },
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          assert.equal(inRenderPass, false, 'copyBufferToBuffer called inside render pass');
+          copyB2BCalls.push({ src: src.label, srcOff, dst: dst.label, dstOff, size });
+          events.push({ op: 'copyBufferToBuffer', src: src.label, srcOff, dst: dst.label, dstOff, size });
+        },
+        copyTextureToTexture(src, dst, size) {
+          assert.equal(inRenderPass, false, 'copyTextureToTexture called inside render pass');
+          copyT2TCalls.push({ src, dst, size });
+        },
+        beginRenderPass(desc) {
+          assert.equal(inRenderPass, false, 'nested beginRenderPass');
+          inRenderPass = true;
+          events.push({ op: 'beginRenderPass', attachments: desc.colorAttachments.length });
+          return {
+            setViewport() {},
+            setScissorRect() {},
+            setPipeline() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setBindGroup(group, bg) {
+              events.push({ op: 'setBindGroup', group, bindings: bg.entries.map((e) => e.binding) });
+            },
+            draw(count) {
+              events.push({ op: 'draw', count });
+            },
+            drawIndexed(count) {
+              events.push({ op: 'drawIndexed', count });
+            },
+            end() {
+              inRenderPass = false;
+              events.push({ op: 'endRenderPass' });
+            },
+          };
+        },
+        finish() {
+          assert.equal(inRenderPass, false, 'encoder finished with open render pass');
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer(buf, offset, data) {
+        const bytes =
+          data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        bufferWrites.push({ label: buf.label, offset, data: new Float32Array(bytes.slice().buffer) });
+      },
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockContext = {
+    getCurrentTexture() {
+      return { createView: () => ({ textureLabel: 'swapchain' }) };
+    },
+  };
+
+  const loggedErrors = [];
+  const executor = new WebGpuExecutor(
+    {},
+    undefined,
+    (msg) => loggedErrors.push(msg),
+  );
+  executor.initializeWithDevice(mockDevice, mockContext, 'bgra8unorm', 'MockGPU');
+
+  // Verify uncapturederror callback forwarding
+  assert.equal(errorListeners.length, 1);
+  errorListeners[0]({ error: { message: 'mock validation boom' } });
+  assert.deepEqual(loggedErrors, ['mock validation boom']);
+
+  const vsWgsl = `
+    @vertex
+    fn main(@location(0) attr0: vec4<f32>, @location(1) attr1: vec4<f32>) -> @builtin(position) vec4<f32> {
+      return attr0 + attr1;
+    }
+  `;
+  // Sonic Mania-like FS #4: declares ONLY cb3 (minBytes=32) + tex0/samp0 (even when cb1 is also bound!)
+  const fsSubsetWgsl = `
+    diagnostic(off, derivative_uniformity);
+    @group(0) @binding(3) var<uniform> cb3: array<vec4<u32>, 2>;
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, vec2<f32>(f32(cb3[0].x), f32(cb3[1].x)));
+    }
+  `;
+  // Sonic Mania CRT-like FS: declares BOTH cb1 (16B) and cb3 (32B)
+  const fsCrtWgsl = `
+    @group(0) @binding(1) var<uniform> cb1: array<vec4<u32>, 1>;
+    @group(0) @binding(3) var<uniform> cb3: array<vec4<u32>, 2>;
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, vec2<f32>(f32(cb1[0].x), f32(cb3[0].x)));
+    }
+  `;
+
+  const ram = new Uint8Array(65536);
+  const builder = new GpuCmdStreamBuilder(4096, true);
+  builder
+    .createBufferPool(1, 0n, 4096n, 0) // shader const pool (cb1 at unaligned offset 64!)
+    .createBufferPool(2, 0n, 4096n, 0) // vertex buffer pool
+    .createBufferPool(3, 0n, 4096n, 0) // UBO pool (cb3 at offset 0, size 28!)
+    .createTexture({
+      texId: 1,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 1920,
+      height: 1080,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 3,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 512,
+      height: 256,
+      format: GpuFormat.RGB565Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createSampler({ samplerId: 1 })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsSubsetWgsl)
+    .createShaderModule(3, GpuShaderStage.Fragment, fsCrtWgsl)
+    .setRenderTargets([1], 0, 1920, 1080)
+    .setViewport(0, 0, 1920, 1080, 0, 1)
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGB32Float },
+        { location: 1, stream: 0, offset: 12, format: GpuFormat.RG32Float },
+      ],
+      [{ stride: 24, divisor: 0 }],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 2, 0n, 144n)
+    // Bind BOTH cb1 (unaligned offset 64!) AND cb3 (offset 0, size=28 < 32!)
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Fragment, 1, 1, 64n, 16n)
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Fragment, 3, 3, 0n, 28n)
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 3, 1)
+    // Draw 1: FS #2 declares ONLY cb3 (NOT cb1) -> ZERO staging copy, cb3 padded 28 -> 32 directly on pool-3!
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 6, 0, 1)
+    // Draw 2: FS #3 declares cb1 (unaligned off=64!) + cb3 (off=0, sz=28) -> stages cb1 to 256-aligned staging buffer BEFORE pass!
+    .setPipelineState({ vsId: 1, fsId: 3, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 6, 0, 1)
+    // CopyTextureToTexture verification with exact C++ offsets
+    .copyTextureToTexture({
+      srcTex: 3,
+      dstTex: 1,
+      srcX: 4,
+      srcY: 8,
+      srcZ: 0,
+      srcMip: 1,
+      srcLayer: 0,
+      dstX: 16,
+      dstY: 24,
+      dstZ: 0,
+      dstMip: 0,
+      dstLayer: 0,
+      w: 64,
+      h: 32,
+      d: 1,
+    })
+    // Present with FLIP_Y flag (NVN LowerLeft mode)
+    .present(1, 0, 0, 1920, 1080, 1, GPU_PRESENT_FLAG_FLIP_Y);
+
+  const stream = builder.finish();
+  const count = executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+  assert.ok(count >= 18);
+
+  // Verify Draw 1 group(0) has ONLY @binding(3) directly on pool-3 with size padded from 28 -> 32 (zero copy!).
+  const draw1Bg0 = bindGroupCalls.find((bg) => bg.layout.pipelineLabel === 'rp-v1-f2' && bg.layout.group === 0);
+  assert.ok(draw1Bg0, 'missing Draw 1 group(0) bind group');
+  assert.deepEqual(draw1Bg0.entries.map((e) => e.binding), [3]);
+  assert.equal(draw1Bg0.entries[0].resource.buffer.label, 'pool-3');
+  assert.equal(draw1Bg0.entries[0].resource.offset, 0);
+  assert.equal(draw1Bg0.entries[0].resource.size, 32);
+
+  // Verify Draw 2 group(0) has BOTH @binding(1) (staged to 256-aligned offset 0) and @binding(3) (direct on pool-3, size=32)!
+  const draw2Bg0 = bindGroupCalls.find((bg) => bg.layout.pipelineLabel === 'rp-v1-f3' && bg.layout.group === 0);
+  assert.ok(draw2Bg0, 'missing Draw 2 group(0) bind group');
+  assert.deepEqual(draw2Bg0.entries.map((e) => e.binding), [1, 3]);
+  assert.equal(draw2Bg0.entries[0].resource.buffer.label, 'wasmnx-uniform-staging');
+  assert.equal(draw2Bg0.entries[0].resource.offset, 0);
+  assert.equal(draw2Bg0.entries[0].resource.size, 16);
+  assert.equal(draw2Bg0.entries[1].resource.buffer.label, 'pool-3');
+  assert.equal(draw2Bg0.entries[1].resource.offset, 0);
+  assert.equal(draw2Bg0.entries[1].resource.size, 32);
+
+  // Verify copyBufferToBuffer staged pool-1 offset 64 -> wasmnx-uniform-staging offset 0 outside render pass!
+  assert.equal(copyB2BCalls.length, 1);
+  assert.equal(copyB2BCalls[0].src, 'pool-1');
+  assert.equal(copyB2BCalls[0].srcOff, 64);
+  assert.equal(copyB2BCalls[0].dst, 'wasmnx-uniform-staging');
+  assert.equal(copyB2BCalls[0].dstOff, 0);
+  assert.equal(copyB2BCalls[0].size, 16);
+
+  // Verify CopyTextureToTexture decoded exact C++ fields!
+  assert.equal(copyT2TCalls.length, 1);
+  assert.equal(copyT2TCalls[0].src.mipLevel, 1);
+  assert.deepEqual(copyT2TCalls[0].src.origin, { x: 4, y: 8, z: 0 });
+  assert.equal(copyT2TCalls[0].dst.mipLevel, 0);
+  assert.deepEqual(copyT2TCalls[0].dst.origin, { x: 16, y: 24, z: 0 });
+  assert.deepEqual(copyT2TCalls[0].size, { width: 64, height: 32, depthOrArrayLayers: 1 });
+
+  // Verify Present FLIP_Y wrote uv_rect = [0, 1, 1, -1]!
+  const blitWrite = bufferWrites.find((w) => w.label === 'wasmnx-blit-params');
+  assert.ok(blitWrite, 'missing blit params write');
+  assert.deepEqual([...blitWrite.data], [0, 1, 1, -1]);
+  assert.equal(executor.getStats().frameCount, 1);
+  assert.equal(executor.getStats().totalDraws, 2);
+
+  // Verify unbound cb0 + unbound tex1/samp1 safely fall back to dummy GPU resources without error!
+  const fsUnboundWgsl = `
+    @group(0) @binding(0) var<uniform> cb0: array<vec4<u32>, 1>;
+    @group(1) @binding(2) var tex1: texture_depth_2d;
+    @group(1) @binding(3) var samp1: sampler_comparison;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(f32(cb0[0].x), textureSampleCompare(tex1, samp1, vec2<f32>(0.5), 0.5), 0.0, 1.0);
+    }
+  `;
+  const b2 = new GpuCmdStreamBuilder(1024, true);
+  b2.createShaderModule(4, GpuShaderStage.Fragment, fsUnboundWgsl)
+    .setPipelineState({ vsId: 1, fsId: 4, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+  const s2 = b2.finish();
+  executor.executeStream(s2.buffer, ram, s2.byteOffset, s2.byteLength);
+
+  const unboundBg0 = bindGroupCalls.find((bg) => bg.layout.pipelineLabel === 'rp-v1-f4' && bg.layout.group === 0);
+  const unboundBg1 = bindGroupCalls.find((bg) => bg.layout.pipelineLabel === 'rp-v1-f4' && bg.layout.group === 1);
+  assert.ok(unboundBg0 && unboundBg1, 'missing fallback bind groups for unbound resources');
+  assert.equal(unboundBg0.entries[0].resource.buffer.label, 'wasmnx-dummy-uniform');
+  assert.equal(unboundBg0.entries[0].resource.size, 16);
+  assert.equal(unboundBg1.entries[0].resource.textureLabel, 'wasmnx-dummy-tex-2d:d');
+  assert.equal(unboundBg1.entries[1].resource.compare, 'less');
+
+  executor.destroy();
 });
 
 test('abi.hpp constants, CpuContext offsets, and WASM64 shared memory parity', () => {

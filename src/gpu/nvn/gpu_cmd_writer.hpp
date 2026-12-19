@@ -375,7 +375,8 @@ public:
         WriteFixed(GpuCmdOp::CopyTextureToTexture, in_pkt);
     }
 
-    void EmitPresent(u32 tex_id, i32 crop_x, i32 crop_y, i32 crop_w, i32 crop_h, u32 swap_interval) {
+    void EmitPresent(u32 tex_id, i32 crop_x, i32 crop_y, i32 crop_w, i32 crop_h,
+                     u32 swap_interval, u16 flags = 0) {
         GpuCmdPresent pkt{};
         pkt.tex_id = tex_id;
         pkt.swap_interval = swap_interval;
@@ -383,7 +384,7 @@ public:
         pkt.crop_y = crop_y;
         pkt.crop_w = crop_w;
         pkt.crop_h = crop_h;
-        WriteFixed(GpuCmdOp::Present, pkt);
+        WriteFixed(GpuCmdOp::Present, pkt, flags);
     }
 
     void EmitSignalSync(u32 sync_id, u64 value) {

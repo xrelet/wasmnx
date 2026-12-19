@@ -822,8 +822,12 @@ void TestNvnFullLifecycle() {
     mem.Write<u32>(fs_ctrl + 0, nvn_off::kControlMagic);
     mem.Write<i32>(fs_ctrl + nvn_off::kControlMajor, 1);
     mem.Write<i32>(fs_ctrl + nvn_off::kControlMinor, 16);
+    mem.Write<u32>(fs_ctrl + nvn_off::kControlConstSize, 32);
+    mem.Write<u32>(fs_ctrl + nvn_off::kControlConstOffset, 0x200);
     mem.Write<u32>(fs_ctrl + nvn_off::kControlProgOffset, 0);
     mem.Write<i32>(fs_ctrl + nvn_off::kControlStage, kNvnStageFragment);
+    // Write a recognizable 32-byte compiler constant block for FS cb1 at sh_backing + 0x1200
+    mem.Write<u32>(sh_backing + 0x1200, 0x3F800000u);
 
     VAddr shader_data_arr = guest_alloc(32);
     mem.Write<u64>(shader_data_arr + 0, sh_backing + 0x0000);
@@ -920,6 +924,7 @@ void TestNvnFullLifecycle() {
     call_pc(resolve(device, "nvnCommandBufferBindVertexStreamState"), {cmd_buf, 1, vtx_streams});
     call_pc(resolve(device, "nvnCommandBufferBindVertexBuffer"), {cmd_buf, 0, vtx_addr, 1024});
     call_pc(resolve(device, "nvnCommandBufferBindUniformBuffer"), {cmd_buf, kNvnStageVertex, 0, ubo_addr, 256});
+    call_pc(resolve(device, "nvnCommandBufferBindUniformBuffer"), {cmd_buf, kNvnStageCompute, 2, ubo_addr, 64});
     call_pc(resolve(device, "nvnCommandBufferBindTexture"), {cmd_buf, kNvnStageFragment, 0, tex_handle});
 
     VAddr ubo_patch = guest_alloc(16);
@@ -982,7 +987,8 @@ void TestNvnFullLifecycle() {
     u32 count_pools = 0, count_textures = 0, count_samplers = 0, count_shaders = 0;
     u32 count_uploads = 0, count_tex_uploads = 0, count_rt = 0, count_clear_c = 0, count_clear_ds = 0;
     u32 count_pipeline = 0, count_vfmt = 0, count_draw_arr = 0, count_draw_elem = 0;
-    u32 count_bind_tex = 0, count_copy_b2b = 0, count_sync = 0, count_present = 0;
+    u32 count_bind_tex = 0, count_bind_ub = 0, count_copy_b2b = 0, count_sync = 0, count_present = 0;
+    bool saw_fs_cb1 = false, saw_vs_cb3 = false, saw_cs_cb5 = false, saw_rgb32f_attrib = false;
     std::string emitted_vs_wgsl, emitted_fs_wgsl;
 
     size_t offset = sizeof(GpuCmdStreamHeader);
@@ -1047,11 +1053,46 @@ void TestNvnFullLifecycle() {
                 EXPECT_TRUE(ps.vs_id != 0 && ps.fs_id != 0);
                 EXPECT_EQ(ps.topology, static_cast<u32>(GpuTopology::TriangleList));
                 EXPECT_EQ(ps.depth_test, 1u);
+                EXPECT_EQ(ps.depth_func, 1u);      // 0-based gpu_cmd LESS
                 EXPECT_EQ(ps.blend_enable, 1u);
+                EXPECT_EQ(ps.blend_src_rgb, 1u);   // 0-based gpu_cmd ONE
+                EXPECT_EQ(ps.blend_dst_rgb, 0u);   // 0-based gpu_cmd ZERO
+                EXPECT_EQ(ps.blend_op_rgb, 0u);    // 0-based gpu_cmd ADD
+                EXPECT_EQ(ps.front_face, 1u);      // LowerLeft flips CCW -> CW
                 ++count_pipeline;
                 break;
             }
-            case GpuCmdOp::SetVertexFormat: ++count_vfmt; break;
+            case GpuCmdOp::SetVertexFormat: {
+                GpuCmdSetVertexFormatHeader vf{};
+                std::memcpy(&vf, stream.data() + offset, sizeof(vf));
+                if (vf.attrib_count >= 1) {
+                    GpuVertexAttrib attr{};
+                    std::memcpy(&attr, stream.data() + offset + sizeof(vf), sizeof(attr));
+                    if (attr.format == static_cast<u32>(GpuFormat::RGB32Float)) {
+                        saw_rgb32f_attrib = true;
+                    }
+                }
+                ++count_vfmt;
+                break;
+            }
+            case GpuCmdOp::BindUniformBuffer: {
+                GpuCmdBindBuffer bb{};
+                std::memcpy(&bb, stream.data() + offset, sizeof(bb));
+                if (bb.stage == static_cast<u32>(GpuShaderStage::Fragment) && bb.slot == 1u &&
+                    bb.offset == 0x1200ULL && bb.size == 32ULL) {
+                    saw_fs_cb1 = true;
+                }
+                if (bb.stage == static_cast<u32>(GpuShaderStage::Vertex) && bb.slot == 3u &&
+                    bb.size == 256ULL) {
+                    saw_vs_cb3 = true;
+                }
+                if (bb.stage == static_cast<u32>(GpuShaderStage::Compute) && bb.slot == 5u &&
+                    bb.size == 64ULL) {
+                    saw_cs_cb5 = true;
+                }
+                ++count_bind_ub;
+                break;
+            }
             case GpuCmdOp::BindTextureSampler: {
                 GpuCmdBindTextureSampler bts{};
                 std::memcpy(&bts, stream.data() + offset, sizeof(bts));
@@ -1086,6 +1127,7 @@ void TestNvnFullLifecycle() {
                 EXPECT_EQ(pr.crop_w, 1280);
                 EXPECT_EQ(pr.crop_h, 720);
                 EXPECT_EQ(pr.swap_interval, 1u);
+                EXPECT_EQ(pr.hdr.flags, kGpuPresentFlagFlipY);
                 ++count_present;
                 break;
             }
@@ -1109,6 +1151,11 @@ void TestNvnFullLifecycle() {
     EXPECT_EQ(count_pipeline, 1u);
     EXPECT_EQ(count_vfmt, 1u);
     EXPECT_EQ(count_bind_tex, 3u);
+    EXPECT_EQ(count_bind_ub, 3u);
+    EXPECT_TRUE(saw_fs_cb1);
+    EXPECT_TRUE(saw_vs_cb3);
+    EXPECT_TRUE(saw_cs_cb5);
+    EXPECT_TRUE(saw_rgb32f_attrib);
     EXPECT_EQ(count_copy_b2b, 1u);
     EXPECT_EQ(count_draw_arr, 1u);
     EXPECT_EQ(count_draw_elem, 1u);

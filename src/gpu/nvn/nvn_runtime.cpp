@@ -1138,16 +1138,17 @@ i32 NvnRuntime::SamplerInitialize(const GuestMemCallbacks& mem, VAddr sampler, V
 
     GpuCmdCreateSampler pkt{};
     pkt.sampler_id = info.sampler_id;
-    pkt.min_filter = info.min_filter;
-    pkt.mag_filter = info.mag_filter;
-    pkt.wrap_s = info.wrap_s;
-    pkt.wrap_t = info.wrap_t;
-    pkt.wrap_r = info.wrap_r;
+    pkt.min_filter = NvnMinFilterToGpu(info.min_filter);
+    pkt.mag_filter = NvnMagFilterToGpu(info.mag_filter);
+    pkt.wrap_s = NvnWrapModeToGpu(info.wrap_s);
+    pkt.wrap_t = NvnWrapModeToGpu(info.wrap_t);
+    pkt.wrap_r = NvnWrapModeToGpu(info.wrap_r);
     pkt.lod_min = info.lod_min;
     pkt.lod_max = info.lod_max;
     pkt.max_aniso = info.max_aniso;
     pkt.compare_mode = info.compare_mode;
-    pkt.compare_func = info.compare_func;
+    pkt.compare_func = NvnCompareFuncToGpu(info.compare_func);
+    pkt.reserved = NvnMipFilterFromMin(info.min_filter);
     cmd_writer_.EmitCreateSampler(pkt);
     return 1;
 }
@@ -1194,15 +1195,18 @@ void NvnRuntime::SamplerPoolRegisterSamplerBuilder(const GuestMemCallbacks& mem,
     // Materialize a host sampler from builder state
     const u32 samp_id = next_samp_id_++;
     const u32 packed = mem.Read<u32>(builder + nvn_off::kSampPacked);
+    const u32 raw_min = (packed >> 16) & 0xFu;
+    const u32 raw_mag = (packed >> 20) & 0xFu;
     GpuCmdCreateSampler pkt{};
     pkt.sampler_id = samp_id;
-    pkt.wrap_s = packed & 0xFu;
-    pkt.wrap_t = (packed >> 4) & 0xFu;
-    pkt.wrap_r = (packed >> 8) & 0xFu;
-    pkt.min_filter = (packed >> 16) & 0xFu;
-    pkt.mag_filter = (packed >> 20) & 0xFu;
+    pkt.wrap_s = NvnWrapModeToGpu(packed & 0xFu);
+    pkt.wrap_t = NvnWrapModeToGpu((packed >> 4) & 0xFu);
+    pkt.wrap_r = NvnWrapModeToGpu((packed >> 8) & 0xFu);
+    pkt.min_filter = NvnMinFilterToGpu(raw_min);
+    pkt.mag_filter = NvnMagFilterToGpu(raw_mag);
     pkt.compare_mode = (packed >> 24) & 3u;
-    pkt.compare_func = packed >> 26;
+    pkt.compare_func = NvnCompareFuncToGpu(packed >> 26);
+    pkt.reserved = NvnMipFilterFromMin(raw_min);
     pkt.lod_min = mem.Read<f32>(builder + nvn_off::kSampMinLod);
     pkt.lod_max = mem.Read<f32>(builder + nvn_off::kSampMaxLod);
     pkt.max_aniso = mem.Read<f32>(builder + nvn_off::kSampMaxAniso);
@@ -1559,11 +1563,18 @@ void NvnRuntime::CommandBufferBindProgram(const GuestMemCallbacks& mem, VAddr cm
     RecordedCommand c{};
     c.op = RecordedOp::BindProgram;
     c.u0 = static_cast<u32>(stages);
-    if (auto* p = GetProgram(mem, program)) {
-        c.u1 = p->stage_mask;
-        c.u2 = p->shader_ids[kNvnStageVertex];
-        c.u3 = p->shader_ids[kNvnStageFragment];
-        c.u4 = p->shader_ids[kNvnStageCompute];
+    if (program != 0 && mem.Read<u32>(program + nvn_off::kProgTag) == nvn_off::kProgTagVal) {
+        const u32 prog_id = mem.Read<u32>(program + nvn_off::kProgIndex);
+        if (auto it = programs_.find(prog_id); it != programs_.end()) {
+            const auto& p = it->second;
+            c.u1 = p.stage_mask;
+            c.u2 = p.shader_ids[kNvnStageVertex];
+            c.u3 = p.shader_ids[kNvnStageFragment];
+            c.u4 = p.shader_ids[kNvnStageCompute];
+            c.u5 = prog_id;
+            c.handles.assign(p.const_addrs.begin(), p.const_addrs.end());
+            c.words.assign(p.const_sizes.begin(), p.const_sizes.end());
+        }
     }
     cb->active_list->commands.push_back(std::move(c));
 }
@@ -2222,7 +2233,9 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology top
         p.fs_id = st.fs_id;
         p.topology = static_cast<u32>(topo);
         p.cull_mode = st.cull_mode;
-        p.front_face = st.front_face;
+        // When window_origin_mode_ == 0 (LowerLeft), VS negates position.y, reversing winding.
+        const bool gpu_cw = (window_origin_mode_ == 0) ? st.front_face_ccw : !st.front_face_ccw;
+        p.front_face = gpu_cw ? 1u : 0u;
         p.depth_test = st.depth_test;
         p.depth_write = st.depth_write;
         p.depth_func = st.depth_func;
@@ -2263,17 +2276,54 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (stages & (1u << kNvnStageCompute)) {
                     st.cs_id = (cmd.u1 & (1u << kNvnStageCompute)) ? cmd.u4 : 0;
                 }
+                // Bind per-stage Maxwell compiler constant buffer (cb1) when present on the program.
+                const u64* const_addrs = nullptr;
+                const u32* const_sizes = nullptr;
+                if (cmd.u5 != 0) {
+                    if (auto pit = programs_.find(cmd.u5); pit != programs_.end()) {
+                        const_addrs = pit->second.const_addrs.data();
+                        const_sizes = pit->second.const_sizes.data();
+                    }
+                }
+                if ((!const_addrs || !const_sizes) &&
+                    cmd.handles.size() >= kNvnStageCount && cmd.words.size() >= kNvnStageCount) {
+                    const_addrs = cmd.handles.data();
+                    const_sizes = cmd.words.data();
+                }
+                if (const_addrs && const_sizes) {
+                    for (i32 s = 0; s < kNvnStageCount; ++s) {
+                        const u32 bit = 1u << static_cast<u32>(s);
+                        if ((stages & bit) == 0 || (cmd.u1 & bit) == 0) continue;
+                        const u64 caddr = const_addrs[static_cast<size_t>(s)];
+                        const u32 csize = const_sizes[static_cast<size_t>(s)];
+                        if (caddr == 0 || csize == 0) continue;
+                        if (auto res = ResolveGpuAddress(caddr)) {
+                            const u64 sz = std::min<u64>(csize, res->max_size);
+                            if (sz == 0) continue;
+                            if (res->cpu_accessible) {
+                                const u64 upload_sz = std::min<u64>(res->max_size, (sz + 3ULL) & ~3ULL);
+                                const PAddr ram_off = StageOrResolveGuestRange(
+                                    mem, res->cpu_va, upload_sz, res->ram_offset);
+                                cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, upload_sz, ram_off);
+                            }
+                            const u32 gpu_stage = static_cast<u32>(NvnStageToGpuStage(s));
+                            cmd_writer_.EmitBindBuffer(
+                                GpuCmdOp::BindUniformBuffer, gpu_stage, /*cb1*/ 1u,
+                                res->pool_id, res->offset, sz);
+                        }
+                    }
+                }
                 break;
             }
             case RecordedOp::BindBlendState: {
                 const u64 v = cmd.a0;
-                st.blend_src_rgb = static_cast<u32>((v >> 8) & 0xFFu);
-                st.blend_dst_rgb = static_cast<u32>((v >> 16) & 0xFFu);
-                st.blend_src_a = static_cast<u32>((v >> 24) & 0xFFu);
-                st.blend_dst_a = static_cast<u32>((v >> 32) & 0xFFu);
+                st.blend_src_rgb = NvnBlendFactorToGpu(static_cast<u32>((v >> 8) & 0xFFu));
+                st.blend_dst_rgb = NvnBlendFactorToGpu(static_cast<u32>((v >> 16) & 0xFFu));
+                st.blend_src_a = NvnBlendFactorToGpu(static_cast<u32>((v >> 24) & 0xFFu));
+                st.blend_dst_a = NvnBlendFactorToGpu(static_cast<u32>((v >> 32) & 0xFFu));
                 const u32 eq = static_cast<u32>((v >> 40) & 0xFFu);
-                st.blend_op_rgb = eq & 7u;
-                st.blend_op_a = (eq >> 3) & 7u;
+                st.blend_op_rgb = NvnBlendOpToGpu(eq & 7u);
+                st.blend_op_a = NvnBlendOpToGpu((eq >> 3) & 7u);
                 st.pipeline_dirty = true;
                 break;
             }
@@ -2291,15 +2341,15 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 const u64 v = cmd.a0;
                 st.depth_test = (v & 1u) ? 1u : 0u;
                 st.depth_write = (v & 2u) ? 1u : 0u;
-                st.depth_func = static_cast<u32>((v >> 8) & 0xFFu);
+                st.depth_func = NvnCompareFuncToGpu(static_cast<u32>((v >> 8) & 0xFFu));
                 st.pipeline_dirty = true;
                 break;
             }
             case RecordedOp::BindPolygonState: {
                 const u32 cull = cmd.u0 & 0xFFu;       // NVN: 0=NONE, 1=FRONT, 2=BACK
-                const u32 ff = (cmd.u0 >> 8) & 0xFFu;  // NVN: 0=CW, 1=CCW -> gpu_cmd: 0=CCW, 1=CW
+                const u32 ff = (cmd.u0 >> 8) & 0xFFu;  // NVN: 0=CW, 1=CCW
                 st.cull_mode = cull <= 2 ? cull : 2u;
-                st.front_face = (ff == 0) ? 1u : 0u;
+                st.front_face_ccw = (ff != 0);
                 st.pipeline_dirty = true;
                 break;
             }
@@ -2346,10 +2396,15 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u64 sz = cmd.a1 > 0 ? cmd.a1 : res->max_size;
                     if (res->cpu_accessible && sz > 0) {
-                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, sz, res->ram_offset);
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, ram_off);
+                        const u64 upload_sz = std::min<u64>(res->max_size, (sz + 3ULL) & ~3ULL);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, upload_sz, res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, upload_sz, ram_off);
                     }
-                    cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cmd.u1, res->pool_id, res->offset, sz);
+                    // cmd.u0 is already GpuShaderStage (converted in CommandBufferBindUniformBuffer).
+                    // Maxwell / NVN constant buffer banks: cb0=driver, cb1=compiler consts, cb2=internal,
+                    // cb3..cb15 = NVN user uniform buffers index 0..12.
+                    const u32 cbuf_bank = cmd.u1 + 3u;
+                    cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cbuf_bank, res->pool_id, res->offset, sz);
                 }
                 break;
             }
@@ -2384,7 +2439,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         samp_id = si->second;
                     }
                 }
-                if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
+                if (auto tit = textures_.find(tex_id); tit != textures_.end() && !tit->second.host_video_owned) {
                     if (auto pit = pools_.find(tit->second.pool_id);
                         pit != pools_.end() && pit->second.cpu_mapped &&
                         (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
@@ -2400,6 +2455,13 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto tp = tex_pools_.find(st.active_tex_pool_id); tp != tex_pools_.end()) {
                     if (auto ti = tp->second.slot_to_resource_id.find(tex_slot); ti != tp->second.slot_to_resource_id.end()) {
                         tex_id = ti->second;
+                    }
+                }
+                if (auto tit = textures_.find(tex_id); tit != textures_.end() && !tit->second.host_video_owned) {
+                    if (auto pit = pools_.find(tit->second.pool_id);
+                        pit != pools_.end() && pit->second.cpu_mapped &&
+                        (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        tit->second.dirty_upload = true;
                     }
                 }
                 if (cmd.u0 < kNvnStageCount && cmd.u1 < 32) {
@@ -2588,8 +2650,9 @@ void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, 
     } else if (w->num_textures > 0) {
         tex_id = w->texture_ids[0];
     }
+    const u16 present_flags = (window_origin_mode_ == 0) ? kGpuPresentFlagFlipY : 0u;
     cmd_writer_.EmitPresent(tex_id, w->crop_x, w->crop_y, w->crop_w, w->crop_h,
-                            static_cast<u32>(std::max(0, w->present_interval)));
+                            static_cast<u32>(std::max(0, w->present_interval)), present_flags);
 }
 
 void NvnRuntime::QueueFenceSync(const GuestMemCallbacks& mem, VAddr queue, VAddr sync, i32, i32) {
