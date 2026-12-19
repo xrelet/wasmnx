@@ -1,0 +1,554 @@
+#include "recompiler/cfg.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <unordered_set>
+
+#include "dynarmic/frontend/A64/a64_location_descriptor.h"
+#include "dynarmic/frontend/A64/translate/a64_translate.h"
+#include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/opt/passes.h"
+#include "dynarmic/ir/terminal.h"
+
+namespace wasmnx::recompiler {
+
+namespace {
+
+bool ReadU32Image(const loader::LoadedModule& mod, u64 offset, u32& out) {
+    if (offset + 4 > mod.image.size()) return false;
+    std::memcpy(&out, mod.image.data() + offset, 4);
+    return true;
+}
+
+i64 SignExtendBits(u64 val, unsigned bits) {
+    const u64 shift = 64 - bits;
+    return static_cast<i64>(val << shift) >> shift;
+}
+
+// Collect all direct LinkBlock / LinkBlockFast target PCs from a Terminal tree
+void CollectTerminalTargets(const Dynarmic::IR::Terminal& term, std::vector<VAddr>& out) {
+    std::visit(
+        [&](const auto& t) {
+            using T = std::decay_t<decltype(t)>;
+            if constexpr (std::is_same_v<T, Dynarmic::IR::Term::LinkBlock> ||
+                          std::is_same_v<T, Dynarmic::IR::Term::LinkBlockFast>) {
+                out.push_back(Dynarmic::A64::LocationDescriptor{t.next}.PC());
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::If>>) {
+                CollectTerminalTargets(t->then_, out);
+                CollectTerminalTargets(t->else_, out);
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckBit>>) {
+                CollectTerminalTargets(t->then_, out);
+                CollectTerminalTargets(t->else_, out);
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckHalt>>) {
+                CollectTerminalTargets(t->else_, out);
+            }
+        },
+        term);
+}
+
+bool TerminalContainsFastDispatch(const Dynarmic::IR::Terminal& term) {
+    return std::visit(
+        [](const auto& t) -> bool {
+            using T = std::decay_t<decltype(t)>;
+            if constexpr (std::is_same_v<T, Dynarmic::IR::Term::FastDispatchHint>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::If>>) {
+                return TerminalContainsFastDispatch(t->then_) || TerminalContainsFastDispatch(t->else_);
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckBit>>) {
+                return TerminalContainsFastDispatch(t->then_) || TerminalContainsFastDispatch(t->else_);
+            } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckHalt>>) {
+                return TerminalContainsFastDispatch(t->else_);
+            }
+            return false;
+        },
+        term);
+}
+
+// Recover switch jump-table case target PCs for a block ending in `BR Xn`
+void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
+                      VAddr func_start_va, VAddr func_limit_va,
+                      VAddr block_start_va, VAddr block_end_va,
+                      std::optional<u32> cmp_bound,
+                      std::vector<VAddr>& out_targets) {
+    struct TableLoadInfo {
+        bool valid = false;
+        VAddr table_va = 0;
+        u32 elem_size = 0;
+        bool is_signed = false;
+    };
+    struct TargetExprInfo {
+        bool valid = false;
+        VAddr base_va = 0;
+        VAddr table_va = 0;
+        u32 elem_size = 0;
+        bool is_signed = false;
+        u32 shift = 0;
+    };
+
+    std::array<std::optional<u64>, 32> const_reg;
+    std::array<TableLoadInfo, 32> tbl_load;
+    std::array<TargetExprInfo, 32> target_expr;
+
+    for (VAddr pc = block_start_va; pc < block_end_va; pc += 4) {
+        if (pc < base_vaddr) break;
+        u32 insn = 0;
+        if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
+
+        const u32 rd = insn & 0x1Fu;
+        const u32 rn = (insn >> 5) & 0x1Fu;
+        const u32 rm = (insn >> 16) & 0x1Fu;
+
+        // ADR / ADRP: op (bit 31), immlo (30:29), 10000 (28:24), immhi (23:5), Rd (4:0)
+        if ((insn & 0x1F000000u) == 0x10000000u) {
+            const bool is_adrp = (insn >> 31) != 0;
+            const u64 immlo = (insn >> 29) & 0x3u;
+            const u64 immhi = (insn >> 5) & 0x7FFFFu;
+            const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
+            if (is_adrp) {
+                const_reg[rd] = (pc & ~0xFFFULL) + static_cast<u64>(imm << 12);
+            } else {
+                const_reg[rd] = pc + static_cast<u64>(imm);
+            }
+            tbl_load[rd].valid = false;
+            target_expr[rd].valid = false;
+            continue;
+        }
+
+        // ADD (immediate) 64-bit: 100 10001 sh(22) imm12(21:10) Rn(9:5) Rd(4:0)
+        if ((insn & 0xFF800000u) == 0x91000000u) {
+            const u64 imm12 = (insn >> 10) & 0xFFFu;
+            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+            if (const_reg[rn].has_value()) {
+                const_reg[rd] = *const_reg[rn] + (imm12 << shift);
+            } else {
+                const_reg[rd].reset();
+            }
+            tbl_load[rd].valid = false;
+            target_expr[rd].valid = false;
+            continue;
+        }
+
+        // SUB (immediate) 64-bit
+        if ((insn & 0xFF800000u) == 0xD1000000u) {
+            const u64 imm12 = (insn >> 10) & 0xFFFu;
+            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+            if (const_reg[rn].has_value()) {
+                const_reg[rd] = *const_reg[rn] - (imm12 << shift);
+            } else {
+                const_reg[rd].reset();
+            }
+            tbl_load[rd].valid = false;
+            target_expr[rd].valid = false;
+            continue;
+        }
+
+        // Load register (register offset):
+        // size(31:30) 111 0 00 opc(23:22) 1 Rm(20:16) option(15:13) S(12) 10 Rn(9:5) Rt(4:0)
+        if ((insn & 0x3B200C00u) == 0x38200800u) {
+            const u32 size_code = (insn >> 30) & 3u;
+            const u32 opc = (insn >> 22) & 3u;
+            // opc == 1: unsigned load, opc == 2/3: signed load (LDRSB/LDRSH/LDRSW)
+            if (opc >= 1 && const_reg[rn].has_value()) {
+                const u32 elem_size = 1u << size_code;
+                const bool is_signed = (opc >= 2);
+                tbl_load[rd] = TableLoadInfo{true, *const_reg[rn], elem_size, is_signed};
+                if (elem_size == 8) {
+                    // Direct table of 64-bit absolute addresses
+                    target_expr[rd] = TargetExprInfo{true, 0, *const_reg[rn], 8, false, 0};
+                } else {
+                    target_expr[rd].valid = false;
+                }
+                const_reg[rd].reset();
+                continue;
+            }
+        }
+
+        // ADD (shifted register) 64-bit: 100 01011 shift(23:22) 0 Rm(20:16) imm6(15:10) Rn(9:5) Rd(4:0)
+        if ((insn & 0xFF200000u) == 0x8B000000u) {
+            const u32 shift_type = (insn >> 22) & 3u;
+            const u32 imm6 = (insn >> 10) & 0x3Fu;
+            if (shift_type == 0) {  // LSL
+                if (const_reg[rn].has_value() && tbl_load[rm].valid) {
+                    target_expr[rd] = TargetExprInfo{
+                        true, *const_reg[rn], tbl_load[rm].table_va,
+                        tbl_load[rm].elem_size, tbl_load[rm].is_signed, imm6};
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    continue;
+                }
+                if (const_reg[rm].has_value() && tbl_load[rn].valid && imm6 == 0) {
+                    target_expr[rd] = TargetExprInfo{
+                        true, *const_reg[rm], tbl_load[rn].table_va,
+                        tbl_load[rn].elem_size, tbl_load[rn].is_signed, 0};
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    continue;
+                }
+            }
+        }
+
+        // ADD (extended register) 64-bit: 100 01011 00 1 Rm(20:16) option(15:13) imm3(12:10) Rn(9:5) Rd(4:0)
+        if ((insn & 0xFFE00000u) == 0x8B200000u) {
+            const u32 option = (insn >> 13) & 7u;
+            const u32 imm3 = (insn >> 10) & 7u;
+            if (const_reg[rn].has_value() && tbl_load[rm].valid) {
+                const bool sign_ext = (option >= 4);
+                target_expr[rd] = TargetExprInfo{
+                    true, *const_reg[rn], tbl_load[rm].table_va,
+                    tbl_load[rm].elem_size, tbl_load[rm].is_signed || sign_ext, imm3};
+                const_reg[rd].reset();
+                tbl_load[rd].valid = false;
+                continue;
+            }
+        }
+
+        // BR Xn: 1101011 0 0 00 11111 0000 0 0 Rn(9:5) 00000
+        if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {
+            const auto& expr = target_expr[rn];
+            if (expr.valid && expr.table_va >= base_vaddr && expr.elem_size > 0) {
+                const u64 table_off = expr.table_va - base_vaddr;
+                const u32 max_entries = cmp_bound.value_or(256u);
+                for (u32 i = 0; i < max_entries; ++i) {
+                    const u64 elem_off = table_off + static_cast<u64>(i) * expr.elem_size;
+                    if (elem_off + expr.elem_size > mod.image.size()) break;
+
+                    i64 raw = 0;
+                    if (expr.elem_size == 1) {
+                        u8 v = mod.image[elem_off];
+                        raw = expr.is_signed ? static_cast<i64>(static_cast<i8>(v)) : static_cast<i64>(v);
+                    } else if (expr.elem_size == 2) {
+                        u16 v = 0;
+                        std::memcpy(&v, mod.image.data() + elem_off, 2);
+                        raw = expr.is_signed ? static_cast<i64>(static_cast<i16>(v)) : static_cast<i64>(v);
+                    } else if (expr.elem_size == 4) {
+                        u32 v = 0;
+                        std::memcpy(&v, mod.image.data() + elem_off, 4);
+                        raw = expr.is_signed ? static_cast<i64>(static_cast<i32>(v)) : static_cast<i64>(v);
+                    } else if (expr.elem_size == 8) {
+                        u64 v = 0;
+                        std::memcpy(&v, mod.image.data() + elem_off, 8);
+                        raw = static_cast<i64>(v);
+                    }
+
+                    const VAddr target = static_cast<VAddr>(
+                        static_cast<i64>(expr.base_va) + (raw << expr.shift));
+                    if ((target & 3u) != 0 || target < func_start_va || target >= func_limit_va) {
+                        if (!cmp_bound.has_value()) break;
+                        continue;
+                    }
+                    out_targets.push_back(target);
+                }
+            }
+            break;
+        }
+    }
+}
+
+// Inspect a block's raw instructions for a trailing CMP reg, #imm12 bound (for switch tables)
+std::optional<u32> ExtractSwitchCmpBound(const loader::LoadedModule& mod, VAddr base_vaddr,
+                                         VAddr start_va, VAddr end_va) {
+    std::optional<u32> bound;
+    for (VAddr pc = start_va; pc < end_va; pc += 4) {
+        if (pc < base_vaddr) break;
+        u32 insn = 0;
+        if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
+        // SUBS WZR/XZR, Rn, #imm12 (CMP immediate): sf(31) 11 10001 sh(22) imm12(21:10) Rn(9:5) 11111
+        if ((insn & 0x7F80001Fu) == 0x7100001Fu) {
+            const u32 sh = (insn >> 22) & 1u;
+            const u32 imm12 = (insn >> 10) & 0xFFFu;
+            const u32 val = imm12 << (sh ? 12 : 0);
+            if (val <= 1024) {
+                bound = val + 1;
+            }
+        }
+    }
+    return bound;
+}
+
+}  // namespace
+
+LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
+                               const InterposeTable& interpose,
+                               const CfgOptions& options) {
+    LiftedModule out;
+    out.base_vaddr = options.base_vaddr;
+
+    const u64 text_start = mod.text_offset;
+    const u64 text_end = std::min<u64>(mod.text_offset + mod.text_size, mod.image.size());
+    if (text_end <= text_start) {
+        return out;
+    }
+
+    auto is_valid_code_off = [&](u64 off) -> bool {
+        return off >= text_start && off + 4 <= text_end && (off & 3u) == 0;
+    };
+
+    struct EntryInfo {
+        u64 offset = 0;
+        u64 known_size = 0;
+        std::string symbol_name;
+    };
+    std::unordered_map<u64, EntryInfo> entries;
+
+    auto add_entry = [&](u64 off, u64 size, std::string_view sym_name) {
+        if (!is_valid_code_off(off)) return;
+        auto& e = entries[off];
+        e.offset = off;
+        if (size > e.known_size) {
+            e.known_size = size;
+        }
+        if (!sym_name.empty()) {
+            // Prefer well-known interposed symbol names or first non-empty name
+            if (e.symbol_name.empty() || interpose.Lookup(sym_name).has_value()) {
+                e.symbol_name = std::string(sym_name);
+            }
+        }
+    };
+
+    // 1. Symbols from .dynsym / .symtab
+    for (const auto& sym : mod.symbols) {
+        if (!sym.IsDefined()) continue;
+        if (sym.IsFunction() || sym.name == "nvnBootstrapLoader" || sym.name == "nvnPrivate0" ||
+            (!sym.name.empty() && (sym.bind == 1 || sym.bind == 2) && is_valid_code_off(sym.offset))) {
+            add_entry(sym.offset, sym.size, sym.name);
+        }
+    }
+
+    // 2. .eh_frame_hdr / .eh_frame FDEs
+    for (const auto& fde : mod.eh_fdes) {
+        add_entry(fde.start_offset, fde.size, {});
+    }
+
+    // 3. DT_INIT / DT_FINI / DT_INIT_ARRAY
+    if (mod.init_offset != 0) add_entry(mod.init_offset, 0, {});
+    if (mod.fini_offset != 0) add_entry(mod.fini_offset, 0, {});
+    for (u64 fn_off : mod.init_array) {
+        add_entry(fn_off, 0, {});
+    }
+
+    // 4. Relocations pointing into .text
+    for (const auto& rel : mod.relocations) {
+        if (rel.type == kRAarch64Relative && rel.addend >= 0) {
+            add_entry(static_cast<u64>(rel.addend), 0, {});
+        } else if ((rel.type == kRAarch64Abs64 || rel.type == kRAarch64GlobDat ||
+                    rel.type == kRAarch64JumpSlot) &&
+                   rel.sym_index < mod.symbols.size()) {
+            const auto& sym = mod.symbols[rel.sym_index];
+            if (sym.IsDefined()) {
+                const i64 target = static_cast<i64>(sym.offset) + rel.addend;
+                if (target >= 0) {
+                    add_entry(static_cast<u64>(target), sym.size, sym.name);
+                }
+            }
+        }
+    }
+
+    // 5. Linear scan of AArch64 BL targets in .text
+    for (u64 off = text_start; off + 4 <= text_end; off += 4) {
+        u32 insn = 0;
+        if (!ReadU32Image(mod, off, insn)) break;
+        // BL imm26: 100101 imm26
+        if ((insn & 0xFC000000u) == 0x94000000u) {
+            const i64 disp = SignExtendBits(insn & 0x03FFFFFFu, 26) * 4;
+            const i64 target = static_cast<i64>(off) + disp;
+            if (target >= 0) {
+                add_entry(static_cast<u64>(target), 0, {});
+            }
+        }
+    }
+
+    // 6. Explicit extra entry points
+    for (u64 off : options.extra_entry_offsets) {
+        add_entry(off, 0, {});
+    }
+
+    // Fallback: if nothing found (e.g. standalone raw code snippet), start at text_start
+    if (entries.empty()) {
+        add_entry(text_start, 0, {});
+    }
+
+    // Sort function entries by offset
+    std::vector<EntryInfo> sorted_entries;
+    sorted_entries.reserve(entries.size());
+    for (auto& [off, info] : entries) {
+        sorted_entries.push_back(std::move(info));
+    }
+    std::sort(sorted_entries.begin(), sorted_entries.end(),
+              [](const EntryInfo& a, const EntryInfo& b) { return a.offset < b.offset; });
+
+    out.functions.resize(sorted_entries.size());
+    for (size_t i = 0; i < sorted_entries.size(); ++i) {
+        auto& fn = out.functions[i];
+        fn.func_index = static_cast<u32>(i);
+        fn.offset = sorted_entries[i].offset;
+        fn.vaddr = options.base_vaddr + fn.offset;
+        fn.known_size = sorted_entries[i].known_size;
+        fn.symbol_name = std::move(sorted_entries[i].symbol_name);
+
+        char name_buf[32];
+        std::snprintf(name_buf, sizeof(name_buf), "f_%llx", static_cast<unsigned long long>(fn.offset));
+        fn.export_name = name_buf;
+        std::snprintf(name_buf, sizeof(name_buf), "mv_%llx", static_cast<unsigned long long>(fn.offset));
+        fn.dispatch_export = name_buf;
+
+        if (fn.known_size > 0) {
+            fn.limit_offset = std::min<u64>(text_end, fn.offset + fn.known_size);
+        } else if (i + 1 < sorted_entries.size()) {
+            fn.limit_offset = sorted_entries[i + 1].offset;
+        } else {
+            fn.limit_offset = text_end;
+        }
+
+        if (auto hook = interpose.Lookup(fn.symbol_name)) {
+            fn.is_interposed = true;
+            fn.hook_id = *hook;
+        }
+
+        out.vaddr_to_func[fn.vaddr] = fn.func_index;
+    }
+
+    // Code reader for Dynarmic::A64::Translate
+    const VAddr text_start_va = options.base_vaddr + text_start;
+    const VAddr text_end_va = options.base_vaddr + text_end;
+
+    auto read_code = [&](u64 va) -> std::optional<u32> {
+        if (va < text_start_va || va + 4 > text_end_va || (va & 3u) != 0) {
+            return std::nullopt;
+        }
+        u32 insn = 0;
+        if (!ReadU32Image(mod, va - options.base_vaddr, insn)) {
+            return std::nullopt;
+        }
+        return insn;
+    };
+
+    Dynarmic::A64::TranslationOptions tr_opts;
+    tr_opts.define_unpredictable_behaviour = true;
+    tr_opts.wall_clock_cntpct = true;
+    tr_opts.hook_hint_instructions = false;
+
+    const Dynarmic::Optimization::PolyfillOptions polyfill_opts{
+        .sha256 = true,
+        .vector_multiply_widen = true,
+    };
+
+    // Lift each non-interposed function's intra-function CFG
+    for (auto& fn : out.functions) {
+        if (fn.is_interposed) {
+            continue;
+        }
+
+        const VAddr func_limit_va = options.base_vaddr + fn.limit_offset;
+        std::deque<VAddr> worklist;
+        std::unordered_map<VAddr, std::optional<u32>> pred_cmp_bound;
+        worklist.push_back(fn.vaddr);
+
+        while (!worklist.empty() && fn.blocks.size() < options.max_blocks_per_function) {
+            const VAddr blk_pc = worklist.front();
+            worklist.pop_front();
+
+            if (fn.pc_to_block.contains(blk_pc)) continue;
+            if (blk_pc < text_start_va || blk_pc + 4 > text_end_va || (blk_pc & 3u) != 0) continue;
+
+            const Dynarmic::A64::LocationDescriptor loc{blk_pc, Dynarmic::FP::FPCR{}};
+            auto ir_block = std::make_unique<Dynarmic::IR::Block>(
+                Dynarmic::A64::Translate(loc, read_code, tr_opts));
+
+            LiftedBlock lb;
+            lb.pc = blk_pc;
+            lb.end_pc = Dynarmic::A64::LocationDescriptor{ir_block->EndLocation()}.PC();
+
+            // Inspect block instructions for PushRSB, SVC, ISB, SetFPCR
+            for (const auto& inst : *ir_block) {
+                switch (inst.GetOpcode()) {
+                case Dynarmic::IR::Opcode::PushRSB:
+                    lb.has_push_rsb = true;
+                    lb.rsb_return_pc = Dynarmic::A64::LocationDescriptor{
+                        Dynarmic::IR::LocationDescriptor{inst.GetArg(0).GetU64()}}.PC();
+                    break;
+                case Dynarmic::IR::Opcode::A64CallSupervisor:
+                    lb.is_svc = true;
+                    break;
+                case Dynarmic::IR::Opcode::A64InstructionSynchronizationBarrier:
+                case Dynarmic::IR::Opcode::A64SetFPCR:
+                    lb.is_isb_or_fpcr = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+
+            const bool has_fast_dispatch = TerminalContainsFastDispatch(ir_block->GetTerminal());
+            lb.is_br = (!lb.has_push_rsb && !lb.is_isb_or_fpcr && has_fast_dispatch);
+
+            auto enqueue_intra = [&](VAddr target, std::optional<u32> cmp_b) {
+                if (target < text_start_va || target + 4 > text_end_va || (target & 3u) != 0) return;
+                // Do not absorb another known function's entry (unless it's our own entry for self-loop)
+                if (target != fn.vaddr && out.vaddr_to_func.contains(target)) return;
+                if (cmp_b.has_value() && !pred_cmp_bound.contains(target)) {
+                    pred_cmp_bound[target] = cmp_b;
+                }
+                if (!fn.pc_to_block.contains(target)) {
+                    worklist.push_back(target);
+                }
+            };
+
+            const auto this_cmp_bound = ExtractSwitchCmpBound(mod, options.base_vaddr, lb.pc, lb.end_pc);
+
+            if (lb.is_svc) {
+                enqueue_intra(lb.has_push_rsb ? lb.rsb_return_pc : lb.end_pc, std::nullopt);
+            } else if (lb.is_isb_or_fpcr) {
+                enqueue_intra(lb.end_pc, std::nullopt);
+            } else if (lb.has_push_rsb) {
+                // BL or BLR: continuation is the return address right after the call instruction
+                enqueue_intra(lb.rsb_return_pc, std::nullopt);
+            } else {
+                // Direct branches (B, B.cond, CBZ, CBNZ, TBZ, TBNZ)
+                std::vector<VAddr> targets;
+                CollectTerminalTargets(ir_block->GetTerminal(), targets);
+                for (VAddr t : targets) {
+                    enqueue_intra(t, this_cmp_bound);
+                }
+
+                // Indirect branch BR Xn: analyze switch jump tables
+                if (lb.is_br) {
+                    std::optional<u32> bound = this_cmp_bound;
+                    if (!bound.has_value()) {
+                        auto it = pred_cmp_bound.find(blk_pc);
+                        if (it != pred_cmp_bound.end()) {
+                            bound = it->second;
+                        }
+                    }
+                    std::vector<VAddr> jt_targets;
+                    AnalyzeJumpTable(mod, options.base_vaddr, fn.vaddr, func_limit_va,
+                                     lb.pc, lb.end_pc, bound, jt_targets);
+                    for (VAddr t : jt_targets) {
+                        enqueue_intra(t, std::nullopt);
+                    }
+                }
+            }
+
+            // Run Dynarmic IR optimization passes
+            if (options.run_optimizations) {
+                Dynarmic::Optimization::PolyfillPass(*ir_block, polyfill_opts);
+                Dynarmic::Optimization::A64GetSetElimination(*ir_block);
+                Dynarmic::Optimization::ConstantPropagation(*ir_block);
+                Dynarmic::Optimization::DeadCodeElimination(*ir_block);
+                Dynarmic::Optimization::IdentityRemovalPass(*ir_block);
+                Dynarmic::Optimization::NamingPass(*ir_block);
+            }
+
+            const u32 idx = static_cast<u32>(fn.blocks.size());
+            fn.pc_to_block[blk_pc] = idx;
+            lb.ir_block = std::move(ir_block);
+            fn.blocks.push_back(std::move(lb));
+        }
+    }
+
+    return out;
+}
+
+}  // namespace wasmnx::recompiler

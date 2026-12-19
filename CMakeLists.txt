@@ -12,3 +12,4 @@ endif()
 
 add_subdirectory(third_party/dynarmic)
 add_subdirectory(src/runtime)
+add_subdirectory(src/recompiler)
