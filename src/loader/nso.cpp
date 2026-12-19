@@ -362,6 +362,9 @@ void RecordWellKnownSymbols(LoadedModule& out) {
     out.nvn_private0_offset.reset();
     out.imports_nvn_bootstrap_loader = false;
     out.imports_nvn_private0 = false;
+    out.static_nvn_detected = false;
+    out.nvn_api_major_hint.reset();
+    out.nvn_api_minor_hint.reset();
 
     for (u32 i = 0; i < out.symbols.size(); ++i) {
         const auto& sym = out.symbols[i];
@@ -579,7 +582,400 @@ struct Elf64Shdr {
     u64 sh_entsize;
 };
 
+i64 SignExtendBits(u64 val, unsigned bits) {
+    const u64 shift = 64 - bits;
+    return static_cast<i64>(val << shift) >> shift;
+}
+
+bool IsAsciiIdentChar(u8 ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+std::vector<u64> FindNullTerminatedRoStrings(std::span<const u8> image,
+                                             u64 ro_start,
+                                             u64 ro_end,
+                                             std::string_view needle) {
+    std::vector<u64> matches;
+    if (needle.empty() || ro_end <= ro_start || ro_end > image.size()) {
+        return matches;
+    }
+    const u64 need_len = needle.size();
+    if (ro_end - ro_start < need_len + 1) {
+        return matches;
+    }
+    const u8* begin = image.data() + ro_start;
+    const u8* end = image.data() + ro_end;
+    const u8* cur = begin;
+    while (cur < end) {
+        const auto* hit = static_cast<const u8*>(
+            std::memchr(cur, static_cast<unsigned char>(needle[0]), static_cast<size_t>(end - cur)));
+        if (!hit) break;
+        const u64 pos = static_cast<u64>(hit - image.data());
+        if (pos + need_len < ro_end &&
+            std::memcmp(hit, needle.data(), need_len) == 0 &&
+            image[pos + need_len] == 0) {
+            if (pos == ro_start || !IsAsciiIdentChar(image[pos - 1])) {
+                matches.push_back(pos);
+            }
+        }
+        cur = hit + 1;
+    }
+    return matches;
+}
+
+bool IsValidA64FunctionPrologue(u32 insn) {
+    // STP Xt1, Xt2, [SP, #imm]! (64-bit GPR pre-index on SP)
+    if ((insn & 0xFFC003E0u) == 0xA98003E0u) {
+        return true;
+    }
+    // STP Dt1/Qt1, Dt2/Qt2, [SP, #imm]! (SIMD/FP pre-index on SP, opc != 3)
+    if ((insn & 0x3FC003E0u) == 0x2D8003E0u && ((insn >> 30) != 3u)) {
+        return true;
+    }
+    // STR Wt/Xt, [SP, #imm]! (32/64-bit GPR pre-index on SP)
+    if ((insn & 0xBFE00FE0u) == 0xB8000FE0u) {
+        return true;
+    }
+    // SUB SP, SP, #imm (64-bit immediate)
+    if ((insn & 0xFF8003FFu) == 0xD10003FFu) {
+        return true;
+    }
+    return false;
+}
+
+bool ValidateNvnBootstrapTarget(std::span<const u8> image,
+                                u64 text_start,
+                                u64 text_end,
+                                u64 target,
+                                bool& out_has_br) {
+    out_has_br = false;
+    if (target < text_start || target + 4 > text_end || (target & 3u) != 0) {
+        return false;
+    }
+    u32 first = 0;
+    if (!ReadLe<u32>(image, target, first) || !IsValidA64FunctionPrologue(first)) {
+        return false;
+    }
+
+    bool has_dispatch = false;
+    const u64 scan_end = std::min<u64>(text_end, target + 40ULL * 4ULL);
+    for (u64 pc = target; pc + 4 <= scan_end; pc += 4) {
+        u32 insn = 0;
+        if (!ReadLe<u32>(image, pc, insn)) break;
+        if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {  // BR Xn
+            out_has_br = true;
+            has_dispatch = true;
+        } else if ((insn & 0xFFFFFC1Fu) == 0xD63F0000u) {  // BLR Xn
+            has_dispatch = true;
+        }
+    }
+    return has_dispatch;
+}
+
+void TryExtractNvnApiVersionHint(std::span<const u8> image,
+                                 u64 text_start,
+                                 u64 text_end,
+                                 u64 caller_pc,
+                                 LoadedModule& mod) {
+    const u64 win_start = (caller_pc > text_start + 64ULL * 4ULL) ? (caller_pc - 64ULL * 4ULL) : text_start;
+    const u64 win_end = std::min<u64>(text_end, caller_pc + 64ULL * 4ULL);
+
+    // Look for adjacent/nearby MOVZ W0, #major and MOVZ W1, #minor (e.g., #53 and #3xx)
+    std::optional<u32> last_w0;
+    u64 last_w0_pc = 0;
+    std::optional<u32> last_w1;
+    u64 last_w1_pc = 0;
+
+    for (u64 pc = win_start; pc + 4 <= win_end; pc += 4) {
+        u32 insn = 0;
+        if (!ReadLe<u32>(image, pc, insn)) break;
+        // MOVZ Wd/Xd, #imm16, LSL #0: sf(31) 10 100101 00 imm16(20:5) Rd(4:0)
+        if ((insn & 0x7FE00000u) == 0x52800000u) {
+            const u32 rd = insn & 0x1Fu;
+            const u32 imm16 = (insn >> 5) & 0xFFFFu;
+            if (rd == 0) {
+                last_w0 = imm16;
+                last_w0_pc = pc;
+            } else if (rd == 1) {
+                last_w1 = imm16;
+                last_w1_pc = pc;
+            }
+            if (last_w0.has_value() && last_w1.has_value()) {
+                const u64 dist = (last_w0_pc > last_w1_pc) ? (last_w0_pc - last_w1_pc) : (last_w1_pc - last_w0_pc);
+                if (dist <= 4ULL * 4ULL && *last_w0 >= 40u && *last_w0 <= 70u && *last_w1 > 0u && *last_w1 <= 1000u) {
+                    mod.nvn_api_major_hint = *last_w0;
+                    mod.nvn_api_minor_hint = *last_w1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool DetectStaticNvnBootstrap(LoadedModule& mod) {
+    if (mod.text_size < 8 || mod.ro_size < 24 || mod.image.empty()) {
+        return false;
+    }
+
+    const auto image = std::span<const u8>(mod.image);
+    const u64 text_start = mod.text_offset;
+    const u64 text_end = std::min<u64>(mod.text_offset + mod.text_size, image.size());
+    const u64 ro_start = mod.ro_offset;
+    const u64 ro_end = std::min<u64>(mod.ro_offset + mod.ro_size, image.size());
+    if (text_end <= text_start || ro_end <= ro_start) {
+        return false;
+    }
+
+    const std::vector<u64> get_proc_addrs =
+        FindNullTerminatedRoStrings(image, ro_start, ro_end, "nvnDeviceGetProcAddress");
+    if (get_proc_addrs.empty()) {
+        return false;
+    }
+    const std::vector<u64> dev_init_addrs =
+        FindNullTerminatedRoStrings(image, ro_start, ro_end, "nvnDeviceInitialize");
+
+    struct TargetString {
+        u64 addr = 0;
+        u64 page = 0;
+        u32 off12 = 0;
+        bool is_get_proc = false;
+    };
+    std::vector<TargetString> targets;
+    targets.reserve(get_proc_addrs.size() + dev_init_addrs.size());
+    std::vector<u64> target_pages;
+
+    auto add_target = [&](u64 addr, bool is_get_proc) {
+        const u64 page = addr & ~0xFFFULL;
+        targets.push_back(TargetString{addr, page, static_cast<u32>(addr & 0xFFFu), is_get_proc});
+        if (std::find(target_pages.begin(), target_pages.end(), page) == target_pages.end()) {
+            target_pages.push_back(page);
+        }
+    };
+    for (u64 a : get_proc_addrs) add_target(a, true);
+    for (u64 a : dev_init_addrs) add_target(a, false);
+
+    auto find_target_by_va = [&](u64 va) -> const TargetString* {
+        for (const auto& t : targets) {
+            if (t.addr == va) return &t;
+        }
+        return nullptr;
+    };
+
+    struct Candidate {
+        u64 target = 0;
+        u32 get_proc_hits = 0;
+        u32 dev_init_hits = 0;
+        bool has_br = false;
+        u64 first_caller_pc = 0;
+    };
+    std::unordered_map<u64, Candidate> candidates;
+
+    auto scan_bl_after_x0 = [&](u64 x0_ready_pc, bool is_get_proc) {
+        for (u64 k = 1; k <= 10; ++k) {
+            const u64 bl_pc = x0_ready_pc + k * 4ULL;
+            if (bl_pc + 4 > text_end) break;
+            u32 ib = 0;
+            if (!ReadLe<u32>(image, bl_pc, ib)) break;
+
+            // BL imm26: 100101 imm26
+            if ((ib & 0xFC000000u) == 0x94000000u) {
+                const i64 disp = SignExtendBits(ib & 0x03FFFFFFu, 26) * 4;
+                const i64 target_s = static_cast<i64>(bl_pc) + disp;
+                if (target_s >= 0) {
+                    const u64 target = static_cast<u64>(target_s);
+                    bool has_br = false;
+                    if (ValidateNvnBootstrapTarget(image, text_start, text_end, target, has_br)) {
+                        auto [it, inserted] = candidates.try_emplace(target);
+                        auto& cand = it->second;
+                        if (inserted) {
+                            cand.target = target;
+                            cand.first_caller_pc = x0_ready_pc;
+                        }
+                        if (is_get_proc) {
+                            if (cand.get_proc_hits == 0) {
+                                cand.first_caller_pc = x0_ready_pc;
+                            }
+                            ++cand.get_proc_hits;
+                        } else {
+                            ++cand.dev_init_hits;
+                        }
+                        cand.has_br = cand.has_br || has_br;
+                    }
+                }
+                break;  // BL clobbers X0
+            }
+
+            // Stop on unconditional B, BR, BLR, RET
+            if ((ib & 0xFC000000u) == 0x14000000u ||
+                (ib & 0xFFFFFC1Fu) == 0xD61F0000u ||
+                (ib & 0xFFFFFC1Fu) == 0xD63F0000u ||
+                (ib & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                break;
+            }
+            // Stop if X0 is directly overwritten by ADR/ADRP X0
+            if ((ib & 0x1F00001Fu) == 0x10000000u) {
+                break;
+            }
+        }
+    };
+
+    for (u64 pc = text_start; pc + 4 <= text_end; pc += 4) {
+        u32 insn = 0;
+        if (!ReadLe<u32>(image, pc, insn)) break;
+
+        // ADR / ADRP: op(31) immlo(30:29) 10000(28:24) immhi(23:5) Rd(4:0)
+        if ((insn & 0x1F000000u) != 0x10000000u) continue;
+        const u32 xd = insn & 0x1Fu;
+        if (xd == 31) continue;
+
+        const bool is_adrp = (insn >> 31) != 0;
+        const u64 immlo = (insn >> 29) & 0x3u;
+        const u64 immhi = (insn >> 5) & 0x7FFFFu;
+        const i64 imm21 = SignExtendBits((immhi << 2) | immlo, 21);
+
+        if (!is_adrp) {
+            const i64 target_s = static_cast<i64>(pc) + imm21;
+            if (target_s < 0) continue;
+            const TargetString* hit = find_target_by_va(static_cast<u64>(target_s));
+            if (!hit) continue;
+            if (xd == 0) {
+                scan_bl_after_x0(pc, hit->is_get_proc);
+            } else {
+                // Check for MOV X0, Xd (ORR X0, XZR, Xd) within 1..4 instructions
+                for (u64 j = 1; j <= 4; ++j) {
+                    const u64 mpc = pc + j * 4ULL;
+                    if (mpc + 4 > text_end) break;
+                    u32 mi = 0;
+                    if (!ReadLe<u32>(image, mpc, mi)) break;
+                    if ((mi & 0xFFE0FFFFu) == 0xAA0003E0u && ((mi >> 16) & 0x1Fu) == xd) {
+                        scan_bl_after_x0(mpc, hit->is_get_proc);
+                        break;
+                    }
+                    if ((mi & 0xFC000000u) == 0x14000000u ||
+                        (mi & 0xFC000000u) == 0x94000000u ||
+                        (mi & 0xFFFFFC1Fu) == 0xD61F0000u ||
+                        (mi & 0xFFFFFC1Fu) == 0xD63F0000u ||
+                        (mi & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        const u64 page = (pc & ~0xFFFULL) + static_cast<u64>(imm21 << 12);
+        if (std::find(target_pages.begin(), target_pages.end(), page) == target_pages.end()) {
+            continue;
+        }
+
+        // Look ahead 1..6 instructions for ADD X0, Xd, #off12 (or ADD Xk, Xd, #off12 -> MOV X0, Xk)
+        bool matched_add = false;
+        for (u64 j = 1; j <= 6; ++j) {
+            const u64 add_pc = pc + j * 4ULL;
+            if (add_pc + 4 > text_end) break;
+            u32 i2 = 0;
+            if (!ReadLe<u32>(image, add_pc, i2)) break;
+
+            // ADD Xr, Xn, #imm12 (64-bit, sh=0): 1001000100 imm12(21:10) Rn(9:5) Rd(4:0)
+            if ((i2 & 0xFFC00000u) == 0x91000000u) {
+                const u32 rn = (i2 >> 5) & 0x1Fu;
+                const u32 rd = i2 & 0x1Fu;
+                if (rn == xd && rd != 31) {
+                    const u32 imm12 = (i2 >> 10) & 0xFFFu;
+                    const TargetString* hit = find_target_by_va(page + imm12);
+                    if (hit) {
+                        matched_add = true;
+                        if (rd == 0) {
+                            scan_bl_after_x0(add_pc, hit->is_get_proc);
+                            break;
+                        }
+                        // Support compiler scheduling: ADD Xk, Xd, #off12 ; ... ; MOV X0, Xk ; ... ; BL
+                        for (u64 m = 1; m <= 4; ++m) {
+                            const u64 mpc = add_pc + m * 4ULL;
+                            if (mpc + 4 > text_end) break;
+                            u32 mi = 0;
+                            if (!ReadLe<u32>(image, mpc, mi)) break;
+                            if ((mi & 0xFFE0FFFFu) == 0xAA0003E0u && ((mi >> 16) & 0x1Fu) == rd) {
+                                scan_bl_after_x0(mpc, hit->is_get_proc);
+                                break;
+                            }
+                            if ((mi & 0xFC000000u) == 0x14000000u ||
+                                (mi & 0xFC000000u) == 0x94000000u ||
+                                (mi & 0xFFFFFC1Fu) == 0xD61F0000u ||
+                                (mi & 0xFFFFFC1Fu) == 0xD63F0000u ||
+                                (mi & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Stop if control leaves the basic block or xd is overwritten by another ADRP/ADR
+            if ((i2 & 0xFC000000u) == 0x14000000u ||
+                (i2 & 0xFFFFFC1Fu) == 0xD61F0000u ||
+                (i2 & 0xFFFFFC1Fu) == 0xD65F0000u) {
+                break;
+            }
+            if ((i2 & 0x1F000000u) == 0x10000000u && (i2 & 0x1Fu) == xd) {
+                break;
+            }
+            // BL/BLR clobbers caller-saved X0..X18
+            if (xd <= 18 &&
+                ((i2 & 0xFC000000u) == 0x94000000u || (i2 & 0xFFFFFC1Fu) == 0xD63F0000u)) {
+                break;
+            }
+        }
+
+        // If string is page-aligned (off12 == 0) and loaded directly into X0 without ADD
+        if (!matched_add && xd == 0) {
+            if (const TargetString* exact_page = find_target_by_va(page)) {
+                scan_bl_after_x0(pc, exact_page->is_get_proc);
+            }
+        }
+    }
+
+    const Candidate* best = nullptr;
+    for (const auto& [_, cand] : candidates) {
+        if (cand.get_proc_hits == 0) continue;
+        if (!best) {
+            best = &cand;
+            continue;
+        }
+        const bool cand_both = cand.dev_init_hits > 0;
+        const bool best_both = best->dev_init_hits > 0;
+        if (cand_both != best_both) {
+            if (cand_both) best = &cand;
+            continue;
+        }
+        if (cand.has_br != best->has_br) {
+            if (cand.has_br) best = &cand;
+            continue;
+        }
+        const u32 cand_score = cand.get_proc_hits + cand.dev_init_hits;
+        const u32 best_score = best->get_proc_hits + best->dev_init_hits;
+        if (cand_score != best_score) {
+            if (cand_score > best_score) best = &cand;
+            continue;
+        }
+        if (cand.target < best->target) {
+            best = &cand;
+        }
+    }
+
+    if (!best) {
+        return false;
+    }
+
+    mod.nvn_bootstrap_loader_offset = best->target;
+    mod.static_nvn_detected = true;
+    TryExtractNvnApiVersionHint(image, text_start, text_end, best->first_caller_pc, mod);
+    return true;
+}
 
 const Symbol* LoadedModule::FindSymbol(std::string_view name) const {
     auto it = symbol_by_name.find(std::string(name));
@@ -837,6 +1233,9 @@ bool ParseNso(std::span<const u8> nso_bytes, LoadedModule& out, std::string* err
     }
 
     RecordWellKnownSymbols(out);
+    if (!out.nvn_bootstrap_loader_offset.has_value() && !out.imports_nvn_bootstrap_loader) {
+        DetectStaticNvnBootstrap(out);
+    }
     return true;
 }
 
@@ -1080,6 +1479,9 @@ bool ParseElf64(std::span<const u8> elf_bytes, LoadedModule& out, std::string* e
     }
 
     RecordWellKnownSymbols(out);
+    if (!out.nvn_bootstrap_loader_offset.has_value() && !out.imports_nvn_bootstrap_loader) {
+        DetectStaticNvnBootstrap(out);
+    }
     return true;
 }
 

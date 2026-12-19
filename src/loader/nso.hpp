@@ -78,9 +78,17 @@ struct LoadedModule {
     std::optional<u64> nvn_private0_offset;
     bool imports_nvn_bootstrap_loader = false;
     bool imports_nvn_private0 = false;
+    bool static_nvn_detected = false;
+    std::optional<u32> nvn_api_major_hint;
+    std::optional<u32> nvn_api_minor_hint;
 
     const Symbol* FindSymbol(std::string_view name) const;
 };
+
+// Detect statically-linked/stripped nvnBootstrapLoader in a LoadedModule by scanning
+// .rodata for "nvnDeviceGetProcAddress\0" (and secondary "nvnDeviceInitialize\0") and
+// matching .text callers passing the string in X0 to a valid AArch64 BL target.
+bool DetectStaticNvnBootstrap(LoadedModule& mod);
 
 // Raw LZ4 block decompression (NSO0 segment format, zero external dependencies).
 // Returns true on success and exact size match (if exact_size is true).

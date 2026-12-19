@@ -7,12 +7,15 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/types.hpp"
 #include "firmware/shared_font.hpp"
 #include "firmware/timezone.hpp"
+#include "firmware/zip_reader.hpp"
 #include "runtime/fs/keystore.hpp"
+#include "runtime/fs/nsp.hpp"
 #include "runtime/fs/romfs.hpp"
 #include "runtime/fs/storage.hpp"
 
@@ -69,9 +72,27 @@ struct TimeZoneDatabase {
     bool ParseRule(std::string_view location_name, TimeZoneRule& out_rule) const;
 };
 
+struct FirmwareAppletInfo {
+    u64 program_id = 0;
+    std::string name;        // From main.npdm (e.g., "qlaunch", "swkbd", "miiEdit", "playerSelect")
+    std::string nca_entry;   // ZIP entry filename
+    u64 nca_size = 0;
+    bool has_romfs = false;
+};
+
+struct FirmwareAppletPackage {
+    u64 program_id = 0;
+    std::string name;
+    std::vector<u8> npdm_bytes;
+    std::vector<runtime::fs::LoadedNso> nsos;   // Canonical load order: rtld, main, subsdk0..9, sdk
+    std::vector<std::pair<std::string, std::vector<u8>>> raw_nsos; // Raw NSO0 bytes for AOT recompilation
+    std::shared_ptr<runtime::fs::IStorage> romfs_storage;
+};
+
 // Scans a Switch Firmware.*.zip archive in memory (or via IStorage/file),
-// decrypts SystemData NCAs using KeyStore, and extracts SystemVersion,
-// TimeZoneBinary, and all 6 SharedFonts packed into the 0x1100000 pl:u image.
+// decrypts SystemData NCAs using KeyStore, extracts SystemVersion,
+// TimeZoneBinary, and all 6 SharedFonts packed into the 0x1100000 pl:u image,
+// and indexes System Applet Program NCAs (0100000000001000..1FFF) for on-demand extraction.
 class FirmwarePackage {
 public:
     static constexpr u64 kSystemVersionProgramId   = 0x0100000000000809ULL;
@@ -83,10 +104,14 @@ public:
     static constexpr u64 kFontChineseSimplifiedId  = 0x0100000000000814ULL;
     static constexpr u64 kFontBfcpxId              = 0x0100000000000815ULL;
     static constexpr u64 kSystemUpdateId           = 0x0100000000000816ULL;
+    static constexpr u64 kSystemAppletIdMin        = 0x0100000000001000ULL;
+    static constexpr u64 kSystemAppletIdMax        = 0x0100000000001FFFULL;
 
     void Reset();
 
     // Primary in-memory loader (works identically in browser WASM64 and native CLI).
+    // Note: retains a non-owning view over `zip_bytes`; caller must keep buffer alive
+    // if calling LoadApplet() later (or use LoadFromZipStorage / LoadFromZipFile).
     bool LoadFromZipMemory(std::span<const u8> zip_bytes, const runtime::fs::KeyStore& keys);
 
     // Storage-backed loader (zero-copy for Stored ZIP entries on FileStorage or MemoryStorage).
@@ -105,6 +130,10 @@ public:
     const SharedFontPacker& SharedFonts() const { return shared_fonts_; }
     bool HasAllSharedFonts() const { return shared_fonts_.IsPacked() && shared_fonts_.HasAllFonts(); }
 
+    const std::vector<FirmwareAppletInfo>& Applets() const { return applets_; }
+    const FirmwareAppletInfo* FindApplet(u64 program_id) const;
+    bool LoadApplet(u64 program_id, const runtime::fs::KeyStore& keys, FirmwareAppletPackage& out) const;
+
     std::size_t ScannedNcaCount() const { return scanned_nca_count_; }
     std::size_t DecryptedNcaCount() const { return decrypted_nca_count_; }
     const std::string& LastError() const { return last_error_; }
@@ -121,6 +150,9 @@ private:
     TimeZoneDatabase timezones_{};
 
     SharedFontPacker shared_fonts_{};
+
+    ZipReader zip_reader_{};
+    std::vector<FirmwareAppletInfo> applets_;
 
     std::size_t scanned_nca_count_ = 0;
     std::size_t decrypted_nca_count_ = 0;

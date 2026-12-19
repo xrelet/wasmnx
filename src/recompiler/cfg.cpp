@@ -432,9 +432,13 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
         }
     }
 
-    // 6. Explicit extra entry points & offset-based interpose hooks
+    // 6. Explicit extra entry points, statically-detected NVN bootstrap, & offset-based interpose hooks
     for (u64 off : options.extra_entry_offsets) {
         add_entry(off, 0, {});
+    }
+    if (mod.nvn_bootstrap_loader_offset.has_value()) {
+        add_entry(*mod.nvn_bootstrap_loader_offset, 0,
+                  mod.static_nvn_detected ? std::string_view("nvnBootstrapLoader") : std::string_view{});
     }
     for (const auto& [off, _] : interpose.OffsetHooks()) {
         add_entry(off, 0, {});

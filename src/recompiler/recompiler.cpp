@@ -59,6 +59,9 @@ std::string BuildMetadataJson(const loader::LoadedModule& mod,
     if (mod.nvn_bootstrap_loader_offset.has_value()) {
         os << ",\"nvnBootstrapLoader\":\"" << HexU64(opts.base_vaddr + *mod.nvn_bootstrap_loader_offset) << "\"";
     }
+    if (mod.static_nvn_detected) {
+        os << ",\"static_nvn_detected\":true";
+    }
     if (mod.nvn_private0_offset.has_value()) {
         os << ",\"nvnPrivate0\":\"" << HexU64(opts.base_vaddr + *mod.nvn_private0_offset) << "\"";
     }
@@ -112,13 +115,19 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
     res.bss_size    = mod.bss_size;
     res.nvn_bootstrap_loader_offset = mod.nvn_bootstrap_loader_offset;
     res.nvn_private0_offset         = mod.nvn_private0_offset;
+    res.static_nvn_detected         = mod.static_nvn_detected;
 
     if (mod.text_size < 4) {
         res.error = "Module contains no executable AArch64 instructions";
         return res;
     }
 
-    InterposeTable interpose(opts.interpose);
+    InterposeConfig effective_interpose = opts.interpose;
+    if (effective_interpose.interpose_nvn && mod.nvn_bootstrap_loader_offset.has_value()) {
+        effective_interpose.offset_hooks.try_emplace(
+            *mod.nvn_bootstrap_loader_offset, abi::kHookNvnBootstrapLoader);
+    }
+    InterposeTable interpose(effective_interpose);
 
     CfgOptions cfg_opts;
     cfg_opts.base_vaddr = opts.base_vaddr;
