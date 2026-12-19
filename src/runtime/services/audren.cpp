@@ -481,14 +481,34 @@ private:
 // ============================================================================
 // audout:u (IAudioOutManager / IAudioOut)
 // ============================================================================
+struct AudioOutQueueState {
+    KEventPair release_event;
+    std::vector<u64> pending_tags;
+    std::vector<u64> released_tags;
+    bool started = false;
+};
+
 class AudioOutService final : public IService {
 public:
     AudioOutService(HorizonServices& services, u32 sample_rate, u32 channels)
         : services_(services),
           sample_rate_(sample_rate ? sample_rate : 48000),
           channels_(channels ? channels : 2),
-          release_event_(KEventPair::Create(true)) {
+          queue_(std::make_shared<AudioOutQueueState>()) {
+        queue_->release_event = KEventPair::Create(false);
         services_.AudioRing().SetSampleRate(sample_rate_);
+        std::weak_ptr<AudioOutQueueState> weak_q = queue_;
+        services_.AddVsyncHook([weak_q]() {
+            if (auto q = weak_q.lock()) {
+                if (!q->pending_tags.empty()) {
+                    q->released_tags.push_back(q->pending_tags.front());
+                    q->pending_tags.erase(q->pending_tags.begin());
+                    if (q->release_event.writable) {
+                        q->release_event.writable->Signal();
+                    }
+                }
+            }
+        });
     }
 
     const char* Name() const override { return "IAudioOut"; }
@@ -496,14 +516,18 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetAudioOutState (0 = Started, 1 = Stopped)
-                ctx.resp.Push<u32>(started_ ? 0u : 1u);
+                ctx.resp.Push<u32>(queue_->started ? 0u : 1u);
                 return svc_result::kSuccess;
             case 1:  // Start
-                started_ = true;
-                if (release_event_.writable) release_event_.writable->Signal();
+                queue_->started = true;
+                if (!queue_->pending_tags.empty() && queue_->released_tags.empty()) {
+                    queue_->released_tags.push_back(queue_->pending_tags.front());
+                    queue_->pending_tags.erase(queue_->pending_tags.begin());
+                    if (queue_->release_event.writable) queue_->release_event.writable->Signal();
+                }
                 return svc_result::kSuccess;
             case 2:  // Stop
-                started_ = false;
+                queue_->started = false;
                 return svc_result::kSuccess;
             case 3:  // AppendAudioOutBuffer
             case 7: {  // AppendAudioOutBufferAuto
@@ -530,32 +554,42 @@ public:
                         }
                     }
                 }
-                released_tags_.push_back(tag);
-                if (release_event_.writable) release_event_.writable->Signal();
+                queue_->pending_tags.push_back(tag);
+                if (queue_->released_tags.empty() && queue_->release_event.readable) {
+                    queue_->release_event.readable->Clear();
+                }
                 return svc_result::kSuccess;
             }
             case 4:  // RegisterBufferEvent -> CopyHandle
-                return ctx.PushCopyHandle(release_event_.readable);
+                return ctx.PushCopyHandle(queue_->release_event.readable);
             case 5:  // GetReleasedAudioOutBuffers
             case 8: {  // GetReleasedAudioOutBuffersAuto
-                const u32 count = static_cast<u32>(released_tags_.size());
+                const u32 count = static_cast<u32>(queue_->released_tags.size());
                 if (count > 0) {
                     if (ctx.req.command_id == 8) {
-                        ctx.WriteOutAutoBuffer(released_tags_.data(), count * sizeof(u64), 0);
+                        ctx.WriteOutAutoBuffer(queue_->released_tags.data(), count * sizeof(u64), 0);
                     } else {
-                        ctx.WriteOutBuffer(released_tags_.data(), count * sizeof(u64), 0);
+                        ctx.WriteOutBuffer(queue_->released_tags.data(), count * sizeof(u64), 0);
                     }
-                    released_tags_.clear();
+                    queue_->released_tags.clear();
+                }
+                if (queue_->release_event.readable) {
+                    queue_->release_event.readable->Clear();
                 }
                 ctx.resp.Push<u32>(count);
                 return svc_result::kSuccess;
             }
             case 6: {  // ContainsAudioOutBuffer
-                ctx.resp.Push<u32>(0);
+                const u64 tag = ctx.req.ReadArgOr<u64>(0, 0);
+                u32 found = 0;
+                for (u64 t : queue_->pending_tags) {
+                    if (t == tag) { found = 1; break; }
+                }
+                ctx.resp.Push<u32>(found);
                 return svc_result::kSuccess;
             }
             case 9: {  // GetAudioOutBufferCount
-                ctx.resp.Push<u32>(static_cast<u32>(released_tags_.size()));
+                ctx.resp.Push<u32>(static_cast<u32>(queue_->pending_tags.size()));
                 return svc_result::kSuccess;
             }
             case 10: {  // GetAudioOutPlayedSampleCount
@@ -577,10 +611,8 @@ private:
     HorizonServices& services_;
     u32 sample_rate_ = 48000;
     u32 channels_ = 2;
-    bool started_ = false;
     f32 volume_ = 1.0f;
-    KEventPair release_event_;
-    std::vector<u64> released_tags_;
+    std::shared_ptr<AudioOutQueueState> queue_;
 };
 
 class AudioOutManagerService final : public IService {

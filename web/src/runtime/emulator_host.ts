@@ -307,6 +307,10 @@ export class EmulatorHost {
   #emuPumpScheduled = false;
   #emuActiveThreadCount = 0;
   #emuFrameWaiters: Array<() => void> = [];
+  #emuSliceStartMs = 0;
+  #emuSliceCheckCounter = 0;
+  #macrotaskChannel: MessageChannel | null = null;
+  #macrotaskQueue: Array<() => void> = [];
 
   #capabilities: PlatformCapabilities;
   #runMode: RunMode = 'idle';
@@ -1044,6 +1048,49 @@ export class EmulatorHost {
     });
   }
 
+  #scheduleMacrotask(fn: () => void): void {
+    if (typeof MessageChannel !== 'undefined') {
+      if (!this.#macrotaskChannel) {
+        this.#macrotaskChannel = new MessageChannel();
+        this.#macrotaskChannel.port1.onmessage = () => {
+          const batch = this.#macrotaskQueue;
+          this.#macrotaskQueue = [];
+          this.#emuSliceStartMs = performance.now();
+          for (const task of batch) {
+            task();
+          }
+        };
+      }
+      this.#macrotaskQueue.push(fn);
+      if (this.#macrotaskQueue.length === 1) {
+        this.#macrotaskChannel.port2.postMessage(null);
+      }
+    } else {
+      setTimeout(() => {
+        this.#emuSliceStartMs = performance.now();
+        fn();
+      }, 0);
+    }
+  }
+
+  #yieldToBrowser(): Promise<void> {
+    return new Promise((resolve) => {
+      // setTimeout(0) gives the browser an explicit chance to paint and handle input events.
+      setTimeout(() => {
+        this.#emuSliceStartMs = performance.now();
+        resolve();
+      }, 0);
+    });
+  }
+
+  #shouldYieldSlice(): boolean {
+    this.#emuSliceCheckCounter += 1;
+    if ((this.#emuSliceCheckCounter & 31) !== 0) {
+      return false;
+    }
+    return performance.now() - this.#emuSliceStartMs >= 8;
+  }
+
   #isBootCancelled(gen: number): boolean {
     return gen !== this.#bootGeneration;
   }
@@ -1603,6 +1650,9 @@ export class EmulatorHost {
               this.#scheduleJspiPump();
             });
           }
+          if (this.#shouldYieldSlice()) {
+            return this.#yieldToBrowser();
+          }
           return undefined;
         };
         if (imm === 0x21 && emu._wasmnx_emu_video_pending_count() > 0) {
@@ -1625,6 +1675,9 @@ export class EmulatorHost {
             this.#emuFrameWaiters.push(resolve);
             this.#scheduleJspiPump();
           });
+        }
+        if (this.#shouldYieldSlice()) {
+          return this.#yieldToBrowser();
         }
         return undefined;
       }) as unknown as WebAssembly.ImportValue;
@@ -1664,6 +1717,8 @@ export class EmulatorHost {
 
     let nextSlot = trampMeta.next_free_slot;
     let entryInst: WebAssembly.Instance | null = null;
+    let registeredCount = 0;
+    this.#emuSliceStartMs = performance.now();
     for (let i = 0; i < compiledMods.length; i += 1) {
       const cm = compiledMods[i]!;
       const inst = guestInsts[i]!;
@@ -1676,6 +1731,11 @@ export class EmulatorHost {
           dispatchTable.set(nextSlot, mvFn);
           emu._wasmnx_emu_register_dispatch(BigInt(fn.vaddr), nextSlot);
           nextSlot += 1;
+          registeredCount += 1;
+          if ((registeredCount & 8191) === 0 && performance.now() - this.#emuSliceStartMs >= 8) {
+            await this.#yieldToBrowser();
+            if (this.#isBootCancelled(gen)) return;
+          }
         }
       }
     }
@@ -1778,7 +1838,17 @@ export class EmulatorHost {
       return;
     }
     this.#emuPumpScheduled = true;
-    queueMicrotask(() => this.#pumpJspiScheduler());
+    // Never starve the browser main thread in an endless microtask chain:
+    // if the current guest time-slice has exceeded 8 ms, hand control back to the
+    // browser event loop before waking the next guest thread.
+    if (performance.now() - this.#emuSliceStartMs >= 8) {
+      setTimeout(() => {
+        this.#emuSliceStartMs = performance.now();
+        this.#pumpJspiScheduler();
+      }, 0);
+    } else {
+      this.#scheduleMacrotask(() => this.#pumpJspiScheduler());
+    }
   }
 
   #pumpJspiScheduler(): void {

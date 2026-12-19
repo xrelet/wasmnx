@@ -159,9 +159,18 @@ void HorizonServices::MountRomFs(std::shared_ptr<fs::IStorage> romfs_storage) {
     }
 }
 
+void HorizonServices::AddVsyncHook(std::function<void()> hook) {
+    if (hook) {
+        vsync_hooks_.push_back(std::move(hook));
+    }
+}
+
 void HorizonServices::SignalVsync() {
     if (vsync_event_.writable) {
         vsync_event_.writable->Signal();
+    }
+    for (auto& hook : vsync_hooks_) {
+        hook();
     }
 }
 

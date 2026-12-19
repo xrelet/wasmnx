@@ -118,6 +118,7 @@ public:
     KEventPair& VsyncEvent() { return vsync_event_; }
     KEventPair& BufferFreeEvent() { return buffer_free_event_; }
     void SignalVsync();
+    void AddVsyncHook(std::function<void()> hook);
     u64 QueuedFramesCount() const { return queued_frames_.load(std::memory_order_relaxed); }
     void IncrementQueuedFrames() { queued_frames_.fetch_add(1, std::memory_order_relaxed); }
 
@@ -159,6 +160,7 @@ private:
 
     KEventPair vsync_event_;
     KEventPair buffer_free_event_;
+    std::vector<std::function<void()>> vsync_hooks_;
     std::atomic<u64> queued_frames_{0};
 
     AudioRingBuffer audio_ring_;
