@@ -20,6 +20,7 @@ if(EMSCRIPTEN)
     add_executable(wasmnx_gpu_wasm
         nvn/wasm_entry.cpp
     )
+    set_target_properties(wasmnx_gpu_wasm PROPERTIES SUFFIX ".mjs")
     target_link_libraries(wasmnx_gpu_wasm PRIVATE wasmnx_gpu)
     target_link_options(wasmnx_gpu_wasm PRIVATE
         -sMEMORY64=1
@@ -40,8 +41,10 @@ if(WASMNX_BUILD_GPU_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.c
     target_link_libraries(wasmnx_gpu_tests PRIVATE wasmnx_gpu)
     target_compile_features(wasmnx_gpu_tests PRIVATE cxx_std_20)
     if(EMSCRIPTEN)
+        set_target_properties(wasmnx_gpu_tests PROPERTIES SUFFIX ".mjs")
         target_link_options(wasmnx_gpu_tests PRIVATE
             -sMEMORY64=1
+            -sEXPORT_ES6=1
             -sALLOW_MEMORY_GROWTH=1
             -sINITIAL_MEMORY=67108864
         )
