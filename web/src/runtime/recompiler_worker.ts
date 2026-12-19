@@ -1,6 +1,15 @@
 import { AotCache, RECOMPILER_CACHE_VERSION } from './aot_cache';
 import { parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
 
+export type RecompileStage = 'cache-check' | 'loading-compiler' | 'compiling' | 'caching';
+
+export interface RecompileNsoProgress {
+  type: 'recompile-progress';
+  id: number;
+  fileName: string;
+  stage: RecompileStage;
+}
+
 export interface RecompileNsoRequest {
   type: 'recompile-nso';
   id: number;
@@ -25,6 +34,8 @@ export interface RecompileNsoResponse {
   metadataJson?: string;
   error?: string;
 }
+
+export type RecompileWorkerMessage = RecompileNsoProgress | RecompileNsoResponse;
 
 interface EmbindRecompileResult {
   ok: boolean;
@@ -104,6 +115,16 @@ function invokeRecompiler(
   throw new Error('WASM64 recompiler module is missing recompile_nso export.');
 }
 
+function postProgress(id: number, fileName: string, stage: RecompileStage): void {
+  const msg: RecompileNsoProgress = {
+    type: 'recompile-progress',
+    id,
+    fileName,
+    stage,
+  };
+  self.postMessage(msg);
+}
+
 async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const start = performance.now();
   const bytes = new Uint8Array(req.nsoBytes);
@@ -128,6 +149,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
     return;
   }
 
+  postProgress(req.id, req.fileName, 'cache-check');
   const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}`;
   const backend = await cache.init();
   const cached = await cache.get(cacheKeyHex, version);
@@ -152,14 +174,21 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   }
 
   try {
+    postProgress(req.id, req.fileName, 'loading-compiler');
     const recompMod = await loadWasmRecompiler();
+    postProgress(req.id, req.fileName, 'compiling');
     const { wasm: emitted, metadataJson } = invokeRecompiler(
       recompMod,
       bytes,
       baseVaddr,
       Boolean(req.interposeLibc),
     );
-    await cache.put(cacheKeyHex, emitted, req.fileName, version, metadataJson);
+    postProgress(req.id, req.fileName, 'caching');
+    try {
+      await cache.put(cacheKeyHex, emitted, req.fileName, version, metadataJson);
+    } catch {
+      // Cache persistence is best-effort and should not abort an otherwise valid build.
+    }
 
     const copy = new ArrayBuffer(emitted.byteLength);
     new Uint8Array(copy).set(emitted);

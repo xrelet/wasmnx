@@ -11,18 +11,12 @@
       <header class="topbar">
         <div class="brand">
           <span class="wordmark">WasmNX</span>
-          <span class="brand-meta">AArch64 AOT / WASM64 / WebGPU</span>
+          <span class="state-readout" id="topbar-state" data-state="idle">Idle</span>
         </div>
 
         <nav class="toolbar" aria-label="Runtime controls">
-          <button type="button" class="btn btn-primary" id="btn-load-program">
-            Load NSO / NSP
-          </button>
-          <button type="button" class="btn" id="btn-load-keys">
-            Load Keys
-          </button>
-          <button type="button" class="btn" id="btn-selftest">
-            WebGPU Self-Test
+          <button type="button" class="btn btn-primary" id="btn-open-files">
+            Open Files
           </button>
           <button type="button" class="btn" id="btn-pause" disabled>
             Pause
@@ -30,21 +24,34 @@
           <button type="button" class="btn" id="btn-reset" disabled>
             Reset
           </button>
+          <button type="button" class="btn" id="btn-mute" aria-pressed="false">
+            Mute
+          </button>
+          <button type="button" class="btn" id="btn-fullscreen">
+            Fullscreen
+          </button>
           <button
             type="button"
             class="btn"
             id="btn-toggle-drawer"
-            aria-expanded="true"
+            aria-expanded="false"
             aria-controls="inspector-drawer"
           >
-            Hide Inspector
+            Inspector
           </button>
         </nav>
 
         <input
           type="file"
-          id="input-program"
-          accept=".nso,.nsp,.wasm,.zip"
+          id="input-files"
+          accept=".nso,.nsp,.wasm,.keys,.txt,.zip"
+          multiple
+          hidden
+        />
+        <input
+          type="file"
+          id="input-vault"
+          accept=".keys,.txt,.zip"
           multiple
           hidden
         />
@@ -55,58 +62,162 @@
           multiple
           hidden
         />
+        <input
+          type="file"
+          id="input-firmware"
+          accept=".zip"
+          hidden
+        />
       </header>
 
-      <div class="workspace" id="workspace">
+      <div class="workspace drawer-collapsed" id="workspace">
         <main class="stage-column">
-          <div class="banner banner-error" id="error-banner" role="alert" hidden>
-            <span class="banner-label">Error</span>
-            <span class="banner-text" id="error-text"></span>
-            <button type="button" class="btn-inline" id="btn-dismiss-error">Dismiss</button>
-          </div>
+          <div class="viewport-stage">
+            <div class="viewport-measure">
+              <section
+                class="viewport-frame"
+                id="drop-zone"
+                aria-label="Nintendo Switch WebGPU viewport"
+              >
+                <canvas id="gpu-canvas" width="1280" height="720"></canvas>
 
-          <div class="banner banner-loading" id="loading-banner" role="status" aria-live="polite" hidden>
-            <span class="banner-label">Working</span>
-            <span class="banner-text" id="loading-text"></span>
-          </div>
-
-          <section class="viewport-frame" id="drop-zone" aria-label="Nintendo Switch WebGPU viewport">
-            <canvas id="gpu-canvas" width="1280" height="720"></canvas>
-
-            <div class="viewport-overlay" id="empty-overlay">
-              <div class="overlay-card">
-                <h1 class="overlay-title">Viewport idle</h1>
-                <p class="overlay-copy">
-                  Drop an NSO, NSP, or compiled WASM module onto this frame, or run the WebGPU pipeline self-test to verify command stream rendering.
-                </p>
-                <p class="overlay-note">
-                  Program files and prod.keys stay in local browser memory and OPFS cache. Nothing is uploaded.
-                </p>
-                <div class="overlay-actions">
-                  <button type="button" class="btn btn-primary" id="btn-overlay-selftest">
-                    Run WebGPU Self-Test
-                  </button>
-                  <button type="button" class="btn" id="btn-overlay-animated">
-                    Start 60 FPS Loop
+                <div class="error-toast" id="error-banner" role="alert" hidden>
+                  <span class="error-toast-label">Error</span>
+                  <span class="error-toast-text" id="error-text"></span>
+                  <button type="button" class="btn-inline" id="btn-dismiss-error">
+                    Dismiss
                   </button>
                 </div>
-              </div>
-            </div>
-          </section>
 
-          <section class="telemetry-bar" aria-label="Runtime telemetry">
+                <div class="drop-scrim" id="drop-scrim" aria-hidden="true">
+                  <span class="drop-scrim-label">Drop Switch files to load</span>
+                </div>
+
+                <div class="viewport-overlay" id="empty-overlay">
+                  <div class="launcher-card">
+                    <div class="launcher-head">
+                      <h1 class="launcher-title">Drop a Switch game or open files</h1>
+                      <p class="launcher-copy">
+                        Drop Base and Update NSP packages, NSO binaries, prod.keys, title.keys, and Firmware ZIP archives together, or add them one at a time. Everything stays local in browser memory and OPFS.
+                      </p>
+                    </div>
+
+                    <div class="launcher-actions">
+                      <button type="button" class="btn btn-primary" id="btn-launcher-open">
+                        Open Game / Files
+                      </button>
+                      <button type="button" class="btn" id="btn-launcher-vault">
+                        Add Keys / Firmware
+                      </button>
+                      <button type="button" class="btn btn-quiet" id="btn-launcher-selftest">
+                        WebGPU Self-Test
+                      </button>
+                    </div>
+
+                    <div class="vault-strip" aria-label="Local Vault status">
+                      <div class="vault-row">
+                        <div class="vault-row-info">
+                          <span class="vault-row-label">Keys</span>
+                          <span class="vault-row-value" id="launcher-keys-status">Not loaded</span>
+                        </div>
+                        <button type="button" class="btn-inline" id="btn-launcher-keys-action">
+                          Add prod.keys
+                        </button>
+                      </div>
+
+                      <div class="vault-row">
+                        <div class="vault-row-info">
+                          <span class="vault-row-label">Firmware</span>
+                          <span class="vault-row-value" id="launcher-fw-status">Optional</span>
+                        </div>
+                        <button type="button" class="btn-inline" id="btn-launcher-fw-action">
+                          Add Firmware
+                        </button>
+                      </div>
+
+                      <div class="vault-row">
+                        <div class="vault-row-info">
+                          <span class="vault-row-label">AOT Cache</span>
+                          <span class="vault-row-value" id="launcher-aot-status">OPFS · Empty</span>
+                        </div>
+                        <button type="button" class="btn-inline" id="btn-launcher-clear-cache" disabled>
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  class="viewport-overlay"
+                  id="boot-overlay"
+                  role="status"
+                  aria-live="polite"
+                  hidden
+                >
+                  <div class="boot-card">
+                    <div class="boot-head">
+                      <h2 class="boot-title" id="boot-title">Loading</h2>
+                      <span class="boot-elapsed" id="boot-elapsed">0.0s</span>
+                    </div>
+
+                    <div class="boot-phase-row">
+                      <span class="boot-phase-label" id="boot-phase">Reading</span>
+                      <span class="boot-detail" id="boot-detail">Preparing files...</span>
+                      <span class="boot-percent" id="boot-percent">0%</span>
+                    </div>
+
+                    <div
+                      class="progress-track"
+                      id="boot-progress-bar"
+                      role="progressbar"
+                      aria-label="Boot progress"
+                      aria-valuemin="0"
+                      aria-valuemax="100"
+                      aria-valuenow="0"
+                    >
+                      <div class="progress-fill" id="boot-progress-fill"></div>
+                    </div>
+
+                    <div class="boot-modules-wrap" id="boot-modules-wrap" hidden>
+                      <table class="boot-modules-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Module</th>
+                            <th scope="col">Size</th>
+                            <th scope="col">Stage</th>
+                            <th scope="col">Output</th>
+                          </tr>
+                        </thead>
+                        <tbody id="boot-modules-tbody"></tbody>
+                      </table>
+                    </div>
+
+                    <div class="boot-footer">
+                      <button type="button" class="btn" id="btn-boot-cancel">
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <footer class="status-strip" aria-label="Platform capabilities and telemetry">
             <div class="capability-group" id="capability-list">
-              <span class="cap-item" id="cap-webgpu">WebGPU: Checking</span>
-              <span class="cap-item" id="cap-wasm64">WASM64: Checking</span>
-              <span class="cap-item" id="cap-sab">SAB: Checking</span>
-              <span class="cap-item" id="cap-simd">SIMD: Checking</span>
+              <span class="cap-item" id="cap-webgpu">WebGPU checking</span>
+              <span class="cap-sep" aria-hidden="true">·</span>
+              <span class="cap-item" id="cap-wasm64">WASM64 checking</span>
+              <span class="cap-sep" aria-hidden="true">·</span>
+              <span class="cap-item" id="cap-sab">SAB checking</span>
+              <span class="cap-sep" aria-hidden="true">·</span>
+              <span class="cap-item" id="cap-simd">SIMD checking</span>
+              <span class="cap-sep" aria-hidden="true">·</span>
+              <span class="cap-item" id="cap-jspi">JSPI checking</span>
             </div>
 
             <dl class="metric-strip">
-              <div class="metric">
-                <dt>Mode</dt>
-                <dd id="metric-mode">Idle</dd>
-              </div>
               <div class="metric">
                 <dt>FPS</dt>
                 <dd id="metric-fps">0</dd>
@@ -120,14 +231,14 @@
                 <dd id="metric-threads">0</dd>
               </div>
               <div class="metric">
-                <dt>Keys</dt>
-                <dd id="metric-keys">Not loaded</dd>
+                <dt>Gamepad</dt>
+                <dd id="metric-gamepad">None</dd>
               </div>
             </dl>
-          </section>
+          </footer>
         </main>
 
-        <aside class="inspector" id="inspector-drawer" aria-label="Developer inspector">
+        <aside class="inspector" id="inspector-drawer" aria-label="Runtime inspector">
           <div class="tab-bar" role="tablist" aria-label="Inspector panels">
             <button
               type="button"
@@ -144,12 +255,12 @@
               type="button"
               role="tab"
               class="tab"
-              id="tab-btn-modules"
+              id="tab-btn-storage"
               aria-selected="false"
-              aria-controls="panel-modules"
-              data-tab="modules"
+              aria-controls="panel-storage"
+              data-tab="storage"
             >
-              Modules
+              Storage
             </button>
             <button
               type="button"
@@ -195,17 +306,77 @@
           </section>
 
           <section
-            id="panel-modules"
+            id="panel-storage"
             class="tab-panel"
             role="tabpanel"
-            aria-labelledby="tab-btn-modules"
+            aria-labelledby="tab-btn-storage"
             hidden
           >
-            <div class="panel-header">
-              <span class="panel-summary" id="aot-cache-summary">AOT Cache: initializing</span>
-              <button type="button" class="btn-inline" id="btn-clear-cache">Clear Cache</button>
+            <div class="storage-scroll">
+              <div class="storage-section">
+                <div class="section-head">
+                  <h3 class="section-title">Local Vault</h3>
+                  <span class="section-meta" id="storage-vault-backend">IndexedDB + OPFS</span>
+                </div>
+
+                <div class="vault-card">
+                  <div class="vault-card-head">
+                    <span class="vault-card-title">Keys</span>
+                    <div class="panel-actions">
+                      <button type="button" class="btn-inline" id="btn-storage-add-keys">
+                        Add Keys
+                      </button>
+                      <button type="button" class="btn-inline" id="btn-storage-forget-keys" disabled>
+                        Forget
+                      </button>
+                    </div>
+                  </div>
+                  <div class="vault-card-summary" id="storage-keys-summary">
+                    No keys stored. Add prod.keys to decrypt retail NSP packages.
+                  </div>
+                  <div class="vault-card-meta" id="storage-titlekeys-summary">
+                    Title keys: 0 stored
+                  </div>
+                  <ul class="root-key-list" id="storage-root-keys" aria-label="Persisted root key names" hidden></ul>
+                </div>
+
+                <div class="vault-card">
+                  <div class="vault-card-head">
+                    <span class="vault-card-title">Firmware</span>
+                    <div class="panel-actions">
+                      <button type="button" class="btn-inline" id="btn-storage-add-fw">
+                        Add Firmware
+                      </button>
+                      <button type="button" class="btn-inline" id="btn-storage-forget-fw" disabled>
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                  <div class="vault-card-summary" id="storage-fw-summary">
+                    No firmware archive stored. Optional for SharedFonts and timezone rules.
+                  </div>
+                </div>
+
+                <div class="vault-card">
+                  <div class="vault-card-head">
+                    <span class="vault-card-title">AOT Module Cache</span>
+                    <button type="button" class="btn-inline" id="btn-clear-cache" disabled>
+                      Clear Cache
+                    </button>
+                  </div>
+                  <div class="vault-card-summary" id="aot-cache-summary">
+                    AOT Cache: initializing
+                  </div>
+                </div>
+              </div>
+
+              <div class="storage-section">
+                <div class="section-head">
+                  <h3 class="section-title">Loaded Modules</h3>
+                </div>
+                <div class="module-list" id="module-list"></div>
+              </div>
             </div>
-            <div class="module-list" id="module-list"></div>
           </section>
 
           <section
@@ -219,7 +390,7 @@
               <span class="panel-summary">NVN to WebGPU Executor</span>
               <div class="panel-actions">
                 <button type="button" class="btn-inline" id="btn-gpu-step">Single Frame</button>
-                <button type="button" class="btn-inline" id="btn-gpu-loop">Run Loop</button>
+                <button type="button" class="btn-inline" id="btn-gpu-loop">60 FPS Loop</button>
               </div>
             </div>
             <dl class="kv-grid" id="gpu-stats-grid">

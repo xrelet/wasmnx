@@ -1,13 +1,38 @@
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from './input/hid_driver';
 import {
   EmulatorHost,
+  type BootModuleProgress,
+  type BootModuleStage,
+  type BootPhase,
+  type BootProgressState,
   type LoadedModuleInfo,
   type LogEntry,
   type TelemetrySnapshot,
 } from './runtime/emulator_host';
+import type { VaultSummary } from './runtime/key_vault';
 
-type InspectorTab = 'console' | 'modules' | 'gpu' | 'controls';
+type InspectorTab = 'console' | 'storage' | 'gpu' | 'controls';
 type LogFilter = 'ALL' | LogEntry['source'];
+
+const PHASE_LABELS: Record<BootPhase, string> = {
+  reading: 'Reading',
+  decrypting: 'Decrypting',
+  compiling: 'Compiling',
+  instantiating: 'Instantiating',
+  starting: 'Starting',
+};
+
+const STAGE_LABELS: Record<BootModuleStage, string> = {
+  queued: 'Queued',
+  'cache-check': 'Cache check',
+  'loading-compiler': 'Compiler',
+  compiling: 'Compiling',
+  caching: 'Caching',
+  cached: 'Cached',
+  instantiating: 'Instantiating',
+  ready: 'Ready',
+  error: 'Error',
+};
 
 function requireEl<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -17,56 +42,98 @@ function requireEl<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
 class WasmNxShell {
   #host: EmulatorHost;
   #activeTab: InspectorTab = 'console';
   #logFilter: LogFilter = 'ALL';
-  #drawerOpen = true;
+  #drawerOpen = false;
   #lastLogs: readonly LogEntry[] = [];
   #lastModules: readonly LoadedModuleInfo[] = [];
+  #lastVault: VaultSummary | null = null;
+  #bootTimerRaf = 0;
+  #bootStartedAtMs = 0;
 
   #workspaceEl = requireEl<HTMLDivElement>('workspace');
+  #topbarStateEl = requireEl<HTMLSpanElement>('topbar-state');
   #canvasEl = requireEl<HTMLCanvasElement>('gpu-canvas');
   #dropZoneEl = requireEl<HTMLElement>('drop-zone');
   #emptyOverlayEl = requireEl<HTMLDivElement>('empty-overlay');
+  #bootOverlayEl = requireEl<HTMLDivElement>('boot-overlay');
   #errorBannerEl = requireEl<HTMLDivElement>('error-banner');
   #errorTextEl = requireEl<HTMLSpanElement>('error-text');
-  #loadingBannerEl = requireEl<HTMLDivElement>('loading-banner');
-  #loadingTextEl = requireEl<HTMLSpanElement>('loading-text');
 
-  #inputProgramEl = requireEl<HTMLInputElement>('input-program');
+  #inputFilesEl = requireEl<HTMLInputElement>('input-files');
+  #inputVaultEl = requireEl<HTMLInputElement>('input-vault');
   #inputKeysEl = requireEl<HTMLInputElement>('input-keys');
-  #btnLoadProgram = requireEl<HTMLButtonElement>('btn-load-program');
-  #btnLoadKeys = requireEl<HTMLButtonElement>('btn-load-keys');
-  #btnSelfTest = requireEl<HTMLButtonElement>('btn-selftest');
-  #btnOverlaySelfTest = requireEl<HTMLButtonElement>('btn-overlay-selftest');
-  #btnOverlayAnimated = requireEl<HTMLButtonElement>('btn-overlay-animated');
+  #inputFirmwareEl = requireEl<HTMLInputElement>('input-firmware');
+
+  #btnOpenFiles = requireEl<HTMLButtonElement>('btn-open-files');
   #btnPause = requireEl<HTMLButtonElement>('btn-pause');
   #btnReset = requireEl<HTMLButtonElement>('btn-reset');
+  #btnMute = requireEl<HTMLButtonElement>('btn-mute');
+  #btnFullscreen = requireEl<HTMLButtonElement>('btn-fullscreen');
   #btnToggleDrawer = requireEl<HTMLButtonElement>('btn-toggle-drawer');
   #btnDismissError = requireEl<HTMLButtonElement>('btn-dismiss-error');
-  #btnClearLogs = requireEl<HTMLButtonElement>('btn-clear-logs');
-  #btnClearCache = requireEl<HTMLButtonElement>('btn-clear-cache');
-  #btnGpuStep = requireEl<HTMLButtonElement>('btn-gpu-step');
-  #btnGpuLoop = requireEl<HTMLButtonElement>('btn-gpu-loop');
+
+  #btnLauncherOpen = requireEl<HTMLButtonElement>('btn-launcher-open');
+  #btnLauncherVault = requireEl<HTMLButtonElement>('btn-launcher-vault');
+  #btnLauncherSelfTest = requireEl<HTMLButtonElement>('btn-launcher-selftest');
+  #btnLauncherKeysAction = requireEl<HTMLButtonElement>('btn-launcher-keys-action');
+  #btnLauncherFwAction = requireEl<HTMLButtonElement>('btn-launcher-fw-action');
+  #btnLauncherClearCache = requireEl<HTMLButtonElement>('btn-launcher-clear-cache');
+  #launcherKeysStatusEl = requireEl<HTMLSpanElement>('launcher-keys-status');
+  #launcherFwStatusEl = requireEl<HTMLSpanElement>('launcher-fw-status');
+  #launcherAotStatusEl = requireEl<HTMLSpanElement>('launcher-aot-status');
+
+  #bootTitleEl = requireEl<HTMLHeadingElement>('boot-title');
+  #bootElapsedEl = requireEl<HTMLSpanElement>('boot-elapsed');
+  #bootPhaseEl = requireEl<HTMLSpanElement>('boot-phase');
+  #bootDetailEl = requireEl<HTMLSpanElement>('boot-detail');
+  #bootPercentEl = requireEl<HTMLSpanElement>('boot-percent');
+  #bootProgressBarEl = requireEl<HTMLDivElement>('boot-progress-bar');
+  #bootProgressFillEl = requireEl<HTMLDivElement>('boot-progress-fill');
+  #bootModulesWrapEl = requireEl<HTMLDivElement>('boot-modules-wrap');
+  #bootModulesTbodyEl = requireEl<HTMLTableSectionElement>('boot-modules-tbody');
+  #btnBootCancel = requireEl<HTMLButtonElement>('btn-boot-cancel');
 
   #capWebGpu = requireEl<HTMLSpanElement>('cap-webgpu');
   #capWasm64 = requireEl<HTMLSpanElement>('cap-wasm64');
   #capSab = requireEl<HTMLSpanElement>('cap-sab');
   #capSimd = requireEl<HTMLSpanElement>('cap-simd');
-  #metricMode = requireEl<HTMLElement>('metric-mode');
+  #capJspi = requireEl<HTMLSpanElement>('cap-jspi');
   #metricFps = requireEl<HTMLElement>('metric-fps');
   #metricDraws = requireEl<HTMLElement>('metric-draws');
   #metricThreads = requireEl<HTMLElement>('metric-threads');
-  #metricKeys = requireEl<HTMLElement>('metric-keys');
+  #metricGamepad = requireEl<HTMLElement>('metric-gamepad');
 
+  #btnClearLogs = requireEl<HTMLButtonElement>('btn-clear-logs');
   #logStreamEl = requireEl<HTMLDivElement>('log-stream');
-  #moduleListEl = requireEl<HTMLDivElement>('module-list');
-  #aotSummaryEl = requireEl<HTMLSpanElement>('aot-cache-summary');
-  #gamepadStatusEl = requireEl<HTMLSpanElement>('gamepad-status');
-  #hidLiveEl = requireEl<HTMLDivElement>('hid-live-readout');
-  #controlsTbodyEl = requireEl<HTMLTableSectionElement>('controls-tbody');
 
+  #storageVaultBackendEl = requireEl<HTMLSpanElement>('storage-vault-backend');
+  #storageKeysSummaryEl = requireEl<HTMLDivElement>('storage-keys-summary');
+  #storageTitleKeysSummaryEl = requireEl<HTMLDivElement>('storage-titlekeys-summary');
+  #storageRootKeysEl = requireEl<HTMLUListElement>('storage-root-keys');
+  #storageFwSummaryEl = requireEl<HTMLDivElement>('storage-fw-summary');
+  #aotSummaryEl = requireEl<HTMLDivElement>('aot-cache-summary');
+  #btnStorageAddKeys = requireEl<HTMLButtonElement>('btn-storage-add-keys');
+  #btnStorageForgetKeys = requireEl<HTMLButtonElement>('btn-storage-forget-keys');
+  #btnStorageAddFw = requireEl<HTMLButtonElement>('btn-storage-add-fw');
+  #btnStorageForgetFw = requireEl<HTMLButtonElement>('btn-storage-forget-fw');
+  #btnClearCache = requireEl<HTMLButtonElement>('btn-clear-cache');
+  #moduleListEl = requireEl<HTMLDivElement>('module-list');
+
+  #btnGpuStep = requireEl<HTMLButtonElement>('btn-gpu-step');
+  #btnGpuLoop = requireEl<HTMLButtonElement>('btn-gpu-loop');
   #gpuAdapterEl = requireEl<HTMLElement>('gpu-adapter');
   #gpuFormatEl = requireEl<HTMLElement>('gpu-format');
   #gpuCompressionEl = requireEl<HTMLElement>('gpu-compression');
@@ -79,10 +146,16 @@ class WasmNxShell {
   #gpuShadersEl = requireEl<HTMLElement>('gpu-shaders');
   #gpuPipelinesEl = requireEl<HTMLElement>('gpu-pipelines');
 
+  #gamepadStatusEl = requireEl<HTMLSpanElement>('gamepad-status');
+  #hidLiveEl = requireEl<HTMLDivElement>('hid-live-readout');
+  #controlsTbodyEl = requireEl<HTMLTableSectionElement>('controls-tbody');
+
   constructor() {
     this.#host = new EmulatorHost(this.#canvasEl);
     this.#renderControlsTable();
     this.#bindEvents();
+    this.#setDrawerOpen(false);
+    this.#syncFullscreenButton();
   }
 
   async start(): Promise<void> {
@@ -101,41 +174,73 @@ class WasmNxShell {
   }
 
   #bindEvents(): void {
-    this.#btnLoadProgram.addEventListener('click', () => this.#inputProgramEl.click());
-    this.#btnLoadKeys.addEventListener('click', () => this.#inputKeysEl.click());
+    const wireFileInput = (input: HTMLInputElement): void => {
+      input.addEventListener('change', () => {
+        const files = input.files;
+        if (files && files.length > 0) {
+          void this.#host.loadFiles(Array.from(files));
+          input.value = '';
+        }
+      });
+    };
 
-    this.#inputProgramEl.addEventListener('change', () => {
-      const files = this.#inputProgramEl.files;
-      if (files && files.length > 0) {
-        void this.#host.loadFiles(Array.from(files));
-        this.#inputProgramEl.value = '';
+    wireFileInput(this.#inputFilesEl);
+    wireFileInput(this.#inputVaultEl);
+    wireFileInput(this.#inputKeysEl);
+    wireFileInput(this.#inputFirmwareEl);
+
+    this.#btnOpenFiles.addEventListener('click', () => this.#inputFilesEl.click());
+    this.#btnLauncherOpen.addEventListener('click', () => this.#inputFilesEl.click());
+    this.#btnLauncherVault.addEventListener('click', () => this.#inputVaultEl.click());
+    this.#btnLauncherSelfTest.addEventListener('click', () => this.#host.runGpuSelfTest(true));
+
+    this.#btnLauncherKeysAction.addEventListener('click', () => {
+      if (this.#lastVault?.keysPersisted) {
+        void this.#host.forgetKeys();
+      } else {
+        this.#inputKeysEl.click();
       }
     });
 
-    this.#inputKeysEl.addEventListener('change', () => {
-      const files = this.#inputKeysEl.files;
-      if (files && files.length > 0) {
-        void this.#host.loadFiles(Array.from(files));
-        this.#inputKeysEl.value = '';
+    this.#btnLauncherFwAction.addEventListener('click', () => {
+      if (this.#lastVault?.firmwarePersisted) {
+        void this.#host.forgetFirmware();
+      } else {
+        this.#inputFirmwareEl.click();
       }
     });
 
-    this.#btnSelfTest.addEventListener('click', () => this.#host.runGpuSelfTest(true));
-    this.#btnOverlaySelfTest.addEventListener('click', () => this.#host.runGpuSelfTest(false));
-    this.#btnOverlayAnimated.addEventListener('click', () => this.#host.runGpuSelfTest(true));
-    this.#btnGpuStep.addEventListener('click', () => this.#host.runGpuSelfTest(false));
-    this.#btnGpuLoop.addEventListener('click', () => this.#host.runGpuSelfTest(true));
-
-    this.#btnPause.addEventListener('click', () => this.#host.togglePause());
-    this.#btnReset.addEventListener('click', () => this.#host.reset());
-    this.#btnToggleDrawer.addEventListener('click', () => this.#setDrawerOpen(!this.#drawerOpen));
-    this.#btnDismissError.addEventListener('click', () => {
-      this.#errorBannerEl.hidden = true;
+    this.#btnLauncherClearCache.addEventListener('click', () => {
+      void this.#host.clearAotCache();
     });
-    this.#btnClearLogs.addEventListener('click', () => this.#host.clearLogs());
+
+    this.#btnStorageAddKeys.addEventListener('click', () => this.#inputKeysEl.click());
+    this.#btnStorageForgetKeys.addEventListener('click', () => {
+      void this.#host.forgetKeys();
+    });
+    this.#btnStorageAddFw.addEventListener('click', () => this.#inputFirmwareEl.click());
+    this.#btnStorageForgetFw.addEventListener('click', () => {
+      void this.#host.forgetFirmware();
+    });
     this.#btnClearCache.addEventListener('click', () => {
       void this.#host.clearAotCache();
     });
+
+    this.#btnPause.addEventListener('click', () => this.#host.togglePause());
+    this.#btnReset.addEventListener('click', () => this.#host.reset());
+    this.#btnMute.addEventListener('click', () => this.#host.toggleMute());
+    this.#btnFullscreen.addEventListener('click', () => {
+      void this.#toggleFullscreen();
+    });
+    this.#btnToggleDrawer.addEventListener('click', () => this.#setDrawerOpen(!this.#drawerOpen));
+    this.#btnDismissError.addEventListener('click', () => this.#host.clearError());
+    this.#btnBootCancel.addEventListener('click', () => this.#host.abortBoot());
+
+    this.#btnClearLogs.addEventListener('click', () => this.#host.clearLogs());
+    this.#btnGpuStep.addEventListener('click', () => this.#host.runGpuSelfTest(false));
+    this.#btnGpuLoop.addEventListener('click', () => this.#host.runGpuSelfTest(true));
+
+    document.addEventListener('fullscreenchange', () => this.#syncFullscreenButton());
 
     const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.tab'));
     for (const tabBtn of tabs) {
@@ -146,12 +251,16 @@ class WasmNxShell {
         }
       });
       tabBtn.addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') {
           return;
         }
         event.preventDefault();
         const idx = tabs.indexOf(tabBtn);
-        const nextIdx = (idx + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length;
+        let nextIdx = idx;
+        if (event.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') nextIdx = (idx + tabs.length - 1) % tabs.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = tabs.length - 1;
         const nextTab = tabs[nextIdx];
         if (nextTab?.dataset.tab) {
           this.#setActiveTab(nextTab.dataset.tab as InspectorTab);
@@ -179,8 +288,10 @@ class WasmNxShell {
       event.preventDefault();
       this.#dropZoneEl.classList.add('is-dragover');
     });
-    this.#dropZoneEl.addEventListener('dragleave', () => {
-      this.#dropZoneEl.classList.remove('is-dragover');
+    this.#dropZoneEl.addEventListener('dragleave', (event) => {
+      if (!this.#dropZoneEl.contains(event.relatedTarget as Node | null)) {
+        this.#dropZoneEl.classList.remove('is-dragover');
+      }
     });
     this.#dropZoneEl.addEventListener('drop', (event) => {
       event.preventDefault();
@@ -199,16 +310,42 @@ class WasmNxShell {
     });
   }
 
+  async #toggleFullscreen(): Promise<void> {
+    if (!document.fullscreenEnabled) {
+      return;
+    }
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await this.#dropZoneEl.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen request rejections from user gesture checks.
+    }
+  }
+
+  #syncFullscreenButton(): void {
+    if (!document.fullscreenEnabled) {
+      this.#btnFullscreen.disabled = true;
+      this.#btnFullscreen.textContent = 'Fullscreen';
+      return;
+    }
+    const active = document.fullscreenElement === this.#dropZoneEl;
+    this.#btnFullscreen.textContent = active ? 'Exit Fullscreen' : 'Fullscreen';
+    this.#btnFullscreen.setAttribute('aria-pressed', String(active));
+  }
+
   #setDrawerOpen(open: boolean): void {
     this.#drawerOpen = open;
     this.#workspaceEl.classList.toggle('drawer-collapsed', !open);
     this.#btnToggleDrawer.setAttribute('aria-expanded', String(open));
-    this.#btnToggleDrawer.textContent = open ? 'Hide Inspector' : 'Show Inspector';
+    this.#btnToggleDrawer.textContent = open ? 'Close Inspector' : 'Inspector';
   }
 
   #setActiveTab(tab: InspectorTab): void {
     this.#activeTab = tab;
-    const allTabs: InspectorTab[] = ['console', 'modules', 'gpu', 'controls'];
+    const allTabs: InspectorTab[] = ['console', 'storage', 'gpu', 'controls'];
     for (const id of allTabs) {
       const btn = document.getElementById(`tab-btn-${id}`);
       const panel = document.getElementById(`panel-${id}`);
@@ -224,63 +361,262 @@ class WasmNxShell {
     }
   }
 
-  #setCapabilityBadge(el: HTMLSpanElement, label: string, status: 'ok' | 'warn' | 'err', text: string): void {
-    el.textContent = `${label}: ${text}`;
+  #setCapabilityItem(el: HTMLSpanElement, label: string, status: 'ok' | 'warn' | 'err', suffix: string): void {
+    el.textContent = suffix ? `${label} ${suffix}` : label;
     el.className = `cap-item is-${status}`;
+  }
+
+  #startBootTimer(startedAtMs: number): void {
+    this.#bootStartedAtMs = startedAtMs;
+    if (this.#bootTimerRaf !== 0) {
+      return;
+    }
+    const tick = (): void => {
+      const elapsedSec = Math.max(0, (performance.now() - this.#bootStartedAtMs) / 1000);
+      this.#bootElapsedEl.textContent = `${elapsedSec.toFixed(1)}s`;
+      this.#bootTimerRaf = requestAnimationFrame(tick);
+    };
+    this.#bootTimerRaf = requestAnimationFrame(tick);
+  }
+
+  #stopBootTimer(): void {
+    if (this.#bootTimerRaf !== 0) {
+      cancelAnimationFrame(this.#bootTimerRaf);
+      this.#bootTimerRaf = 0;
+    }
+  }
+
+  #renderBootProgress(progress: BootProgressState): void {
+    if (!progress.active) {
+      this.#bootOverlayEl.hidden = true;
+      this.#stopBootTimer();
+      return;
+    }
+
+    this.#bootOverlayEl.hidden = false;
+    this.#startBootTimer(progress.startedAtMs);
+    this.#bootTitleEl.textContent = progress.title || 'Booting';
+    this.#bootPhaseEl.textContent = PHASE_LABELS[progress.phase];
+    this.#bootDetailEl.textContent = progress.detail;
+    const clamped = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    this.#bootPercentEl.textContent = `${clamped}%`;
+    this.#bootProgressBarEl.setAttribute('aria-valuenow', String(clamped));
+    this.#bootProgressFillEl.style.width = `${clamped}%`;
+
+    if (progress.modules.length === 0) {
+      this.#bootModulesWrapEl.hidden = true;
+      this.#bootModulesTbodyEl.replaceChildren();
+      return;
+    }
+
+    this.#bootModulesWrapEl.hidden = false;
+    const frag = document.createDocumentFragment();
+    for (const mod of progress.modules) {
+      frag.appendChild(this.#buildBootModuleRow(mod));
+    }
+    this.#bootModulesTbodyEl.replaceChildren(frag);
+  }
+
+  #buildBootModuleRow(mod: BootModuleProgress): HTMLTableRowElement {
+    const tr = document.createElement('tr');
+
+    const tdName = document.createElement('td');
+    tdName.className = 'boot-mod-name';
+    tdName.textContent = mod.name;
+
+    const tdSize = document.createElement('td');
+    tdSize.className = 'boot-mod-size';
+    tdSize.textContent = formatSize(mod.sizeBytes);
+
+    const tdStage = document.createElement('td');
+    const stageClass =
+      mod.stage === 'cached' || mod.stage === 'ready'
+        ? 'is-done'
+        : mod.stage === 'error'
+          ? 'is-error'
+          : mod.stage === 'queued'
+            ? ''
+            : 'is-active';
+    tdStage.className = `boot-mod-stage ${stageClass}`.trim();
+    tdStage.textContent = STAGE_LABELS[mod.stage];
+
+    const tdOut = document.createElement('td');
+    tdOut.className = 'boot-mod-output';
+    if (mod.funcCount !== null && mod.elapsedMs !== null) {
+      tdOut.textContent = `${mod.funcCount} funcs · ${mod.elapsedMs} ms`;
+    } else if (mod.wasmBytes !== null) {
+      tdOut.textContent = formatSize(mod.wasmBytes);
+    } else {
+      tdOut.textContent = mod.baseVa;
+    }
+
+    tr.append(tdName, tdSize, tdStage, tdOut);
+    return tr;
+  }
+
+  #renderVault(vault: VaultSummary, aotBackend: string, aotCachedCount: number): void {
+    this.#lastVault = vault;
+    const hasAnyKeys = vault.keysPersisted || vault.titleKeyCount > 0;
+
+    // Launcher Keys row
+    if (vault.keysPersisted) {
+      const genText =
+        vault.highestMasterKeyGen !== null
+          ? ` · gen 0x${vault.highestMasterKeyGen.toString(16).padStart(2, '0')}`
+          : '';
+      const titleText = vault.titleKeyCount > 0 ? ` · ${vault.titleKeyCount} title` : '';
+      this.#launcherKeysStatusEl.textContent = `Persisted: ${vault.rootKeyCount} root keys${genText}${titleText}`;
+      this.#launcherKeysStatusEl.className = 'vault-row-value is-ready';
+      this.#btnLauncherKeysAction.textContent = 'Forget';
+    } else if (vault.titleKeyCount > 0) {
+      this.#launcherKeysStatusEl.textContent = `${vault.titleKeyCount} title keys (add prod.keys)`;
+      this.#launcherKeysStatusEl.className = 'vault-row-value is-muted';
+      this.#btnLauncherKeysAction.textContent = 'Add prod.keys';
+    } else {
+      this.#launcherKeysStatusEl.textContent = 'Not loaded';
+      this.#launcherKeysStatusEl.className = 'vault-row-value is-muted';
+      this.#btnLauncherKeysAction.textContent = 'Add prod.keys';
+    }
+
+    // Launcher Firmware row
+    if (vault.firmwarePersisted && vault.firmwareFileName) {
+      this.#launcherFwStatusEl.textContent = `Persisted: ${vault.firmwareFileName} (${formatSize(
+        vault.firmwareByteLength,
+      )})`;
+      this.#launcherFwStatusEl.className = 'vault-row-value is-ready';
+      this.#btnLauncherFwAction.textContent = 'Remove';
+    } else {
+      this.#launcherFwStatusEl.textContent = 'Optional';
+      this.#launcherFwStatusEl.className = 'vault-row-value is-muted';
+      this.#btnLauncherFwAction.textContent = 'Add Firmware';
+    }
+
+    // Launcher AOT row
+    const backendUpper = aotBackend.toUpperCase();
+    this.#launcherAotStatusEl.textContent =
+      aotCachedCount > 0
+        ? `${backendUpper} · ${aotCachedCount} cached NSO${aotCachedCount === 1 ? '' : 's'}`
+        : `${backendUpper} · Empty`;
+    this.#launcherAotStatusEl.className =
+      aotCachedCount > 0 ? 'vault-row-value is-ready' : 'vault-row-value is-muted';
+    this.#btnLauncherClearCache.disabled = aotCachedCount === 0;
+
+    // Storage tab vault cards
+    this.#storageVaultBackendEl.textContent = `${vault.storageBackend.toUpperCase()} + ${vault.firmwareBackend.toUpperCase()}`;
+    this.#btnStorageForgetKeys.disabled = !hasAnyKeys;
+    this.#btnStorageForgetFw.disabled = !vault.firmwarePersisted;
+    this.#btnClearCache.disabled = aotCachedCount === 0;
+
+    if (vault.keysPersisted) {
+      const genText =
+        vault.highestMasterKeyGen !== null
+          ? `, highest master_key_0x${vault.highestMasterKeyGen.toString(16).padStart(2, '0')} (${
+              vault.derivedGenerationsEstimate
+            } generations derived)`
+          : '';
+      this.#storageKeysSummaryEl.textContent = `${vault.rootKeyCount} minimal root keys from ${
+        vault.prodKeysFileName ?? 'prod.keys'
+      }${genText}.`;
+      this.#storageRootKeysEl.hidden = vault.rootKeyNames.length === 0;
+      const frag = document.createDocumentFragment();
+      for (const name of vault.rootKeyNames) {
+        const li = document.createElement('li');
+        li.textContent = name;
+        frag.appendChild(li);
+      }
+      this.#storageRootKeysEl.replaceChildren(frag);
+    } else {
+      this.#storageKeysSummaryEl.textContent =
+        'No prod.keys persisted. Add prod.keys to decrypt retail NSP packages.';
+      this.#storageRootKeysEl.hidden = true;
+      this.#storageRootKeysEl.replaceChildren();
+    }
+
+    this.#storageTitleKeysSummaryEl.textContent =
+      vault.titleKeyCount > 0
+        ? `Title keys: ${vault.titleKeyCount} persisted (${vault.titleKeysFileName ?? 'title.keys'})`
+        : 'Title keys: 0 persisted';
+
+    if (vault.firmwarePersisted && vault.firmwareFileName) {
+      this.#storageFwSummaryEl.textContent = `${vault.firmwareFileName} (${formatSize(
+        vault.firmwareByteLength,
+      )}) stored in ${vault.firmwareBackend.toUpperCase()}.`;
+    } else {
+      this.#storageFwSummaryEl.textContent =
+        'No firmware archive stored. Optional for SharedFonts and timezone rules.';
+    }
+
+    this.#aotSummaryEl.textContent =
+      aotCachedCount > 0
+        ? `${backendUpper}: ${aotCachedCount} compiled NSO module${aotCachedCount === 1 ? '' : 's'} cached locally.`
+        : `${backendUpper}: No compiled NSO modules cached yet.`;
   }
 
   #renderTelemetry(snap: TelemetrySnapshot): void {
     const cap = snap.capabilities;
-    this.#setCapabilityBadge(
+    this.#setCapabilityItem(
       this.#capWebGpu,
       'WebGPU',
       snap.gpu.initialized ? 'ok' : cap.webgpu ? 'warn' : 'err',
-      snap.gpu.initialized ? 'Ready' : cap.webgpu ? 'Init failed' : 'Unavailable',
+      snap.gpu.initialized ? 'ok' : cap.webgpu ? 'init err' : 'off',
     );
-    this.#setCapabilityBadge(
+    this.#setCapabilityItem(
       this.#capWasm64,
       'WASM64',
       cap.wasm64 ? 'ok' : 'warn',
-      cap.wasm64 ? 'i64 Shared' : '32-bit Fallback',
+      cap.wasm64 ? 'ok' : '32-bit',
     );
-    this.#setCapabilityBadge(
+    this.#setCapabilityItem(
       this.#capSab,
       'SAB',
       cap.sharedArrayBuffer && cap.crossOriginIsolated ? 'ok' : 'err',
-      cap.sharedArrayBuffer && cap.crossOriginIsolated ? 'Isolated' : 'Missing COOP/COEP',
+      cap.sharedArrayBuffer && cap.crossOriginIsolated ? 'ok' : 'missing',
     );
-    this.#setCapabilityBadge(
+    this.#setCapabilityItem(
       this.#capSimd,
       'SIMD',
       cap.wasmSimd ? 'ok' : 'warn',
-      cap.wasmSimd ? 'v128' : 'Unavailable',
+      cap.wasmSimd ? 'ok' : 'off',
+    );
+    this.#setCapabilityItem(
+      this.#capJspi,
+      'JSPI',
+      cap.jspi ? 'ok' : 'warn',
+      cap.jspi ? 'ok' : 'sync',
     );
 
-    const modeLabels: Record<TelemetrySnapshot['runMode'], string> = {
-      idle: 'Idle',
-      'self-test-static': 'Self-Test (1 frame)',
-      'self-test-loop': 'Self-Test (Loop)',
-      guest: 'Running Guest',
-    };
-    this.#metricMode.textContent = snap.paused ? `${modeLabels[snap.runMode]} (Paused)` : modeLabels[snap.runMode];
-    this.#metricFps.textContent = String(snap.fps);
-    this.#metricDraws.textContent = String(snap.gpu.drawsLastFrame);
-    this.#metricThreads.textContent = String(snap.activeThreads);
-    this.#metricKeys.textContent =
-      snap.keysLoadedCount > 0 ? `${snap.keysLoadedCount} keys` : 'Not loaded';
-
-    const active = snap.runMode !== 'idle';
-    this.#emptyOverlayEl.hidden = active || snap.gpu.frameCount > 0;
-    this.#btnPause.disabled = !active;
-    this.#btnReset.disabled = !active && snap.gpu.frameCount === 0;
-    this.#btnPause.textContent = snap.paused ? 'Resume' : 'Pause';
-
-    if (snap.loadingMessage) {
-      this.#loadingTextEl.textContent = snap.loadingMessage;
-      this.#loadingBannerEl.hidden = false;
-    } else {
-      this.#loadingBannerEl.hidden = true;
+    // Topbar state readout
+    let stateLabel = 'Idle';
+    let stateAttr = 'idle';
+    if (snap.bootProgress.active) {
+      stateLabel = 'Booting';
+      stateAttr = 'booting';
+    } else if (snap.paused && snap.runMode !== 'idle') {
+      stateLabel = 'Paused';
+      stateAttr = 'paused';
+    } else if (snap.runMode === 'guest') {
+      stateLabel = 'Running';
+      stateAttr = 'running';
+    } else if (snap.runMode === 'self-test-static' || snap.runMode === 'self-test-loop') {
+      stateLabel = 'Self-Test';
+      stateAttr = 'self-test';
     }
+    this.#topbarStateEl.textContent = stateLabel;
+    this.#topbarStateEl.dataset.state = stateAttr;
+
+    // Toolbar controls
+    const active = snap.runMode !== 'idle';
+    this.#btnPause.disabled = !active;
+    this.#btnPause.textContent = snap.paused ? 'Resume' : 'Pause';
+    this.#btnReset.disabled = !active && !snap.bootProgress.active;
+    this.#btnMute.textContent = snap.muted ? 'Unmute' : 'Mute';
+    this.#btnMute.setAttribute('aria-pressed', String(snap.muted));
+
+    // Viewport overlays
+    this.#renderBootProgress(snap.bootProgress);
+    const showEmpty = !snap.bootProgress.active && !active;
+    this.#emptyOverlayEl.hidden = !showEmpty;
+    this.#dropZoneEl.classList.toggle('has-overlay', snap.bootProgress.active || showEmpty);
 
     if (snap.errorMessage) {
       this.#errorTextEl.textContent = snap.errorMessage;
@@ -289,8 +625,16 @@ class WasmNxShell {
       this.#errorBannerEl.hidden = true;
     }
 
-    this.#aotSummaryEl.textContent = `AOT Cache (${snap.aotBackend.toUpperCase()}): ${snap.aotCachedCount} stored`;
+    // Status strip metrics
+    this.#metricFps.textContent = String(snap.fps);
+    this.#metricDraws.textContent = String(snap.gpu.drawsLastFrame);
+    this.#metricThreads.textContent = String(snap.activeThreads);
+    this.#metricGamepad.textContent = snap.hid.gamepadConnected ? 'Connected' : 'None';
 
+    // Local Vault & Storage tab
+    this.#renderVault(snap.vault, snap.aotBackend, snap.aotCachedCount);
+
+    // GPU tab
     this.#gpuAdapterEl.textContent = snap.gpu.adapterDescription;
     this.#gpuFormatEl.textContent = snap.gpu.canvasFormat;
     this.#gpuCompressionEl.textContent = `BC=${snap.gpu.supportsBc ? 'HW' : 'SW'}, ASTC=${
@@ -305,6 +649,7 @@ class WasmNxShell {
     this.#gpuShadersEl.textContent = String(snap.gpu.shaders);
     this.#gpuPipelinesEl.textContent = String(snap.gpu.renderPipelines);
 
+    // Controls tab
     this.#gamepadStatusEl.textContent = snap.hid.gamepadConnected
       ? `Gamepad: ${snap.hid.gamepadName}`
       : 'Gamepad: None detected';
@@ -328,7 +673,7 @@ class WasmNxShell {
       empty.className = 'empty-state';
       empty.textContent =
         this.#logFilter === 'ALL'
-          ? 'No runtime events yet. Load an NSO or run the WebGPU self-test.'
+          ? 'No runtime events yet. Open a game file or run the WebGPU self-test.'
           : `No ${this.#logFilter} log entries recorded.`;
       this.#logStreamEl.appendChild(empty);
       return;
@@ -364,7 +709,7 @@ class WasmNxShell {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent =
-        'No NSO or NSP modules loaded yet. Use Load NSO / NSP or drop a file on the viewport.';
+        'No NSO or NSP modules loaded yet. Use Open Files or drop files on the viewport.';
       this.#moduleListEl.appendChild(empty);
       return;
     }
@@ -384,13 +729,15 @@ class WasmNxShell {
       const status = document.createElement('span');
       status.className = `module-status status-${mod.status}`;
       status.textContent =
-        mod.compileMs !== null ? `${mod.status.toUpperCase()} (${mod.compileMs} ms)` : mod.status.toUpperCase();
+        mod.compileMs !== null
+          ? `${mod.status.toUpperCase()} (${mod.compileMs} ms)`
+          : mod.status.toUpperCase();
 
       head.append(name, status);
 
       const meta = document.createElement('div');
       meta.className = 'module-meta';
-      meta.textContent = `Build-ID: ${mod.buildIdHex} | ${(mod.sizeBytes / 1024).toFixed(1)} KiB`;
+      meta.textContent = `${mod.buildIdHex} · ${formatSize(mod.sizeBytes)}`;
 
       const detail = document.createElement('div');
       detail.className = 'module-detail';
