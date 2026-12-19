@@ -205,5 +205,7 @@ enum class FpHelperOp : u32 {
 inline constexpr u32 kHookNvnBootstrapLoader = 1;
 inline constexpr u32 kHookNvnBase            = 0x1000;  // 0x1000..0x1FFF: NVN API exports
 inline constexpr u32 kHookLibcBase           = 0x2000;  // 0x2000..0x20FF: memcpy/memset/memmove/strlen
+inline constexpr u32 kHookEglGlesBase        = 0x3000;  // 0x3000..0x3FFF: EGL + OpenGL ES / GL API exports
+inline constexpr u32 kHookVulkanBase         = 0x4000;  // 0x4000..0x4FFF: Vulkan 1.1 + VK_NN_vi_surface API exports
 
 }  // namespace wasmnx::abi

@@ -1,4 +1,5 @@
 #include "recompiler/recompiler.hpp"
+#include "interpose/interpose_registry.hpp"
 
 #include <cstdio>
 #include <sstream>
@@ -123,9 +124,19 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
     }
 
     InterposeConfig effective_interpose = opts.interpose;
-    if (effective_interpose.interpose_nvn && mod.nvn_bootstrap_loader_offset.has_value()) {
-        effective_interpose.offset_hooks.try_emplace(
-            *mod.nvn_bootstrap_loader_offset, abi::kHookNvnBootstrapLoader);
+    if (effective_interpose.interpose_nvn) {
+        if (mod.nvn_bootstrap_loader_offset.has_value()) {
+            effective_interpose.offset_hooks.try_emplace(
+                *mod.nvn_bootstrap_loader_offset, abi::kHookNvnBootstrapLoader);
+        }
+        for (const auto& sym : mod.symbols) {
+            if (sym.name.empty()) continue;
+            if (auto hook = interpose::FindEglGlesHookId(sym.name)) {
+                effective_interpose.custom_hooks.try_emplace(sym.name, *hook);
+            } else if (auto vhook = interpose::FindVulkanHookId(sym.name)) {
+                effective_interpose.custom_hooks.try_emplace(sym.name, *vhook);
+            }
+        }
     }
     InterposeTable interpose(effective_interpose);
 

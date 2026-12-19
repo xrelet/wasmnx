@@ -68,150 +68,13 @@ constexpr std::array<i8, kLibcHookSlotCount> BuildLibcSlotIndex() noexcept {
 
 inline constexpr auto kLibcSlotToIndex = BuildLibcSlotIndex();
 
-// Strictly ASCII-sorted EGL 1.5 + OpenGL ES 3.x stub detection catalog.
-inline constexpr std::array<std::string_view, 121> kEglGlesSymbolNames = {{
-    "eglBindAPI",
-    "eglChooseConfig",
-    "eglCreateContext",
-    "eglCreatePbufferSurface",
-    "eglCreateWindowSurface",
-    "eglDestroyContext",
-    "eglDestroySurface",
-    "eglGetConfigAttrib",
-    "eglGetConfigs",
-    "eglGetCurrentContext",
-    "eglGetCurrentDisplay",
-    "eglGetCurrentSurface",
-    "eglGetDisplay",
-    "eglGetError",
-    "eglGetProcAddress",
-    "eglInitialize",
-    "eglMakeCurrent",
-    "eglQueryContext",
-    "eglQueryString",
-    "eglQuerySurface",
-    "eglSwapBuffers",
-    "eglSwapInterval",
-    "eglTerminate",
-    "eglWaitClient",
-    "eglWaitGL",
-    "eglWaitNative",
-    "glActiveTexture",
-    "glAttachShader",
-    "glBindBuffer",
-    "glBindFramebuffer",
-    "glBindRenderbuffer",
-    "glBindSampler",
-    "glBindTexture",
-    "glBindVertexArray",
-    "glBlendColor",
-    "glBlendEquation",
-    "glBlendEquationSeparate",
-    "glBlendFunc",
-    "glBlendFuncSeparate",
-    "glBufferData",
-    "glBufferSubData",
-    "glCheckFramebufferStatus",
-    "glClear",
-    "glClearColor",
-    "glClearDepthf",
-    "glClearStencil",
-    "glColorMask",
-    "glCompileShader",
-    "glCompressedTexImage2D",
-    "glCompressedTexSubImage2D",
-    "glCreateProgram",
-    "glCreateShader",
-    "glCullFace",
-    "glDeleteBuffers",
-    "glDeleteFramebuffers",
-    "glDeleteProgram",
-    "glDeleteRenderbuffers",
-    "glDeleteSamplers",
-    "glDeleteShader",
-    "glDeleteTextures",
-    "glDeleteVertexArrays",
-    "glDepthFunc",
-    "glDepthMask",
-    "glDisable",
-    "glDisableVertexAttribArray",
-    "glDrawArrays",
-    "glDrawArraysInstanced",
-    "glDrawElements",
-    "glDrawElementsInstanced",
-    "glEnable",
-    "glEnableVertexAttribArray",
-    "glFinish",
-    "glFlush",
-    "glFramebufferRenderbuffer",
-    "glFramebufferTexture2D",
-    "glFrontFace",
-    "glGenBuffers",
-    "glGenFramebuffers",
-    "glGenRenderbuffers",
-    "glGenSamplers",
-    "glGenTextures",
-    "glGenVertexArrays",
-    "glGenerateMipmap",
-    "glGetError",
-    "glGetIntegerv",
-    "glGetProgramInfoLog",
-    "glGetProgramiv",
-    "glGetShaderInfoLog",
-    "glGetShaderiv",
-    "glGetString",
-    "glGetStringi",
-    "glGetUniformLocation",
-    "glLinkProgram",
-    "glPixelStorei",
-    "glPolygonOffset",
-    "glReadPixels",
-    "glRenderbufferStorage",
-    "glScissor",
-    "glShaderSource",
-    "glStencilFunc",
-    "glStencilMask",
-    "glStencilOp",
-    "glTexImage2D",
-    "glTexParameterf",
-    "glTexParameteri",
-    "glTexStorage2D",
-    "glTexSubImage2D",
-    "glUniform1f",
-    "glUniform1i",
-    "glUniform2fv",
-    "glUniform3fv",
-    "glUniform4fv",
-    "glUniformMatrix4fv",
-    "glUseProgram",
-    "glVertexAttribDivisor",
-    "glVertexAttribPointer",
-    "glViewport",
-    "glWaitSync",
-    "glFenceSync",
-    "glDeleteSync",
-    "glClientWaitSync",
-}};
-
-// Sort kEglGlesSymbolNames into canonical ASCII order at compile time.
 constexpr std::array<HookDescriptor, kEglGlesSymbolNames.size()> BuildEglGlesDescriptors() noexcept {
-    std::array<std::string_view, kEglGlesSymbolNames.size()> sorted = kEglGlesSymbolNames;
-    for (std::size_t i = 1; i < sorted.size(); ++i) {
-        const std::string_view key = sorted[i];
-        std::size_t j = i;
-        while (j > 0 && key < sorted[j - 1]) {
-            sorted[j] = sorted[j - 1];
-            --j;
-        }
-        sorted[j] = key;
-    }
-
     std::array<HookDescriptor, kEglGlesSymbolNames.size()> out{};
-    for (std::size_t i = 0; i < sorted.size(); ++i) {
+    for (std::size_t i = 0; i < kEglGlesSymbolNames.size(); ++i) {
         out[i] = HookDescriptor{
             kHookEglGlesBase + static_cast<u32>(i),
             HookCategory::EglGlesShim,
-            sorted[i],
+            kEglGlesSymbolNames[i],
             false,
             kInterposeEglGlesPcBase + static_cast<u64>(i) * kInterposeStubStride,
         };
@@ -220,6 +83,22 @@ constexpr std::array<HookDescriptor, kEglGlesSymbolNames.size()> BuildEglGlesDes
 }
 
 inline constexpr auto kEglGlesDescriptors = BuildEglGlesDescriptors();
+
+constexpr std::array<HookDescriptor, kVulkanSymbolNames.size()> BuildVulkanDescriptors() noexcept {
+    std::array<HookDescriptor, kVulkanSymbolNames.size()> out{};
+    for (std::size_t i = 0; i < kVulkanSymbolNames.size(); ++i) {
+        out[i] = HookDescriptor{
+            kHookVulkanBase + static_cast<u32>(i),
+            HookCategory::VulkanShim,
+            kVulkanSymbolNames[i],
+            false,
+            kInterposeVulkanPcBase + static_cast<u64>(i) * kInterposeStubStride,
+        };
+    }
+    return out;
+}
+
+inline constexpr auto kVulkanDescriptors = BuildVulkanDescriptors();
 
 template <std::size_t N>
 constexpr bool IsStrictlySortedByName(const std::array<HookDescriptor, N>& arr) noexcept {
@@ -234,6 +113,7 @@ constexpr bool IsStrictlySortedByName(const std::array<HookDescriptor, N>& arr) 
 static_assert(IsStrictlySortedByName(kNvnDescriptors), "NVN hook descriptors must be strictly sorted");
 static_assert(IsStrictlySortedByName(kLibcDescriptors), "Libc hook descriptors must be strictly sorted");
 static_assert(IsStrictlySortedByName(kEglGlesDescriptors), "EGL/GLES descriptors must be strictly sorted");
+static_assert(IsStrictlySortedByName(kVulkanDescriptors), "Vulkan descriptors must be strictly sorted");
 
 template <std::size_t N>
 inline const HookDescriptor* BinarySearchByName(const std::array<HookDescriptor, N>& table,
@@ -275,6 +155,9 @@ const HookDescriptor* LookupSymbol(std::string_view name) noexcept {
     if (name.starts_with("egl") || name.starts_with("gl")) {
         return BinarySearchByName(kEglGlesDescriptors, name);
     }
+    if (name.starts_with("vk")) {
+        return BinarySearchByName(kVulkanDescriptors, name);
+    }
     return BinarySearchByName(kLibcDescriptors, name);
 }
 
@@ -298,6 +181,9 @@ const HookDescriptor* LookupByHookId(u32 hook_id) noexcept {
     }
     if (hook_id >= kHookEglGlesBase && hook_id < kHookEglGlesBase + kEglGlesDescriptors.size()) {
         return &kEglGlesDescriptors[hook_id - kHookEglGlesBase];
+    }
+    if (hook_id >= kHookVulkanBase && hook_id < kHookVulkanBase + kVulkanDescriptors.size()) {
+        return &kVulkanDescriptors[hook_id - kHookVulkanBase];
     }
     return nullptr;
 }
@@ -331,13 +217,24 @@ const HookDescriptor* LookupBySyntheticPc(VAddr synthetic_pc) noexcept {
         }
         return nullptr;
     }
-    const u64 delta = synthetic_pc - kInterposeEglGlesPcBase;
+    if (synthetic_pc < kInterposeVulkanPcBase) {
+        const u64 delta = synthetic_pc - kInterposeEglGlesPcBase;
+        if ((delta % kInterposeStubStride) != 0) {
+            return nullptr;
+        }
+        const u64 idx = delta / kInterposeStubStride;
+        if (idx < kEglGlesDescriptors.size()) {
+            return &kEglGlesDescriptors[static_cast<std::size_t>(idx)];
+        }
+        return nullptr;
+    }
+    const u64 delta = synthetic_pc - kInterposeVulkanPcBase;
     if ((delta % kInterposeStubStride) != 0) {
         return nullptr;
     }
     const u64 idx = delta / kInterposeStubStride;
-    if (idx < kEglGlesDescriptors.size()) {
-        return &kEglGlesDescriptors[static_cast<std::size_t>(idx)];
+    if (idx < kVulkanDescriptors.size()) {
+        return &kVulkanDescriptors[static_cast<std::size_t>(idx)];
     }
     return nullptr;
 }
@@ -355,6 +252,16 @@ bool IsLikelyEglGlesSymbol(std::string_view name) noexcept {
     return false;
 }
 
+bool IsLikelyVulkanSymbol(std::string_view name) noexcept {
+    if (BinarySearchByName(kVulkanDescriptors, name) != nullptr) {
+        return true;
+    }
+    if (name.size() > 2 && name.starts_with("vk") && name[2] >= 'A' && name[2] <= 'Z') {
+        return true;
+    }
+    return false;
+}
+
 std::span<const HookDescriptor> NvnHookDescriptors() noexcept {
     return kNvnDescriptors;
 }
@@ -367,8 +274,13 @@ std::span<const HookDescriptor> EglGlesHookDescriptors() noexcept {
     return kEglGlesDescriptors;
 }
 
+std::span<const HookDescriptor> VulkanHookDescriptors() noexcept {
+    return kVulkanDescriptors;
+}
+
 std::size_t TotalRegisteredHookCount() noexcept {
-    return kNvnDescriptors.size() + kLibcDescriptors.size() + kEglGlesDescriptors.size();
+    return kNvnDescriptors.size() + kLibcDescriptors.size() +
+           kEglGlesDescriptors.size() + kVulkanDescriptors.size();
 }
 
 std::string_view HookCategoryName(HookCategory category) noexcept {
@@ -379,6 +291,7 @@ std::string_view HookCategoryName(HookCategory category) noexcept {
         case HookCategory::LibcString:   return "LibcString";
         case HookCategory::LibmMath:     return "LibmMath";
         case HookCategory::EglGlesShim:  return "EglGlesShim";
+        case HookCategory::VulkanShim:   return "VulkanShim";
     }
     return "Unknown";
 }
