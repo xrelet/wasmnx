@@ -4,6 +4,10 @@ add_library(wasmnx_gpu STATIC
     shader/wgsl_compiler.cpp
     nvn/nvn_runtime.cpp
     nvn/nvn_dispatcher.cpp
+    gles/glsl_to_wgsl.cpp
+    gles/gles_runtime.cpp
+    vulkan/spirv_to_wgsl.cpp
+    vulkan/vk_runtime.cpp
 )
 
 target_include_directories(wasmnx_gpu PUBLIC
@@ -55,4 +59,28 @@ if(WASMNX_BUILD_GPU_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.c
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(wasmnx_gpu_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+endif()
+
+if(WASMNX_BUILD_GPU_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/gpu/test_gles_vk.cpp")
+    add_executable(test_gles_vk
+        ${PROJECT_SOURCE_DIR}/tests/gpu/test_gles_vk.cpp
+    )
+    target_link_libraries(test_gles_vk PRIVATE wasmnx_gpu)
+    if(TARGET wasmnx_recompiler)
+        target_link_libraries(test_gles_vk PRIVATE wasmnx_recompiler)
+        target_compile_definitions(test_gles_vk PRIVATE WASMNX_TEST_WITH_RECOMPILER=1)
+    endif()
+    target_compile_features(test_gles_vk PRIVATE cxx_std_20)
+    if(EMSCRIPTEN)
+        set_target_properties(test_gles_vk PROPERTIES SUFFIX ".mjs")
+        target_link_options(test_gles_vk PRIVATE
+            -sMEMORY64=1
+            -sEXPORT_ES6=1
+            -sALLOW_MEMORY_GROWTH=1
+            -sINITIAL_MEMORY=67108864
+        )
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(test_gles_vk PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME test_gles_vk COMMAND test_gles_vk)
 endif()

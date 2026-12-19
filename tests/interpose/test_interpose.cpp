@@ -1174,10 +1174,11 @@ void TestLibmHooks() {
 void TestInterposeRegistry() {
     CHECK(NvnHookDescriptors().size() == 535);
     CHECK(LibcHookDescriptors().size() == 19);
-    CHECK(EglGlesHookDescriptors().size() >= 100);
+    CHECK(EglGlesHookDescriptors().size() >= 200);
+    CHECK(VulkanHookDescriptors().size() >= 80);
     CHECK(TotalRegisteredHookCount() ==
           NvnHookDescriptors().size() + LibcHookDescriptors().size() +
-              EglGlesHookDescriptors().size());
+              EglGlesHookDescriptors().size() + VulkanHookDescriptors().size());
 
     std::set<u32> all_ids;
     std::set<VAddr> all_pcs;
@@ -1196,6 +1197,7 @@ void TestInterposeRegistry() {
     verify_span(NvnHookDescriptors());
     verify_span(LibcHookDescriptors());
     verify_span(EglGlesHookDescriptors());
+    verify_span(VulkanHookDescriptors());
 
     // Spot check categories and defaults
     const auto* boot = LookupSymbol("nvnBootstrapLoader");
@@ -1231,11 +1233,26 @@ void TestInterposeRegistry() {
     CHECK(h_egl != nullptr);
     CHECK(h_egl->category == HookCategory::EglGlesShim);
     CHECK(!h_egl->enabled_by_default);
+    CHECK(FindEglGlesHookId("eglGetProcAddress").value_or(0) == h_egl->hook_id);
+    CHECK(GetEglGlesSymbolName(h_egl->hook_id) == "eglGetProcAddress");
 
     const auto* h_gl = LookupSymbol("glDrawArrays");
     CHECK(h_gl != nullptr);
     CHECK(h_gl->category == HookCategory::EglGlesShim);
     CHECK(!h_gl->enabled_by_default);
+    CHECK(FindEglGlesHookId("glMapBufferRange").has_value());
+    CHECK(FindEglGlesHookId("glBlitFramebuffer").has_value());
+    CHECK(FindEglGlesHookId("glDrawElementsBaseVertex").has_value());
+    CHECK(FindEglGlesHookId("glUniformBlockBinding").has_value());
+
+    const auto* h_vk = LookupSymbol("vkGetInstanceProcAddr");
+    CHECK(h_vk != nullptr);
+    CHECK(h_vk->category == HookCategory::VulkanShim);
+    CHECK(!h_vk->enabled_by_default);
+    CHECK(FindVulkanHookId("vkGetInstanceProcAddr").value_or(0) == h_vk->hook_id);
+    CHECK(GetVulkanSymbolName(h_vk->hook_id) == "vkGetInstanceProcAddr");
+    CHECK(LookupSymbol("vkCreateViSurfaceNN") != nullptr);
+    CHECK(LookupSymbol("vkQueuePresentKHR") != nullptr);
 
     CHECK(IsLikelyEglGlesSymbol("eglGetProcAddress"));
     CHECK(IsLikelyEglGlesSymbol("glDrawElementsBaseVertexEXT"));
@@ -1244,6 +1261,12 @@ void TestInterposeRegistry() {
     CHECK(!IsLikelyEglGlesSymbol("memcpy"));
     CHECK(!IsLikelyEglGlesSymbol("nvnDeviceInitialize"));
 
+    CHECK(IsLikelyVulkanSymbol("vkCreateInstance"));
+    CHECK(IsLikelyVulkanSymbol("vkCreateViSurfaceNN"));
+    CHECK(IsLikelyVulkanSymbol("vkCmdDrawMeshTasksEXT"));
+    CHECK(!IsLikelyVulkanSymbol("vk_internal_helper"));
+    CHECK(!IsLikelyVulkanSymbol("glDrawArrays"));
+
     CHECK(LookupSymbol("") == nullptr);
     CHECK(LookupSymbol("malloc") == nullptr);
     CHECK(LookupByHookId(abi::kHookLibcBase + 11) == nullptr);
@@ -1251,6 +1274,7 @@ void TestInterposeRegistry() {
 
     CHECK(HookCategoryName(HookCategory::NvnBootstrap) == "NvnBootstrap");
     CHECK(HookCategoryName(HookCategory::EglGlesShim) == "EglGlesShim");
+    CHECK(HookCategoryName(HookCategory::VulkanShim) == "VulkanShim");
 
     // Configurable InterposeRegistry policy behavior
     InterposeRegistry reg;
@@ -1258,11 +1282,16 @@ void TestInterposeRegistry() {
     CHECK(reg.ResolveSymbol("memcpy") != nullptr);
     CHECK(reg.ResolveSymbol("sinf") != nullptr);
     CHECK(reg.ResolveSymbol("eglGetProcAddress") == nullptr);  // Disabled by default
+    CHECK(reg.ResolveSymbol("vkCreateInstance") == nullptr);   // Disabled by default
 
-    // Enable EGL/GLES shim category
+    // Enable EGL/GLES and Vulkan shim categories
     reg.SetCategoryEnabled(HookCategory::EglGlesShim, true);
     CHECK(reg.ResolveSymbol("eglGetProcAddress") == h_egl);
     CHECK(reg.ResolveSyntheticPc(h_egl->synthetic_pc) == h_egl);
+
+    reg.SetCategoryEnabled(HookCategory::VulkanShim, true);
+    CHECK(reg.ResolveSymbol("vkGetInstanceProcAddr") == h_vk);
+    CHECK(reg.ResolveSyntheticPc(h_vk->synthetic_pc) == h_vk);
 
     // Disable single hook override
     reg.SetHookEnabled(kHookLibcMemcpy, false);
@@ -1279,6 +1308,7 @@ void TestInterposeRegistry() {
     CHECK(reg.DispatchLibc(kHookLibcMemset, ctx, flat_acc));   // Still enabled!
     CHECK(!reg.DispatchLibc(abi::kHookNvnBootstrapLoader, ctx, flat_acc));
     CHECK(!reg.DispatchLibc(h_egl->hook_id, ctx, flat_acc));
+    CHECK(!reg.DispatchLibc(h_vk->hook_id, ctx, flat_acc));
 
     reg.ClearHookOverride(kHookLibcMemcpy);
     CHECK(reg.ResolveSymbol("memcpy") == h_memcpy);
