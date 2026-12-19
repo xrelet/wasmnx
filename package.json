@@ -1,0 +1,24 @@
+{
+  "name": "wasmnx",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @wasmnx/web run dev",
+    "build": "gulp build",
+    "build:native": "gulp buildNative",
+    "build:wasm": "gulp buildWasm",
+    "build:web": "pnpm --filter @wasmnx/web run build",
+    "typecheck": "pnpm --filter @wasmnx/web run typecheck",
+    "test": "node --test web/tests/gpu_cmd.test.mjs",
+    "test:all": "gulp test",
+    "clean": "gulp clean"
+  },
+  "devDependencies": {
+    "gulp": "^5.0.0"
+  }
+}

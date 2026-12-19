@@ -1,0 +1,235 @@
+// Web Audio AudioWorklet PCM sink backed by a lock-free SharedArrayBuffer ring buffer.
+
+const RING_HEADER_INTS = 4; // [readFrame, writeFrame, capacityFrames, underrunCount]
+const DEFAULT_SAMPLE_RATE = 48000;
+const DEFAULT_CAPACITY_FRAMES = 8192; // ~170 ms at 48 kHz stereo
+
+const WORKLET_PROCESSOR_SOURCE = `
+class WasmnxAudrenProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const opts = options.processorOptions || {};
+    this.ctrl = opts.ctrlBuffer ? new Int32Array(opts.ctrlBuffer) : null;
+    this.pcm = opts.pcmBuffer ? new Float32Array(opts.pcmBuffer) : null;
+    this.capacity = this.ctrl ? Atomics.load(this.ctrl, 2) : 0;
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) {
+      return true;
+    }
+    const left = out[0];
+    const right = out.length > 1 ? out[1] : null;
+    const frames = left.length;
+
+    if (!this.ctrl || !this.pcm || this.capacity <= 0) {
+      left.fill(0);
+      if (right) right.fill(0);
+      return true;
+    }
+
+    let readIdx = Atomics.load(this.ctrl, 0);
+    const writeIdx = Atomics.load(this.ctrl, 1);
+    let available = writeIdx - readIdx;
+    if (available < 0) {
+      available += this.capacity;
+    }
+
+    if (available < frames) {
+      Atomics.add(this.ctrl, 3, 1);
+    }
+
+    const mask = this.capacity - 1;
+    const toRead = Math.min(available, frames);
+    for (let i = 0; i < toRead; i += 1) {
+      const slot = ((readIdx + i) & mask) * 2;
+      left[i] = this.pcm[slot];
+      if (right) {
+        right[i] = this.pcm[slot + 1];
+      }
+    }
+    for (let i = toRead; i < frames; i += 1) {
+      left[i] = 0;
+      if (right) {
+        right[i] = 0;
+      }
+    }
+
+    Atomics.store(this.ctrl, 0, (readIdx + toRead) & mask);
+    return true;
+  }
+}
+registerProcessor('wasmnx-audren-processor', WasmnxAudrenProcessor);
+`;
+
+export interface AudrenStats {
+  running: boolean;
+  sampleRate: number;
+  bufferedFrames: number;
+  capacityFrames: number;
+  underruns: number;
+  sharedRingActive: boolean;
+}
+
+export class AudrenSink {
+  #context: AudioContext | null = null;
+  #workletNode: AudioWorkletNode | null = null;
+  #gainNode: GainNode | null = null;
+  #ctrlBuffer: SharedArrayBuffer | ArrayBuffer;
+  #pcmBuffer: SharedArrayBuffer | ArrayBuffer;
+  #ctrl: Int32Array;
+  #pcm: Float32Array;
+  #capacityFrames: number;
+  #sharedRingActive: boolean;
+  #volume = 0.8;
+
+  constructor(capacityFrames = DEFAULT_CAPACITY_FRAMES) {
+    // Power-of-two capacity allows cheap bitmask wrapping inside the AudioWorklet thread.
+    const pow2 = 1 << Math.ceil(Math.log2(Math.max(512, capacityFrames)));
+    this.#capacityFrames = pow2;
+
+    const useShared = typeof SharedArrayBuffer !== 'undefined';
+    this.#sharedRingActive = useShared;
+    this.#ctrlBuffer = useShared
+      ? new SharedArrayBuffer(RING_HEADER_INTS * 4)
+      : new ArrayBuffer(RING_HEADER_INTS * 4);
+    this.#pcmBuffer = useShared
+      ? new SharedArrayBuffer(pow2 * 2 * 4)
+      : new ArrayBuffer(pow2 * 2 * 4);
+
+    this.#ctrl = new Int32Array(this.#ctrlBuffer);
+    this.#pcm = new Float32Array(this.#pcmBuffer);
+    this.#ctrl[0] = 0;
+    this.#ctrl[1] = 0;
+    this.#ctrl[2] = pow2;
+    this.#ctrl[3] = 0;
+  }
+
+  get sharedRingBuffers(): { ctrlBuffer: SharedArrayBuffer | ArrayBuffer; pcmBuffer: SharedArrayBuffer | ArrayBuffer } {
+    return { ctrlBuffer: this.#ctrlBuffer, pcmBuffer: this.#pcmBuffer };
+  }
+
+  async start(): Promise<void> {
+    if (this.#context) {
+      if (this.#context.state === 'suspended') {
+        await this.#context.resume();
+      }
+      return;
+    }
+    if (typeof AudioContext === 'undefined') {
+      return;
+    }
+
+    const ctx = new AudioContext({ sampleRate: DEFAULT_SAMPLE_RATE, latencyHint: 'interactive' });
+    this.#gainNode = ctx.createGain();
+    this.#gainNode.gain.value = this.#volume;
+    this.#gainNode.connect(ctx.destination);
+
+    if (ctx.audioWorklet && this.#sharedRingActive) {
+      const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
+      const moduleUrl = URL.createObjectURL(blob);
+      try {
+        await ctx.audioWorklet.addModule(moduleUrl);
+      } finally {
+        URL.revokeObjectURL(moduleUrl);
+      }
+
+      const node = new AudioWorkletNode(ctx, 'wasmnx-audren-processor', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: {
+          ctrlBuffer: this.#ctrlBuffer,
+          pcmBuffer: this.#pcmBuffer,
+        },
+      });
+      node.connect(this.#gainNode);
+      this.#workletNode = node;
+    }
+
+    this.#context = ctx;
+  }
+
+  writeInterleavedPcm(stereoSamples: Float32Array): number {
+    const framesToWrite = Math.floor(stereoSamples.length / 2);
+    if (framesToWrite <= 0) {
+      return 0;
+    }
+
+    const mask = this.#capacityFrames - 1;
+    const readIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 0) : this.#ctrl[0]!;
+    let writeIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 1) : this.#ctrl[1]!;
+
+    let used = writeIdx - readIdx;
+    if (used < 0) {
+      used += this.#capacityFrames;
+    }
+    const freeFrames = this.#capacityFrames - 1 - used;
+    const count = Math.min(framesToWrite, freeFrames);
+
+    for (let i = 0; i < count; i += 1) {
+      const slot = ((writeIdx + i) & mask) * 2;
+      this.#pcm[slot] = stereoSamples[i * 2]!;
+      this.#pcm[slot + 1] = stereoSamples[i * 2 + 1]!;
+    }
+
+    writeIdx = (writeIdx + count) & mask;
+    if (this.#sharedRingActive) {
+      Atomics.store(this.#ctrl, 1, writeIdx);
+    } else {
+      this.#ctrl[1] = writeIdx;
+    }
+    return count;
+  }
+
+  setVolume(volume: number): void {
+    this.#volume = Math.max(0, Math.min(1, volume));
+    if (this.#gainNode) {
+      this.#gainNode.gain.value = this.#volume;
+    }
+  }
+
+  async pause(): Promise<void> {
+    if (this.#context && this.#context.state === 'running') {
+      await this.#context.suspend();
+    }
+  }
+
+  async resume(): Promise<void> {
+    if (this.#context && this.#context.state === 'suspended') {
+      await this.#context.resume();
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.#workletNode) {
+      this.#workletNode.disconnect();
+      this.#workletNode = null;
+    }
+    if (this.#context) {
+      await this.#context.close();
+      this.#context = null;
+    }
+    this.#gainNode = null;
+    this.#ctrl[0] = 0;
+    this.#ctrl[1] = 0;
+  }
+
+  getStats(): AudrenStats {
+    const readIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 0) : this.#ctrl[0]!;
+    const writeIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 1) : this.#ctrl[1]!;
+    let bufferedFrames = writeIdx - readIdx;
+    if (bufferedFrames < 0) {
+      bufferedFrames += this.#capacityFrames;
+    }
+    return {
+      running: this.#context?.state === 'running',
+      sampleRate: this.#context?.sampleRate ?? DEFAULT_SAMPLE_RATE,
+      bufferedFrames,
+      capacityFrames: this.#capacityFrames,
+      underruns: this.#sharedRingActive ? Atomics.load(this.#ctrl, 3) : this.#ctrl[3]!,
+      sharedRingActive: this.#sharedRingActive,
+    };
+  }
+}
