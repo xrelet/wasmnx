@@ -71,7 +71,7 @@ inline constexpr std::array<NvnFormatInfo, 161> kNvnFormatTable = {{
     {0x1f, 1, 1, 1, kNvnFormatFlagsInteger, GpuFormat::R8Sint},                             // 4 R8I
     {0x3f, 2, 1, 1, 0, GpuFormat::R16Float},                                                // 5 R16F
     {0x3f, 2, 1, 1, 0, GpuFormat::R16Unorm},                                                // 6 R16
-    {0x3f, 2, 1, 1, 0, GpuFormat::R16Unorm},                                                // 7 R16SN
+    {0x3f, 2, 1, 1, 0, GpuFormat::R16Snorm},                                                // 7 R16SN
     {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::R16Uint},                            // 8 R16UI
     {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::R16Sint},                            // 9 R16I
     {0x3f, 4, 1, 1, 0, GpuFormat::R32Float},                                                // 10 R32F
@@ -79,40 +79,40 @@ inline constexpr std::array<NvnFormatInfo, 161> kNvnFormatTable = {{
     {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::R32Sint},                            // 12 R32I
     {0x3f, 2, 1, 1, 0, GpuFormat::RG8Unorm},                                                // 13 RG8
     {0x3f, 2, 1, 1, 0, GpuFormat::RG8Snorm},                                                // 14 RG8SN
-    {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG8Unorm},                           // 15 RG8UI
-    {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG8Snorm},                           // 16 RG8I
+    {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG8Uint},                            // 15 RG8UI
+    {0x1f, 2, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG8Sint},                            // 16 RG8I
     {0x3f, 4, 1, 1, 0, GpuFormat::RG16Float},                                               // 17 RG16F
     {0x3f, 4, 1, 1, 0, GpuFormat::RG16Unorm},                                               // 18 RG16
-    {0x3f, 4, 1, 1, 0, GpuFormat::RG16Unorm},                                               // 19 RG16SN
-    {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG16Unorm},                          // 20 RG16UI
-    {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG16Unorm},                          // 21 RG16I
+    {0x3f, 4, 1, 1, 0, GpuFormat::RG16Snorm},                                               // 19 RG16SN
+    {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG16Uint},                           // 20 RG16UI
+    {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG16Sint},                           // 21 RG16I
     {0x3f, 8, 1, 1, 0, GpuFormat::RG32Float},                                               // 22 RG32F
-    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG32Float},                          // 23 RG32UI
-    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG32Float},                          // 24 RG32I
+    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG32Uint},                           // 23 RG32UI
+    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RG32Sint},                           // 24 RG32I
     {0x04, 3, 1, 1, 0, GpuFormat::RGBA8Unorm},                                              // 25 RGB8
     {0x04, 3, 1, 1, 0, GpuFormat::RGBA8Snorm},                                              // 26 RGB8SN
     {0x04, 3, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA8Uint},                          // 27 RGB8UI
     {0x04, 3, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA8Sint},                          // 28 RGB8I
     {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Float},                                             // 29 RGB16F
     {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 30 RGB16
-    {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 31 RGB16SN
-    {0x04, 6, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Unorm},                        // 32 RGB16UI
-    {0x04, 6, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Unorm},                        // 33 RGB16I
-    {0x05, 12, 1, 1, 0, GpuFormat::RGBA32Float},                                            // 34 RGB32F
-    {0x05, 12, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA32Uint},                        // 35 RGB32UI
-    {0x05, 12, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA32Uint},                        // 36 RGB32I
+    {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Snorm},                                             // 31 RGB16SN
+    {0x04, 6, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Uint},                         // 32 RGB16UI
+    {0x04, 6, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Sint},                         // 33 RGB16I
+    {0x05, 12, 1, 1, 0, GpuFormat::RGB32Float},                                             // 34 RGB32F
+    {0x05, 12, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGB32Uint},                         // 35 RGB32UI
+    {0x05, 12, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGB32Sint},                         // 36 RGB32I
     {0x3f, 4, 1, 1, 0, GpuFormat::RGBA8Unorm},                                              // 37 RGBA8
     {0x3f, 4, 1, 1, 0, GpuFormat::RGBA8Snorm},                                              // 38 RGBA8SN
     {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA8Uint},                          // 39 RGBA8UI
     {0x1f, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA8Sint},                          // 40 RGBA8I
     {0x3f, 8, 1, 1, 0, GpuFormat::RGBA16Float},                                             // 41 RGBA16F
     {0x3f, 8, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 42 RGBA16
-    {0x3f, 8, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 43 RGBA16SN
-    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Unorm},                        // 44 RGBA16UI
-    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Unorm},                        // 45 RGBA16I
+    {0x3f, 8, 1, 1, 0, GpuFormat::RGBA16Snorm},                                             // 43 RGBA16SN
+    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Uint},                         // 44 RGBA16UI
+    {0x1f, 8, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA16Sint},                         // 45 RGBA16I
     {0x3f, 16, 1, 1, 0, GpuFormat::RGBA32Float},                                            // 46 RGBA32F
     {0x1f, 16, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA32Uint},                        // 47 RGBA32UI
-    {0x1f, 16, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA32Uint},                        // 48 RGBA32I
+    {0x1f, 16, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGBA32Sint},                        // 48 RGBA32I
     {0x13, 1, 1, 1, kNvnFormatFlagsStencil, GpuFormat::D24UnormS8Uint},                     // 49 STENCIL8
     {0x13, 2, 1, 1, kNvnFormatFlagsDepth, GpuFormat::D16Unorm},                             // 50 DEPTH16
     {0x13, 4, 1, 1, kNvnFormatFlagsNoAlpha | kNvnFormatFlagsDepth, GpuFormat::D24UnormS8Uint}, // 51 DEPTH24
@@ -161,8 +161,8 @@ inline constexpr std::array<NvnFormatInfo, 161> kNvnFormatTable = {{
     {0x04, 3, 1, 1, 0, GpuFormat::RGBA8Sint},                                               // 94 RGB8_I2F
     {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 95 RGB16_UI2F
     {0x04, 6, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 96 RGB16_I2F
-    {0x04, 12, 1, 1, 0, GpuFormat::RGBA32Uint},                                             // 97 RGB32_UI2F
-    {0x04, 12, 1, 1, 0, GpuFormat::RGBA32Uint},                                             // 98 RGB32_I2F
+    {0x04, 12, 1, 1, 0, GpuFormat::RGB32Uint},                                              // 97 RGB32_UI2F
+    {0x04, 12, 1, 1, 0, GpuFormat::RGB32Sint},                                              // 98 RGB32_I2F
     {0x04, 4, 1, 1, 0, GpuFormat::RGBA8Uint},                                               // 99 RGBA8_UI2F
     {0x04, 4, 1, 1, 0, GpuFormat::RGBA8Sint},                                               // 100 RGBA8_I2F
     {0x04, 8, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 101 RGBA16_UI2F
@@ -237,6 +237,53 @@ inline const NvnFormatInfo& GetNvnFormatInfo(i32 format) {
 inline GpuFormat NvnFormatToGpuFormat(i32 format) {
     return GetNvnFormatInfo(format).gpu_format;
 }
+
+// NVN 1-based depth/compare func (1=NEVER..8=ALWAYS) -> 0-based gpu_cmd (0..7)
+inline u32 NvnCompareFuncToGpu(u32 nvn_func) {
+    return (nvn_func >= 1u && nvn_func <= 8u) ? (nvn_func - 1u) : 1u;
+}
+
+// NVN blend factor -> 0-based gpu_cmd WebGPU blend factor index
+inline u32 NvnBlendFactorToGpu(u32 nvn_factor) {
+    switch (nvn_factor) {
+        case 1u:    return 0u;   // ZERO
+        case 2u:    return 1u;   // ONE
+        case 3u:    return 2u;   // SRC_COLOR
+        case 4u:    return 3u;   // ONE_MINUS_SRC_COLOR
+        case 5u:    return 4u;   // SRC_ALPHA
+        case 6u:    return 5u;   // ONE_MINUS_SRC_ALPHA
+        case 7u:    return 6u;   // DST_ALPHA
+        case 8u:    return 7u;   // ONE_MINUS_DST_ALPHA
+        case 9u:    return 8u;   // DST_COLOR
+        case 10u:   return 9u;   // ONE_MINUS_DST_COLOR
+        case 11u:   return 10u;  // SRC_ALPHA_SATURATE
+        case 0x61u:              // CONSTANT_COLOR
+        case 0x63u: return 11u;  // CONSTANT_ALPHA
+        case 0x62u:              // ONE_MINUS_CONSTANT_COLOR
+        case 0x64u: return 12u;  // ONE_MINUS_CONSTANT_ALPHA
+        default:    return 1u;   // ONE
+    }
+}
+
+// NVN 1-based blend equation (1=ADD..5=MAX) -> 0-based gpu_cmd (0..4)
+inline u32 NvnBlendOpToGpu(u32 nvn_op) {
+    return (nvn_op >= 1u && nvn_op <= 5u) ? (nvn_op - 1u) : 0u;
+}
+
+// NVN wrap mode -> gpu_cmd address mode (0=repeat, 1=mirror-repeat, 2=clamp-to-edge)
+inline u32 NvnWrapModeToGpu(u32 nvn_wrap) {
+    switch (nvn_wrap) {
+        case 1u: return 0u;  // REPEAT
+        case 7u: return 1u;  // MIRRORED_REPEAT
+        default: return 2u;  // CLAMP / CLAMP_TO_EDGE / CLAMP_TO_BORDER / MIRROR_CLAMP*
+    }
+}
+
+// NVN min filter (0=NEAREST, 1=LINEAR, 2=NEAREST_MIP_NEAREST, 3=LINEAR_MIP_NEAREST,
+// 4=NEAREST_MIP_LINEAR, 5=LINEAR_MIP_LINEAR) -> 0=nearest, 1=linear
+inline u32 NvnMinFilterToGpu(u32 nvn_min) { return (nvn_min & 1u) ? 1u : 0u; }
+inline u32 NvnMagFilterToGpu(u32 nvn_mag) { return (nvn_mag & 1u) ? 1u : 0u; }
+inline u32 NvnMipFilterFromMin(u32 nvn_min) { return (nvn_min == 1u || nvn_min >= 4u) ? 1u : 0u; }
 
 // Tegra X1 NVN DeviceInfo values (105 properties)
 inline constexpr std::array<i32, 105> kNvnDeviceInfoValues = {

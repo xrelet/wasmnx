@@ -1,6 +1,7 @@
 export const GPU_CMD_STREAM_MAGIC = 0x574e5847; // "WNXG"
 export const GPU_CMD_STREAM_VERSION = 1;
 export const GPU_CMD_STREAM_HEADER_SIZE = 16;
+export const GPU_PRESENT_FLAG_FLIP_Y = 1;
 
 export const GpuCmdOp = {
   Nop: 0,
@@ -95,6 +96,21 @@ export const GpuFormat = {
   RGB565Unorm: 53,
   RGBA4Unorm: 54,
   RGB5A1Unorm: 55,
+  RGB32Float: 56,
+  RGB32Uint: 57,
+  RGB32Sint: 58,
+  RG32Uint: 59,
+  RG32Sint: 60,
+  RGBA32Sint: 61,
+  RG8Uint: 62,
+  RG8Sint: 63,
+  R16Snorm: 64,
+  RG16Snorm: 65,
+  RG16Uint: 66,
+  RG16Sint: 67,
+  RGBA16Snorm: 68,
+  RGBA16Uint: 69,
+  RGBA16Sint: 70,
 } as const;
 export type GpuFormat = (typeof GpuFormat)[keyof typeof GpuFormat];
 
@@ -162,7 +178,7 @@ export const GPU_CMD_SIZES = {
   DrawElements: 40,
   DispatchCompute: 24,
   CopyBufferToBuffer: 40,
-  CopyBufferToTexture: 64,
+  CopyBufferToTexture: 56,
   CopyTextureToTexture: 72,
   Present: 32,
   SignalSync: 24,
@@ -281,16 +297,16 @@ export const GPU_CMD_OFFSETS = {
   CopyTextureToTexture: {
     srcTex: 0x08,
     dstTex: 0x0c,
-    srcMip: 0x10,
-    srcLayer: 0x14,
-    dstMip: 0x18,
-    dstLayer: 0x1c,
-    srcX: 0x20,
-    srcY: 0x24,
-    srcZ: 0x28,
-    dstX: 0x2c,
-    dstY: 0x30,
-    dstZ: 0x34,
+    srcX: 0x10,
+    srcY: 0x14,
+    srcZ: 0x18,
+    srcMip: 0x1c,
+    srcLayer: 0x20,
+    dstX: 0x24,
+    dstY: 0x28,
+    dstZ: 0x2c,
+    dstMip: 0x30,
+    dstLayer: 0x34,
     w: 0x38,
     h: 0x3c,
     d: 0x40,
@@ -368,6 +384,21 @@ const FORMAT_TABLE: Readonly<Record<number, GpuFormatInfo>> = {
   [GpuFormat.RGB565Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgb565' },
   [GpuFormat.RGBA4Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgba4' },
   [GpuFormat.RGB5A1Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgb5a1' },
+  [GpuFormat.RGB32Float]: { webgpuFormat: 'rgba32float', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB32Uint]: { webgpuFormat: 'rgba32uint', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB32Sint]: { webgpuFormat: 'rgba32sint', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG32Uint]: { webgpuFormat: 'rg32uint', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG32Sint]: { webgpuFormat: 'rg32sint', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGBA32Sint]: { webgpuFormat: 'rgba32sint', bytesPerBlock: 16, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG8Uint]: { webgpuFormat: 'rg8uint', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG8Sint]: { webgpuFormat: 'rg8sint', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.R16Snorm]: { webgpuFormat: 'r16float', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG16Snorm]: { webgpuFormat: 'rg16float', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG16Uint]: { webgpuFormat: 'rg16uint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RG16Sint]: { webgpuFormat: 'rg16sint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGBA16Snorm]: { webgpuFormat: 'rgba16float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGBA16Uint]: { webgpuFormat: 'rgba16uint', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGBA16Sint]: { webgpuFormat: 'rgba16sint', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
 };
 
 const FALLBACK_FORMAT_INFO: GpuFormatInfo = {
@@ -386,12 +417,21 @@ export function getGpuFormatInfo(format: GpuFormat): GpuFormatInfo {
 export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
   switch (format) {
     case GpuFormat.R8Unorm:
-      return 'unorm8x2';
     case GpuFormat.RG8Unorm:
       return 'unorm8x2';
+    case GpuFormat.R8Snorm:
+    case GpuFormat.RG8Snorm:
+      return 'snorm8x2';
+    case GpuFormat.R8Uint:
+    case GpuFormat.RG8Uint:
+      return 'uint8x2';
+    case GpuFormat.R8Sint:
+    case GpuFormat.RG8Sint:
+      return 'sint8x2';
     case GpuFormat.RGBA8Unorm:
     case GpuFormat.RGBA8UnormSrgb:
     case GpuFormat.BGRA8Unorm:
+    case GpuFormat.BGRA8UnormSrgb:
       return 'unorm8x4';
     case GpuFormat.RGBA8Snorm:
       return 'snorm8x4';
@@ -402,12 +442,30 @@ export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
     case GpuFormat.R16Unorm:
     case GpuFormat.RG16Unorm:
       return 'unorm16x2';
+    case GpuFormat.R16Snorm:
+    case GpuFormat.RG16Snorm:
+      return 'snorm16x2';
+    case GpuFormat.R16Uint:
+    case GpuFormat.RG16Uint:
+      return 'uint16x2';
+    case GpuFormat.R16Sint:
+    case GpuFormat.RG16Sint:
+      return 'sint16x2';
+    case GpuFormat.R16Float:
     case GpuFormat.RG16Float:
       return 'float16x2';
     case GpuFormat.RGBA16Unorm:
       return 'unorm16x4';
+    case GpuFormat.RGBA16Snorm:
+      return 'snorm16x4';
+    case GpuFormat.RGBA16Uint:
+      return 'uint16x4';
+    case GpuFormat.RGBA16Sint:
+      return 'sint16x4';
     case GpuFormat.RGBA16Float:
       return 'float16x4';
+    case GpuFormat.RGB10A2Unorm:
+      return 'unorm10-10-10-2';
     case GpuFormat.R32Float:
       return 'float32';
     case GpuFormat.R32Uint:
@@ -416,10 +474,23 @@ export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
       return 'sint32';
     case GpuFormat.RG32Float:
       return 'float32x2';
+    case GpuFormat.RG32Uint:
+      return 'uint32x2';
+    case GpuFormat.RG32Sint:
+      return 'sint32x2';
+    case GpuFormat.RGB32Float:
+      return 'float32x3';
+    case GpuFormat.RGB32Uint:
+      return 'uint32x3';
+    case GpuFormat.RGB32Sint:
+      return 'sint32x3';
     case GpuFormat.RGBA32Float:
       return 'float32x4';
     case GpuFormat.RGBA32Uint:
       return 'uint32x4';
+    case GpuFormat.RGBA32Sint:
+      return 'sint32x4';
+    case GpuFormat.Unknown:
     default:
       return 'float32x3';
   }
@@ -493,34 +564,61 @@ export class GpuCmdStreamReader {
     }
 
     if (remaining >= GPU_CMD_STREAM_HEADER_SIZE) {
-      const declaredBytes = this.#view.getUint32(this.#start + 8, true);
+      // Canonical C++ GpuCmdStreamHeader (gpu_cmd_writer.hpp):
+      //   +0: magic, +4: version, +8: packet_count, +12: total_bytes (multiple of 8)
+      const packetCount = this.#view.getUint32(this.#start + 8, true);
+      const totalBytes = this.#view.getUint32(this.#start + 12, true);
       const after16 = this.#start + GPU_CMD_STREAM_HEADER_SIZE;
-      const matchesTotal = declaredBytes === remaining;
-      const matchesPayload = declaredBytes === remaining - GPU_CMD_STREAM_HEADER_SIZE;
+      const payloadOk = after16 === this.#end || this.#isPlausiblePacket(after16);
+
       if (
-        (matchesTotal || matchesPayload) &&
-        (after16 === this.#end || this.#isPlausiblePacket(after16))
+        payloadOk &&
+        (totalBytes & 7) === 0 &&
+        totalBytes === remaining &&
+        packetCount <= (totalBytes - GPU_CMD_STREAM_HEADER_SIZE) / GPU_CMD_SIZES.Header
       ) {
         this.#cursor = after16;
-        if (matchesPayload) {
-          this.#end = after16 + declaredBytes;
+        return;
+      }
+
+      // Compatibility with legacy 16-byte headers that stored byte length at +8 and count at +12.
+      if (
+        payloadOk &&
+        (packetCount & 7) === 0 &&
+        (packetCount === remaining || packetCount === remaining - GPU_CMD_STREAM_HEADER_SIZE)
+      ) {
+        this.#cursor = after16;
+        if (packetCount === remaining - GPU_CMD_STREAM_HEADER_SIZE) {
+          this.#end = after16 + packetCount;
         }
         return;
       }
-      if (declaredBytes >= GPU_CMD_STREAM_HEADER_SIZE && declaredBytes < remaining && this.#isPlausiblePacket(after16)) {
-        this.#cursor = after16;
-        this.#end = this.#start + declaredBytes;
+
+      // 8-byte minimal header (magic + version followed directly by packets).
+      if (this.#isPlausiblePacket(this.#start + 8)) {
+        this.#cursor = this.#start + 8;
         return;
       }
+
+      // Canonical C++ 16-byte header embedded inside an oversized backing buffer.
+      if (
+        payloadOk &&
+        (totalBytes & 7) === 0 &&
+        totalBytes >= GPU_CMD_STREAM_HEADER_SIZE &&
+        totalBytes < remaining &&
+        packetCount <= (totalBytes - GPU_CMD_STREAM_HEADER_SIZE) / GPU_CMD_SIZES.Header
+      ) {
+        this.#cursor = after16;
+        this.#end = this.#start + totalBytes;
+        return;
+      }
+
+      this.#cursor = after16;
+      return;
     }
 
     if (this.#isPlausiblePacket(this.#start + 8)) {
       this.#cursor = this.#start + 8;
-      return;
-    }
-
-    if (remaining >= GPU_CMD_STREAM_HEADER_SIZE) {
-      this.#cursor = this.#start + GPU_CMD_STREAM_HEADER_SIZE;
     }
   }
 
@@ -943,8 +1041,53 @@ export class GpuCmdStreamBuilder {
     return this;
   }
 
-  present(texId: number, cropX = 0, cropY = 0, cropW = 0, cropH = 0, swapInterval = 1): this {
-    const base = this.#beginPacket(GpuCmdOp.Present, GPU_CMD_SIZES.Present);
+  copyTextureToTexture(params: {
+    srcTex: number;
+    dstTex: number;
+    srcX?: number;
+    srcY?: number;
+    srcZ?: number;
+    srcMip?: number;
+    srcLayer?: number;
+    dstX?: number;
+    dstY?: number;
+    dstZ?: number;
+    dstMip?: number;
+    dstLayer?: number;
+    w: number;
+    h: number;
+    d?: number;
+  }): this {
+    const base = this.#beginPacket(GpuCmdOp.CopyTextureToTexture, GPU_CMD_SIZES.CopyTextureToTexture);
+    const o = GPU_CMD_OFFSETS.CopyTextureToTexture;
+    this.#view.setUint32(base + o.srcTex, params.srcTex, true);
+    this.#view.setUint32(base + o.dstTex, params.dstTex, true);
+    this.#view.setUint32(base + o.srcX, params.srcX ?? 0, true);
+    this.#view.setUint32(base + o.srcY, params.srcY ?? 0, true);
+    this.#view.setUint32(base + o.srcZ, params.srcZ ?? 0, true);
+    this.#view.setUint32(base + o.srcMip, params.srcMip ?? 0, true);
+    this.#view.setUint32(base + o.srcLayer, params.srcLayer ?? 0, true);
+    this.#view.setUint32(base + o.dstX, params.dstX ?? 0, true);
+    this.#view.setUint32(base + o.dstY, params.dstY ?? 0, true);
+    this.#view.setUint32(base + o.dstZ, params.dstZ ?? 0, true);
+    this.#view.setUint32(base + o.dstMip, params.dstMip ?? 0, true);
+    this.#view.setUint32(base + o.dstLayer, params.dstLayer ?? 0, true);
+    this.#view.setUint32(base + o.w, params.w, true);
+    this.#view.setUint32(base + o.h, params.h, true);
+    this.#view.setUint32(base + o.d, params.d ?? 1, true);
+    return this;
+  }
+
+  present(
+    texId: number,
+    cropX = 0,
+    cropY = 0,
+    cropW = 0,
+    cropH = 0,
+    swapInterval = 1,
+    flags = 0,
+  ): this {
+    const base = this.#beginPacket(GpuCmdOp.Present, GPU_CMD_SIZES.Present, flags);
     const o = GPU_CMD_OFFSETS.Present;
     this.#view.setUint32(base + o.texId, texId, true);
     this.#view.setUint32(base + o.swapInterval, swapInterval, true);
@@ -967,8 +1110,8 @@ export class GpuCmdStreamBuilder {
     if (this.#withHeader) {
       this.#view.setUint32(0, GPU_CMD_STREAM_MAGIC, true);
       this.#view.setUint32(4, GPU_CMD_STREAM_VERSION, true);
-      this.#view.setUint32(8, this.#cursor, true);
-      this.#view.setUint32(12, this.#packetCount, true);
+      this.#view.setUint32(8, this.#packetCount, true);
+      this.#view.setUint32(12, this.#cursor, true);
     }
     return this.#bytes.slice(0, this.#cursor);
   }

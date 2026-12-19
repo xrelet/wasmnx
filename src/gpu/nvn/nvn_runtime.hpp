@@ -171,17 +171,17 @@ struct NvnQueueState {
     u32 fs_id = 0;
     u32 cs_id = 0;
     u32 cull_mode = 0;
-    u32 front_face = 0;  // 0=CCW, 1=CW
+    bool front_face_ccw = true;  // NVN default: CCW
     u32 depth_test = 0;
     u32 depth_write = 1;
-    u32 depth_func = 2;  // LESS
+    u32 depth_func = 1;  // 0-based gpu_cmd: LESS
     u32 blend_enable = 0;
-    u32 blend_src_rgb = 2;  // ONE
-    u32 blend_dst_rgb = 1;  // ZERO
-    u32 blend_op_rgb = 1;   // ADD
-    u32 blend_src_a = 2;
-    u32 blend_dst_a = 1;
-    u32 blend_op_a = 1;
+    u32 blend_src_rgb = 1;  // 0-based gpu_cmd: ONE
+    u32 blend_dst_rgb = 0;  // 0-based gpu_cmd: ZERO
+    u32 blend_op_rgb = 0;   // 0-based gpu_cmd: ADD
+    u32 blend_src_a = 1;
+    u32 blend_dst_a = 0;
+    u32 blend_op_a = 0;
     u32 color_write_mask = 0xFu;
 
     std::vector<GpuVertexAttrib> vertex_attribs;
@@ -189,7 +189,7 @@ struct NvnQueueState {
 
     f32 vp_x = 0.0f, vp_y = 0.0f, vp_w = 1280.0f, vp_h = 720.0f;
     f32 depth_near = 0.0f, depth_far = 1.0f;
-    i32 sc_x = 0, sc_y = 0, sc_w = 1280, sc_h = 720;
+    i32 sc_x = 0, sc_y = 0, sc_w = 16384, sc_h = 16384;
 
     u32 active_tex_pool_id = 0;
     u32 active_samp_pool_id = 0;

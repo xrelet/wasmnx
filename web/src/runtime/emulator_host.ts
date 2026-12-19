@@ -349,9 +349,15 @@ export class EmulatorHost {
 
   constructor(canvas: HTMLCanvasElement) {
     this.#capabilities = detectPlatformCapabilities();
-    this.#gpu = new WebGpuExecutor(canvas, (syncId, value) => {
-      this.#appendLog('GPU', 'info', `SignalSync #${syncId} = ${value.toString()}`);
-    });
+    this.#gpu = new WebGpuExecutor(
+      canvas,
+      (syncId, value) => {
+        this.#appendLog('GPU', 'info', `SignalSync #${syncId} = ${value.toString()}`);
+      },
+      (errorMsg) => {
+        this.#appendLog('GPU', 'error', `WebGPU error: ${errorMsg}`);
+      },
+    );
     this.#videoBridge = new NvdecWebCodecsBridge((level, msg) => {
       this.#appendLog('GPU', level, `[nvdec] ${msg}`);
     });
@@ -1945,9 +1951,13 @@ export class EmulatorHost {
     if (gpuBytes > 16 && this.#gpu.isReady) {
       const gpuPtr = Number(emu._wasmnx_emu_gpu_cmds_ptr());
       const ramBytes = new Uint8Array(emu.wasmMemory.buffer);
+      const prevFrames = this.#gpu.getStats().frameCount;
       try {
         this.#gpu.executeStream(emu.wasmMemory.buffer, ramBytes, gpuPtr, gpuBytes);
-        this.#countPresentedFrame();
+        const presented = this.#gpu.getStats().frameCount - prevFrames;
+        for (let i = 0; i < presented; i += 1) {
+          this.#countPresentedFrame();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.#appendLog('GPU', 'error', `WebGPU executeStream fault: ${msg}`);

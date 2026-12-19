@@ -13,6 +13,7 @@ namespace wasmnx::gpu {
 
 inline constexpr u32 kGpuCmdStreamMagic   = 0x574E5847u;  // "WNXG"
 inline constexpr u32 kGpuCmdStreamVersion = 1;
+inline constexpr u16 kGpuPresentFlagFlipY = 1u << 0;
 
 enum class GpuCmdOp : u16 {
     Nop                  = 0,
@@ -112,6 +113,21 @@ enum class GpuFormat : u32 {
     RGB565Unorm     = 53,
     RGBA4Unorm      = 54,
     RGB5A1Unorm     = 55,
+    RGB32Float      = 56,
+    RGB32Uint       = 57,
+    RGB32Sint       = 58,
+    RG32Uint        = 59,
+    RG32Sint        = 60,
+    RGBA32Sint      = 61,
+    RG8Uint         = 62,
+    RG8Sint         = 63,
+    R16Snorm        = 64,
+    RG16Snorm       = 65,
+    RG16Uint        = 66,
+    RG16Sint        = 67,
+    RGBA16Snorm     = 68,
+    RGBA16Uint      = 69,
+    RGBA16Sint      = 70,
 };
 
 enum class GpuTopology : u32 {
