@@ -56,6 +56,7 @@ interface EmscriptenRecompilerModule {
       interposeLibc?: boolean;
       runOptimizations?: boolean;
       extraEntryOffsets?: number[];
+      includeImage?: boolean;
     },
   ) => EmbindRecompileResult;
 }
@@ -128,6 +129,7 @@ function invokeRecompiler(
       interposeLibc,
       runOptimizations: true,
       extraEntryOffsets: [0],
+      includeImage: false,
     });
     if (!res.ok) {
       throw new Error(res.error || 'WASM64 NSO recompilation failed.');
