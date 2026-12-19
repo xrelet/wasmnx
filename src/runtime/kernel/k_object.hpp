@@ -196,6 +196,25 @@ public:
         return true;
     }
 
+    // Direct host write into backing physical pages (works even when owner permission is None/Read)
+    bool WriteHost(u64 offset, const void* src, u64 size) {
+        if (!mem_ || offset + size > size_) return false;
+        const u8* in = static_cast<const u8*>(src);
+        u64 cur = offset;
+        u64 rem = size;
+        while (rem > 0) {
+            std::size_t p_idx = static_cast<std::size_t>(cur >> abi::kPageShift);
+            if (p_idx >= phys_pages_.size()) return false;
+            u64 p_off = cur & abi::kPageMask;
+            u64 chunk = std::min(rem, abi::kPageSize - p_off);
+            std::memcpy(mem_->RamData() + phys_pages_[p_idx] + p_off, in, static_cast<std::size_t>(chunk));
+            in += chunk;
+            cur += chunk;
+            rem -= chunk;
+        }
+        return true;
+    }
+
 private:
     GuestMemory* mem_ = nullptr;
     VAddr owner_va_ = 0;
@@ -357,6 +376,8 @@ public:
     void SetWaitDeadlineTick(u64 t) { wait_deadline_tick_ = t; }
     bool HasWaitDeadline() const { return has_wait_deadline_; }
     void SetHasWaitDeadline(bool b) { has_wait_deadline_ = b; }
+    bool IsSleeping() const { return is_sleeping_; }
+    void SetSleeping(bool s) { is_sleeping_ = s; }
 
 private:
     u32 slot_ = 0;
@@ -377,6 +398,7 @@ private:
     std::vector<std::shared_ptr<KSynchronizationObject>> wait_sync_objs_;
     u64 wait_deadline_tick_ = 0;
     bool has_wait_deadline_ = false;
+    bool is_sleeping_ = false;
 };
 
 // Horizon process handle table (up to 1024 concurrent live handles)

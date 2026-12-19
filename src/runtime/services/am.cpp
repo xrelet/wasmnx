@@ -114,6 +114,42 @@ u64 ActiveMainApplicationId(HorizonServices& services, HorizonKernel& kernel) {
     return kernel.Process().ProgramId();
 }
 
+class LockAccessorService final : public IService {
+public:
+    LockAccessorService() : event_(KEventPair::Create(true)) {}
+    const char* Name() const override { return "ILockAccessor"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 1: {  // TryLock(bool return_handle) -> (bool is_locked, CopyHandle event)
+                bool return_handle = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                locked_ = true;
+                ctx.resp.Push<u8>(1);
+                if (return_handle) {
+                    return ctx.PushCopyHandle(event_.readable);
+                }
+                return svc_result::kSuccess;
+            }
+            case 2: {  // Unlock
+                locked_ = false;
+                return svc_result::kSuccess;
+            }
+            case 3:  // GetEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 4: {  // IsLocked -> bool
+                ctx.resp.Push<u8>(locked_ ? 1 : 0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+    bool locked_ = false;
+};
+
 class CommonStateGetterService final : public IService {
 public:
     explicit CommonStateGetterService(HorizonServices& services)
@@ -173,6 +209,9 @@ public:
                 return svc_result::kSuccess;
             case 13:  // GetAcquiredSleepLockEvent
                 return ctx.PushCopyHandle(sleep_lock_event_.readable);
+            case 31:  // GetReaderLockAccessorEx -> ILockAccessor
+            case 32:  // GetWriterLockAccessorEx -> ILockAccessor
+                return ctx.PushInterface(std::make_shared<LockAccessorService>());
             case 50:  // IsVrModeEnabled -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -191,6 +230,10 @@ public:
                 return svc_result::kSuccess;
             case 300:  // GetSettingsPlatformRegion
                 ctx.resp.Push<u8>(1);  // Global
+                return svc_result::kSuccess;
+            case 610:  // FW 20.0+
+            case 611:  // FW 20.0+
+                ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
@@ -278,6 +321,9 @@ public:
                 return svc_result::kSuccess;
             case 91:  // GetAccumulatedSuspendedTickChangedEvent
                 return ctx.PushCopyHandle(suspended_tick_event_.readable);
+            case 230:  // FW 20.0+
+            case 240:  // FW 20.0+
+                return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
@@ -361,39 +407,6 @@ public:
                 return svc_result::kSuccess;
         }
     }
-};
-
-class LockAccessorService final : public IService {
-public:
-    LockAccessorService() : event_(KEventPair::Create(true)) {}
-    const char* Name() const override { return "ILockAccessor"; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 1: {  // TryLock(bool return_handle) -> (bool locked, CopyHandle event)
-                locked_ = true;
-                ctx.resp.Push<u8>(1);
-                return ctx.PushCopyHandle(event_.readable);
-            }
-            case 2: {  // Unlock
-                locked_ = false;
-                return svc_result::kSuccess;
-            }
-            case 3: {  // GetEvent -> CopyHandle
-                return ctx.PushCopyHandle(event_.readable);
-            }
-            case 4: {  // IsLocked -> bool
-                ctx.resp.Push<u8>(locked_ ? 1 : 0);
-                return svc_result::kSuccess;
-            }
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    KEventPair event_;
-    bool locked_ = false;
 };
 
 class LibraryAppletAccessorService final : public IService {
@@ -872,6 +885,10 @@ public:
                 ctx.resp.Push<u64>(services_.RequestedLaunchTitleId());
                 return svc_result::kSuccess;
             }
+            case 350: {  // FW 20.0+ -> u16(0)
+                ctx.resp.Push<u16>(0);
+                return svc_result::kSuccess;
+            }
             default:
                 return svc_result::kSuccess;
         }
@@ -1199,6 +1216,7 @@ public:
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<LibraryAppletSelfAccessorService>(services_));
             case 21:
+            case 22:
             case 23:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
             case 1000: return ctx.PushInterface(std::make_shared<DebugFunctionsService>());
             default:   return sf_result::kUnknownCommandId;

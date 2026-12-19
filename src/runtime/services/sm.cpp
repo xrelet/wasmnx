@@ -431,6 +431,27 @@ void HorizonServices::MountRomFs(std::shared_ptr<fs::IStorage> romfs_storage) {
     }
 }
 
+void HorizonServices::SetSystemDataRomFsProvider(SystemDataRomFsProvider provider) {
+    std::lock_guard lock(applet_mutex_);
+    system_data_provider_ = std::move(provider);
+    system_data_cache_.clear();
+}
+
+std::shared_ptr<fs::IStorage> HorizonServices::OpenSystemDataRomFs(u64 data_id) const {
+    std::lock_guard lock(applet_mutex_);
+    if (auto it = system_data_cache_.find(data_id); it != system_data_cache_.end()) {
+        return it->second;
+    }
+    if (!system_data_provider_) {
+        return nullptr;
+    }
+    auto st = system_data_provider_(data_id);
+    if (st) {
+        system_data_cache_[data_id] = st;
+    }
+    return st;
+}
+
 void HorizonServices::AddVsyncHook(std::function<void()> hook) {
     if (hook) {
         vsync_hooks_.push_back(std::move(hook));
@@ -500,13 +521,14 @@ public:
                             "friend:a", "friend:m", "friend:s", "prepo:a", "prepo:m", "prepo:s",
                             "nifm:a", "nifm:s", "bsd:a", "bsd:s", "bsdcfg", "hid:dbg", "hid:sys",
                             "caps:a", "caps:c", "caps:sc", "caps:ss", "pl:s",
-                            "ns:am2", "ns:su", "mii:e", "miiimg", "psm", "lbl",
-                            "pdm:qry", "news:m", "notif:s", "bcat:m", "nim:shp",
+                            "ns:am2", "ns:su", "ns:vm", "mii:e", "miiimg", "psm", "lbl",
+                            "pdm:qry", "news:m", "news:p", "news:c", "news:a", "news:v",
+                            "notif:s", "bcat:m", "nim:shp",
                             "olsc:s", "ovln:snd", "npns:s", "btm:sys", "erpt:c", "erpt:r",
                             "fatal:u", "ngc:u", "ngct:s", "ldn:m", "ldn:s", "lp2p:m",
                             "nfc:sys", "nfp:sys", "irs", "audctl", "audin:u", "ntc",
                             "nsd:u", "htc", "htc:tenv", "htcs:sys", "capmtp", "mig:usr",
-                            "eupld:r", "banana", "sfdnsres",
+                            "eupld:r", "banana", "sfdnsres", "stpl:u", "stpl:sys",
                         };
                         for (std::string_view priv : kPrivilegedServices) {
                             if (svc_name == priv) {

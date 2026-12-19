@@ -60,6 +60,7 @@ constexpr u64 kHidKeyboardOffset    = 0x03800;
 constexpr u64 kHidNpadsOffset       = 0x09A00;
 constexpr u64 kHidNpadStride        = 0x05000;
 constexpr u64 kHidGestureOffset     = 0x3BA00;
+constexpr u64 kHidNpadSysExtOffset  = 0x3E200;  // FW 18+/20+ NpadSystemCommonState (+0x08 hold_type, +0x0C valid=1)
 
 constexpr u64 kNpadFullKeyRingOff   = 0x028;
 constexpr u64 kNpadHandheldRingOff  = 0x028 + sizeof(HidNpadRingLifo);      // 0x378
@@ -76,6 +77,13 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
     shmem.WriteHost(kHidMouseOffset, &hdr, sizeof(hdr));
     shmem.WriteHost(kHidKeyboardOffset, &hdr, sizeof(hdr));
     shmem.WriteHost(kHidGestureOffset, &hdr, sizeof(hdr));
+
+    // FW 18+/20+ NpadSystemCommonState at 0x3E200 (+0x08 = hold_type/mode, +0x0C = is_valid = 1)
+    {
+        std::array<u8, 0x10> npad_sys_ext{};
+        npad_sys_ext[0x0C] = 1;
+        shmem.WriteHost(kHidNpadSysExtOffset, npad_sys_ext.data(), npad_sys_ext.size());
+    }
 
     // Initialize Player 1 (index 0, FullKey/ProController) and Handheld (index 8) as connected!
     for (u32 idx = 0; idx < 10; ++idx) {

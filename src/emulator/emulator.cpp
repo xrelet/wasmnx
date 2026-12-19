@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 #include "common/nso_format.hpp"
 #include "interpose/libc_hooks.hpp"
@@ -94,6 +95,9 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
         services_.AttachSharedFont(packer.SharedMemory(), entries);
     }
     firmware_ = std::move(fw);
+    services_.SetSystemDataRomFsProvider([this](u64 data_id) -> std::shared_ptr<runtime::fs::IStorage> {
+        return firmware_ ? firmware_->OpenSystemDataRomFs(data_id, keys_) : nullptr;
+    });
     return true;
 }
 
@@ -134,6 +138,41 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
     }
     services_.SetSystemAppletKind(applet_id);
 
+    // Push Horizon CommonArguments (0x20B) + applet-specific InData storages for system/library applets
+    auto push_common_args = [&](u32 version, u32 library_version, u32 theme_color) {
+        std::vector<u8> common_args(0x20, 0);
+        const u32 size = 0x20;
+        const u8 play_startup_sound = 1;
+        const u64 system_tick = 0;
+        std::memcpy(common_args.data() + 0x00, &version, sizeof(version));
+        std::memcpy(common_args.data() + 0x04, &size, sizeof(size));
+        std::memcpy(common_args.data() + 0x08, &library_version, sizeof(library_version));
+        std::memcpy(common_args.data() + 0x0C, &theme_color, sizeof(theme_color));
+        common_args[0x10] = play_startup_sound;
+        std::memcpy(common_args.data() + 0x18, &system_tick, sizeof(system_tick));
+        services_.PushLibraryAppletInData(std::move(common_args));
+    };
+
+    if (program_id == 0x0100000000001000ULL) {  // qlaunch (Home Menu)
+        push_common_args(3, 0, 3);
+    } else if (program_id == 0x0100000000001008ULL) {  // swkbd (Software Keyboard)
+        push_common_args(1, 0x10007u, 0);
+        std::vector<u8> swkbd_cfg(0x4D0, 0);
+        // SwkbdConfigNew: type=0 (Normal), string_length_max=32 @ 0x3AC, use_utf8=1 @ 0x3B8
+        const u32 max_len = 32;
+        std::memcpy(swkbd_cfg.data() + 0x3AC, &max_len, sizeof(max_len));
+        swkbd_cfg[0x3B8] = 1;
+        services_.PushLibraryAppletInData(std::move(swkbd_cfg));
+    } else if (program_id == 0x0100000000001009ULL) {  // miiEdit (Mii Editor)
+        push_common_args(1, 0x1u, 0);
+        std::vector<u8> mii_arg(0x100, 0);
+        const u32 mii_ver = 3;
+        const u32 mii_mode = 0;  // ShowMiiEdit
+        std::memcpy(mii_arg.data() + 0x00, &mii_ver, sizeof(mii_ver));
+        std::memcpy(mii_arg.data() + 0x04, &mii_mode, sizeof(mii_mode));
+        services_.PushLibraryAppletInData(std::move(mii_arg));
+    }
+
     if (applet.romfs_storage) {
         services_.MountRomFs(applet.romfs_storage);
     }
@@ -144,6 +183,90 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         raws.push_back(std::move(p.second));
     }
 
+    u64 qlaunch_expanded_heap_sz = 0;
+    if (program_id == 0x0100000000001000ULL) {
+        // On retail Switch hardware, qlaunch enables System Buffer Sharing
+        // (ISelfController::IsSystemBufferSharingEnabled) and maps its 7.50 MiB display
+        // swapchain via private NVX nvmap extensions outside its fixed ~47.58 MiB static
+        // .bss RootHeap. Because WasmNX's public-NVN interpose uses standard
+        // ManagedDisplayLayer + NVN Window, qlaunch allocates that 7.50 MiB swapchain inside
+        // RootHeap, leaving RootScene ~1.22 MiB short when SceneResidentMenu and
+        // SceneEntrance/submenus coexist. Relocate qlaunch's RootHeap slice to
+        // kHeapRegionBase with +16 MiB headroom to restore the swapchain budget.
+        for (size_t i = 0; i < applet.nsos.size() && i < raws.size(); ++i) {
+            auto& nso = applet.nsos[i];
+            if (nso.name != "main") continue;
+            for (size_t off = 0; off + 20 <= nso.text.size(); off += 4) {
+                u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+                std::memcpy(&w0, nso.text.data() + off + 0, 4);
+                std::memcpy(&w1, nso.text.data() + off + 4, 4);
+                std::memcpy(&w2, nso.text.data() + off + 8, 4);
+                std::memcpy(&w3, nso.text.data() + off + 12, 4);
+                std::memcpy(&w4, nso.text.data() + off + 16, 4);
+                if ((w0 & 0xFFC003FFu) == 0xF9400109u &&   // ldr  x9, [x8, #imm]
+                    (w1 & 0xFFE0001Fu) == 0x5280000Au &&   // movz w10, #lo
+                    (w2 & 0xFFE0001Fu) == 0x72A0000Au &&   // movk w10, #hi, lsl #16
+                    (w3 & 0xFFC07FFFu) == 0xA9002BA9u &&   // stp  x9, x10, [x29, #simm]
+                    w4 == 0x8B0A0129u) {                   // add  x9, x9, x10
+                    const u32 lo = (w1 >> 5) & 0xFFFFu;
+                    const u32 hi = (w2 >> 5) & 0xFFFFu;
+                    const u64 orig_sz = (static_cast<u64>(hi) << 16) | lo;
+                    if (orig_sz >= 0x2000000ULL && orig_sz <= 0x3600000ULL) {
+                        constexpr u32 kExtraHi = 0x100u;  // +16 MiB
+                        static_assert((abi::kHeapRegionBase & 0xFFFFFFFFULL) == 0 &&
+                                      (abi::kHeapRegionBase >> 32) <= 0xFFFFULL);
+                        const u32 new_w0 = 0xD2C00009u |
+                            (static_cast<u32>((abi::kHeapRegionBase >> 32) & 0xFFFFu) << 5);
+                        const u32 new_w2 = 0x72A0000Au | (((hi + kExtraHi) & 0xFFFFu) << 5);
+                        std::memcpy(nso.text.data() + off + 0, &new_w0, 4);
+                        std::memcpy(nso.text.data() + off + 8, &new_w2, 4);
+
+                        // Rebuild uncompressed NSO0 so both in-process RecompileModule and
+                        // external wasmnx_recomp see the relocated RootHeap cleanly.
+                        NsoHeader hdr = nso.header;
+                        hdr.flags &= ~0x3Fu;  // clear compressed + hash-check flags
+                        size_t prefix_end = sizeof(NsoHeader);
+                        if (hdr.module_name_size > 0 &&
+                            hdr.module_name_offset >= sizeof(NsoHeader) &&
+                            static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size <= raws[i].size()) {
+                            prefix_end = static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size;
+                        }
+                        const size_t text_off = (prefix_end + 15u) & ~size_t(15u);
+                        const size_t ro_off = text_off + nso.text.size();
+                        const size_t data_off = ro_off + nso.ro.size();
+                        const size_t total_sz = data_off + nso.data.size();
+
+                        hdr.text.file_offset = static_cast<u32>(text_off);
+                        hdr.text.decompressed_size = static_cast<u32>(nso.text.size());
+                        hdr.text_compressed_size = static_cast<u32>(nso.text.size());
+                        hdr.ro.file_offset = static_cast<u32>(ro_off);
+                        hdr.ro.decompressed_size = static_cast<u32>(nso.ro.size());
+                        hdr.ro_compressed_size = static_cast<u32>(nso.ro.size());
+                        hdr.data.file_offset = static_cast<u32>(data_off);
+                        hdr.data.decompressed_size = static_cast<u32>(nso.data.size());
+                        hdr.data_compressed_size = static_cast<u32>(nso.data.size());
+
+                        std::vector<u8> rebuilt(total_sz, 0);
+                        std::memcpy(rebuilt.data(), &hdr, sizeof(hdr));
+                        if (prefix_end > sizeof(NsoHeader)) {
+                            std::memcpy(rebuilt.data() + sizeof(NsoHeader),
+                                        raws[i].data() + sizeof(NsoHeader),
+                                        prefix_end - sizeof(NsoHeader));
+                        }
+                        if (!nso.text.empty()) std::memcpy(rebuilt.data() + text_off, nso.text.data(), nso.text.size());
+                        if (!nso.ro.empty())   std::memcpy(rebuilt.data() + ro_off, nso.ro.data(), nso.ro.size());
+                        if (!nso.data.empty()) std::memcpy(rebuilt.data() + data_off, nso.data.data(), nso.data.size());
+                        nso.header = hdr;
+                        raws[i] = std::move(rebuilt);
+                        qlaunch_expanded_heap_sz = orig_sz + (static_cast<u64>(kExtraHi) << 16);
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
     u64 stack_sz = 0x200000ULL;
     if (applet.npdm_bytes.size() >= 0x20 && std::memcmp(applet.npdm_bytes.data(), "META", 4) == 0) {
         u32 npdm_stack = 0;
@@ -151,19 +274,72 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         if (npdm_stack > stack_sz) stack_sz = npdm_stack;
     }
 
-    return LoadLoadedNsosAndLink(applet.nsos, raws, program_id, stack_sz);
+    if (!LoadLoadedNsosAndLink(applet.nsos, raws, program_id, stack_sz)) {
+        return false;
+    }
+
+    if (qlaunch_expanded_heap_sz > 0) {
+        const u64 map_sz = (qlaunch_expanded_heap_sz + abi::kPageMask) & ~abi::kPageMask;
+        memory_.MapPages(abi::kHeapRegionBase, map_sz,
+                         runtime::MemoryState::Normal,
+                         runtime::MemoryPermission::ReadWrite);
+        char logbuf[160];
+        std::snprintf(logbuf, sizeof(logbuf),
+                      "[qlaunch] Mapped relocated RootHeap @ 0x%llx (0x%llx B)",
+                      static_cast<unsigned long long>(abi::kHeapRegionBase),
+                      static_cast<unsigned long long>(map_sz));
+        kernel_.AppendLog(logbuf);
+    }
+    return true;
 }
 
 bool WasmNxEmulator::RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
                                    std::string_view display_version, std::span<const u8> icon_jpeg) {
+    return RegisterVgcTitle(title_id, 0x70000u, true, name, author, display_version, {}, icon_jpeg);
+}
+
+bool WasmNxEmulator::RegisterVgcTitle(u64 title_id, u32 version, bool inserted,
+                                      std::string_view name, std::string_view author,
+                                      std::string_view display_version,
+                                      std::span<const u8> nacp_raw,
+                                      std::span<const u8> icon_jpeg) {
     if (title_id == 0) return false;
     runtime::InstalledTitleEntry entry;
     entry.title_id = title_id;
+    entry.version = version ? version : 0x70000u;
+    entry.vgc_inserted = inserted;
     entry.name = std::string(name);
     entry.author = std::string(author);
     entry.display_version = std::string(display_version.empty() ? "1.0.0" : display_version);
-    entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
-        entry.name, entry.author, entry.display_version, title_id);
+
+    if (nacp_raw.size() >= 0x4000) {
+        entry.nacp_raw.assign(nacp_raw.begin(), nacp_raw.begin() + 0x4000);
+        auto read_cstr = [](const u8* p, size_t max_len) {
+            size_t n = 0;
+            while (n < max_len && p[n] != '\0') ++n;
+            return std::string(reinterpret_cast<const char*>(p), n);
+        };
+        if (entry.name.empty()) {
+            for (size_t i = 0; i < 16; ++i) {
+                std::string cand = read_cstr(entry.nacp_raw.data() + i * 0x300, 0x200);
+                if (!cand.empty()) {
+                    entry.name = std::move(cand);
+                    if (entry.author.empty()) {
+                        entry.author = read_cstr(entry.nacp_raw.data() + i * 0x300 + 0x200, 0x100);
+                    }
+                    break;
+                }
+            }
+        }
+        if (display_version.empty()) {
+            std::string ver = read_cstr(entry.nacp_raw.data() + 0x3060, 0x10);
+            if (!ver.empty()) entry.display_version = std::move(ver);
+        }
+    } else {
+        entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
+            entry.name, entry.author, entry.display_version, title_id);
+    }
+
     if (!icon_jpeg.empty()) {
         entry.icon_jpeg.assign(icon_jpeg.begin(), icon_jpeg.end());
     }
@@ -171,55 +347,107 @@ bool WasmNxEmulator::RegisterTitle(u64 title_id, std::string_view name, std::str
     return true;
 }
 
-bool WasmNxEmulator::RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
-                                                std::string_view prod_keys_text) {
-    if (!prod_keys_text.empty()) {
-        keys_.LoadProdKeysText(prod_keys_text);
-    }
+void WasmNxEmulator::ClearTitles() {
+    services_.ClearTitles();
+}
+
+bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
+                                                runtime::fs::KeyStore& keys,
+                                                ExtractedNspMetadata& out) {
+    out = {};
+    if (nsp_bytes.empty()) return false;
     auto st = std::make_shared<runtime::fs::MemoryStorage>(
         std::vector<u8>(nsp_bytes.begin(), nsp_bytes.end()));
     runtime::fs::Pfs0 pfs0;
     if (!pfs0.Open(st)) return false;
 
+    auto ends_with = [](std::string_view s, std::string_view suffix) {
+        return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+    };
+
     // Parse tickets first so encrypted NCAs open cleanly
     for (const auto& e : pfs0.Entries()) {
-        if (e.name.size() >= 4 && e.name.substr(e.name.size() - 4) == ".tik") {
+        if (ends_with(e.name, ".tik")) {
             if (auto tst = pfs0.OpenFile(e)) {
                 auto bytes = tst->ReadAll();
-                keys_.ParseAndAddTicket(bytes);
+                keys.ParseAndAddTicket(bytes);
             }
         }
     }
 
-    u64 title_id = 0;
-    std::vector<u8> nacp_raw;
-    std::vector<u8> icon_jpeg;
     for (const auto& e : pfs0.Entries()) {
-        if (e.name.size() < 4 || e.name.substr(e.name.size() - 4) != ".nca") continue;
-        if (e.name.size() >= 9 && e.name.substr(e.name.size() - 9) == ".cnmt.nca") continue;
+        if (ends_with(e.name, ".cnmt")) {
+            if (auto cst = pfs0.OpenFile(e)) {
+                auto raw = cst->ReadAll();
+                if (raw.size() >= 0x20 && out.cnmt_raw.empty()) {
+                    out.cnmt_raw = std::move(raw);
+                }
+            }
+            continue;
+        }
+        if (!ends_with(e.name, ".nca")) continue;
         auto nst = pfs0.OpenFile(e);
         if (!nst) continue;
         runtime::fs::Nca nca;
-        if (!nca.Open(nst, keys_)) continue;
-        if (nca.ContentType() == runtime::fs::NcaContentType::Program && title_id == 0) {
-            title_id = nca.ProgramId() & ~0xFFFULL;
+        if (!nca.Open(nst, keys)) continue;
+
+        if (ends_with(e.name, ".cnmt.nca") || nca.ContentType() == runtime::fs::NcaContentType::Meta) {
+            runtime::fs::Pfs0 meta_pfs;
+            if (nca.OpenExeFs(meta_pfs)) {
+                for (const auto& me : meta_pfs.Entries()) {
+                    if (ends_with(me.name, ".cnmt")) {
+                        if (auto mf = meta_pfs.OpenFile(me)) {
+                            auto raw = mf->ReadAll();
+                            if (raw.size() >= 0x20) {
+                                out.cnmt_raw = std::move(raw);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (nca.ContentType() == runtime::fs::NcaContentType::Program && out.title_id == 0) {
+            out.title_id = nca.ProgramId() & ~0xFFFULL;
         } else if (nca.ContentType() == runtime::fs::NcaContentType::Control) {
-            if (title_id == 0) title_id = nca.ProgramId() & ~0xFFFULL;
+            if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
             auto rfs_st = nca.OpenRomFsStorage(nullptr);
             if (rfs_st) {
                 runtime::fs::RomFs romfs;
                 if (romfs.Open(rfs_st)) {
                     if (auto nf = romfs.OpenFile("/control.nacp")) {
-                        nacp_raw = nf->ReadAll();
+                        auto raw = nf->ReadAll();
+                        if (raw.size() >= 0x4000) {
+                            raw.resize(0x4000);
+                            out.nacp_raw = std::move(raw);
+                        }
                     }
                     static constexpr const char* kIcons[] = {
                         "/icon_AmericanEnglish.dat", "/icon_BritishEnglish.dat",
                         "/icon_Japanese.dat", "/icon_French.dat", "/icon_German.dat",
+                        "/icon_Spanish.dat", "/icon_Italian.dat", "/icon_Dutch.dat",
+                        "/icon_Korean.dat", "/icon_SimplifiedChinese.dat",
+                        "/icon_TraditionalChinese.dat", "/icon_Portuguese.dat", "/icon_Russian.dat",
                     };
                     for (const char* icon_path : kIcons) {
                         if (auto icf = romfs.OpenFile(icon_path)) {
-                            icon_jpeg = icf->ReadAll();
-                            if (!icon_jpeg.empty()) break;
+                            out.icon_jpeg = icf->ReadAll();
+                            if (!out.icon_jpeg.empty()) break;
+                        }
+                    }
+                    if (out.icon_jpeg.empty()) {
+                        std::vector<runtime::fs::RomFsListItem> items;
+                        if (romfs.ListDirectory("/", items)) {
+                            for (const auto& it : items) {
+                                if (!it.is_directory && it.name.rfind("icon_", 0) == 0 && ends_with(it.name, ".dat")) {
+                                    if (auto icf = romfs.OpenFile("/" + it.name)) {
+                                        out.icon_jpeg = icf->ReadAll();
+                                        if (!out.icon_jpeg.empty()) break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -227,28 +455,71 @@ bool WasmNxEmulator::RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
         }
     }
 
-    if (title_id == 0) return false;
-    runtime::InstalledTitleEntry entry;
-    entry.title_id = title_id;
-    if (nacp_raw.size() >= 0x4000) {
-        entry.nacp_raw = std::move(nacp_raw);
-        // Extract AmericanEnglish title + publisher strings from NACP entry 0
+    // Parse title_id & version from .cnmt header if available
+    if (out.cnmt_raw.size() >= 0x20) {
+        u64 cnmt_tid = 0;
+        u32 cnmt_ver = 0;
+        std::memcpy(&cnmt_tid, out.cnmt_raw.data() + 0x00, sizeof(cnmt_tid));
+        std::memcpy(&cnmt_ver, out.cnmt_raw.data() + 0x08, sizeof(cnmt_ver));
+        if (out.title_id == 0 && cnmt_tid != 0) {
+            out.title_id = cnmt_tid & ~0xFFFULL;
+        }
+        out.version = cnmt_ver;
+    }
+
+    if (out.title_id == 0) return false;
+
+    if (out.nacp_raw.size() == 0x4000) {
         auto read_cstr = [](const u8* p, size_t max_len) {
             size_t n = 0;
             while (n < max_len && p[n] != '\0') ++n;
             return std::string(reinterpret_cast<const char*>(p), n);
         };
-        entry.name = read_cstr(entry.nacp_raw.data(), 0x200);
-        entry.author = read_cstr(entry.nacp_raw.data() + 0x200, 0x100);
-        entry.display_version = read_cstr(entry.nacp_raw.data() + 0x3060, 0x10);
-    } else {
-        entry.name = "Switch Title";
-        entry.author = "Unknown";
-        entry.display_version = "1.0.0";
-        entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
-            entry.name, entry.author, entry.display_version, title_id);
+        for (size_t i = 0; i < 16; ++i) {
+            std::string cand = read_cstr(out.nacp_raw.data() + i * 0x300, 0x200);
+            if (!cand.empty()) {
+                out.name = std::move(cand);
+                out.author = read_cstr(out.nacp_raw.data() + i * 0x300 + 0x200, 0x100);
+                break;
+            }
+        }
+        out.display_version = read_cstr(out.nacp_raw.data() + 0x3060, 0x10);
     }
-    entry.icon_jpeg = std::move(icon_jpeg);
+    if (out.name.empty()) out.name = "Switch Title";
+    if (out.author.empty()) out.author = "Unknown";
+    if (out.display_version.empty()) out.display_version = "1.0.0";
+    if (out.nacp_raw.size() != 0x4000) {
+        out.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
+            out.name, out.author, out.display_version, out.title_id);
+    }
+    return true;
+}
+
+bool WasmNxEmulator::ExtractNspMetadata(std::span<const u8> nsp_bytes,
+                                        std::string_view prod_keys_text,
+                                        ExtractedNspMetadata& out) {
+    if (!prod_keys_text.empty()) {
+        keys_.LoadProdKeysText(prod_keys_text);
+    }
+    return ExtractNspMetadataWithKeys(nsp_bytes, keys_, out);
+}
+
+bool WasmNxEmulator::RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
+                                                std::string_view prod_keys_text) {
+    ExtractedNspMetadata meta;
+    if (!ExtractNspMetadata(nsp_bytes, prod_keys_text, meta)) {
+        return false;
+    }
+    runtime::InstalledTitleEntry entry;
+    entry.title_id = meta.title_id;
+    entry.version = meta.version ? meta.version : 0x70000u;
+    entry.vgc_inserted = true;
+    entry.name = std::move(meta.name);
+    entry.author = std::move(meta.author);
+    entry.display_version = std::move(meta.display_version);
+    entry.nacp_raw = std::move(meta.nacp_raw);
+    entry.icon_jpeg = std::move(meta.icon_jpeg);
+    entry.cnmt_raw = std::move(meta.cnmt_raw);
     services_.RegisterTitle(std::move(entry));
     return true;
 }
@@ -602,6 +873,78 @@ const LoadedRecompiledModule* WasmNxEmulator::RecompileModule(u32 module_index, 
     opts.extra_entry_offsets.push_back(0);  // Always include NSO .text+0 Switch entrypoint (b _start)
     opts.run_optimizations = true;
 
+    // Decode ELF DT_RELR (packed relative relocations used by FW 18-23.x Switch applets such as
+    // qlaunch, swkbd, miiEdit) so hand-written assembly function pointers in GOT/.data.rel.ro
+    // without .eh_frame entries (e.g. libjpeg-turbo NEON jsimd_ycc_*_convert_neon) are discovered.
+    loader::LoadedModule parsed;
+    std::string parse_err;
+    if (loader::ParseNso(m.raw_nso_bytes, parsed, &parse_err)) {
+        const auto& img = parsed.image;
+        if (img.size() >= 8) {
+            u32 mod0_off = 0;
+            std::memcpy(&mod0_off, img.data() + 4, 4);
+            if (static_cast<u64>(mod0_off) + sizeof(Mod0Header) <= img.size()) {
+                Mod0Header mod0{};
+                std::memcpy(&mod0, img.data() + mod0_off, sizeof(mod0));
+                if (mod0.magic == kMod0Magic) {
+                    const i64 dyn_signed = static_cast<i64>(mod0_off) + mod0.dynamic_offset;
+                    if (dyn_signed >= 0 && static_cast<u64>(dyn_signed) + sizeof(Elf64Dyn) <= img.size()) {
+                        u64 relr_off = 0;
+                        u64 relr_sz = 0;
+                        for (u64 pos = static_cast<u64>(dyn_signed), n = 0;
+                             n < 2048 && pos + sizeof(Elf64Dyn) <= img.size();
+                             pos += sizeof(Elf64Dyn), ++n) {
+                            Elf64Dyn d{};
+                            std::memcpy(&d, img.data() + pos, sizeof(d));
+                            if (d.d_tag == kDtNull) break;
+                            if (d.d_tag == 36) relr_off = d.d_val;       // DT_RELR
+                            else if (d.d_tag == 35) relr_sz = d.d_val;   // DT_RELRSZ
+                        }
+                        if (relr_off != 0 && relr_sz >= 8 && relr_off + relr_sz <= img.size()) {
+                            const u64 text_start = parsed.text_offset;
+                            const u64 text_end = parsed.text_offset + parsed.text_size;
+                            std::unordered_set<u64> seen;
+                            auto record_loc = [&](u64 loc) {
+                                if (loc + 8 <= img.size()) {
+                                    u64 target = 0;
+                                    std::memcpy(&target, img.data() + loc, 8);
+                                    if (target >= text_start && target < text_end &&
+                                        (target & 3ULL) == 0 && seen.insert(target).second) {
+                                        opts.extra_entry_offsets.push_back(target);
+                                    }
+                                }
+                            };
+                            u64 where = 0;
+                            for (u64 p = relr_off; p + 8 <= relr_off + relr_sz; p += 8) {
+                                u64 entry = 0;
+                                std::memcpy(&entry, img.data() + p, 8);
+                                if ((entry & 1ULL) == 0) {
+                                    where = entry;
+                                    record_loc(where);
+                                    where += 8;
+                                } else {
+                                    u64 bm = entry >> 1;
+                                    for (u32 bit = 0; bit < 63; ++bit) {
+                                        if ((bm & (1ULL << bit)) != 0) {
+                                            record_loc(where + static_cast<u64>(bit) * 8);
+                                        }
+                                    }
+                                    where += 63ULL * 8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m.recompiled = recompiler::RecompileLoadedModule(parsed, opts);
+        if (!m.recompiled.ok) {
+            last_error_ = m.recompiled.error;
+            return nullptr;
+        }
+        return &m;
+    }
+
     m.recompiled = recompiler::RecompileNso(m.raw_nso_bytes, opts);
     if (!m.recompiled.ok) {
         last_error_ = m.recompiled.error;
@@ -625,13 +968,14 @@ abi::CpuContext* WasmNxEmulator::MainThreadContext() {
 void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
     if (!ctx) return;
     ++svc_count_;
-    if (trace_ && svc_count_ <= 200) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "[svc#%llu] id=0x%02x x0=0x%llx x1=0x%llx x2=0x%llx pc=0x%llx",
-                      static_cast<unsigned long long>(svc_count_), imm,
+    if (trace_ && (imm != 0x0b || svc_count_ <= 300) && svc_count_ <= 1200) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "[svc#%llu t=%u] id=0x%02x x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx pc=0x%llx",
+                      static_cast<unsigned long long>(svc_count_), ctx->thread_id, imm,
                       static_cast<unsigned long long>(ctx->x[0]),
                       static_cast<unsigned long long>(ctx->x[1]),
                       static_cast<unsigned long long>(ctx->x[2]),
+                      static_cast<unsigned long long>(ctx->x[3]),
                       static_cast<unsigned long long>(ctx->pc));
         kernel_.AppendLog(buf);
     }
@@ -687,11 +1031,12 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
                           static_cast<unsigned long long>(x0_in), static_cast<unsigned long long>(x1_in));
             kernel_.AppendLog(buf);
             ctx->x[0] = 0;
-        } else if (trace_ && interpose_count_ <= 900) {
+        } else if (trace_ && interpose_count_ <= 6000) {
             if (name != "nvnDeviceGetProcAddress") {
                 char buf[160];
-                std::snprintf(buf, sizeof(buf), "[nvn#%llu] %.*s (0x%x) x0=0x%llx x1=0x%llx -> ret=0x%llx",
+                std::snprintf(buf, sizeof(buf), "[nvn#%llu t=%u] %.*s (0x%x) x0=0x%llx x1=0x%llx -> ret=0x%llx",
                               static_cast<unsigned long long>(interpose_count_),
+                              ctx->thread_id,
                               static_cast<int>(name.size()), name.data(), hook_id,
                               static_cast<unsigned long long>(x0_in),
                               static_cast<unsigned long long>(x1_in),
