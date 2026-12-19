@@ -787,7 +787,7 @@ export class EmulatorHost {
 
       this.#bootProgress = {
         ...this.#bootProgress,
-        detail: 'Persisting firmware archive to local OPFS vault...',
+        detail: 'Saving firmware archive locally...',
         percent: 65,
       };
       this.#emitTelemetry();
@@ -1497,7 +1497,7 @@ export class EmulatorHost {
           sizeBytes: resp.wasmBytes.byteLength,
           status: resp.cacheHit ? 'cached' : 'recompiled',
           compileMs: elapsedMs,
-          detail: `${resp.cacheHit ? 'OPFS cache hit' : 'Recompiled'} (${meta.functions.length} funcs, ${(
+          detail: `${resp.cacheHit ? 'Cached' : 'Recompiled'} (${meta.functions.length} funcs, ${(
             resp.wasmBytes.byteLength /
             (1024 * 1024)
           ).toFixed(2)} MiB) in ${elapsedMs} ms`,

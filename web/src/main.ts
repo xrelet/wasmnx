@@ -471,7 +471,7 @@ class WasmNxShell {
     return tr;
   }
 
-  #renderVault(vault: VaultSummary, aotBackend: string, aotCachedCount: number): void {
+  #renderVault(vault: VaultSummary, aotCachedCount: number): void {
     this.#lastVault = vault;
     const hasAnyKeys = vault.keysPersisted || vault.titleKeyCount > 0;
 
@@ -482,7 +482,7 @@ class WasmNxShell {
           ? ` · gen 0x${vault.highestMasterKeyGen.toString(16).padStart(2, '0')}`
           : '';
       const titleText = vault.titleKeyCount > 0 ? ` · ${vault.titleKeyCount} title` : '';
-      this.#launcherKeysStatusEl.textContent = `Persisted: ${vault.rootKeyCount} root keys${genText}${titleText}`;
+      this.#launcherKeysStatusEl.textContent = `Saved: ${vault.rootKeyCount} root keys${genText}${titleText}`;
       this.#launcherKeysStatusEl.className = 'vault-row-value is-ready';
       this.#btnLauncherKeysAction.textContent = 'Forget';
     } else if (vault.titleKeyCount > 0) {
@@ -497,7 +497,7 @@ class WasmNxShell {
 
     // Launcher Firmware row
     if (vault.firmwarePersisted && vault.firmwareFileName) {
-      this.#launcherFwStatusEl.textContent = `Persisted: ${vault.firmwareFileName} (${formatSize(
+      this.#launcherFwStatusEl.textContent = `${vault.firmwareFileName} (${formatSize(
         vault.firmwareByteLength,
       )})`;
       this.#launcherFwStatusEl.className = 'vault-row-value is-ready';
@@ -509,17 +509,16 @@ class WasmNxShell {
     }
 
     // Launcher AOT row
-    const backendUpper = aotBackend.toUpperCase();
     this.#launcherAotStatusEl.textContent =
       aotCachedCount > 0
-        ? `${backendUpper} · ${aotCachedCount} cached NSO${aotCachedCount === 1 ? '' : 's'}`
-        : `${backendUpper} · Empty`;
+        ? `${aotCachedCount} cached NSO${aotCachedCount === 1 ? '' : 's'}`
+        : 'Empty';
     this.#launcherAotStatusEl.className =
       aotCachedCount > 0 ? 'vault-row-value is-ready' : 'vault-row-value is-muted';
     this.#btnLauncherClearCache.disabled = aotCachedCount === 0;
 
     // Storage tab vault cards
-    this.#storageVaultBackendEl.textContent = `${vault.storageBackend.toUpperCase()} + ${vault.firmwareBackend.toUpperCase()}`;
+    this.#storageVaultBackendEl.textContent = 'On this device';
     this.#btnStorageForgetKeys.disabled = !hasAnyKeys;
     this.#btnStorageForgetFw.disabled = !vault.firmwarePersisted;
     this.#btnClearCache.disabled = aotCachedCount === 0;
@@ -544,29 +543,29 @@ class WasmNxShell {
       this.#storageRootKeysEl.replaceChildren(frag);
     } else {
       this.#storageKeysSummaryEl.textContent =
-        'No prod.keys persisted. Add prod.keys to decrypt retail NSP packages.';
+        'No prod.keys saved. Add prod.keys to decrypt retail NSP packages.';
       this.#storageRootKeysEl.hidden = true;
       this.#storageRootKeysEl.replaceChildren();
     }
 
     this.#storageTitleKeysSummaryEl.textContent =
       vault.titleKeyCount > 0
-        ? `Optional title.keys override: ${vault.titleKeyCount} persisted (${vault.titleKeysFileName ?? 'title.keys'})`
+        ? `Optional title.keys override: ${vault.titleKeyCount} saved (${vault.titleKeysFileName ?? 'title.keys'})`
         : 'Title keys: derived automatically from NSP .tik tickets';
 
     if (vault.firmwarePersisted && vault.firmwareFileName) {
       this.#storageFwSummaryEl.textContent = `${vault.firmwareFileName} (${formatSize(
         vault.firmwareByteLength,
-      )}) stored in ${vault.firmwareBackend.toUpperCase()}.`;
+      )}) saved locally.`;
     } else {
       this.#storageFwSummaryEl.textContent =
-        'No firmware archive stored. Optional for SharedFonts and timezone rules.';
+        'No firmware archive saved. Optional for SharedFonts and Home Menu.';
     }
 
     this.#aotSummaryEl.textContent =
       aotCachedCount > 0
-        ? `${backendUpper}: ${aotCachedCount} compiled NSO module${aotCachedCount === 1 ? '' : 's'} cached locally.`
-        : `${backendUpper}: No compiled NSO modules cached yet.`;
+        ? `${aotCachedCount} compiled NSO module${aotCachedCount === 1 ? '' : 's'} cached locally.`
+        : 'No compiled NSO modules cached yet.';
   }
 
   #renderTelemetry(snap: TelemetrySnapshot): void {
@@ -665,7 +664,7 @@ class WasmNxShell {
     this.#metricGamepad.textContent = snap.hid.gamepadConnected ? 'Connected' : 'None';
 
     // Local Vault & Storage tab
-    this.#renderVault(snap.vault, snap.aotBackend, snap.aotCachedCount);
+    this.#renderVault(snap.vault, snap.aotCachedCount);
 
     // GPU tab
     this.#gpuAdapterEl.textContent = snap.gpu.adapterDescription;
