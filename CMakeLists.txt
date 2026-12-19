@@ -11,3 +11,4 @@ if(EMSCRIPTEN)
 endif()
 
 add_subdirectory(third_party/dynarmic)
+add_subdirectory(src/gpu)

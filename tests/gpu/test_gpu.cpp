@@ -1,0 +1,1144 @@
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "common/abi.hpp"
+#include "common/gpu_cmd.hpp"
+#include "gpu/nvn/gpu_cmd_writer.hpp"
+#include "gpu/nvn/nvn_dispatcher.hpp"
+#include "gpu/nvn/nvn_mem.hpp"
+#include "gpu/nvn/nvn_types.hpp"
+#include "gpu/shader/maxwell_decoder.hpp"
+#include "gpu/shader/wgsl_compiler.hpp"
+#include "gpu/texture/block_linear.hpp"
+
+using namespace wasmnx;
+using namespace wasmnx::gpu;
+
+namespace {
+
+int g_failures = 0;
+bool g_dump_wgsl = false;
+
+#define EXPECT_TRUE(cond)                                                                      \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " << #cond << "\n";    \
+            ++g_failures;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+#define EXPECT_EQ(a, b)                                                                        \
+    do {                                                                                       \
+        auto _a = (a);                                                                         \
+        auto _b = (b);                                                                         \
+        if (_a != _b) {                                                                        \
+            std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " << #a << " (" << _a  \
+                      << ") != " << #b << " (" << _b << ")\n";                                 \
+            ++g_failures;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+// Helper to pack Maxwell 64-bit instructions into 32-byte bundles (sched word at +0, 3 insns at +8/+16/+24)
+std::vector<u8> PackMaxwellCode(const std::vector<u64>& insns, const std::vector<u8>* sph = nullptr) {
+    std::vector<u8> out;
+    if (sph) {
+        out.insert(out.end(), sph->begin(), sph->end());
+    }
+    auto push_u64 = [&](u64 v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>((v >> (i * 8)) & 0xFFu));
+    };
+    for (size_t i = 0; i < insns.size(); ++i) {
+        if (i % 3 == 0) {
+            push_u64(0x001FC800FE2007E0ULL);  // Standard Maxwell scheduling control word
+        }
+        push_u64(insns[i]);
+    }
+    // Pad trailing bundle if needed
+    while ((out.size() - (sph ? sph->size() : 0)) % 32 != 0) {
+        push_u64(0x50B0000000070F00ULL);  // NOP
+    }
+    return out;
+}
+
+// Maxwell SASS instruction encoders (exact bitfields verified against maxwell.inc & translate/impl/)
+constexpr u64 EncPred(u32 pred = 7, bool neg = false) {
+    return static_cast<u64>((pred & 7u) | (neg ? 8u : 0u)) << 16;
+}
+
+// ALD R[rd] (sz: 0=B32, 1=B64, 2=B96, 3=B128), a[offset]
+constexpr u64 EncALD(u32 rd, u32 attr_byte_offset, u32 sz = 3, u32 pred = 7) {
+    return (0xEFD8ULL << 48) | (static_cast<u64>(sz & 3u) << 47) |
+           (static_cast<u64>(255u) << 39) | (static_cast<u64>(attr_byte_offset & 0x3FFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(255u) << 8) | (rd & 0xFFu);
+}
+
+// AST a[offset], R[rs]
+constexpr u64 EncAST(u32 rs, u32 attr_byte_offset, u32 sz = 3, u32 pred = 7) {
+    return (0xEFF0ULL << 48) | (static_cast<u64>(sz & 3u) << 47) |
+           (static_cast<u64>(255u) << 39) | (static_cast<u64>(attr_byte_offset & 0x3FFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(255u) << 8) | (rs & 0xFFu);
+}
+
+// IPA R[rd], a[attr_index] (pass mode)
+constexpr u64 EncIPA(u32 rd, u32 attr_index, u32 pred = 7) {
+    return (0xE000ULL << 48) | (static_cast<u64>(attr_index & 0xFFu) << 30) |
+           EncPred(pred) | (static_cast<u64>(255u) << 8) | (rd & 0xFFu);
+}
+
+// LDC.32 R[rd], c[bank][offset]
+constexpr u64 EncLDC(u32 rd, u32 bank, u32 byte_offset, u32 ra = 255, u32 sz = 4, u32 pred = 7) {
+    return (0xEF90ULL << 48) | (static_cast<u64>(sz & 7u) << 48) |
+           (static_cast<u64>(bank & 0x1Fu) << 36) | (static_cast<u64>(byte_offset & 0xFFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// FADD (cbuf) R[rd], R[ra], c[bank][byte_off]
+constexpr u64 EncFADD_cbuf(u32 rd, u32 ra, u32 bank, u32 byte_off, bool sat = false, u32 pred = 7) {
+    return (0x4C58ULL << 48) | (sat ? (1ULL << 50) : 0ULL) |
+           (static_cast<u64>(bank & 0x1Fu) << 34) | (static_cast<u64>((byte_off / 4u) & 0x3FFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// FMUL (reg) R[rd], R[ra], R[rb]
+constexpr u64 EncFMUL_reg(u32 rd, u32 ra, u32 rb, bool sat = false, u32 pred = 7) {
+    return (0x5C68ULL << 48) | (sat ? (1ULL << 50) : 0ULL) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// FFMA (reg) R[rd], R[ra], R[rb], R[rc]
+constexpr u64 EncFFMA_reg(u32 rd, u32 ra, u32 rb, u32 rc, u32 pred = 7) {
+    return (0x5980ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// FSETP.LT.AND P[pa], P[pb], R[ra], R[rb], PT
+constexpr u64 EncFSETP_reg(u32 pa, u32 pb, u32 ra, u32 rb, u32 cmp_op = 1, u32 pred = 7) {
+    return (0x5BB0ULL << 48) | (static_cast<u64>(cmp_op & 0xFu) << 48) |
+           (static_cast<u64>(7u) << 39) | (static_cast<u64>(rb & 0xFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) |
+           (static_cast<u64>(pa & 7u) << 3) | (pb & 7u);
+}
+
+// MOV32I R[rd], imm32
+constexpr u64 EncMOV32I(u32 rd, u32 imm32, u32 pred = 7) {
+    return (0x0100ULL << 48) | (static_cast<u64>(imm32) << 20) |
+           EncPred(pred) | (0xFULL << 12) | (rd & 0xFFu);
+}
+
+// TEX.2D R[rd], R[coord], cbuf_off, mask=0xF
+constexpr u64 EncTEX_2D(u32 rd, u32 coord_reg, u32 cbuf_byte_off, u32 mask = 0xFu, u32 pred = 7) {
+    return (0xC000ULL << 48) | (static_cast<u64>((cbuf_byte_off / 4u) & 0x1FFFu) << 36) |
+           (static_cast<u64>(mask & 0xFu) << 31) | (static_cast<u64>(2u) << 28) |
+           EncPred(pred) | (static_cast<u64>(coord_reg & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// S2R R[rd], SR[sr]
+constexpr u64 EncS2R(u32 rd, u32 sr, u32 pred = 7) {
+    return (0xF0C8ULL << 48) | (static_cast<u64>(sr & 0xFFu) << 20) | EncPred(pred) | (rd & 0xFFu);
+}
+
+// IADD (reg) R[rd], R[ra], R[rb]
+constexpr u64 EncIADD_reg(u32 rd, u32 ra, u32 rb, u32 pred = 7) {
+    return (0x5C10ULL << 48) | (static_cast<u64>(rb & 0xFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// SHL (imm) R[rd], R[ra], imm
+constexpr u64 EncSHL_imm(u32 rd, u32 ra, u32 shift, u32 pred = 7) {
+    return (0x3848ULL << 48) | (static_cast<u64>(shift & 0x7FFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// MUFU R[rd], R[ra], op (8=SQRT, 4=RCP)
+constexpr u64 EncMUFU(u32 rd, u32 ra, u32 mufu_op, u32 pred = 7) {
+    return (0x5080ULL << 48) | (static_cast<u64>(mufu_op & 0xFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// LDG.32 R[rd], [R[ra] + off]
+constexpr u64 EncLDG32(u32 rd, u32 ra, i32 off = 0, u32 pred = 7) {
+    return (0xEED0ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFF) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// STG.32 [R[ra] + off], R[rs]
+constexpr u64 EncSTG32(u32 rs, u32 ra, i32 off = 0, u32 pred = 7) {
+    return (0xEED8ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFF) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rs & 0xFFu);
+}
+
+// BAR.SYNC 0
+constexpr u64 EncBAR(u32 pred = 7) {
+    return (0xF0A8ULL << 48) | EncPred(pred);
+}
+
+// POPC (reg) R[rd], R[rb]
+constexpr u64 EncPOPC_reg(u32 rd, u32 rb, u32 pred = 7) {
+    return (0x5C08ULL << 48) | (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) | (rd & 0xFFu);
+}
+
+// FLO (reg) R[rd], R[rb]
+constexpr u64 EncFLO_reg(u32 rd, u32 rb, u32 pred = 7) {
+    return (0x5C30ULL << 48) | (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) | (rd & 0xFFu);
+}
+
+// BFE (imm) R[rd], R[ra], pack
+constexpr u64 EncBFE_imm(u32 rd, u32 ra, u32 pack, u32 pred = 7) {
+    return (0x3800ULL << 48) | (static_cast<u64>(pack & 0x7FFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// LOP3 (reg) R[rd], R[ra], R[rb], R[rc], lut
+constexpr u64 EncLOP3_reg(u32 rd, u32 ra, u32 rb, u32 rc, u32 lut, u32 pred = 7) {
+    return (0x5BE0ULL << 48) | (7ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(lut & 0xFFu) << 28) | (static_cast<u64>(rb & 0xFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// BRA rel_offset (predicated or unconditional)
+constexpr u64 EncBRA(i32 rel_bytes, u32 pred = 7, bool neg = false) {
+    return (0xE240ULL << 48) | (static_cast<u64>(rel_bytes & 0xFFFFFF) << 20) | EncPred(pred, neg) | 0xFu;
+}
+
+// SSY rel_offset
+constexpr u64 EncSSY(i32 rel_bytes, u32 pred = 7) {
+    return (0xE290ULL << 48) | (static_cast<u64>(rel_bytes & 0xFFFFFF) << 20) | EncPred(pred);
+}
+
+// SYNC
+constexpr u64 EncSYNC(u32 pred = 7) {
+    return (0xF0F8ULL << 48) | EncPred(pred) | 0xFu;
+}
+
+// IADD3 (reg) R[rd], R[ra], R[rb], R[rc]
+constexpr u64 EncIADD3_reg(u32 rd, u32 ra, u32 rb, u32 rc, u32 pred = 7) {
+    return (0x5CC0ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// ISCADD (reg) R[rd], R[ra], R[rb], scale
+constexpr u64 EncISCADD_reg(u32 rd, u32 ra, u32 rb, u32 scale, u32 pred = 7) {
+    return (0x5C18ULL << 48) | (static_cast<u64>(scale & 0x1Fu) << 39) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// XMAD (reg) R[rd], R[ra], R[rb], R[rc]
+constexpr u64 EncXMAD_reg(u32 rd, u32 ra, u32 rb, u32 rc, u32 pred = 7) {
+    return (0x5B00ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// SHF.R (imm) R[rd], R[ra], shift, R[rc]
+constexpr u64 EncSHF_r_imm(u32 rd, u32 ra, u32 shift, u32 rc, u32 pred = 7) {
+    return (0x38F8ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(shift & 0x7FFFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// BFI (imm) R[rd], R[ra], pack, R[rc] (bit 56 = 0 for positive imm20)
+constexpr u64 EncBFI_imm(u32 rd, u32 ra, u32 pack, u32 rc, u32 pred = 7) {
+    return (0x36F0ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(pack & 0x7FFFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// SEL (reg) R[rd], R[ra], R[rb], P[p]
+constexpr u64 EncSEL_reg(u32 rd, u32 ra, u32 rb, u32 p, u32 pred = 7) {
+    return (0x5CA0ULL << 48) | (static_cast<u64>(p & 7u) << 39) |
+           (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// PSETP.AND.AND P[pa], P[pb], P[p1], P[p2], P[p3]
+constexpr u64 EncPSETP(u32 pa, u32 pb, u32 p1, u32 p2, u32 p3 = 7, u32 pred = 7) {
+    return (0x5090ULL << 48) | (static_cast<u64>(p3 & 7u) << 39) |
+           (static_cast<u64>(p2 & 7u) << 29) | EncPred(pred) |
+           (static_cast<u64>(p1 & 7u) << 12) | (static_cast<u64>(pa & 7u) << 3) | (pb & 7u);
+}
+
+// F2I.S32.F32 (reg) R[rd], R[rb]
+constexpr u64 EncF2I_reg(u32 rd, u32 rb, u32 pred = 7) {
+    return (0x5CB0ULL << 48) | (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (1ULL << 12) | (2ULL << 10) | (2ULL << 8) | (rd & 0xFFu);
+}
+
+// I2F.F32.S32 (reg) R[rd], R[rb]
+constexpr u64 EncI2F_reg(u32 rd, u32 rb, u32 pred = 7) {
+    return (0x5CB8ULL << 48) | (static_cast<u64>(rb & 0xFFu) << 20) | EncPred(pred) |
+           (1ULL << 13) | (2ULL << 10) | (2ULL << 8) | (rd & 0xFFu);
+}
+
+// PRMT (imm) R[rd], R[ra], imm, R[rc] (bit 56 = 0 for positive imm20)
+constexpr u64 EncPRMT_imm(u32 rd, u32 ra, u32 sel, u32 rc, u32 pred = 7) {
+    return (0x36C0ULL << 48) | (static_cast<u64>(rc & 0xFFu) << 39) |
+           (static_cast<u64>(sel & 0xFFFFu) << 20) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// LDL.32 / STL.32 / LDS.32 / STS.32
+constexpr u64 EncLDL32(u32 rd, u32 ra, u32 off, u32 pred = 7) {
+    return (0xEF40ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+constexpr u64 EncSTL32(u32 rs, u32 ra, u32 off, u32 pred = 7) {
+    return (0xEF50ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rs & 0xFFu);
+}
+constexpr u64 EncLDS32(u32 rd, u32 ra, u32 off, u32 pred = 7) {
+    return (0xEF48ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+constexpr u64 EncSTS32(u32 rs, u32 ra, u32 off, u32 pred = 7) {
+    return (0xEF58ULL << 48) | (4ULL << 48) | (static_cast<u64>(off & 0xFFFFFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rs & 0xFFu);
+}
+
+// TEXS.2D R[rd], R[rd_b], R[ra], R[rb], cbuf_off
+constexpr u64 EncTEXS_2D(u32 rd, u32 rd_b, u32 ra, u32 rb, u32 cbuf_byte_off, u32 pred = 7) {
+    return (0xD000ULL << 48) | (1ULL << 53) | (4ULL << 50) |
+           (static_cast<u64>((cbuf_byte_off / 4u) & 0x1FFFu) << 36) |
+           (static_cast<u64>(rd_b & 0xFFu) << 28) | (static_cast<u64>(rb & 0xFFu) << 20) |
+           EncPred(pred) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// TXQ.DIM R[rd], R[ra], cbuf_off, mask=0xF
+constexpr u64 EncTXQ(u32 rd, u32 ra, u32 cbuf_byte_off, u32 pred = 7) {
+    return (0xDF48ULL << 48) | (static_cast<u64>((cbuf_byte_off / 4u) & 0x1FFFu) << 36) |
+           (0xFULL << 31) | (1ULL << 22) | EncPred(pred) |
+           (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+}
+
+// KIL (predicated discard)
+constexpr u64 EncKIL(u32 pred = 7, bool neg = false) {
+    return (0xE330ULL << 48) | EncPred(pred, neg) | 0xFu;
+}
+
+// EXIT
+constexpr u64 EncEXIT(u32 pred = 7, bool neg = false) {
+    return (0xE300ULL << 48) | EncPred(pred, neg) | 0xFu;
+}
+
+// ============================================================================
+// Test 1: Tegra Block Linear Size & Swizzle/Deswizzle Roundtrips
+// ============================================================================
+void TestBlockLinear() {
+    std::cout << "[TEST] Tegra Block Linear size & swizzle/deswizzle roundtrips...\n";
+
+    struct Case {
+        const char* name;
+        BlockLinearSurfaceDesc desc;
+    };
+
+    std::vector<Case> cases = {
+        {"RGBA8 64x64",       {64, 64, 1, 1, 1, 1, 1, 4, 1u << GetOptimalGobYLog2(64), 1, 1}},
+        {"RGBA8 1280x720",    {1280, 720, 1, 1, 1, 1, 1, 4, 1u << GetOptimalGobYLog2(720), 1, 1}},
+        {"RGBA8 37x19 NPOT",  {37, 19, 1, 1, 1, 1, 1, 4, 1u << GetOptimalGobYLog2(19), 1, 1}},
+        {"RGBA8 65x9 Edge",   {65, 9, 1, 1, 1, 1, 1, 4, 1u << GetOptimalGobYLog2(9), 1, 1}},
+        {"RGBA8 63x7 Small",  {63, 7, 1, 1, 1, 1, 1, 4, 1u << GetOptimalGobYLog2(7), 1, 1}},
+        {"RGBA8 128x64 Mip4", {128, 64, 1, 4, 2, 1, 1, 4, 1u << GetOptimalGobYLog2(64), 1, 1}},
+        {"RGBA8 3D 16x16x8",  {16, 16, 8, 2, 1, 1, 1, 4, 1, 1u << GetOptimalGobZLog2(8), 1}},
+        {"BC3 128x64 Mip3",   {128, 64, 1, 3, 1, 4, 4, 16, 1u << GetOptimalGobYLog2(16), 1, 1}},
+        {"BC3 100x60 NPOT",   {100, 60, 1, 1, 1, 4, 4, 16, 1u << GetOptimalGobYLog2(15), 1, 1}},
+        {"ASTC4x4 64x64",     {64, 64, 1, 2, 1, 4, 4, 16, 1u << GetOptimalGobYLog2(16), 1, 1}},
+        {"ASTC8x8 128x128",   {128, 128, 1, 1, 1, 8, 8, 16, 1u << GetOptimalGobYLog2(16), 1, 1}},
+    };
+
+    // Check canonical 1280x720 RGBA8 size (gob_y=4 -> 16 GOBs tall = 128 rows per block; 720->6 blocks; width 1280*4/64=80 GOBs; 80*6*16*512 = 3,932,160)
+    const auto sz_720p = CalculateBlockLinearSize(1280, 720, 1, 1, 1, 1, 1, 4, 16, 1, 1);
+    EXPECT_EQ(sz_720p.total_size, 3932160ULL);
+
+    // Brute-force per-byte reference swizzle using exact BlockLinearLayout::GetOffsetWithLineOffset bit formula
+    auto ref_swizzle_level = [](const std::vector<u8>& src, std::vector<u8>& dst,
+                                const BlockLinearSurfaceDesc& desc, const BlockLinearSizeInfo& sz_info,
+                                u32 level, u32 layer) {
+        const u32 lw = std::max(1u, desc.width >> level);
+        const u32 lh = std::max(1u, desc.height >> level);
+        const u32 ld = desc.depth > 1 ? std::max(1u, desc.depth >> level) : 1u;
+        const auto [gy, gz] = GetMipGobBlockSizes(lh, ld, desc.block_height, desc.gob_blocks_in_y, desc.gob_blocks_in_z, level);
+        const u32 wb = DivRoundUp(lw, desc.block_width);
+        const u32 hb = DivRoundUp(lh, desc.block_height);
+        const u32 bpb = desc.bytes_per_block;
+        const u32 row_bytes = wb * bpb;
+        const u64 base_off = sz_info.is_3d ? static_cast<u64>(sz_info.GetMipOffset(level))
+                                           : sz_info.GetSubresourceOffset(layer, level);
+        BlockLinearLayout layout(wb, hb, gy, gz, bpb);
+        for (u32 z = 0; z < ld; ++z) {
+            for (u32 y = 0; y < hb; ++y) {
+                for (u32 xb = 0; xb < row_bytes; ++xb) {
+                    const u32 bl_off = layout.GetOffsetWithLineOffset(xb, y, z);
+                    const size_t lin_off = (static_cast<size_t>(z) * hb + y) * row_bytes + xb;
+                    dst[static_cast<size_t>(base_off) + bl_off] = src[lin_off];
+                }
+            }
+        }
+    };
+
+    for (const auto& tc : cases) {
+        const auto sz = CalculateBlockLinearSize(
+            tc.desc.width, tc.desc.height, tc.desc.depth, tc.desc.levels, tc.desc.layers,
+            tc.desc.block_width, tc.desc.block_height, tc.desc.bytes_per_block,
+            tc.desc.gob_blocks_in_y, tc.desc.gob_blocks_in_z, tc.desc.gob_blocks_in_tile_x);
+        EXPECT_TRUE(sz.total_size > 0);
+        EXPECT_EQ(sz.total_size % kGobSize, 0ULL);
+
+        std::vector<u8> bl_fast(static_cast<size_t>(sz.total_size), 0xCC);
+        std::vector<u8> bl_ref(static_cast<size_t>(sz.total_size), 0xCC);
+        for (u32 layer = 0; layer < tc.desc.layers; ++layer) {
+            for (u32 level = 0; level < tc.desc.levels; ++level) {
+                const u32 lw = std::max(1u, tc.desc.width >> level);
+                const u32 lh = std::max(1u, tc.desc.height >> level);
+                const u32 ld = tc.desc.depth > 1 ? std::max(1u, tc.desc.depth >> level) : 1u;
+                const u32 wb = DivRoundUp(lw, tc.desc.block_width);
+                const u32 hb = DivRoundUp(lh, tc.desc.block_height);
+                const size_t lin_bytes = static_cast<size_t>(wb) * hb * ld * tc.desc.bytes_per_block;
+
+                std::vector<u8> src(lin_bytes);
+                for (size_t i = 0; i < lin_bytes; ++i) {
+                    src[i] = static_cast<u8>((i * 37u + level * 13u + layer * 71u + 5u) & 0xFFu);
+                }
+                SwizzleBlockLinearLevel(src, bl_fast, tc.desc, level, layer);
+                ref_swizzle_level(src, bl_ref, tc.desc, sz, level, layer);
+                EXPECT_TRUE(bl_fast == bl_ref);
+
+                std::vector<u8> dst(lin_bytes, 0);
+                DeswizzleBlockLinearLevel(bl_fast, dst, tc.desc, level, layer);
+                EXPECT_TRUE(src == dst);
+            }
+        }
+    }
+
+    // Quick throughput check on 1280x720 RGBA8 (3.6864 MB)
+    {
+        BlockLinearSurfaceDesc d720{1280, 720, 1, 1, 1, 1, 1, 4, 16, 1, 1};
+        std::vector<u8> lin_in(1280 * 720 * 4, 0x5Au);
+        std::vector<u8> bl_buf(static_cast<size_t>(sz_720p.total_size), 0);
+        std::vector<u8> lin_out(1280 * 720 * 4, 0);
+        constexpr int kIters = 16;
+        SwizzleBlockLinearLevel(lin_in, bl_buf, d720, 0, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) {
+            DeswizzleBlockLinearLevel(bl_buf, lin_out, d720, 0, 0);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(t1 - t0).count();
+        const double mb = (static_cast<double>(lin_out.size()) * kIters) / (1024.0 * 1024.0);
+        std::cout << "  1280x720 RGBA8 fast-GOB deswizzle: " << (sec > 0.0 ? (mb / sec) : 0.0)
+                  << " MB/s (" << (sec * 1000.0 / kIters) << " ms/frame)\n";
+        EXPECT_TRUE(lin_in == lin_out);
+    }
+
+    // Sub-region roundtrip test on 64x64 RGBA8
+    BlockLinearSurfaceDesc sub_desc{64, 64, 1, 1, 1, 1, 1, 4, 8, 1, 1};
+    const auto sub_sz = CalculateBlockLinearSize(64, 64, 1, 1, 1, 1, 1, 4, 8, 1, 1);
+    std::vector<u8> bl_tex(static_cast<size_t>(sub_sz.total_size), 0);
+    std::vector<u8> patch_in(17 * 13 * 4);
+    for (size_t i = 0; i < patch_in.size(); ++i) patch_in[i] = static_cast<u8>((i * 19u + 3u) & 0xFFu);
+    CopySubregionBlockLinear(bl_tex, patch_in, sub_desc, 0, 11, 7, 0, 17, 13, 1, 0, 0, true);
+
+    std::vector<u8> patch_out(17 * 13 * 4, 0);
+    CopySubregionBlockLinear(bl_tex, patch_out, sub_desc, 0, 11, 7, 0, 17, 13, 1, 0, 0, false);
+    EXPECT_TRUE(patch_in == patch_out);
+}
+
+// ============================================================================
+// Test 2: Maxwell SASS -> WGSL Shader Compiler
+// ============================================================================
+void TestMaxwellToWgsl() {
+    std::cout << "[TEST] Maxwell SASS -> WGSL compiler (VS, FS, CS, CFG)...\n";
+
+    // 2A. Vertex Shader: ALD pos/uv, LDC cbuf[0][0], FADD/FMUL/FFMA, AST gl_Position + v0, EXIT
+    std::vector<u8> vs_sph(kMaxwellSphSize, 0);
+    vs_sph[0x00] = 0x01;       // sph_type=1 (VTG)
+    vs_sph[0x01] = 0x04;       // shader_type=1 (VS)
+    vs_sph[0x18] = 0xFF;       // input generic 0 & 1
+    vs_sph[0x35] = 0xF0;       // output position xyzw
+    vs_sph[0x36] = 0x0F;       // output generic 0 xyzw
+
+    std::vector<u64> vs_insns = {
+        EncALD(0, 0x80, 3),            // R0..R3 = in.attr0 (position)
+        EncALD(4, 0x90, 1),            // R4..R5 = in.attr1.xy (uv)
+        EncLDC(8, 0, 0x00),            // R8 = cbuf0[0][0] (scale)
+        EncFMUL_reg(0, 0, 8),          // R0 = R0 * R8
+        EncFADD_cbuf(1, 1, 0, 0x04),   // R1 = R1 + cbuf0[0][1]
+        EncFFMA_reg(2, 2, 8, 3),       // R2 = fma(R2, R8, R3)
+        EncAST(0, 0x70, 3),            // out.position = R0..R3
+        EncAST(4, 0x80, 1),            // out.v0.xy = R4..R5
+        EncEXIT(),
+    };
+    auto vs_bin = PackMaxwellCode(vs_insns, &vs_sph);
+    ShaderCompileOptions vs_opts{};
+    vs_opts.stage = GpuShaderStage::Vertex;
+    vs_opts.flip_y = true;
+    vs_opts.depth_minus_one_to_one = true;
+    auto vs_out = CompileMaxwellToWgsl(vs_bin, vs_opts);
+    EXPECT_TRUE(vs_out.success);
+    EXPECT_EQ(vs_out.used_cbuf_mask, 1u);
+    EXPECT_TRUE((vs_out.input_attr_mask & 3u) == 3u);
+    EXPECT_TRUE((vs_out.output_attr_mask & 1u) == 1u);
+    EXPECT_TRUE(vs_out.wgsl.find("@vertex") != std::string::npos);
+    EXPECT_TRUE(vs_out.wgsl.find("@group(0) @binding(0) var<uniform> cbuf0") != std::string::npos);
+    EXPECT_TRUE(vs_out.wgsl.find("@builtin(position) position: vec4<f32>") != std::string::npos);
+    EXPECT_TRUE(vs_out.wgsl.find("out.position.y = -out.position.y;") != std::string::npos);
+    EXPECT_TRUE(vs_out.wgsl.find("out.position.z = out.position.z * 0.5 + out.position.w * 0.5;") != std::string::npos);
+    EXPECT_TRUE(vs_out.wgsl.find("fma(") != std::string::npos);
+
+    // 2B. Fragment Shader: IPA uv, TEX.2D, FSETP + @P0 KIL, EXIT
+    std::vector<u8> fs_sph(kMaxwellSphSize, 0);
+    fs_sph[0x00] = 0x02;       // sph_type=2 (PS)
+    fs_sph[0x01] = 0x14;       // shader_type=5 (FS)
+    fs_sph[0x18] = 0x0F;       // generic 0 active
+    fs_sph[0x48] = 0x0F;       // omap.target = RT0 rgba
+
+    std::vector<u64> fs_insns = {
+        EncIPA(4, 32),                  // R4 = in.v0.x
+        EncIPA(5, 33),                  // R5 = in.v0.y
+        EncTEX_2D(0, 4, 0x20, 0xFu),    // R0..R3 = textureSample(tex0, samp0, vec2(R4, R5))
+        EncMOV32I(6, 0x3DCCCCCDu),      // R6 = 0.1f
+        EncFSETP_reg(0, 7, 3, 6, 1),    // P0 = (alpha < 0.1)
+        EncKIL(0, false),               // @P0 discard
+        EncEXIT(),
+    };
+    auto fs_bin = PackMaxwellCode(fs_insns, &fs_sph);
+    ShaderCompileOptions fs_opts{};
+    fs_opts.stage = GpuShaderStage::Fragment;
+    auto fs_out = CompileMaxwellToWgsl(fs_bin, fs_opts);
+    EXPECT_TRUE(fs_out.success);
+    EXPECT_EQ(fs_out.textures.size(), 1u);
+    EXPECT_TRUE(fs_out.wgsl.find("@fragment") != std::string::npos);
+    EXPECT_TRUE(fs_out.wgsl.find("@group(1) @binding(0) var tex0: texture_2d<f32>;") != std::string::npos);
+    EXPECT_TRUE(fs_out.wgsl.find("@group(1) @binding(1) var samp0: sampler;") != std::string::npos);
+    EXPECT_TRUE(fs_out.wgsl.find("textureSample(tex0, samp0,") != std::string::npos);
+    EXPECT_TRUE(fs_out.wgsl.find("discard;") != std::string::npos);
+    EXPECT_TRUE(fs_out.wgsl.find("@location(0) color0: vec4<f32>") != std::string::npos);
+
+    // 2C. Compute Shader: full ALU + memory + bitops + barriers
+    std::vector<u64> cs_insns = {
+        EncS2R(0, 33),                  // R0 = tid.x
+        EncS2R(1, 37),                  // R1 = ctaid.x
+        EncIADD_reg(2, 0, 1),           // R2 = tid.x + ctaid.x
+        EncSHL_imm(3, 2, 2),            // R3 = R2 << 2 (byte addr)
+        EncLDG32(4, 3, 0),              // R4 = ssbo0[R3 >> 2]
+        EncMUFU(5, 4, 8),               // R5 = sqrt(R4)
+        EncPOPC_reg(6, 4),              // R6 = popc(R4)
+        EncFLO_reg(7, 4),               // R7 = flo(R4)
+        EncBFE_imm(8, 4, 0x0804u),      // R8 = bfe(R4, off=4, cnt=8)
+        EncBFI_imm(10, 6, 0x0800u, 8),  // R10 = bfi(R8, R6, off=0, cnt=8)
+        EncIADD3_reg(11, 6, 7, 10),     // R11 = R6 + R7 + R10
+        EncISCADD_reg(12, 11, 8, 2),    // R12 = (R11 << 2) + R8
+        EncXMAD_reg(13, 12, 6, 7),      // R13 = xmad(R12, R6, R7)
+        EncSHF_r_imm(14, 13, 4, 12),    // R14 = shf.r(R13, R12, 4)
+        EncF2I_reg(15, 5),              // R15 = i32(R5)
+        EncI2F_reg(16, 15),             // R16 = f32(R15)
+        EncPRMT_imm(17, 14, 0x3210u, 15),
+        EncFSETP_reg(0, 1, 5, 16, 1),   // P0 = (R5 < R16)
+        EncFSETP_reg(2, 3, 16, 5, 4),   // Second FSETP in same block (tests no WGSL redeclaration!)
+        EncPSETP(4, 5, 0, 2, 7),        // P4 = P0 && P2
+        EncSEL_reg(18, 14, 17, 4),      // R18 = select(R17, R14, P4)
+        EncSTL32(18, 255, 0),           // lmem[0] = R18
+        EncLDL32(19, 255, 0),           // R19 = lmem[0]
+        EncSTS32(19, 3, 0),             // smem[R3 >> 2] = R19
+        EncBAR(),                       // workgroupBarrier()
+        EncLDS32(20, 3, 0),             // R20 = smem[R3 >> 2]
+        EncLOP3_reg(9, 20, 7, 8, 0x96u),// R9 = R20 ^ R7 ^ R8
+        EncSTG32(9, 3, 0),              // ssbo0[R3 >> 2] = R9
+        EncEXIT(),
+    };
+    auto cs_bin = PackMaxwellCode(cs_insns, nullptr);
+    ShaderCompileOptions cs_opts{};
+    cs_opts.stage = GpuShaderStage::Compute;
+    cs_opts.has_sph = false;
+    cs_opts.compute.workgroup_x = 64;
+    cs_opts.compute.workgroup_y = 1;
+    cs_opts.compute.workgroup_z = 1;
+    auto cs_out = CompileMaxwellToWgsl(cs_bin, cs_opts);
+    EXPECT_TRUE(cs_out.success);
+    EXPECT_EQ(cs_out.used_ssbo_mask, 1u);
+    EXPECT_TRUE(cs_out.wgsl.find("@compute @workgroup_size(64, 1, 1)") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("@group(0) @binding(16) var<storage, read_write> ssbo0: array<u32>;") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("workgroupBarrier();") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("sqrt(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("countOneBits(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("firstLeadingBit(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("lop3_u32(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("bfe_u32(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("bfi_u32(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("prmt_u32(") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("var<workgroup> smem:") != std::string::npos);
+    EXPECT_TRUE(cs_out.wgsl.find("var lmem: array<u32, 256>;") != std::string::npos);
+
+    // 2D. Fragment Shader with TEXS + TXQ
+    std::vector<u64> fs2_insns = {
+        EncIPA(4, 32),
+        EncIPA(5, 33),
+        EncTEXS_2D(0, 2, 4, 5, 0x20),
+        EncTXQ(8, 255, 0x20),
+        EncEXIT(),
+    };
+    auto fs2_bin = PackMaxwellCode(fs2_insns, &fs_sph);
+    auto fs2_out = CompileMaxwellToWgsl(fs2_bin, fs_opts);
+    EXPECT_TRUE(fs2_out.success);
+    EXPECT_TRUE(fs2_out.wgsl.find("textureSample(tex0, samp0") != std::string::npos);
+    EXPECT_TRUE(fs2_out.wgsl.find("textureDimensions(tex0") != std::string::npos);
+    EXPECT_TRUE(fs2_out.wgsl.find("textureNumLevels(tex0)") != std::string::npos);
+
+    // 2E. Multi-block CFG test with SSY + predicated BRA + SYNC
+    std::vector<u64> cfg_insns = {
+        EncSSY(40),                     // pc=0x08 -> reconverge at 0x38 (0x08 + 8 + 40 = 0x38)
+        EncFSETP_reg(0, 7, 0, 1, 1),    // pc=0x10 -> P0 = (R0 < R1)
+        EncBRA(24, 0, false),           // pc=0x18 -> if (P0) goto 0x38 (0x18 + 8 + 24 = 0x38)
+        EncMOV32I(2, 0x3f800000u),      // pc=0x28 (skip sched at 0x20!)
+        EncSYNC(),                      // pc=0x30 -> pop 0x38
+        EncEXIT(),                      // pc=0x38
+    };
+    auto cfg_bin = PackMaxwellCode(cfg_insns, nullptr);
+    ShaderCompileOptions cfg_opts{};
+    cfg_opts.stage = GpuShaderStage::Compute;
+    cfg_opts.has_sph = false;
+    auto cfg_out = CompileMaxwellToWgsl(cfg_bin, cfg_opts);
+    EXPECT_TRUE(cfg_out.success);
+    EXPECT_TRUE(cfg_out.wgsl.find("loop {") != std::string::npos);
+    EXPECT_TRUE(cfg_out.wgsl.find("switch (pc)") != std::string::npos);
+    EXPECT_TRUE(cfg_out.wgsl.find("ssy_stack") != std::string::npos);
+
+    if (g_dump_wgsl) {
+        std::cout << "=== VS WGSL ===\n" << vs_out.wgsl
+                  << "=== FS WGSL ===\n" << fs_out.wgsl
+                  << "=== CS WGSL ===\n" << cs_out.wgsl
+                  << "=== FS2 (TEXS+TXQ) WGSL ===\n" << fs2_out.wgsl
+                  << "=== CFG WGSL ===\n" << cfg_out.wgsl;
+    }
+}
+
+// ============================================================================
+// Test 3: Full NVN Lifecycle Integration Test via NvnDispatcher::Invoke
+// ============================================================================
+void TestNvnFullLifecycle() {
+    std::cout << "[TEST] Full NVN API lifecycle via NvnDispatcher::Invoke...\n";
+
+    // Allocate 16 MiB flat guest RAM starting at 0x10000000
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(16 * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnDispatcher dispatcher;
+    abi::CpuContext ctx{};
+
+    // Bump allocator inside guest RAM for NVN objects & pools
+    VAddr alloc_cur = kRamBase + 0x1000;
+    auto guest_alloc = [&](size_t size, size_t align = 64) -> VAddr {
+        alloc_cur = (alloc_cur + align - 1) & ~(static_cast<VAddr>(align) - 1);
+        VAddr ptr = alloc_cur;
+        alloc_cur += size;
+        return ptr;
+    };
+    auto guest_str = [&](const char* s) -> VAddr {
+        const size_t len = std::strlen(s) + 1;
+        VAddr ptr = guest_alloc(len, 8);
+        mem.WriteBytes(ptr, s, len);
+        return ptr;
+    };
+
+    // Helper: invoke a synthetic guest PC resolved via NVN loader
+    auto call_pc = [&](VAddr pc, std::initializer_list<u64> x_args, std::initializer_list<f32> f_args = {}) -> u64 {
+        const u32 hook_id = NvnDispatcher::GuestPcToHookId(pc);
+        EXPECT_TRUE(hook_id != 0);
+        std::memset(ctx.x, 0, sizeof(ctx.x));
+        std::memset(ctx.v, 0, sizeof(ctx.v));
+        size_t i = 0;
+        for (u64 v : x_args) ctx.x[i++] = v;
+        size_t fi = 0;
+        for (f32 fv : f_args) std::memcpy(ctx.v[fi++], &fv, sizeof(f32));
+        EXPECT_TRUE(dispatcher.Invoke(ctx, mem, hook_id));
+        return ctx.x[0];
+    };
+
+    // 1. Bootstrap loader -> resolve nvnDeviceGetProcAddress
+    VAddr bootstrap_pc = NvnDispatcher::HookIdToGuestPc(abi::kHookNvnBootstrapLoader);
+    VAddr get_proc_pc = call_pc(bootstrap_pc, {guest_str("nvnDeviceGetProcAddress")});
+    EXPECT_TRUE(get_proc_pc >= abi::kInterposeRegionBase);
+
+    auto resolve = [&](VAddr dev, const char* name) -> VAddr {
+        VAddr pc = call_pc(get_proc_pc, {dev, guest_str(name)});
+        EXPECT_TRUE(pc != 0);
+        return pc;
+    };
+
+    // 2. Device init & queries
+    VAddr dev_builder = guest_alloc(64);
+    VAddr device = guest_alloc(0x3000, 64);
+    call_pc(resolve(0, "nvnDeviceBuilderSetDefaults"), {dev_builder});
+    call_pc(resolve(0, "nvnDeviceBuilderSetFlags"), {dev_builder, 0});
+    EXPECT_EQ(call_pc(resolve(0, "nvnDeviceInitialize"), {device, dev_builder}), 1ULL);
+
+    VAddr int_out = guest_alloc(16);
+    call_pc(resolve(device, "nvnDeviceGetInteger"), {device, 0, int_out});  // API_MAJOR_VERSION
+    EXPECT_EQ(mem.Read<i32>(int_out), 55);
+    call_pc(resolve(device, "nvnDeviceGetInteger"), {device, 15, int_out});  // TEXTURE_DESCRIPTOR_SIZE
+    EXPECT_EQ(mem.Read<i32>(int_out), 32);
+    call_pc(resolve(device, "nvnDeviceSetWindowOriginMode"), {device, 0});  // LowerLeft
+    call_pc(resolve(device, "nvnDeviceSetDepthMode"), {device, 0});         // NearIsMinusW
+
+    // 3. Memory pools (buffer pool, shader pool, texture/RT pool, descriptor pool)
+    VAddr pool_builder = guest_alloc(64);
+    auto make_pool = [&](size_t size, i32 flags) -> std::pair<VAddr, VAddr> {
+        VAddr pool_obj = guest_alloc(0x100, 64);
+        VAddr backing = guest_alloc(size, 0x10000);
+        call_pc(resolve(device, "nvnMemoryPoolBuilderSetDevice"), {pool_builder, device});
+        call_pc(resolve(device, "nvnMemoryPoolBuilderSetDefaults"), {pool_builder});
+        call_pc(resolve(device, "nvnMemoryPoolBuilderSetStorage"), {pool_builder, backing, size});
+        call_pc(resolve(device, "nvnMemoryPoolBuilderSetFlags"), {pool_builder, static_cast<u64>(flags)});
+        EXPECT_EQ(call_pc(resolve(device, "nvnMemoryPoolInitialize"), {pool_obj, pool_builder}), 1ULL);
+        return {pool_obj, backing};
+    };
+
+    auto [buf_pool, buf_backing] = make_pool(0x20000, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    auto [sh_pool, sh_backing] = make_pool(0x20000, kNvnPoolCpuUncached | kNvnPoolGpuCached | kNvnPoolShaderCode);
+    auto [tex_pool_mem, tex_backing] = make_pool(0x800000, kNvnPoolCpuUncached | kNvnPoolGpuCached | kNvnPoolCompressible);
+    auto [desc_mem, desc_backing] = make_pool(0x10000, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    (void)tex_backing;
+    (void)desc_backing;
+
+    // 4. Vertex + Index + Uniform buffers
+    VAddr buf_builder = guest_alloc(64);
+    VAddr vtx_buf = guest_alloc(64);
+    VAddr idx_buf = guest_alloc(64);
+    VAddr ubo_buf = guest_alloc(64);
+    auto make_buf = [&](VAddr obj, u64 off, u64 sz) -> u64 {
+        call_pc(resolve(device, "nvnBufferBuilderSetDevice"), {buf_builder, device});
+        call_pc(resolve(device, "nvnBufferBuilderSetDefaults"), {buf_builder});
+        call_pc(resolve(device, "nvnBufferBuilderSetStorage"), {buf_builder, buf_pool, off, sz});
+        EXPECT_EQ(call_pc(resolve(device, "nvnBufferInitialize"), {obj, buf_builder}), 1ULL);
+        return call_pc(resolve(device, "nvnBufferGetAddress"), {obj});
+    };
+    const u64 vtx_addr = make_buf(vtx_buf, 0x0000, 1024);
+    const u64 idx_addr = make_buf(idx_buf, 0x1000, 256);
+    const u64 ubo_addr = make_buf(ubo_buf, 0x2000, 256);
+    EXPECT_EQ(call_pc(resolve(device, "nvnBufferMap"), {vtx_buf}), buf_backing);
+    call_pc(resolve(device, "nvnBufferFlushMappedRange"), {vtx_buf, 0, 1024});
+
+    // 5. Render targets (1280x720 RGBA8 + D24S8) and sampled 64x64 RGBA8 sprite texture
+    VAddr tex_builder = guest_alloc(0x80);
+    VAddr rt_color = guest_alloc(0xC0);
+    VAddr rt_depth = guest_alloc(0xC0);
+    VAddr sprite_tex = guest_alloc(0xC0);
+
+    auto make_tex2d = [&](VAddr tex_obj, i32 w, i32 h, i32 fmt, u64 pool_off) -> u64 {
+        call_pc(resolve(device, "nvnTextureBuilderSetDevice"), {tex_builder, device});
+        call_pc(resolve(device, "nvnTextureBuilderSetDefaults"), {tex_builder});
+        call_pc(resolve(device, "nvnTextureBuilderSetTarget"), {tex_builder, kNvnTarget2D});
+        call_pc(resolve(device, "nvnTextureBuilderSetSize2D"), {tex_builder, static_cast<u64>(w), static_cast<u64>(h)});
+        call_pc(resolve(device, "nvnTextureBuilderSetFormat"), {tex_builder, static_cast<u64>(fmt)});
+        const u64 sz = call_pc(resolve(device, "nvnTextureBuilderGetStorageSize"), {tex_builder});
+        EXPECT_TRUE(sz > 0);
+        call_pc(resolve(device, "nvnTextureBuilderSetStorage"), {tex_builder, tex_pool_mem, pool_off});
+        EXPECT_EQ(call_pc(resolve(device, "nvnTextureInitialize"), {tex_obj, tex_builder}), 1ULL);
+        return sz;
+    };
+
+    const u64 rt_color_sz = make_tex2d(rt_color, 1280, 720, nvn_fmt::kRGBA8, 0x000000);
+    EXPECT_EQ(rt_color_sz, 3932160ULL);
+    const u64 rt_depth_off = AlignUpU64(rt_color_sz, 0x10000ULL);
+    const u64 rt_depth_sz = make_tex2d(rt_depth, 1280, 720, nvn_fmt::kDepth24Stencil8, rt_depth_off);
+    const u64 sprite_off = AlignUpU64(rt_depth_off + rt_depth_sz, 0x10000ULL);
+    make_tex2d(sprite_tex, 64, 64, nvn_fmt::kRGBA8, sprite_off);
+
+    // Verify nvnTextureWriteTexels -> nvnTextureReadTexels roundtrip via NVN API
+    VAddr region = guest_alloc(24);
+    mem.Write<i32>(region + 0, 0);
+    mem.Write<i32>(region + 4, 0);
+    mem.Write<i32>(region + 8, 0);
+    mem.Write<i32>(region + 12, 64);
+    mem.Write<i32>(region + 16, 64);
+    mem.Write<i32>(region + 20, 1);
+    VAddr tex_src = guest_alloc(64 * 64 * 4);
+    VAddr tex_dst = guest_alloc(64 * 64 * 4);
+    for (u32 i = 0; i < 64 * 64 * 4; ++i) {
+        mem.Write<u8>(tex_src + i, static_cast<u8>((i * 29u + 7u) & 0xFFu));
+    }
+    call_pc(resolve(device, "nvnTextureWriteTexels"), {sprite_tex, 0, region, tex_src});
+    call_pc(resolve(device, "nvnTextureReadTexels"), {sprite_tex, 0, region, tex_dst});
+    for (u32 i = 0; i < 64 * 64 * 4; ++i) {
+        EXPECT_EQ(mem.Read<u8>(tex_src + i), mem.Read<u8>(tex_dst + i));
+    }
+
+    // 6. TexturePool, Sampler, SamplerPool, TextureHandle
+    VAddr tpool = guest_alloc(0x40);
+    VAddr spool = guest_alloc(0x40);
+    VAddr samp_builder = guest_alloc(0x40);
+    VAddr samp = guest_alloc(0x60);
+    EXPECT_EQ(call_pc(resolve(device, "nvnTexturePoolInitialize"), {tpool, desc_mem, 0, 512}), 1ULL);
+    EXPECT_EQ(call_pc(resolve(device, "nvnSamplerPoolInitialize"), {spool, desc_mem, 0x4000, 512}), 1ULL);
+    call_pc(resolve(device, "nvnTexturePoolRegisterTexture"), {tpool, 256, sprite_tex, 0});
+    call_pc(resolve(device, "nvnSamplerBuilderSetDevice"), {samp_builder, device});
+    call_pc(resolve(device, "nvnSamplerBuilderSetDefaults"), {samp_builder});
+    call_pc(resolve(device, "nvnSamplerBuilderSetMinMagFilter"), {samp_builder, 1, 1});
+    call_pc(resolve(device, "nvnSamplerBuilderSetLodClamp"), {samp_builder}, {0.0f, 8.0f});
+    EXPECT_EQ(call_pc(resolve(device, "nvnSamplerInitialize"), {samp, samp_builder}), 1ULL);
+    call_pc(resolve(device, "nvnSamplerPoolRegisterSampler"), {spool, 256, samp});
+    const u64 tex_handle = call_pc(resolve(device, "nvnDeviceGetTextureHandle"), {device, 256, 256});
+    EXPECT_EQ(tex_handle, 256ULL | (256ULL << 20));
+
+    // 7. Program with real Maxwell VS + FS binaries and NVN control sections
+    std::vector<u8> vs_sph(kMaxwellSphSize, 0);
+    vs_sph[0x00] = 0x01; vs_sph[0x01] = 0x04; vs_sph[0x18] = 0xFF; vs_sph[0x35] = 0xF0; vs_sph[0x36] = 0x0F;
+    auto vs_bin = PackMaxwellCode({
+        EncALD(0, 0x80, 3),
+        EncALD(4, 0x90, 1),
+        EncAST(0, 0x70, 3),
+        EncAST(4, 0x80, 1),
+        EncEXIT(),
+    }, &vs_sph);
+
+    std::vector<u8> fs_sph(kMaxwellSphSize, 0);
+    fs_sph[0x00] = 0x02; fs_sph[0x01] = 0x14; fs_sph[0x18] = 0x0F; fs_sph[0x48] = 0x0F;
+    auto fs_bin = PackMaxwellCode({
+        EncIPA(4, 32),
+        EncIPA(5, 33),
+        EncTEX_2D(0, 4, 0x20, 0xFu),
+        EncEXIT(),
+    }, &fs_sph);
+
+    mem.WriteBytes(sh_backing + 0x0000, vs_bin.data(), vs_bin.size());
+    mem.WriteBytes(sh_backing + 0x1000, fs_bin.data(), fs_bin.size());
+
+    VAddr vs_ctrl = guest_alloc(2048);
+    VAddr fs_ctrl = guest_alloc(2048);
+    mem.Write<u32>(vs_ctrl + 0, nvn_off::kControlMagic);
+    mem.Write<i32>(vs_ctrl + nvn_off::kControlMajor, 1);
+    mem.Write<i32>(vs_ctrl + nvn_off::kControlMinor, 16);
+    mem.Write<u32>(vs_ctrl + nvn_off::kControlProgOffset, 0);
+    mem.Write<i32>(vs_ctrl + nvn_off::kControlStage, kNvnStageVertex);
+
+    mem.Write<u32>(fs_ctrl + 0, nvn_off::kControlMagic);
+    mem.Write<i32>(fs_ctrl + nvn_off::kControlMajor, 1);
+    mem.Write<i32>(fs_ctrl + nvn_off::kControlMinor, 16);
+    mem.Write<u32>(fs_ctrl + nvn_off::kControlProgOffset, 0);
+    mem.Write<i32>(fs_ctrl + nvn_off::kControlStage, kNvnStageFragment);
+
+    VAddr shader_data_arr = guest_alloc(32);
+    mem.Write<u64>(shader_data_arr + 0, sh_backing + 0x0000);
+    mem.Write<u64>(shader_data_arr + 8, vs_ctrl);
+    mem.Write<u64>(shader_data_arr + 16, sh_backing + 0x1000);
+    mem.Write<u64>(shader_data_arr + 24, fs_ctrl);
+
+    VAddr program = guest_alloc(0xC0);
+    EXPECT_EQ(call_pc(resolve(device, "nvnProgramInitialize"), {program, device}), 1ULL);
+    EXPECT_EQ(call_pc(resolve(device, "nvnProgramSetShaders"), {program, 2, shader_data_arr}), 1ULL);
+
+    // 8. Window, Queue, Sync
+    VAddr win_builder = guest_alloc(64);
+    VAddr window = guest_alloc(0x180);
+    VAddr win_tex_arr = guest_alloc(16);
+    mem.Write<u64>(win_tex_arr, rt_color);
+    call_pc(resolve(device, "nvnWindowBuilderSetDevice"), {win_builder, device});
+    call_pc(resolve(device, "nvnWindowBuilderSetDefaults"), {win_builder});
+    call_pc(resolve(device, "nvnWindowBuilderSetTextures"), {win_builder, 1, win_tex_arr});
+    call_pc(resolve(device, "nvnWindowBuilderSetPresentInterval"), {win_builder, 1});
+    EXPECT_EQ(call_pc(resolve(device, "nvnWindowInitialize"), {window, win_builder}), 1ULL);
+    EXPECT_EQ(call_pc(resolve(device, "nvnWindowGetNumTextures"), {window}), 1ULL);
+
+    VAddr acq_sync = guest_alloc(0x40);
+    VAddr frame_sync = guest_alloc(0x40);
+    EXPECT_EQ(call_pc(resolve(device, "nvnSyncInitialize"), {acq_sync, device}), 1ULL);
+    EXPECT_EQ(call_pc(resolve(device, "nvnSyncInitialize"), {frame_sync, device}), 1ULL);
+
+    VAddr acq_idx_ptr = guest_alloc(8);
+    EXPECT_EQ(call_pc(resolve(device, "nvnWindowAcquireTexture"), {window, acq_sync, acq_idx_ptr}), 0ULL);
+    EXPECT_EQ(mem.Read<i32>(acq_idx_ptr), 0);
+
+    VAddr q_builder = guest_alloc(64);
+    VAddr queue = guest_alloc(0x2000);
+    call_pc(resolve(device, "nvnQueueBuilderSetDevice"), {q_builder, device});
+    call_pc(resolve(device, "nvnQueueBuilderSetDefaults"), {q_builder});
+    EXPECT_EQ(call_pc(resolve(device, "nvnQueueInitialize"), {queue, q_builder}), 1ULL);
+
+    // 9. State objects
+    VAddr blend = guest_alloc(16);
+    VAddr color_st = guest_alloc(16);
+    VAddr mask_st = guest_alloc(16);
+    VAddr ds_st = guest_alloc(16);
+    VAddr poly_st = guest_alloc(16);
+    VAddr vtx_attribs = guest_alloc(16);
+    VAddr vtx_streams = guest_alloc(16);
+
+    call_pc(resolve(device, "nvnBlendStateSetDefaults"), {blend});
+    call_pc(resolve(device, "nvnColorStateSetDefaults"), {color_st});
+    call_pc(resolve(device, "nvnColorStateSetBlendEnable"), {color_st, 0, 1});
+    call_pc(resolve(device, "nvnChannelMaskStateSetDefaults"), {mask_st});
+    call_pc(resolve(device, "nvnDepthStencilStateSetDefaults"), {ds_st});
+    call_pc(resolve(device, "nvnDepthStencilStateSetDepthTestEnable"), {ds_st, 1});
+    call_pc(resolve(device, "nvnPolygonStateSetDefaults"), {poly_st});
+    call_pc(resolve(device, "nvnVertexAttribStateSetDefaults"), {vtx_attribs});
+    call_pc(resolve(device, "nvnVertexAttribStateSetFormat"), {vtx_attribs, nvn_fmt::kRGB32F, 0});
+    call_pc(resolve(device, "nvnVertexAttribStateSetStreamIndex"), {vtx_attribs, 0});
+    call_pc(resolve(device, "nvnVertexStreamStateSetDefaults"), {vtx_streams});
+    call_pc(resolve(device, "nvnVertexStreamStateSetStride"), {vtx_streams, 20});
+
+    // 10. Record command buffer
+    VAddr cmd_buf = guest_alloc(0xA0);
+    VAddr ctrl_mem = guest_alloc(0x4000);
+    EXPECT_EQ(call_pc(resolve(device, "nvnCommandBufferInitialize"), {cmd_buf, device}), 1ULL);
+    call_pc(resolve(device, "nvnCommandBufferAddCommandMemory"), {cmd_buf, buf_pool, 0x10000, 0x4000});
+    call_pc(resolve(device, "nvnCommandBufferAddControlMemory"), {cmd_buf, ctrl_mem, 0x4000});
+    call_pc(resolve(device, "nvnCommandBufferBeginRecording"), {cmd_buf});
+
+    call_pc(resolve(device, "nvnCommandBufferSetTexturePool"), {cmd_buf, tpool});
+    call_pc(resolve(device, "nvnCommandBufferSetSamplerPool"), {cmd_buf, spool});
+
+    VAddr rt_arr = guest_alloc(8);
+    mem.Write<u64>(rt_arr, rt_color);
+    call_pc(resolve(device, "nvnCommandBufferSetRenderTargets"), {cmd_buf, 1, rt_arr, 0, rt_depth, 0});
+    call_pc(resolve(device, "nvnCommandBufferSetViewport"), {cmd_buf, 0, 0, 1280, 720});
+    call_pc(resolve(device, "nvnCommandBufferSetScissor"), {cmd_buf, 0, 0, 1280, 720});
+    call_pc(resolve(device, "nvnCommandBufferSetDepthRange"), {cmd_buf}, {0.0f, 1.0f});
+
+    VAddr clear_col = guest_alloc(16);
+    mem.Write<f32>(clear_col + 0, 0.25f);
+    mem.Write<f32>(clear_col + 4, 0.50f);
+    mem.Write<f32>(clear_col + 8, 0.75f);
+    mem.Write<f32>(clear_col + 12, 1.00f);
+    call_pc(resolve(device, "nvnCommandBufferClearColor"), {cmd_buf, 0, clear_col, 0xF});
+    call_pc(resolve(device, "nvnCommandBufferClearDepthStencil"), {cmd_buf, 1, 0, 0xFF}, {1.0f});
+
+    call_pc(resolve(device, "nvnCommandBufferBindProgram"), {cmd_buf, program, 0x3});
+    call_pc(resolve(device, "nvnCommandBufferBindBlendState"), {cmd_buf, blend});
+    call_pc(resolve(device, "nvnCommandBufferBindColorState"), {cmd_buf, color_st});
+    call_pc(resolve(device, "nvnCommandBufferBindChannelMaskState"), {cmd_buf, mask_st});
+    call_pc(resolve(device, "nvnCommandBufferBindDepthStencilState"), {cmd_buf, ds_st});
+    call_pc(resolve(device, "nvnCommandBufferBindPolygonState"), {cmd_buf, poly_st});
+    call_pc(resolve(device, "nvnCommandBufferBindVertexAttribState"), {cmd_buf, 1, vtx_attribs});
+    call_pc(resolve(device, "nvnCommandBufferBindVertexStreamState"), {cmd_buf, 1, vtx_streams});
+    call_pc(resolve(device, "nvnCommandBufferBindVertexBuffer"), {cmd_buf, 0, vtx_addr, 1024});
+    call_pc(resolve(device, "nvnCommandBufferBindUniformBuffer"), {cmd_buf, kNvnStageVertex, 0, ubo_addr, 256});
+    call_pc(resolve(device, "nvnCommandBufferBindTexture"), {cmd_buf, kNvnStageFragment, 0, tex_handle});
+
+    VAddr ubo_patch = guest_alloc(16);
+    mem.Write<f32>(ubo_patch, 2.0f);
+    call_pc(resolve(device, "nvnCommandBufferUpdateUniformBuffer"), {cmd_buf, ubo_addr, 256, 0, 16, ubo_patch});
+
+    call_pc(resolve(device, "nvnCommandBufferDrawArrays"), {cmd_buf, 4 /* TRIANGLES */, 0, 3});
+    call_pc(resolve(device, "nvnCommandBufferDrawElements"), {cmd_buf, 4 /* TRIANGLES */, 1 /* U16 */, 6, idx_addr});
+
+    // Test secondary command list via CallCommands + CopyBufferToBuffer + Separate texture/sampler + Event
+    VAddr cmd_buf2 = guest_alloc(0xA0);
+    EXPECT_EQ(call_pc(resolve(device, "nvnCommandBufferInitialize"), {cmd_buf2, device}), 1ULL);
+    call_pc(resolve(device, "nvnCommandBufferBeginRecording"), {cmd_buf2});
+    call_pc(resolve(device, "nvnCommandBufferCopyBufferToBuffer"), {cmd_buf2, vtx_addr, ubo_addr, 64, 0});
+    call_pc(resolve(device, "nvnCommandBufferBindSeparateTexture"), {cmd_buf2, kNvnStageFragment, 1, call_pc(resolve(device, "nvnDeviceGetSeparateTextureHandle"), {device, 256})});
+    call_pc(resolve(device, "nvnCommandBufferBindSeparateSampler"), {cmd_buf2, kNvnStageFragment, 1, call_pc(resolve(device, "nvnDeviceGetSeparateSamplerHandle"), {device, 256})});
+    const u64 sub_handle = call_pc(resolve(device, "nvnCommandBufferEndRecording"), {cmd_buf2});
+    EXPECT_TRUE(sub_handle != 0);
+    VAddr sub_arr = guest_alloc(8);
+    mem.Write<u64>(sub_arr, sub_handle);
+    call_pc(resolve(device, "nvnCommandBufferCallCommands"), {cmd_buf, 1, sub_arr});
+
+    // Event test
+    VAddr ev_builder = guest_alloc(32);
+    VAddr ev_obj = guest_alloc(32);
+    call_pc(resolve(device, "nvnEventBuilderSetDefaults"), {ev_builder});
+    call_pc(resolve(device, "nvnEventBuilderSetStorage"), {ev_builder, buf_pool, 0x3000});
+    EXPECT_EQ(call_pc(resolve(device, "nvnEventInitialize"), {ev_obj, ev_builder}), 1ULL);
+    call_pc(resolve(device, "nvnEventSignal"), {ev_obj, 0, 42});
+    EXPECT_EQ(call_pc(resolve(device, "nvnEventGetValue"), {ev_obj}), 42ULL);
+
+    call_pc(resolve(device, "nvnCommandBufferFenceSync"), {cmd_buf, frame_sync, 0, 0});
+
+    const u64 cmd_handle = call_pc(resolve(device, "nvnCommandBufferEndRecording"), {cmd_buf});
+    EXPECT_TRUE(cmd_handle != 0);
+
+    // 11. Submit & Present
+    VAddr handle_arr = guest_alloc(8);
+    mem.Write<u64>(handle_arr, cmd_handle);
+    call_pc(resolve(device, "nvnQueueSubmitCommands"), {queue, 1, handle_arr});
+    call_pc(resolve(device, "nvnQueuePresentTexture"), {queue, window, 0});
+    EXPECT_EQ(call_pc(resolve(device, "nvnSyncWait"), {frame_sync, 0xFFFFFFFFFFFFFFFFULL}), 0ULL);
+
+    // 12. Drain and strictly validate EVERY binary packet in GpuCmdStream!
+    const u32 ffi_size = wasmnx_gpu_cmd_stream_size(&dispatcher);
+    const u8* ffi_ptr = wasmnx_gpu_cmd_stream_ptr(&dispatcher);
+    EXPECT_TRUE(ffi_ptr != nullptr && ffi_size >= sizeof(GpuCmdStreamHeader));
+
+    std::vector<u8> stream = dispatcher.DrainCommandStream();
+    EXPECT_EQ(stream.size(), static_cast<size_t>(ffi_size));
+    EXPECT_EQ(stream.size() % 8, 0u);
+
+    GpuCmdStreamHeader shdr{};
+    std::memcpy(&shdr, stream.data(), sizeof(shdr));
+    EXPECT_EQ(shdr.magic, kGpuCmdStreamMagic);
+    EXPECT_EQ(shdr.version, kGpuCmdStreamVersion);
+    EXPECT_EQ(shdr.total_bytes, static_cast<u32>(stream.size()));
+    EXPECT_TRUE(shdr.packet_count >= 18u);
+
+    u32 count_pools = 0, count_textures = 0, count_samplers = 0, count_shaders = 0;
+    u32 count_uploads = 0, count_tex_uploads = 0, count_rt = 0, count_clear_c = 0, count_clear_ds = 0;
+    u32 count_pipeline = 0, count_vfmt = 0, count_draw_arr = 0, count_draw_elem = 0;
+    u32 count_bind_tex = 0, count_copy_b2b = 0, count_sync = 0, count_present = 0;
+    std::string emitted_vs_wgsl, emitted_fs_wgsl;
+
+    size_t offset = sizeof(GpuCmdStreamHeader);
+    u32 parsed_packets = 0;
+    while (offset < stream.size()) {
+        EXPECT_TRUE(offset + sizeof(GpuCmdHeader) <= stream.size());
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + offset, sizeof(hdr));
+        EXPECT_EQ(hdr.byte_size % 8u, 0u);
+        EXPECT_TRUE(hdr.byte_size >= sizeof(GpuCmdHeader));
+        EXPECT_TRUE(offset + hdr.byte_size <= stream.size());
+
+        const auto op = static_cast<GpuCmdOp>(hdr.op);
+        switch (op) {
+            case GpuCmdOp::CreateBufferPool: ++count_pools; break;
+            case GpuCmdOp::CreateTexture: ++count_textures; break;
+            case GpuCmdOp::CreateSampler: ++count_samplers; break;
+            case GpuCmdOp::UploadBufferData: ++count_uploads; break;
+            case GpuCmdOp::UploadTexture: ++count_tex_uploads; break;
+            case GpuCmdOp::CreateShaderModule: {
+                GpuCmdCreateShaderModuleHeader sm{};
+                std::memcpy(&sm, stream.data() + offset, sizeof(sm));
+                std::string wgsl(reinterpret_cast<const char*>(stream.data() + offset + sizeof(sm)),
+                                 sm.wgsl_byte_len);
+                if (sm.stage == static_cast<u32>(GpuShaderStage::Vertex)) emitted_vs_wgsl = wgsl;
+                if (sm.stage == static_cast<u32>(GpuShaderStage::Fragment)) emitted_fs_wgsl = wgsl;
+                ++count_shaders;
+                break;
+            }
+            case GpuCmdOp::SetRenderTargets: {
+                GpuCmdSetRenderTargets rt{};
+                std::memcpy(&rt, stream.data() + offset, sizeof(rt));
+                EXPECT_EQ(rt.color_count, 1u);
+                EXPECT_EQ(rt.width, 1280u);
+                EXPECT_EQ(rt.height, 720u);
+                EXPECT_TRUE(rt.depth_tex_id != 0);
+                ++count_rt;
+                break;
+            }
+            case GpuCmdOp::ClearColor: {
+                GpuCmdClearColor cc{};
+                std::memcpy(&cc, stream.data() + offset, sizeof(cc));
+                EXPECT_EQ(cc.rt_index, 0u);
+                EXPECT_TRUE(std::fabs(cc.r - 0.25f) < 1e-5f);
+                EXPECT_TRUE(std::fabs(cc.g - 0.50f) < 1e-5f);
+                EXPECT_TRUE(std::fabs(cc.b - 0.75f) < 1e-5f);
+                EXPECT_TRUE(std::fabs(cc.a - 1.00f) < 1e-5f);
+                ++count_clear_c;
+                break;
+            }
+            case GpuCmdOp::ClearDepthStencil: {
+                GpuCmdClearDepthStencil cds{};
+                std::memcpy(&cds, stream.data() + offset, sizeof(cds));
+                EXPECT_TRUE(std::fabs(cds.depth - 1.0f) < 1e-5f);
+                EXPECT_EQ(cds.mask, 3u);
+                ++count_clear_ds;
+                break;
+            }
+            case GpuCmdOp::SetPipelineState: {
+                GpuCmdSetPipelineState ps{};
+                std::memcpy(&ps, stream.data() + offset, sizeof(ps));
+                EXPECT_TRUE(ps.vs_id != 0 && ps.fs_id != 0);
+                EXPECT_EQ(ps.topology, static_cast<u32>(GpuTopology::TriangleList));
+                EXPECT_EQ(ps.depth_test, 1u);
+                EXPECT_EQ(ps.blend_enable, 1u);
+                ++count_pipeline;
+                break;
+            }
+            case GpuCmdOp::SetVertexFormat: ++count_vfmt; break;
+            case GpuCmdOp::BindTextureSampler: {
+                GpuCmdBindTextureSampler bts{};
+                std::memcpy(&bts, stream.data() + offset, sizeof(bts));
+                if (bts.slot == 0) EXPECT_TRUE(bts.tex_id != 0 && bts.sampler_id != 0);
+                ++count_bind_tex;
+                break;
+            }
+            case GpuCmdOp::CopyBufferToBuffer: ++count_copy_b2b; break;
+            case GpuCmdOp::DrawArrays: {
+                GpuCmdDrawArrays da{};
+                std::memcpy(&da, stream.data() + offset, sizeof(da));
+                EXPECT_EQ(da.topology, static_cast<u32>(GpuTopology::TriangleList));
+                EXPECT_EQ(da.count, 3u);
+                EXPECT_EQ(da.instance_count, 1u);
+                ++count_draw_arr;
+                break;
+            }
+            case GpuCmdOp::DrawElements: {
+                GpuCmdDrawElements de{};
+                std::memcpy(&de, stream.data() + offset, sizeof(de));
+                EXPECT_EQ(de.topology, static_cast<u32>(GpuTopology::TriangleList));
+                EXPECT_EQ(de.index_type, 1u);
+                EXPECT_EQ(de.count, 6u);
+                ++count_draw_elem;
+                break;
+            }
+            case GpuCmdOp::SignalSync: ++count_sync; break;
+            case GpuCmdOp::Present: {
+                GpuCmdPresent pr{};
+                std::memcpy(&pr, stream.data() + offset, sizeof(pr));
+                EXPECT_TRUE(pr.tex_id != 0);
+                EXPECT_EQ(pr.crop_w, 1280);
+                EXPECT_EQ(pr.crop_h, 720);
+                EXPECT_EQ(pr.swap_interval, 1u);
+                ++count_present;
+                break;
+            }
+            default:
+                break;
+        }
+        offset += hdr.byte_size;
+        ++parsed_packets;
+    }
+
+    EXPECT_EQ(parsed_packets, shdr.packet_count);
+    EXPECT_EQ(count_pools, 4u);
+    EXPECT_EQ(count_textures, 3u);
+    EXPECT_EQ(count_samplers, 1u);
+    EXPECT_EQ(count_shaders, 2u);
+    EXPECT_TRUE(count_uploads >= 3u);
+    EXPECT_EQ(count_tex_uploads, 1u);
+    EXPECT_EQ(count_rt, 1u);
+    EXPECT_EQ(count_clear_c, 1u);
+    EXPECT_EQ(count_clear_ds, 1u);
+    EXPECT_EQ(count_pipeline, 1u);
+    EXPECT_EQ(count_vfmt, 1u);
+    EXPECT_EQ(count_bind_tex, 3u);
+    EXPECT_EQ(count_copy_b2b, 1u);
+    EXPECT_EQ(count_draw_arr, 1u);
+    EXPECT_EQ(count_draw_elem, 1u);
+    EXPECT_EQ(count_sync, 1u);
+    EXPECT_EQ(count_present, 1u);
+
+    EXPECT_TRUE(emitted_vs_wgsl.find("@vertex") != std::string::npos);
+    EXPECT_TRUE(emitted_vs_wgsl.find("out.position.y = -out.position.y;") != std::string::npos);
+    EXPECT_TRUE(emitted_fs_wgsl.find("@fragment") != std::string::npos);
+    EXPECT_TRUE(emitted_fs_wgsl.find("textureSample(tex0, samp0,") != std::string::npos);
+
+    std::cout << "  Verified " << parsed_packets << " binary GpuCmdStream packets (" << stream.size()
+              << " bytes), VS WGSL (" << emitted_vs_wgsl.size() << " B), FS WGSL ("
+              << emitted_fs_wgsl.size() << " B).\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--dump-wgsl") == 0) g_dump_wgsl = true;
+    }
+    TestBlockLinear();
+    TestMaxwellToWgsl();
+    TestNvnFullLifecycle();
+
+    if (g_failures == 0) {
+        std::cout << "ALL GPU TESTS PASSED!\n";
+        return 0;
+    }
+    std::cerr << g_failures << " TEST FAILURE(S)!\n";
+    return 1;
+}

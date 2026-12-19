@@ -1,0 +1,51 @@
+add_library(wasmnx_gpu STATIC
+    texture/block_linear.cpp
+    shader/maxwell_decoder.cpp
+    shader/wgsl_compiler.cpp
+    nvn/nvn_runtime.cpp
+    nvn/nvn_dispatcher.cpp
+)
+
+target_include_directories(wasmnx_gpu PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+target_compile_features(wasmnx_gpu PUBLIC cxx_std_20)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(wasmnx_gpu PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(EMSCRIPTEN)
+    add_executable(wasmnx_gpu_wasm
+        nvn/wasm_entry.cpp
+    )
+    target_link_libraries(wasmnx_gpu_wasm PRIVATE wasmnx_gpu)
+    target_link_options(wasmnx_gpu_wasm PRIVATE
+        -sMEMORY64=1
+        -sMODULARIZE=1
+        -sEXPORT_ES6=1
+        -sALLOW_MEMORY_GROWTH=1
+        --no-entry
+        "-sEXPORTED_RUNTIME_METHODS=['HEAPU8','HEAPU32']"
+        "-sEXPORTED_FUNCTIONS=['_wasmnx_gpu_create','_wasmnx_gpu_destroy','_wasmnx_gpu_get_proc_address','_wasmnx_gpu_invoke','_wasmnx_gpu_cmd_stream_ptr','_wasmnx_gpu_cmd_stream_size','_wasmnx_gpu_cmd_stream_clear','_malloc','_free']"
+    )
+endif()
+
+option(WASMNX_BUILD_GPU_TESTS "Build WasmNX GPU unit and integration tests" ON)
+if(WASMNX_BUILD_GPU_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.cpp")
+    add_executable(wasmnx_gpu_tests
+        ${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.cpp
+    )
+    target_link_libraries(wasmnx_gpu_tests PRIVATE wasmnx_gpu)
+    target_compile_features(wasmnx_gpu_tests PRIVATE cxx_std_20)
+    if(EMSCRIPTEN)
+        target_link_options(wasmnx_gpu_tests PRIVATE
+            -sMEMORY64=1
+            -sALLOW_MEMORY_GROWTH=1
+            -sINITIAL_MEMORY=67108864
+        )
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(wasmnx_gpu_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
