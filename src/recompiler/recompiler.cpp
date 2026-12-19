@@ -1,0 +1,199 @@
+#include "recompiler/recompiler.hpp"
+
+#include <cstdio>
+#include <sstream>
+
+namespace wasmnx::recompiler {
+
+namespace {
+
+std::string EscapeJson(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<u8>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<u8>(c)));
+                out += buf;
+            } else {
+                out.push_back(c);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string HexU64(u64 v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+std::string BuildMetadataJson(const loader::LoadedModule& mod,
+                              const RecompileOptions& opts,
+                              const RecompileResult& res) {
+    std::ostringstream os;
+    os << "{\"version\":1"
+       << ",\"calling_convention\":\"multivalue_x0_x3_sp\""
+       << ",\"module\":\"" << EscapeJson(mod.module_name) << "\""
+       << ",\"base_vaddr\":\"" << HexU64(opts.base_vaddr) << "\""
+       << ",\"memory_mode\":" << static_cast<u32>(opts.memory_mode)
+       << ",\"image_size\":" << mod.image.size()
+       << ",\"text_offset\":" << mod.text_offset
+       << ",\"text_size\":" << mod.text_size
+       << ",\"ro_offset\":" << mod.ro_offset
+       << ",\"ro_size\":" << mod.ro_size
+       << ",\"data_offset\":" << mod.data_offset
+       << ",\"data_size\":" << mod.data_size
+       << ",\"bss_offset\":" << mod.bss_offset
+       << ",\"bss_size\":" << mod.bss_size;
+
+    if (mod.nvn_bootstrap_loader_offset.has_value()) {
+        os << ",\"nvnBootstrapLoader\":\"" << HexU64(opts.base_vaddr + *mod.nvn_bootstrap_loader_offset) << "\"";
+    }
+    if (mod.nvn_private0_offset.has_value()) {
+        os << ",\"nvnPrivate0\":\"" << HexU64(opts.base_vaddr + *mod.nvn_private0_offset) << "\"";
+    }
+
+    os << ",\"stats\":{"
+       << "\"functions\":" << res.stats.total_functions
+       << ",\"interposed\":" << res.stats.interposed_functions
+       << ",\"blocks\":" << res.stats.total_blocks
+       << ",\"ir_insts\":" << res.stats.total_ir_insts
+       << ",\"fp_helper_calls\":" << res.stats.fp_helper_calls
+       << ",\"vec_helper_calls\":" << res.stats.vec_helper_calls
+       << "}";
+
+    os << ",\"functions\":[";
+    for (size_t i = 0; i < res.functions.size(); ++i) {
+        const auto& f = res.functions[i];
+        if (i > 0) os << ',';
+        os << "{\"idx\":" << f.func_index
+           << ",\"wasm_idx\":" << f.wasm_func_index
+           << ",\"offset\":" << f.offset
+           << ",\"vaddr\":\"" << HexU64(f.vaddr) << "\""
+           << ",\"export\":\"" << EscapeJson(f.export_name) << "\""
+           << ",\"dispatch_export\":\"" << EscapeJson(f.dispatch_export) << "\"";
+        if (!f.symbol_name.empty()) {
+            os << ",\"symbol\":\"" << EscapeJson(f.symbol_name) << "\"";
+        }
+        os << ",\"blocks\":" << f.block_count;
+        if (f.is_interposed) {
+            os << ",\"interposed\":true,\"hook_id\":" << f.hook_id;
+        }
+        os << '}';
+    }
+    os << "]}";
+    return os.str();
+}
+
+}  // namespace
+
+RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
+                                      const RecompileOptions& opts) {
+    RecompileResult res;
+    res.module_name = mod.module_name;
+    res.image_size  = mod.image.size();
+    res.text_offset = mod.text_offset;
+    res.text_size   = mod.text_size;
+    res.ro_offset   = mod.ro_offset;
+    res.ro_size     = mod.ro_size;
+    res.data_offset = mod.data_offset;
+    res.data_size   = mod.data_size;
+    res.bss_offset  = mod.bss_offset;
+    res.bss_size    = mod.bss_size;
+    res.nvn_bootstrap_loader_offset = mod.nvn_bootstrap_loader_offset;
+    res.nvn_private0_offset         = mod.nvn_private0_offset;
+
+    if (mod.text_size < 4) {
+        res.error = "Module contains no executable AArch64 instructions";
+        return res;
+    }
+
+    InterposeTable interpose(opts.interpose);
+
+    CfgOptions cfg_opts;
+    cfg_opts.base_vaddr = opts.base_vaddr;
+    cfg_opts.extra_entry_offsets = opts.extra_entry_offsets;
+    cfg_opts.run_optimizations = opts.run_optimizations;
+
+    LiftedModule lifted = RecoverAndLiftCfg(mod, interpose, cfg_opts);
+    if (lifted.functions.empty()) {
+        res.error = "CFG recovery produced zero functions";
+        return res;
+    }
+
+    EmitOptions emit_opts;
+    emit_opts.memory_mode = opts.memory_mode;
+    emit_opts.dispatch_base_slot = opts.dispatch_base_slot;
+    emit_opts.export_symbol_names = opts.export_symbol_names;
+
+    wasm::ModuleWriter writer = EmitWasmModuleWriter(lifted, emit_opts, &res.stats);
+
+    res.functions.reserve(lifted.functions.size());
+    for (const auto& fn : lifted.functions) {
+        RecompiledFunctionMeta m;
+        m.func_index      = fn.func_index;
+        m.wasm_func_index = static_cast<u32>(abi::HostImport::Count) + fn.func_index;
+        m.offset          = fn.offset;
+        m.vaddr           = fn.vaddr;
+        m.export_name     = fn.export_name;
+        m.dispatch_export = fn.dispatch_export;
+        m.symbol_name     = fn.symbol_name;
+        m.block_count     = static_cast<u32>(fn.blocks.size());
+        m.is_interposed   = fn.is_interposed;
+        m.hook_id         = fn.hook_id;
+        res.functions.push_back(std::move(m));
+    }
+
+    res.metadata_json = BuildMetadataJson(mod, opts, res);
+
+    if (opts.embed_metadata_section) {
+        std::vector<u8> meta_bytes(res.metadata_json.begin(), res.metadata_json.end());
+        writer.AddCustomSection("wasmnx.meta", std::move(meta_bytes));
+    }
+
+    res.wasm_binary = writer.Finish();
+    res.ok = true;
+    return res;
+}
+
+RecompileResult RecompileNso(std::span<const u8> nso_bytes,
+                             const RecompileOptions& opts) {
+    loader::LoadedModule mod;
+    std::string err;
+    if (!loader::ParseNso(nso_bytes, mod, &err)) {
+        RecompileResult res;
+        res.error = std::move(err);
+        return res;
+    }
+    return RecompileLoadedModule(mod, opts);
+}
+
+RecompileResult RecompileElf64(std::span<const u8> elf_bytes,
+                               const RecompileOptions& opts) {
+    loader::LoadedModule mod;
+    std::string err;
+    if (!loader::ParseElf64(elf_bytes, mod, &err)) {
+        RecompileResult res;
+        res.error = std::move(err);
+        return res;
+    }
+    return RecompileLoadedModule(mod, opts);
+}
+
+RecompileResult RecompileRaw(std::span<const u8> code_bytes,
+                             const RecompileOptions& opts) {
+    loader::LoadedModule mod = loader::LoadRawCode(code_bytes, "raw");
+    return RecompileLoadedModule(mod, opts);
+}
+
+}  // namespace wasmnx::recompiler

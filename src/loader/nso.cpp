@@ -1,0 +1,1223 @@
+#include "loader/nso.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <unordered_set>
+
+namespace wasmnx::loader {
+
+namespace {
+
+template <typename T>
+bool ReadLe(std::span<const u8> buf, u64 offset, T& out) {
+    if (offset > buf.size() || sizeof(T) > buf.size() - offset) {
+        return false;
+    }
+    std::memcpy(&out, buf.data() + offset, sizeof(T));
+    return true;
+}
+
+u64 AlignUp(u64 v, u64 align) {
+    return (v + align - 1) & ~(align - 1);
+}
+
+std::string ReadCString(std::span<const u8> buf, u64 offset, u64 max_end) {
+    if (offset >= buf.size() || offset >= max_end) {
+        return {};
+    }
+    const u64 limit = std::min<u64>(buf.size(), max_end);
+    u64 end = offset;
+    while (end < limit && buf[end] != 0) {
+        ++end;
+    }
+    return std::string(reinterpret_cast<const char*>(buf.data() + offset), static_cast<size_t>(end - offset));
+}
+
+// DWARF EH pointer encoding constants
+constexpr u8 kDwEhPeAbsPtr = 0x00;
+constexpr u8 kDwEhPeOmit   = 0xFF;
+constexpr u8 kDwEhPeUleb128 = 0x01;
+constexpr u8 kDwEhPeUdata2  = 0x02;
+constexpr u8 kDwEhPeUdata4  = 0x03;
+constexpr u8 kDwEhPeUdata8  = 0x04;
+constexpr u8 kDwEhPeSleb128 = 0x09;
+constexpr u8 kDwEhPeSdata2  = 0x0A;
+constexpr u8 kDwEhPeSdata4  = 0x0B;
+constexpr u8 kDwEhPeSdata8  = 0x0C;
+
+constexpr u8 kDwEhPePcRel   = 0x10;
+constexpr u8 kDwEhPeDataRel = 0x30;
+
+bool ReadUleb128(std::span<const u8> buf, u64& pos, u64& out) {
+    u64 result = 0;
+    u32 shift = 0;
+    while (pos < buf.size()) {
+        const u8 byte = buf[pos++];
+        if (shift < 64) {
+            result |= static_cast<u64>(byte & 0x7Fu) << shift;
+        }
+        if ((byte & 0x80u) == 0) {
+            out = result;
+            return true;
+        }
+        shift += 7;
+        if (shift > 70) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ReadSleb128(std::span<const u8> buf, u64& pos, i64& out) {
+    u64 result = 0;
+    u32 shift = 0;
+    u8 byte = 0;
+    while (pos < buf.size()) {
+        byte = buf[pos++];
+        if (shift < 64) {
+            result |= static_cast<u64>(byte & 0x7Fu) << shift;
+        }
+        shift += 7;
+        if ((byte & 0x80u) == 0) {
+            if (shift < 64 && (byte & 0x40u) != 0) {
+                result |= (~0ULL) << shift;
+            }
+            out = static_cast<i64>(result);
+            return true;
+        }
+        if (shift > 70) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ReadEncodedPointer(std::span<const u8> buf, u64& pos, u8 enc, u64 datarel_base, u64& out) {
+    if (enc == kDwEhPeOmit) {
+        out = 0;
+        return true;
+    }
+    const u64 field_pos = pos;
+    const u8 fmt = enc & 0x0Fu;
+    const u8 app = enc & 0x70u;
+
+    i64 signed_val = 0;
+    u64 unsigned_val = 0;
+    bool is_signed = false;
+
+    switch (fmt) {
+    case kDwEhPeAbsPtr:
+    case kDwEhPeUdata8: {
+        if (!ReadLe<u64>(buf, pos, unsigned_val)) return false;
+        pos += 8;
+        break;
+    }
+    case kDwEhPeUdata4: {
+        u32 v = 0;
+        if (!ReadLe<u32>(buf, pos, v)) return false;
+        pos += 4;
+        unsigned_val = v;
+        break;
+    }
+    case kDwEhPeUdata2: {
+        u16 v = 0;
+        if (!ReadLe<u16>(buf, pos, v)) return false;
+        pos += 2;
+        unsigned_val = v;
+        break;
+    }
+    case kDwEhPeUleb128: {
+        if (!ReadUleb128(buf, pos, unsigned_val)) return false;
+        break;
+    }
+    case kDwEhPeSdata8: {
+        if (!ReadLe<i64>(buf, pos, signed_val)) return false;
+        pos += 8;
+        is_signed = true;
+        break;
+    }
+    case kDwEhPeSdata4: {
+        i32 v = 0;
+        if (!ReadLe<i32>(buf, pos, v)) return false;
+        pos += 4;
+        signed_val = v;
+        is_signed = true;
+        break;
+    }
+    case kDwEhPeSdata2: {
+        i16 v = 0;
+        if (!ReadLe<i16>(buf, pos, v)) return false;
+        pos += 2;
+        signed_val = v;
+        is_signed = true;
+        break;
+    }
+    case kDwEhPeSleb128: {
+        if (!ReadSleb128(buf, pos, signed_val)) return false;
+        is_signed = true;
+        break;
+    }
+    default:
+        return false;
+    }
+
+    u64 base = 0;
+    if (app == kDwEhPePcRel) {
+        base = field_pos;
+    } else if (app == kDwEhPeDataRel) {
+        base = datarel_base;
+    } else if (app != 0) {
+        return false;
+    }
+
+    if (is_signed) {
+        out = static_cast<u64>(static_cast<i64>(base) + signed_val);
+    } else {
+        out = base + unsigned_val;
+    }
+    return true;
+}
+
+// Parse CIE augmentation to find FDE pointer encoding
+u8 ParseCieFdeEncoding(std::span<const u8> image, u64 cie_start, u64 cie_end) {
+    u64 pos = cie_start;
+    u32 len32 = 0;
+    if (!ReadLe<u32>(image, pos, len32)) return kDwEhPeAbsPtr;
+    pos += 4;
+    if (len32 == 0xFFFFFFFFu) {
+        pos += 8;
+    }
+    u32 cie_id = 0;
+    if (!ReadLe<u32>(image, pos, cie_id) || cie_id != 0) return kDwEhPeAbsPtr;
+    pos += 4;
+    if (pos >= cie_end) return kDwEhPeAbsPtr;
+    const u8 version = image[pos++];
+    const u64 aug_start = pos;
+    while (pos < cie_end && image[pos] != 0) {
+        ++pos;
+    }
+    if (pos >= cie_end) return kDwEhPeAbsPtr;
+    const std::string aug(reinterpret_cast<const char*>(image.data() + aug_start),
+                          static_cast<size_t>(pos - aug_start));
+    ++pos;  // skip null terminator
+
+    if (version >= 4) {
+        pos += 2;  // address_size + segment_size
+    }
+    u64 code_align = 0;
+    i64 data_align = 0;
+    u64 ret_reg = 0;
+    if (!ReadUleb128(image, pos, code_align)) return kDwEhPeAbsPtr;
+    if (!ReadSleb128(image, pos, data_align)) return kDwEhPeAbsPtr;
+    if (version == 1) {
+        if (pos >= cie_end) return kDwEhPeAbsPtr;
+        ++pos;
+    } else {
+        if (!ReadUleb128(image, pos, ret_reg)) return kDwEhPeAbsPtr;
+    }
+
+    if (aug.empty() || aug[0] != 'z') {
+        return kDwEhPeAbsPtr;
+    }
+    u64 aug_len = 0;
+    if (!ReadUleb128(image, pos, aug_len)) return kDwEhPeAbsPtr;
+    const u64 aug_data_end = std::min<u64>(cie_end, pos + aug_len);
+
+    for (size_t i = 1; i < aug.size() && pos < aug_data_end; ++i) {
+        const char ch = aug[i];
+        if (ch == 'R') {
+            return image[pos++];
+        } else if (ch == 'L') {
+            ++pos;  // LSDA encoding
+        } else if (ch == 'P') {
+            const u8 pers_enc = image[pos++];
+            u64 dummy = 0;
+            if (!ReadEncodedPointer(image, pos, pers_enc, 0, dummy)) {
+                return kDwEhPeAbsPtr;
+            }
+        } else if (ch == 'S') {
+            // signal frame flag, no data
+        } else {
+            break;
+        }
+    }
+    return kDwEhPeAbsPtr;
+}
+
+void ParseEhFrameSection(std::span<const u8> image, u64 eh_frame_start, u64 eh_frame_end,
+                         std::vector<EhFde>& out_fdes) {
+    if (eh_frame_start >= image.size()) return;
+    const u64 limit = std::min<u64>(image.size(), eh_frame_end);
+    std::unordered_map<u64, u8> cie_fde_enc;
+
+    u64 pos = eh_frame_start;
+    while (pos + 4 <= limit) {
+        const u64 rec_start = pos;
+        u32 len32 = 0;
+        if (!ReadLe<u32>(image, pos, len32)) break;
+        pos += 4;
+        if (len32 == 0) break;  // terminator
+
+        u64 rec_len = len32;
+        if (len32 == 0xFFFFFFFFu) {
+            if (!ReadLe<u64>(image, pos, rec_len)) break;
+            pos += 8;
+        }
+        const u64 rec_end = pos + rec_len;
+        if (rec_end > limit || rec_end <= pos) break;
+
+        u32 cie_ptr = 0;
+        if (!ReadLe<u32>(image, pos, cie_ptr)) break;
+        const u64 cie_ptr_pos = pos;
+        pos += 4;
+
+        if (cie_ptr == 0) {
+            cie_fde_enc[rec_start] = ParseCieFdeEncoding(image, rec_start, rec_end);
+        } else {
+            const u64 cie_start = cie_ptr_pos - cie_ptr;
+            u8 fde_enc = kDwEhPeAbsPtr;
+            auto it = cie_fde_enc.find(cie_start);
+            if (it != cie_fde_enc.end()) {
+                fde_enc = it->second;
+            } else if (cie_start < rec_start) {
+                fde_enc = ParseCieFdeEncoding(image, cie_start, rec_start);
+                cie_fde_enc[cie_start] = fde_enc;
+            }
+
+            u64 pc_begin = 0;
+            u64 pc_range = 0;
+            if (ReadEncodedPointer(image, pos, fde_enc, 0, pc_begin) &&
+                ReadEncodedPointer(image, pos, static_cast<u8>(fde_enc & 0x0Fu), 0, pc_range)) {
+                if (pc_range > 0) {
+                    out_fdes.push_back(EhFde{pc_begin, pc_range});
+                }
+            }
+        }
+        pos = rec_end;
+    }
+}
+
+void ParseEhFrameHdr(std::span<const u8> image, u64 hdr_start, u64 hdr_end,
+                     std::vector<EhFde>& out_fdes) {
+    if (hdr_start + 4 > image.size() || hdr_start >= hdr_end) return;
+    u64 pos = hdr_start;
+    const u8 version = image[pos++];
+    if (version != 1) return;
+    const u8 eh_frame_ptr_enc = image[pos++];
+    const u8 fde_count_enc = image[pos++];
+    const u8 table_enc = image[pos++];
+
+    u64 eh_frame_ptr = 0;
+    u64 fde_count = 0;
+    if (!ReadEncodedPointer(image, pos, eh_frame_ptr_enc, hdr_start, eh_frame_ptr)) return;
+    if (!ReadEncodedPointer(image, pos, fde_count_enc, hdr_start, fde_count)) return;
+
+    // First try walking .eh_frame directly if we have a valid pointer, because it gives exact FDE sizes
+    if (eh_frame_ptr_enc != kDwEhPeOmit && eh_frame_ptr < image.size()) {
+        ParseEhFrameSection(image, eh_frame_ptr, image.size(), out_fdes);
+    }
+
+    // Also inspect the binary-search table in .eh_frame_hdr to catch any entries missed above
+    if (table_enc != kDwEhPeOmit && fde_count > 0 && fde_count < 1'000'000) {
+        std::unordered_set<u64> seen;
+        seen.reserve(out_fdes.size());
+        for (const auto& fde : out_fdes) {
+            seen.insert(fde.start_offset);
+        }
+        for (u64 i = 0; i < fde_count && pos < hdr_end; ++i) {
+            u64 init_loc = 0;
+            u64 fde_addr = 0;
+            if (!ReadEncodedPointer(image, pos, table_enc, hdr_start, init_loc)) break;
+            if (!ReadEncodedPointer(image, pos, table_enc, hdr_start, fde_addr)) break;
+            if (seen.insert(init_loc).second) {
+                // Try reading range from FDE if valid
+                u64 range = 0;
+                if (fde_addr + 16 <= image.size()) {
+                    u32 fde_len = 0;
+                    u32 cie_off = 0;
+                    if (ReadLe<u32>(image, fde_addr, fde_len) && fde_len > 8 && fde_len != 0xFFFFFFFFu &&
+                        ReadLe<u32>(image, fde_addr + 4, cie_off) && cie_off != 0 &&
+                        fde_addr + 4 >= cie_off) {
+                        const u64 cie_start = (fde_addr + 4) - cie_off;
+                        const u8 fde_enc = ParseCieFdeEncoding(image, cie_start, fde_addr);
+                        u64 p = fde_addr + 8;
+                        u64 pc_b = 0;
+                        u64 pc_r = 0;
+                        if (ReadEncodedPointer(image, p, fde_enc, 0, pc_b) &&
+                            ReadEncodedPointer(image, p, static_cast<u8>(fde_enc & 0x0Fu), 0, pc_r)) {
+                            range = pc_r;
+                        }
+                    }
+                }
+                out_fdes.push_back(EhFde{init_loc, range});
+            }
+        }
+    }
+}
+
+void RecordWellKnownSymbols(LoadedModule& out) {
+    out.symbol_by_name.clear();
+    out.nvn_bootstrap_loader_offset.reset();
+    out.nvn_private0_offset.reset();
+    out.imports_nvn_bootstrap_loader = false;
+    out.imports_nvn_private0 = false;
+
+    for (u32 i = 0; i < out.symbols.size(); ++i) {
+        const auto& sym = out.symbols[i];
+        if (!sym.name.empty()) {
+            // Prefer defined symbol over undefined if duplicate names exist
+            auto it = out.symbol_by_name.find(sym.name);
+            if (it == out.symbol_by_name.end() || (!out.symbols[it->second].IsDefined() && sym.IsDefined())) {
+                out.symbol_by_name[sym.name] = i;
+            }
+        }
+        if (sym.name == "nvnBootstrapLoader") {
+            if (sym.IsDefined()) {
+                out.nvn_bootstrap_loader_offset = sym.offset;
+            } else {
+                out.imports_nvn_bootstrap_loader = true;
+            }
+        } else if (sym.name == "nvnPrivate0") {
+            if (sym.IsDefined()) {
+                out.nvn_private0_offset = sym.offset;
+            } else {
+                out.imports_nvn_private0 = true;
+            }
+        }
+    }
+}
+
+void ParseDynSymTable(std::span<const u8> image, u64 symtab_off, u64 sym_count, u64 syment,
+                      u64 strtab_off, u64 strsz, LoadedModule& out) {
+    if (syment == 0) syment = sizeof(Elf64Sym);
+    if (syment < sizeof(Elf64Sym) || symtab_off >= image.size()) return;
+    const u64 max_syms = (image.size() - symtab_off) / syment;
+    const u64 count = std::min<u64>(sym_count, max_syms);
+    const u64 str_end = strsz > 0 ? std::min<u64>(image.size(), strtab_off + strsz) : image.size();
+
+    out.symbols.reserve(static_cast<size_t>(count));
+    for (u64 i = 0; i < count; ++i) {
+        Elf64Sym raw{};
+        if (!ReadLe<Elf64Sym>(image, symtab_off + i * syment, raw)) break;
+        Symbol s;
+        s.index = static_cast<u32>(i);
+        s.name = ReadCString(image, strtab_off + raw.st_name, str_end);
+        s.offset = raw.st_value;
+        s.size = raw.st_size;
+        s.type = raw.st_info & 0x0Fu;
+        s.bind = raw.st_info >> 4;
+        s.shndx = raw.st_shndx;
+        out.symbols.push_back(std::move(s));
+    }
+}
+
+void ParseRelaTable(std::span<const u8> image, u64 rela_off, u64 rela_sz, u64 rela_ent,
+                    bool is_plt, std::vector<Relocation>& out_relas) {
+    if (rela_ent == 0) rela_ent = sizeof(Elf64Rela);
+    if (rela_ent < sizeof(Elf64Rela) || rela_off >= image.size() || rela_sz == 0) return;
+    const u64 count = std::min<u64>(rela_sz / rela_ent, (image.size() - rela_off) / rela_ent);
+    for (u64 i = 0; i < count; ++i) {
+        Elf64Rela raw{};
+        if (!ReadLe<Elf64Rela>(image, rela_off + i * rela_ent, raw)) break;
+        Relocation r;
+        r.offset = raw.r_offset;
+        r.type = static_cast<u32>(raw.r_info & 0xFFFFFFFFULL);
+        r.sym_index = static_cast<u32>(raw.r_info >> 32);
+        r.addend = raw.r_addend;
+        r.is_plt = is_plt;
+        out_relas.push_back(r);
+    }
+}
+
+u64 InferGnuHashSymCount(std::span<const u8> image, u64 gnu_hash_off) {
+    u32 nbuckets = 0, symoffset = 0, bloom_size = 0, bloom_shift = 0;
+    if (!ReadLe<u32>(image, gnu_hash_off + 0, nbuckets)) return 0;
+    if (!ReadLe<u32>(image, gnu_hash_off + 4, symoffset)) return 0;
+    if (!ReadLe<u32>(image, gnu_hash_off + 8, bloom_size)) return 0;
+    if (!ReadLe<u32>(image, gnu_hash_off + 12, bloom_shift)) return 0;
+    (void)bloom_shift;
+
+    const u64 buckets_off = gnu_hash_off + 16 + static_cast<u64>(bloom_size) * 8;
+    const u64 chains_off = buckets_off + static_cast<u64>(nbuckets) * 4;
+    if (chains_off > image.size()) return 0;
+
+    u32 max_sym = symoffset;
+    for (u32 i = 0; i < nbuckets; ++i) {
+        u32 b = 0;
+        if (!ReadLe<u32>(image, buckets_off + static_cast<u64>(i) * 4, b)) break;
+        if (b > max_sym) max_sym = b;
+    }
+    if (max_sym < symoffset) return symoffset;
+
+    u64 idx = max_sym;
+    while (true) {
+        u32 chain = 0;
+        const u64 off = chains_off + (idx - symoffset) * 4;
+        if (!ReadLe<u32>(image, off, chain)) break;
+        ++idx;
+        if ((chain & 1u) != 0) break;  // end-of-chain sentinel
+        if (idx > 2'000'000) break;
+    }
+    return idx;
+}
+
+void ParseDynamicSection(std::span<const u8> image, u64 dynamic_off,
+                         u64 hint_dynsym_count, LoadedModule& out) {
+    u64 strtab = 0, strsz = 0, symtab = 0, syment = sizeof(Elf64Sym);
+    u64 rela = 0, relasz = 0, relaent = sizeof(Elf64Rela);
+    u64 jmprel = 0, pltrelsz = 0;
+    u64 dt_hash = 0, dt_gnu_hash = 0;
+    u64 init_arr = 0, init_arr_sz = 0;
+    bool has_symtab = false;
+    bool has_strtab = false;
+
+    for (u64 pos = dynamic_off; pos + sizeof(Elf64Dyn) <= image.size(); pos += sizeof(Elf64Dyn)) {
+        Elf64Dyn dyn{};
+        if (!ReadLe<Elf64Dyn>(image, pos, dyn)) break;
+        if (dyn.d_tag == kDtNull) break;
+
+        switch (dyn.d_tag) {
+        case kDtStrTab:      strtab = dyn.d_val; has_strtab = true; break;
+        case kDtStrSz:       strsz = dyn.d_val; break;
+        case kDtSymTab:      symtab = dyn.d_val; has_symtab = true; break;
+        case kDtSymEnt:      syment = dyn.d_val; break;
+        case kDtRela:        rela = dyn.d_val; break;
+        case kDtRelaSz:      relasz = dyn.d_val; break;
+        case kDtRelaEnt:     relaent = dyn.d_val; break;
+        case kDtJmpRel:      jmprel = dyn.d_val; break;
+        case kDtPltRelSz:    pltrelsz = dyn.d_val; break;
+        case kDtHash:        dt_hash = dyn.d_val; break;
+        case kDtGnuHash:     dt_gnu_hash = dyn.d_val; break;
+        case kDtInit:        out.init_offset = dyn.d_val; break;
+        case kDtFini:        out.fini_offset = dyn.d_val; break;
+        case kDtInitArray:   init_arr = dyn.d_val; break;
+        case kDtInitArraySz: init_arr_sz = dyn.d_val; break;
+        default: break;
+        }
+    }
+
+    if (init_arr != 0 && init_arr_sz >= 8 && init_arr < image.size()) {
+        const u64 cnt = std::min<u64>(init_arr_sz / 8, (image.size() - init_arr) / 8);
+        for (u64 i = 0; i < cnt; ++i) {
+            u64 fn_off = 0;
+            if (ReadLe<u64>(image, init_arr + i * 8, fn_off) && fn_off != 0) {
+                out.init_array.push_back(fn_off);
+            }
+        }
+    }
+
+    if (rela != 0 && relasz != 0) {
+        ParseRelaTable(image, rela, relasz, relaent, false, out.relocations);
+    }
+    if (jmprel != 0 && pltrelsz != 0) {
+        ParseRelaTable(image, jmprel, pltrelsz, sizeof(Elf64Rela), true, out.relocations);
+    }
+
+    if (has_symtab && has_strtab) {
+        u64 sym_count = 0;
+        if (dt_hash != 0 && dt_hash + 8 <= image.size()) {
+            u32 nchain = 0;
+            if (ReadLe<u32>(image, dt_hash + 4, nchain)) {
+                sym_count = nchain;
+            }
+        }
+        if (sym_count == 0 && dt_gnu_hash != 0) {
+            sym_count = InferGnuHashSymCount(image, dt_gnu_hash);
+        }
+        if (sym_count == 0 && hint_dynsym_count > 0) {
+            sym_count = hint_dynsym_count;
+        }
+        if (sym_count == 0 && strtab > symtab && syment >= sizeof(Elf64Sym)) {
+            sym_count = (strtab - symtab) / syment;
+        }
+        if (sym_count > 0) {
+            ParseDynSymTable(image, symtab, sym_count, syment, strtab, strsz, out);
+        }
+    }
+}
+
+// Standard ELF64 headers for ParseElf64
+struct Elf64Ehdr {
+    u8 e_ident[16];
+    u16 e_type;
+    u16 e_machine;
+    u32 e_version;
+    u64 e_entry;
+    u64 e_phoff;
+    u64 e_shoff;
+    u32 e_flags;
+    u16 e_ehsize;
+    u16 e_phentsize;
+    u16 e_phnum;
+    u16 e_shentsize;
+    u16 e_shnum;
+    u16 e_shstrndx;
+};
+
+struct Elf64Phdr {
+    u32 p_type;
+    u32 p_flags;
+    u64 p_offset;
+    u64 p_vaddr;
+    u64 p_paddr;
+    u64 p_filesz;
+    u64 p_memsz;
+    u64 p_align;
+};
+
+struct Elf64Shdr {
+    u32 sh_name;
+    u32 sh_type;
+    u64 sh_flags;
+    u64 sh_addr;
+    u64 sh_offset;
+    u64 sh_size;
+    u32 sh_link;
+    u32 sh_info;
+    u64 sh_addralign;
+    u64 sh_entsize;
+};
+
+}  // namespace
+
+const Symbol* LoadedModule::FindSymbol(std::string_view name) const {
+    auto it = symbol_by_name.find(std::string(name));
+    if (it == symbol_by_name.end()) {
+        return nullptr;
+    }
+    return &symbols[it->second];
+}
+
+bool Lz4Decompress(std::span<const u8> src, std::span<u8> dst, size_t* out_written) {
+    size_t sp = 0;
+    size_t dp = 0;
+
+    while (sp < src.size()) {
+        const u8 token = src[sp++];
+        size_t lit_len = (token >> 4) & 0x0Fu;
+        if (lit_len == 15) {
+            while (true) {
+                if (sp >= src.size()) return false;
+                const u8 extra = src[sp++];
+                lit_len += extra;
+                if (extra != 255) break;
+            }
+        }
+
+        if (lit_len > src.size() - sp || lit_len > dst.size() - dp) {
+            return false;
+        }
+        if (lit_len > 0) {
+            std::memcpy(dst.data() + dp, src.data() + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        }
+
+        if (sp == src.size()) {
+            break;  // Last sequence ends after literals
+        }
+
+        if (src.size() - sp < 2) {
+            return false;
+        }
+        const size_t offset = static_cast<size_t>(src[sp]) | (static_cast<size_t>(src[sp + 1]) << 8);
+        sp += 2;
+        if (offset == 0 || offset > dp) {
+            return false;
+        }
+
+        size_t match_len = (token & 0x0Fu) + 4;
+        if ((token & 0x0Fu) == 15) {
+            while (true) {
+                if (sp >= src.size()) return false;
+                const u8 extra = src[sp++];
+                match_len += extra;
+                if (extra != 255) break;
+            }
+        }
+
+        if (match_len > dst.size() - dp) {
+            return false;
+        }
+        // Byte-by-byte copy handles overlapping matches (offset < match_len) accurately
+        size_t match_pos = dp - offset;
+        for (size_t i = 0; i < match_len; ++i) {
+            dst[dp++] = dst[match_pos++];
+        }
+    }
+
+    if (out_written) {
+        *out_written = dp;
+    }
+    return dp == dst.size();
+}
+
+std::vector<u8> Lz4Compress(std::span<const u8> src) {
+    std::vector<u8> out;
+    if (src.empty()) {
+        return out;
+    }
+
+    constexpr size_t kHashLog = 14;
+    constexpr size_t kHashSize = 1u << kHashLog;
+    constexpr size_t kMinMatch = 4;
+    constexpr size_t kLastLiterals = 5;
+    constexpr size_t kMaxDistance = 65535;
+
+    std::vector<i32> hash_table(kHashSize, -1);
+    auto hash4 = [&](size_t pos) -> u32 {
+        u32 v = 0;
+        std::memcpy(&v, src.data() + pos, 4);
+        return (v * 2654435761u) >> (32 - kHashLog);
+    };
+
+    auto emit_length = [&](size_t len) {
+        while (len >= 255) {
+            out.push_back(255);
+            len -= 255;
+        }
+        out.push_back(static_cast<u8>(len));
+    };
+
+    size_t anchor = 0;
+    size_t pos = 0;
+    const size_t n = src.size();
+    const size_t mflimit = n > 12 ? n - 12 : 0;
+
+    while (pos < mflimit) {
+        const u32 h = hash4(pos);
+        const i32 ref = hash_table[h];
+        hash_table[h] = static_cast<i32>(pos);
+
+        if (ref >= 0 && pos - static_cast<size_t>(ref) <= kMaxDistance &&
+            std::memcmp(src.data() + ref, src.data() + pos, kMinMatch) == 0) {
+            const size_t offset = pos - static_cast<size_t>(ref);
+            size_t match_len = kMinMatch;
+            const size_t max_match_end = n > kLastLiterals ? n - kLastLiterals : n;
+            while (pos + match_len < max_match_end &&
+                   src[static_cast<size_t>(ref) + match_len] == src[pos + match_len]) {
+                ++match_len;
+            }
+
+            const size_t lit_len = pos - anchor;
+            const size_t ml_code = match_len - kMinMatch;
+            const u8 token = static_cast<u8>(
+                (std::min<size_t>(lit_len, 15) << 4) | std::min<size_t>(ml_code, 15));
+            out.push_back(token);
+            if (lit_len >= 15) {
+                emit_length(lit_len - 15);
+            }
+            out.insert(out.end(), src.data() + anchor, src.data() + pos);
+            out.push_back(static_cast<u8>(offset & 0xFFu));
+            out.push_back(static_cast<u8>((offset >> 8) & 0xFFu));
+            if (ml_code >= 15) {
+                emit_length(ml_code - 15);
+            }
+
+            pos += match_len;
+            anchor = pos;
+        } else {
+            ++pos;
+        }
+    }
+
+    // Final literal-only sequence
+    const size_t rem = n - anchor;
+    const u8 token = static_cast<u8>(std::min<size_t>(rem, 15) << 4);
+    out.push_back(token);
+    if (rem >= 15) {
+        emit_length(rem - 15);
+    }
+    out.insert(out.end(), src.data() + anchor, src.data() + n);
+    return out;
+}
+
+bool ParseNso(std::span<const u8> nso_bytes, LoadedModule& out, std::string* err) {
+    out = LoadedModule{};
+    if (nso_bytes.size() < sizeof(NsoHeader)) {
+        if (err) *err = "NSO buffer smaller than 0x100-byte NsoHeader";
+        return false;
+    }
+
+    NsoHeader hdr{};
+    std::memcpy(&hdr, nso_bytes.data(), sizeof(NsoHeader));
+    if (hdr.magic != kNsoMagic) {
+        if (err) *err = "Invalid NSO0 magic";
+        return false;
+    }
+
+    out.build_id = hdr.build_id;
+    if (hdr.module_name_size > 1 &&
+        static_cast<u64>(hdr.module_name_offset) + hdr.module_name_size <= nso_bytes.size()) {
+        out.module_name = ReadCString(nso_bytes, hdr.module_name_offset,
+                                      static_cast<u64>(hdr.module_name_offset) + hdr.module_name_size);
+    }
+
+    out.text_offset = hdr.text.memory_offset;
+    out.text_size = hdr.text.decompressed_size;
+    out.ro_offset = hdr.ro.memory_offset;
+    out.ro_size = hdr.ro.decompressed_size;
+    out.data_offset = hdr.data.memory_offset;
+    out.data_size = hdr.data.decompressed_size;
+    out.bss_offset = static_cast<u64>(hdr.data.memory_offset) + hdr.data.decompressed_size;
+    out.bss_size = hdr.bss_size;
+
+    const u64 end_text = out.text_offset + out.text_size;
+    const u64 end_ro = out.ro_offset + out.ro_size;
+    const u64 end_data_bss = out.data_offset + out.data_size + out.bss_size;
+    const u64 image_size = AlignUp(std::max({end_text, end_ro, end_data_bss, u64{0x1000}}), 0x1000);
+    if (image_size > (512ULL << 20)) {
+        if (err) *err = "NSO virtual image exceeds 512 MiB sanity limit";
+        return false;
+    }
+
+    out.image.assign(static_cast<size_t>(image_size), 0);
+
+    auto load_segment = [&](const NsoSegmentHeader& seg, u32 comp_size, bool compressed,
+                            const char* seg_name) -> bool {
+        if (seg.decompressed_size == 0) return true;
+        const u64 file_size = compressed ? comp_size : seg.decompressed_size;
+        if (static_cast<u64>(seg.file_offset) + file_size > nso_bytes.size()) {
+            if (err) *err = std::string("NSO ") + seg_name + " segment out of file bounds";
+            return false;
+        }
+        auto dst = std::span<u8>(out.image.data() + seg.memory_offset, seg.decompressed_size);
+        auto src = nso_bytes.subspan(seg.file_offset, static_cast<size_t>(file_size));
+        if (compressed) {
+            if (!Lz4Decompress(src, dst)) {
+                if (err) *err = std::string("NSO ") + seg_name + " LZ4 decompression failed";
+                return false;
+            }
+        } else {
+            std::memcpy(dst.data(), src.data(), seg.decompressed_size);
+        }
+        return true;
+    };
+
+    if (!load_segment(hdr.text, hdr.text_compressed_size, (hdr.flags & 1u) != 0, ".text")) return false;
+    if (!load_segment(hdr.ro, hdr.ro_compressed_size, (hdr.flags & 2u) != 0, ".rodata")) return false;
+    if (!load_segment(hdr.data, hdr.data_compressed_size, (hdr.flags & 4u) != 0, ".data")) return false;
+
+    const u64 hint_dynsym_count = hdr.dynsym_size / sizeof(Elf64Sym);
+    const auto img_span = std::span<const u8>(out.image);
+
+    // Check for MOD0 header at *(u32*)(.text + 4)
+    if (out.text_size >= 8) {
+        u32 mod0_off = 0;
+        if (ReadLe<u32>(img_span, out.text_offset + 4, mod0_off) &&
+            mod0_off >= 4 && mod0_off + sizeof(Mod0Header) <= out.image.size()) {
+            Mod0Header mod0{};
+            if (ReadLe<Mod0Header>(img_span, mod0_off, mod0) && mod0.magic == kMod0Magic) {
+                out.has_mod0 = true;
+                out.mod0_offset = mod0_off;
+                const i64 dyn_signed = static_cast<i64>(mod0_off) + mod0.dynamic_offset;
+                if (dyn_signed >= 0 && static_cast<u64>(dyn_signed) < out.image.size()) {
+                    out.dynamic_offset = static_cast<u64>(dyn_signed);
+                    ParseDynamicSection(img_span, out.dynamic_offset, hint_dynsym_count, out);
+                }
+
+                const i64 eh_start_s = static_cast<i64>(mod0_off) + mod0.eh_frame_hdr_start_offset;
+                const i64 eh_end_s = static_cast<i64>(mod0_off) + mod0.eh_frame_hdr_end_offset;
+                if (eh_start_s > 0 && eh_end_s > eh_start_s &&
+                    static_cast<u64>(eh_end_s) <= out.image.size()) {
+                    ParseEhFrameHdr(img_span, static_cast<u64>(eh_start_s),
+                                    static_cast<u64>(eh_end_s), out.eh_fdes);
+                }
+            }
+        }
+    }
+
+    // Fallback to NSO header's dynsym/dynstr (offsets relative to .rodata) if MOD0 didn't yield symbols
+    if (out.symbols.empty() && hdr.dynsym_size >= sizeof(Elf64Sym) && hdr.dynstr_size > 0) {
+        const u64 dynsym_off = out.ro_offset + hdr.dynsym_offset;
+        const u64 dynstr_off = out.ro_offset + hdr.dynstr_offset;
+        ParseDynSymTable(img_span, dynsym_off, hint_dynsym_count, sizeof(Elf64Sym),
+                         dynstr_off, hdr.dynstr_size, out);
+    }
+
+    RecordWellKnownSymbols(out);
+    return true;
+}
+
+bool ParseElf64(std::span<const u8> elf_bytes, LoadedModule& out, std::string* err) {
+    out = LoadedModule{};
+    if (elf_bytes.size() < sizeof(Elf64Ehdr)) {
+        if (err) *err = "ELF64 buffer too small";
+        return false;
+    }
+
+    Elf64Ehdr ehdr{};
+    std::memcpy(&ehdr, elf_bytes.data(), sizeof(Elf64Ehdr));
+    if (ehdr.e_ident[0] != 0x7F || ehdr.e_ident[1] != 'E' ||
+        ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
+        if (err) *err = "Invalid ELF magic";
+        return false;
+    }
+    if (ehdr.e_ident[4] != 2 || ehdr.e_ident[5] != 1) {  // ELFCLASS64, ELFDATA2LSB
+        if (err) *err = "Expected 64-bit little-endian ELF";
+        return false;
+    }
+    if (ehdr.e_machine != 183) {  // EM_AARCH64
+        if (err) *err = "Expected EM_AARCH64 (183) ELF";
+        return false;
+    }
+
+    // Parse section headers first (for names, symbols, .eh_frame, .text/.rodata/.data bounds)
+    std::vector<Elf64Shdr> shdrs;
+    if (ehdr.e_shoff != 0 && ehdr.e_shnum > 0 && ehdr.e_shentsize >= sizeof(Elf64Shdr)) {
+        shdrs.resize(ehdr.e_shnum);
+        for (u16 i = 0; i < ehdr.e_shnum; ++i) {
+            if (!ReadLe<Elf64Shdr>(elf_bytes, ehdr.e_shoff + static_cast<u64>(i) * ehdr.e_shentsize, shdrs[i])) {
+                if (err) *err = "Truncated ELF64 section header table";
+                return false;
+            }
+        }
+    }
+
+    auto get_shname = [&](u32 name_off) -> std::string {
+        if (ehdr.e_shstrndx >= shdrs.size()) return {};
+        const auto& str_sh = shdrs[ehdr.e_shstrndx];
+        return ReadCString(elf_bytes, str_sh.sh_offset + name_off, str_sh.sh_offset + str_sh.sh_size);
+    };
+
+    // Determine load base and image size from PT_LOAD program headers if present, else alloc sections
+    u64 min_vaddr = std::numeric_limits<u64>::max();
+    u64 max_vaddr = 0;
+
+    std::vector<Elf64Phdr> phdrs;
+    if (ehdr.e_phoff != 0 && ehdr.e_phnum > 0 && ehdr.e_phentsize >= sizeof(Elf64Phdr)) {
+        phdrs.resize(ehdr.e_phnum);
+        for (u16 i = 0; i < ehdr.e_phnum; ++i) {
+            if (!ReadLe<Elf64Phdr>(elf_bytes, ehdr.e_phoff + static_cast<u64>(i) * ehdr.e_phentsize, phdrs[i])) {
+                if (err) *err = "Truncated ELF64 program header table";
+                return false;
+            }
+            if (phdrs[i].p_type == 1 && phdrs[i].p_memsz > 0) {  // PT_LOAD
+                min_vaddr = std::min(min_vaddr, phdrs[i].p_vaddr);
+                max_vaddr = std::max(max_vaddr, phdrs[i].p_vaddr + phdrs[i].p_memsz);
+            }
+        }
+    }
+
+    const bool has_pt_load = (min_vaddr < max_vaddr);
+    if (!has_pt_load) {
+        // Fallback for relocatable/section-only ELF: lay out SHF_ALLOC sections sequentially
+        min_vaddr = 0;
+        u64 cursor = 0;
+        for (auto& sh : shdrs) {
+            if ((sh.sh_flags & 0x2u) != 0 && sh.sh_size > 0) {  // SHF_ALLOC
+                const u64 align = std::max<u64>(sh.sh_addralign, 1);
+                cursor = AlignUp(cursor, align);
+                sh.sh_addr = cursor;
+                cursor += sh.sh_size;
+            }
+        }
+        max_vaddr = cursor;
+    }
+
+    if (max_vaddr <= min_vaddr) {
+        if (err) *err = "ELF64 contains no loadable segments or sections";
+        return false;
+    }
+
+    const u64 base_vaddr = min_vaddr;
+    const u64 image_size = AlignUp(max_vaddr - base_vaddr, 0x1000);
+    out.image.assign(static_cast<size_t>(image_size), 0);
+
+    if (has_pt_load) {
+        for (const auto& ph : phdrs) {
+            if (ph.p_type != 1 || ph.p_filesz == 0) continue;
+            if (ph.p_offset + ph.p_filesz > elf_bytes.size()) {
+                if (err) *err = "ELF64 PT_LOAD out of file bounds";
+                return false;
+            }
+            const u64 dst_off = ph.p_vaddr - base_vaddr;
+            std::memcpy(out.image.data() + dst_off, elf_bytes.data() + ph.p_offset, static_cast<size_t>(ph.p_filesz));
+        }
+    } else {
+        for (const auto& sh : shdrs) {
+            if ((sh.sh_flags & 0x2u) == 0 || sh.sh_type == 8 || sh.sh_size == 0) continue;  // skip SHT_NOBITS
+            if (sh.sh_offset + sh.sh_size > elf_bytes.size()) {
+                if (err) *err = "ELF64 section out of file bounds";
+                return false;
+            }
+            const u64 dst_off = sh.sh_addr - base_vaddr;
+            std::memcpy(out.image.data() + dst_off, elf_bytes.data() + sh.sh_offset, static_cast<size_t>(sh.sh_size));
+        }
+    }
+
+    // Track section bounds (.text, .rodata, .data, .bss)
+    u64 text_min = std::numeric_limits<u64>::max(), text_max = 0;
+    u64 ro_min = std::numeric_limits<u64>::max(), ro_max = 0;
+    u64 data_min = std::numeric_limits<u64>::max(), data_max = 0;
+    u64 bss_min = std::numeric_limits<u64>::max(), bss_max = 0;
+
+    u64 symtab_idx = std::numeric_limits<u64>::max();
+    u64 dynsym_idx = std::numeric_limits<u64>::max();
+
+    for (size_t i = 0; i < shdrs.size(); ++i) {
+        const auto& sh = shdrs[i];
+        const std::string name = get_shname(sh.sh_name);
+        if ((sh.sh_flags & 0x2u) != 0 && sh.sh_size > 0 && sh.sh_addr >= base_vaddr) {
+            const u64 off = sh.sh_addr - base_vaddr;
+            const u64 end = off + sh.sh_size;
+            if ((sh.sh_flags & 0x4u) != 0) {  // SHF_EXECINSTR
+                text_min = std::min(text_min, off);
+                text_max = std::max(text_max, end);
+            } else if (sh.sh_type == 8) {  // SHT_NOBITS (.bss)
+                bss_min = std::min(bss_min, off);
+                bss_max = std::max(bss_max, end);
+            } else if ((sh.sh_flags & 0x1u) != 0) {  // SHF_WRITE (.data)
+                data_min = std::min(data_min, off);
+                data_max = std::max(data_max, end);
+            } else {
+                ro_min = std::min(ro_min, off);
+                ro_max = std::max(ro_max, end);
+            }
+        }
+        if (sh.sh_type == 2) symtab_idx = i;   // SHT_SYMTAB
+        if (sh.sh_type == 11) dynsym_idx = i;  // SHT_DYNSYM
+
+        if (name == ".eh_frame_hdr" && sh.sh_size > 0 && sh.sh_addr >= base_vaddr) {
+            ParseEhFrameHdr(out.image, sh.sh_addr - base_vaddr,
+                            sh.sh_addr - base_vaddr + sh.sh_size, out.eh_fdes);
+        } else if (name == ".eh_frame" && sh.sh_size > 0 && sh.sh_addr >= base_vaddr && out.eh_fdes.empty()) {
+            ParseEhFrameSection(out.image, sh.sh_addr - base_vaddr,
+                                sh.sh_addr - base_vaddr + sh.sh_size, out.eh_fdes);
+        } else if (sh.sh_type == 4 && sh.sh_size > 0) {  // SHT_RELA
+            const bool is_plt = (name == ".rela.plt");
+            const u64 ent = sh.sh_entsize ? sh.sh_entsize : sizeof(Elf64Rela);
+            const u64 cnt = sh.sh_size / ent;
+            for (u64 r = 0; r < cnt; ++r) {
+                Elf64Rela raw{};
+                if (!ReadLe<Elf64Rela>(elf_bytes, sh.sh_offset + r * ent, raw)) break;
+                Relocation rel;
+                rel.offset = raw.r_offset >= base_vaddr ? raw.r_offset - base_vaddr : raw.r_offset;
+                rel.type = static_cast<u32>(raw.r_info & 0xFFFFFFFFULL);
+                rel.sym_index = static_cast<u32>(raw.r_info >> 32);
+                rel.addend = raw.r_addend;
+                rel.is_plt = is_plt;
+                out.relocations.push_back(rel);
+            }
+        }
+    }
+
+    if (text_min < text_max) {
+        out.text_offset = text_min;
+        out.text_size = text_max - text_min;
+    } else if (has_pt_load) {
+        for (const auto& ph : phdrs) {
+            if (ph.p_type == 1 && (ph.p_flags & 1u) != 0) {  // PF_X
+                out.text_offset = ph.p_vaddr - base_vaddr;
+                out.text_size = ph.p_filesz;
+                break;
+            }
+        }
+    }
+    if (ro_min < ro_max) {
+        out.ro_offset = ro_min;
+        out.ro_size = ro_max - ro_min;
+    }
+    if (data_min < data_max) {
+        out.data_offset = data_min;
+        out.data_size = data_max - data_min;
+    }
+    if (bss_min < bss_max) {
+        out.bss_offset = bss_min;
+        out.bss_size = bss_max - bss_min;
+    }
+
+    // Parse symbols from .symtab (preferred, has all functions) and/or .dynsym
+    auto parse_elf_symtab = [&](u64 idx) {
+        if (idx >= shdrs.size()) return;
+        const auto& sym_sh = shdrs[idx];
+        if (sym_sh.sh_link >= shdrs.size()) return;
+        const auto& str_sh = shdrs[sym_sh.sh_link];
+        const u64 ent = sym_sh.sh_entsize ? sym_sh.sh_entsize : sizeof(Elf64Sym);
+        const u64 cnt = sym_sh.sh_size / ent;
+        for (u64 i = 0; i < cnt; ++i) {
+            Elf64Sym raw{};
+            if (!ReadLe<Elf64Sym>(elf_bytes, sym_sh.sh_offset + i * ent, raw)) break;
+            Symbol s;
+            s.index = static_cast<u32>(out.symbols.size());
+            s.name = ReadCString(elf_bytes, str_sh.sh_offset + raw.st_name, str_sh.sh_offset + str_sh.sh_size);
+            if (raw.st_shndx != 0) {
+                if (has_pt_load) {
+                    s.offset = raw.st_value >= base_vaddr ? raw.st_value - base_vaddr : raw.st_value;
+                } else if (raw.st_shndx < shdrs.size()) {
+                    s.offset = shdrs[raw.st_shndx].sh_addr + raw.st_value;
+                } else {
+                    s.offset = raw.st_value;
+                }
+            }
+            s.size = raw.st_size;
+            s.type = raw.st_info & 0x0Fu;
+            s.bind = raw.st_info >> 4;
+            s.shndx = raw.st_shndx;
+            // Skip mapping symbols ($x, $d)
+            if (!s.name.empty() && s.name[0] == '$') continue;
+            out.symbols.push_back(std::move(s));
+        }
+    };
+
+    if (symtab_idx < shdrs.size()) {
+        parse_elf_symtab(symtab_idx);
+    }
+    if (out.symbols.empty() && dynsym_idx < shdrs.size()) {
+        parse_elf_symtab(dynsym_idx);
+    }
+
+    // Check PT_DYNAMIC if present
+    for (const auto& ph : phdrs) {
+        if (ph.p_type == 2 && ph.p_vaddr >= base_vaddr) {  // PT_DYNAMIC
+            out.dynamic_offset = ph.p_vaddr - base_vaddr;
+            if (out.symbols.empty()) {
+                ParseDynamicSection(out.image, out.dynamic_offset, 0, out);
+            }
+            break;
+        }
+    }
+
+    RecordWellKnownSymbols(out);
+    return true;
+}
+
+LoadedModule LoadRawCode(std::span<const u8> code, std::string name) {
+    LoadedModule mod;
+    mod.module_name = std::move(name);
+    mod.text_offset = 0;
+    mod.text_size = code.size();
+    const u64 image_size = AlignUp(std::max<u64>(code.size(), 0x1000), 0x1000);
+    mod.image.assign(static_cast<size_t>(image_size), 0);
+    if (!code.empty()) {
+        std::memcpy(mod.image.data(), code.data(), code.size());
+    }
+    return mod;
+}
+
+std::vector<u8> BuildNso(const LoadedModule& mod, bool compress) {
+    // Build contiguous text / ro / data segments; append synthetic .dynstr/.dynsym to .ro if no MOD0
+    const u64 text_off = mod.text_offset;
+    const u64 text_sz = mod.text_size;
+    std::vector<u8> text_buf;
+    if (text_sz > 0 && text_off + text_sz <= mod.image.size()) {
+        text_buf.assign(mod.image.begin() + static_cast<ptrdiff_t>(text_off),
+                        mod.image.begin() + static_cast<ptrdiff_t>(text_off + text_sz));
+    }
+
+    u64 ro_off = mod.ro_offset;
+    u64 ro_sz = mod.ro_size;
+    std::vector<u8> ro_buf;
+    if (ro_sz > 0 && ro_off + ro_sz <= mod.image.size()) {
+        ro_buf.assign(mod.image.begin() + static_cast<ptrdiff_t>(ro_off),
+                      mod.image.begin() + static_cast<ptrdiff_t>(ro_off + ro_sz));
+    } else if (!mod.symbols.empty()) {
+        ro_off = AlignUp(text_off + text_sz, 0x1000);
+    }
+
+    u32 dynstr_off_in_ro = 0;
+    u32 dynstr_size = 0;
+    u32 dynsym_off_in_ro = 0;
+    u32 dynsym_size = 0;
+
+    if (!mod.has_mod0 && !mod.symbols.empty()) {
+        // Append .dynstr and .dynsym into ro_buf (preserving original ro_buf bytes at their offsets)
+        // Make sure ro_off + ro_buf.size() does not overlap data_offset
+        if (mod.data_size == 0 || ro_off + ro_buf.size() <= mod.data_offset) {
+            std::vector<u8> dynstr;
+            dynstr.push_back(0);
+            std::vector<Elf64Sym> dynsym;
+            dynsym.push_back(Elf64Sym{});  // STN_UNDEF
+
+            for (const auto& s : mod.symbols) {
+                if (s.name.empty()) continue;
+                Elf64Sym es{};
+                es.st_name = static_cast<u32>(dynstr.size());
+                dynstr.insert(dynstr.end(), s.name.begin(), s.name.end());
+                dynstr.push_back(0);
+                es.st_info = static_cast<u8>((s.bind << 4) | (s.type & 0x0Fu));
+                es.st_other = 0;
+                es.st_shndx = s.shndx;
+                es.st_value = s.offset;
+                es.st_size = s.size;
+                dynsym.push_back(es);
+            }
+
+            // Only embed if there's space before .data (or if .data is empty)
+            const u64 aligned_ro = AlignUp(ro_buf.size(), 8);
+            const u64 needed = aligned_ro + dynsym.size() * sizeof(Elf64Sym) + dynstr.size();
+            if (mod.data_size == 0 || ro_off + needed <= mod.data_offset) {
+                ro_buf.resize(static_cast<size_t>(aligned_ro), 0);
+                dynsym_off_in_ro = static_cast<u32>(ro_buf.size());
+                dynsym_size = static_cast<u32>(dynsym.size() * sizeof(Elf64Sym));
+                const u8* sym_ptr = reinterpret_cast<const u8*>(dynsym.data());
+                ro_buf.insert(ro_buf.end(), sym_ptr, sym_ptr + dynsym_size);
+
+                dynstr_off_in_ro = static_cast<u32>(ro_buf.size());
+                dynstr_size = static_cast<u32>(dynstr.size());
+                ro_buf.insert(ro_buf.end(), dynstr.begin(), dynstr.end());
+                ro_sz = ro_buf.size();
+            }
+        }
+    }
+
+    const u64 data_off = mod.data_offset;
+    const u64 data_sz = mod.data_size;
+    std::vector<u8> data_buf;
+    if (data_sz > 0 && data_off + data_sz <= mod.image.size()) {
+        data_buf.assign(mod.image.begin() + static_cast<ptrdiff_t>(data_off),
+                        mod.image.begin() + static_cast<ptrdiff_t>(data_off + data_sz));
+    }
+
+    const std::vector<u8> text_enc = (compress && !text_buf.empty()) ? Lz4Compress(text_buf) : text_buf;
+    const std::vector<u8> ro_enc   = (compress && !ro_buf.empty())   ? Lz4Compress(ro_buf)   : ro_buf;
+    const std::vector<u8> data_enc = (compress && !data_buf.empty()) ? Lz4Compress(data_buf) : data_buf;
+
+    NsoHeader hdr{};
+    hdr.magic = kNsoMagic;
+    hdr.version = 0;
+    hdr.flags = 0;
+    if (compress && !text_buf.empty()) hdr.flags |= 1u;
+    if (compress && !ro_buf.empty())   hdr.flags |= 2u;
+    if (compress && !data_buf.empty()) hdr.flags |= 4u;
+    hdr.build_id = mod.build_id;
+
+    std::vector<u8> out(sizeof(NsoHeader), 0);
+
+    // Module name right after header
+    if (!mod.module_name.empty()) {
+        hdr.module_name_offset = static_cast<u32>(out.size());
+        out.insert(out.end(), mod.module_name.begin(), mod.module_name.end());
+        out.push_back(0);
+        hdr.module_name_size = static_cast<u32>(mod.module_name.size() + 1);
+    }
+
+    hdr.text.file_offset = static_cast<u32>(out.size());
+    hdr.text.memory_offset = static_cast<u32>(text_off);
+    hdr.text.decompressed_size = static_cast<u32>(text_buf.size());
+    hdr.text_compressed_size = static_cast<u32>(text_enc.size());
+    out.insert(out.end(), text_enc.begin(), text_enc.end());
+
+    hdr.ro.file_offset = static_cast<u32>(out.size());
+    hdr.ro.memory_offset = static_cast<u32>(ro_off);
+    hdr.ro.decompressed_size = static_cast<u32>(ro_buf.size());
+    hdr.ro_compressed_size = static_cast<u32>(ro_enc.size());
+    hdr.dynstr_offset = dynstr_off_in_ro;
+    hdr.dynstr_size = dynstr_size;
+    hdr.dynsym_offset = dynsym_off_in_ro;
+    hdr.dynsym_size = dynsym_size;
+    out.insert(out.end(), ro_enc.begin(), ro_enc.end());
+
+    hdr.data.file_offset = static_cast<u32>(out.size());
+    hdr.data.memory_offset = static_cast<u32>(data_off);
+    hdr.data.decompressed_size = static_cast<u32>(data_buf.size());
+    hdr.data_compressed_size = static_cast<u32>(data_enc.size());
+    hdr.bss_size = static_cast<u32>(mod.bss_size);
+    out.insert(out.end(), data_enc.begin(), data_enc.end());
+
+    std::memcpy(out.data(), &hdr, sizeof(NsoHeader));
+    return out;
+}
+
+}  // namespace wasmnx::loader
