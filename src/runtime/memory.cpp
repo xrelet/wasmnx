@@ -479,7 +479,8 @@ Result GuestMemory::SetPermission(VAddr va, u64 size, MemoryPermission perm) {
     while (cur < end) {
         const MappedRegion* reg = FindRegionLocked(cur);
         if (!reg) return svc_result::kInvalidCurrentMemory;
-        if ((reg->attribute & MemoryAttribute::Locked) != MemoryAttribute::None) {
+        if ((reg->attribute & (MemoryAttribute::Locked | MemoryAttribute::PermissionLocked)) !=
+            MemoryAttribute::None) {
             return svc_result::kInvalidCurrentMemory;
         }
         cur = std::min(end, reg->base + reg->size);
@@ -512,9 +513,15 @@ Result GuestMemory::SetAttribute(VAddr va, u64 size, u32 mask, u32 attr) {
     if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
     if (!IsValidVaRange(va, size)) return svc_result::kInvalidMemoryRegion;
 
-    // Only Uncached (bit 3) is mutable by userland svcSetMemoryAttribute on Horizon
-    constexpr u32 kAllowedMask = static_cast<u32>(MemoryAttribute::Uncached);
+    // Uncached (bit 3) and PermissionLocked (bit 4, FW 17+) are valid userland SetMemoryAttribute masks
+    constexpr u32 kAllowedMask =
+        static_cast<u32>(MemoryAttribute::Uncached) |
+        static_cast<u32>(MemoryAttribute::PermissionLocked);
     if ((mask & ~kAllowedMask) != 0 || (attr & ~mask) != 0) {
+        return svc_result::kInvalidCombination;
+    }
+    constexpr u32 kPermLock = static_cast<u32>(MemoryAttribute::PermissionLocked);
+    if ((mask & kPermLock) != (attr & kPermLock)) {
         return svc_result::kInvalidCombination;
     }
 

@@ -66,8 +66,20 @@ public:
     gpu::NvnDispatcher& Gpu() { return gpu_; }
     const runtime::LoadedProcessInfo& ProcessInfo() const { return proc_info_; }
 
-    // Configure optional firmware ZIP (extracts SharedFonts -> attaches to pl:u)
+    // Configure optional firmware ZIP (extracts SharedFonts -> pl:u, SystemVersion -> set:sys)
     bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
+
+    // Load any Switch System / Library Applet (e.g. qlaunch 0x0100000000001000, swkbd 0x1008, miiEdit 0x1009)
+    // directly from an attached or provided Firmware.*.zip archive with auto-detected static NVN hooks.
+    bool LoadFirmwareApplet(u64 program_id,
+                            std::span<const u8> zip_bytes,
+                            std::string_view prod_keys_text);
+
+    // Register installed titles in ns:am2 for Home Menu (qlaunch) display.
+    bool RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
+                       std::string_view display_version, std::span<const u8> icon_jpeg = {});
+    bool RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
+                                    std::string_view prod_keys_text);
 
     // Load a single standalone NSO (e.g. Track D guest test NSOs)
     bool LoadSingleNso(std::string_view name, std::span<const u8> nso_bytes,

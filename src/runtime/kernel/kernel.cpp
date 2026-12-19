@@ -1329,11 +1329,29 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 25:  // ThreadTickCount
             out = GetCntpct();
             break;
+        case 26:  // IsSvcPermitted
+            out = 1;
+            break;
+        case 27:  // IoRegionHint
+            out = 0;
+            break;
         case 28:  // AliasRegionExtraSize
+            out = 0;
+            break;
+        case 29:  // RemoteRegionAddress
+        case 30:  // RemoteRegionSize
+        case 31:  // RemoteMemorySize
+        case 32:  // RemoteMemoryUsageMax
+        case 33:  // AllocateAlignment
+        case 34:  // TransferMemoryHint
             out = 0;
             break;
         case 36:  // AddressSpaceSize
             out = abi::kVaSize;
+            break;
+        case 37:  // ShadowStackRegionAddress (FW 20.0+)
+        case 38:  // ShadowStackRegionSize (FW 20.0+)
+            out = 0;
             break;
         default:
             r = svc_result::kInvalidEnumValue;

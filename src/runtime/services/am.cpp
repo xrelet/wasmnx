@@ -227,7 +227,6 @@ public:
             case 14:  // SetRestartMessageEnabled
             case 16:  // SetOutOfFocusSuspendingEnabled
             case 19:  // SetAlbumImageOrientation
-            case 41:  // IsSystemBufferSharingEnabled
             case 50:  // SetHandlesRequestToDisplay
             case 62:  // SetIdleTimeDetectionExtension
             case 65:  // ReportUserIsActive
@@ -240,6 +239,17 @@ public:
             case 9:   // GetLibraryAppletLaunchableEvent -> CopyHandle
                 return ctx.PushCopyHandle(launchable_event_.readable);
             case 40: {  // CreateManagedDisplayLayer -> u64 layer_id
+                ctx.resp.Push<u64>(1);
+                return svc_result::kSuccess;
+            }
+            case 41:  // IsSystemBufferSharingEnabled -> return NotSupported so applets use standard ManagedDisplayLayer + NVN Window
+                return am_result::kNotSupported;
+            case 42: {  // GetSystemSharedLayerHandle -> (u64 buffer_id, u64 layer_id)
+                ctx.resp.Push<u64>(1);
+                ctx.resp.Push<u64>(1);
+                return svc_result::kSuccess;
+            }
+            case 43: {  // GetSystemSharedBufferHandle -> u64 buffer_id
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             }
@@ -1252,13 +1262,17 @@ public:
         switch (ctx.req.command_id) {
             case 100:  // OpenSystemAppletProxyOld
             case 101:  // OpenSystemAppletProxy (with attribute)
+            case 110:  // OpenSystemAppletProxy (20.0.0+, with AppletAttribute)
                 return ctx.PushInterface(std::make_shared<SystemAppletProxyService>(services_));
             case 200:  // OpenLibraryAppletProxyOld
             case 201:  // OpenLibraryAppletProxy (3.0.0+)
+            case 210:  // OpenLibraryAppletProxy (20.0.0+)
                 return ctx.PushInterface(std::make_shared<LibraryAppletProxyService>(services_));
             case 300:  // OpenOverlayAppletProxy
+            case 310:  // OpenOverlayAppletProxy (20.0.0+)
                 return ctx.PushInterface(std::make_shared<OverlayAppletProxyService>(services_));
             case 350:  // OpenSystemApplicationProxy
+            case 360:  // OpenSystemApplicationProxy (20.0.0+)
                 return ctx.PushInterface(std::make_shared<ApplicationProxyService>(services_));
             case 400:  // OpenSelfLibraryAppletCreatorForDevelop
                 return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));

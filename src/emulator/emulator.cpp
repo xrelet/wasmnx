@@ -77,6 +77,11 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
         last_error_ = "Failed to load firmware ZIP: " + fw->LastError();
         return false;
     }
+    if (fw->HasSystemVersion()) {
+        const auto& raw_sv = fw->GetSystemVersion().raw;
+        services_.AttachSystemVersion(std::span<const u8>(
+            reinterpret_cast<const u8*>(&raw_sv), sizeof(raw_sv)));
+    }
     const auto& packer = fw->SharedFonts();
     if (packer.LoadedCount() > 0) {
         std::array<runtime::SharedFontEntryInfo, 6> entries{};
@@ -89,6 +94,162 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
         services_.AttachSharedFont(packer.SharedMemory(), entries);
     }
     firmware_ = std::move(fw);
+    return true;
+}
+
+bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
+                                        std::span<const u8> zip_bytes,
+                                        std::string_view prod_keys_text) {
+    if (!prod_keys_text.empty()) {
+        keys_.LoadProdKeysText(prod_keys_text);
+    }
+    if (!zip_bytes.empty() || !firmware_) {
+        if (!LoadFirmwareZip(zip_bytes, prod_keys_text)) {
+            return false;
+        }
+    }
+    firmware::FirmwareAppletPackage applet;
+    if (!firmware_->LoadApplet(program_id, keys_, applet)) {
+        last_error_ = "Failed to load firmware applet: " + firmware_->LastError();
+        return false;
+    }
+
+    // Map well-known Switch System / Library Applet Program IDs to Horizon AppletId
+    u32 applet_id = 0x0F;  // Default: qlaunch
+    switch (program_id) {
+        case 0x0100000000001000ULL: applet_id = 0x0F; break;  // qlaunch (Home Menu)
+        case 0x0100000000001001ULL: applet_id = 0x0A; break;  // auth
+        case 0x0100000000001002ULL: applet_id = 0x0B; break;  // cabinet
+        case 0x0100000000001003ULL: applet_id = 0x0C; break;  // controller
+        case 0x0100000000001004ULL: applet_id = 0x0D; break;  // dataErase
+        case 0x0100000000001005ULL: applet_id = 0x0E; break;  // error
+        case 0x0100000000001006ULL: applet_id = 0x0F; break;  // netConnect
+        case 0x0100000000001007ULL: applet_id = 0x10; break;  // playerSelect
+        case 0x0100000000001008ULL: applet_id = 0x11; break;  // swkbd
+        case 0x0100000000001009ULL: applet_id = 0x12; break;  // miiEdit
+        case 0x010000000000100CULL: applet_id = 0x13; break;  // overlayDisp
+        case 0x010000000000100DULL: applet_id = 0x14; break;  // photoViewer
+        case 0x0100000000001013ULL: applet_id = 0x19; break;  // myPage
+        default: break;
+    }
+    services_.SetSystemAppletKind(applet_id);
+
+    if (applet.romfs_storage) {
+        services_.MountRomFs(applet.romfs_storage);
+    }
+
+    std::vector<std::vector<u8>> raws;
+    raws.reserve(applet.raw_nsos.size());
+    for (auto& p : applet.raw_nsos) {
+        raws.push_back(std::move(p.second));
+    }
+
+    u64 stack_sz = 0x200000ULL;
+    if (applet.npdm_bytes.size() >= 0x20 && std::memcmp(applet.npdm_bytes.data(), "META", 4) == 0) {
+        u32 npdm_stack = 0;
+        std::memcpy(&npdm_stack, applet.npdm_bytes.data() + 0x1C, 4);
+        if (npdm_stack > stack_sz) stack_sz = npdm_stack;
+    }
+
+    return LoadLoadedNsosAndLink(applet.nsos, raws, program_id, stack_sz);
+}
+
+bool WasmNxEmulator::RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
+                                   std::string_view display_version, std::span<const u8> icon_jpeg) {
+    if (title_id == 0) return false;
+    runtime::InstalledTitleEntry entry;
+    entry.title_id = title_id;
+    entry.name = std::string(name);
+    entry.author = std::string(author);
+    entry.display_version = std::string(display_version.empty() ? "1.0.0" : display_version);
+    entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
+        entry.name, entry.author, entry.display_version, title_id);
+    if (!icon_jpeg.empty()) {
+        entry.icon_jpeg.assign(icon_jpeg.begin(), icon_jpeg.end());
+    }
+    services_.RegisterTitle(std::move(entry));
+    return true;
+}
+
+bool WasmNxEmulator::RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
+                                                std::string_view prod_keys_text) {
+    if (!prod_keys_text.empty()) {
+        keys_.LoadProdKeysText(prod_keys_text);
+    }
+    auto st = std::make_shared<runtime::fs::MemoryStorage>(
+        std::vector<u8>(nsp_bytes.begin(), nsp_bytes.end()));
+    runtime::fs::Pfs0 pfs0;
+    if (!pfs0.Open(st)) return false;
+
+    // Parse tickets first so encrypted NCAs open cleanly
+    for (const auto& e : pfs0.Entries()) {
+        if (e.name.size() >= 4 && e.name.substr(e.name.size() - 4) == ".tik") {
+            if (auto tst = pfs0.OpenFile(e)) {
+                auto bytes = tst->ReadAll();
+                keys_.ParseAndAddTicket(bytes);
+            }
+        }
+    }
+
+    u64 title_id = 0;
+    std::vector<u8> nacp_raw;
+    std::vector<u8> icon_jpeg;
+    for (const auto& e : pfs0.Entries()) {
+        if (e.name.size() < 4 || e.name.substr(e.name.size() - 4) != ".nca") continue;
+        if (e.name.size() >= 9 && e.name.substr(e.name.size() - 9) == ".cnmt.nca") continue;
+        auto nst = pfs0.OpenFile(e);
+        if (!nst) continue;
+        runtime::fs::Nca nca;
+        if (!nca.Open(nst, keys_)) continue;
+        if (nca.ContentType() == runtime::fs::NcaContentType::Program && title_id == 0) {
+            title_id = nca.ProgramId() & ~0xFFFULL;
+        } else if (nca.ContentType() == runtime::fs::NcaContentType::Control) {
+            if (title_id == 0) title_id = nca.ProgramId() & ~0xFFFULL;
+            auto rfs_st = nca.OpenRomFsStorage(nullptr);
+            if (rfs_st) {
+                runtime::fs::RomFs romfs;
+                if (romfs.Open(rfs_st)) {
+                    if (auto nf = romfs.OpenFile("/control.nacp")) {
+                        nacp_raw = nf->ReadAll();
+                    }
+                    static constexpr const char* kIcons[] = {
+                        "/icon_AmericanEnglish.dat", "/icon_BritishEnglish.dat",
+                        "/icon_Japanese.dat", "/icon_French.dat", "/icon_German.dat",
+                    };
+                    for (const char* icon_path : kIcons) {
+                        if (auto icf = romfs.OpenFile(icon_path)) {
+                            icon_jpeg = icf->ReadAll();
+                            if (!icon_jpeg.empty()) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (title_id == 0) return false;
+    runtime::InstalledTitleEntry entry;
+    entry.title_id = title_id;
+    if (nacp_raw.size() >= 0x4000) {
+        entry.nacp_raw = std::move(nacp_raw);
+        // Extract AmericanEnglish title + publisher strings from NACP entry 0
+        auto read_cstr = [](const u8* p, size_t max_len) {
+            size_t n = 0;
+            while (n < max_len && p[n] != '\0') ++n;
+            return std::string(reinterpret_cast<const char*>(p), n);
+        };
+        entry.name = read_cstr(entry.nacp_raw.data(), 0x200);
+        entry.author = read_cstr(entry.nacp_raw.data() + 0x200, 0x100);
+        entry.display_version = read_cstr(entry.nacp_raw.data() + 0x3060, 0x10);
+    } else {
+        entry.name = "Switch Title";
+        entry.author = "Unknown";
+        entry.display_version = "1.0.0";
+        entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
+            entry.name, entry.author, entry.display_version, title_id);
+    }
+    entry.icon_jpeg = std::move(icon_jpeg);
+    services_.RegisterTitle(std::move(entry));
     return true;
 }
 
@@ -279,6 +440,13 @@ void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
                 gpu_.Runtime().SetDeviceInfo(0, 55);
                 gpu_.Runtime().SetDeviceInfo(1, 13);
             }
+        } else if (parsed_mods[i].nvn_api_major_hint.has_value()) {
+            gpu_.Runtime().SetDeviceInfo(0, static_cast<i32>(*parsed_mods[i].nvn_api_major_hint));
+            gpu_.Runtime().SetDeviceInfo(1, static_cast<i32>(parsed_mods[i].nvn_api_minor_hint.value_or(0)));
+        } else if (parsed_mods[i].static_nvn_detected) {
+            // Modern statically linked Switch applets (Firmware 11.x-23.x) default to NVN 55.15
+            gpu_.Runtime().SetDeviceInfo(0, 55);
+            gpu_.Runtime().SetDeviceInfo(1, 15);
         }
     }
 

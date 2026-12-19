@@ -108,6 +108,7 @@ namespace am_result {
 inline constexpr Result kNoMessages               {result_module::kAm, 3};
 inline constexpr Result kNoDataInChannel          {result_module::kAm, 2};
 inline constexpr Result kInvalidParameters        {result_module::kAm, 503};
+inline constexpr Result kNotSupported             {result_module::kAm, 998};
 }  // namespace am_result
 
 // Audio results (module 153)

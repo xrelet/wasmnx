@@ -22,6 +22,7 @@ std::string g_last_log;
 std::vector<wasmnx::f32> g_audio_scratch;
 wasmnx::video::VideoJob g_active_video_job;
 std::string g_active_video_job_json;
+std::vector<wasmnx::u8> g_last_applet_out_data;
 std::string g_last_exception;
 
 void RecordException(const char* op, const std::exception& e) {
@@ -146,6 +147,89 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint
         RecordUnknownException("wasmnx_emu_load_firmware");
         return 0;
     }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_applet(uint64_t program_id,
+                                                         const uint8_t* zip_bytes, uint64_t zip_len,
+                                                         const char* prod_keys) {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        std::span<const wasmnx::u8> zip_span;
+        if (zip_bytes && zip_len > 0) zip_span = {zip_bytes, static_cast<size_t>(zip_len)};
+        return g_emu->LoadFirmwareApplet(program_id, zip_span, prod_keys ? prod_keys : "") ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_load_firmware_applet", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_load_firmware_applet");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_register_title(uint64_t title_id, const char* name,
+                                                   const char* author, const char* version,
+                                                   const uint8_t* icon_jpeg, uint32_t icon_len) {
+    g_last_exception.clear();
+    if (!g_emu || title_id == 0) return 0;
+    try {
+        std::span<const wasmnx::u8> icon_span;
+        if (icon_jpeg && icon_len > 0) icon_span = {icon_jpeg, icon_len};
+        return g_emu->RegisterTitle(title_id, name ? name : "Switch Title",
+                                    author ? author : "Nintendo",
+                                    version ? version : "1.0.0", icon_span)
+                   ? 1
+                   : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_register_title", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_register_title");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_register_title_from_nsp(const uint8_t* nsp_bytes, uint64_t nsp_len,
+                                                            const char* prod_keys) {
+    g_last_exception.clear();
+    if (!g_emu || !nsp_bytes || nsp_len == 0) return 0;
+    try {
+        return g_emu->RegisterTitleFromNspBuffer(
+                   {nsp_bytes, static_cast<size_t>(nsp_len)},
+                   prod_keys ? prod_keys : "")
+                   ? 1
+                   : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_register_title_from_nsp", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_register_title_from_nsp");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_applet_in_data(const uint8_t* data, uint32_t len) {
+    if (!g_emu || !data || len == 0) return;
+    g_emu->Services().PushLibraryAppletInData(std::vector<wasmnx::u8>(data, data + len));
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_applet_out_data_size() {
+    if (!g_emu) return 0;
+    auto out = g_emu->Services().PopLibraryAppletOutData();
+    if (!out) {
+        g_last_applet_out_data.clear();
+        return 0;
+    }
+    g_last_applet_out_data = std::move(*out);
+    return static_cast<uint32_t>(g_last_applet_out_data.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_applet_out_data_ptr() {
+    return g_last_applet_out_data.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_requested_launch_title_id() {
+    return g_emu ? g_emu->Services().RequestedLaunchTitleId() : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_count() {

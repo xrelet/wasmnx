@@ -55,6 +55,8 @@ public:
                 ctx.resp.PushZero(0x40);
                 return svc_result::kSuccess;
             }
+            case 10:  // BatchRead (FW 23.0.0+ IStorageForBatchRead)
+                return fs_result::kUnsupportedOperation;
             default:
                 return sf_result::kUnknownCommandId;
         }
@@ -453,6 +455,10 @@ public:
             case 202:  // OpenDataStorageByDataId
             case 203:  // OpenPatchDataStorageByCurrentProcess
             case 205:  // OpenDataStorageWithProgramIndex
+            case 210:  // OpenDataStorageByCurrentProcessForBatchRead (FW 23.0.0+)
+            case 211:  // OpenDataStorageByProgramIdForBatchRead (FW 23.0.0+)
+            case 212:  // OpenDataStorageWithProgramIndexForBatchRead (FW 23.0.0+)
+            case 213:  // OpenDataStorageByPathForBatchRead (FW 23.0.0+)
                 return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));
             case 601:  // QuerySaveDataTotalSize
                 ctx.resp.Push<i64>(16LL * 1024 * 1024);

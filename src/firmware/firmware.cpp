@@ -174,7 +174,8 @@ void FirmwarePackage::Reset() {
 
 bool FirmwarePackage::LoadFromZipMemory(std::span<const u8> zip_bytes,
                                         const runtime::fs::KeyStore& keys) {
-    auto storage = std::make_shared<runtime::fs::MemoryStorage>(zip_bytes.data(), zip_bytes.size());
+    auto storage = std::make_shared<runtime::fs::MemoryStorage>(
+        std::vector<u8>(zip_bytes.begin(), zip_bytes.end()));
     return LoadFromZipStorage(std::move(storage), keys);
 }
 
