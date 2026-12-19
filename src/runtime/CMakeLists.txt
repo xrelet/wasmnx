@@ -18,6 +18,7 @@ add_library(wasmnx_runtime STATIC
     services/apm_set_time_acc.cpp
     services/audren.cpp
     services/lm_nvdrv_misc.cpp
+    services/system_applets.cpp
 )
 
 target_compile_features(wasmnx_runtime PUBLIC cxx_std_20)

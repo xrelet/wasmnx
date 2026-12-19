@@ -16,9 +16,11 @@ inline constexpr u32 kSettings = 105;
 inline constexpr u32 kHipc     = 11;
 inline constexpr u32 kSf       = 10;
 inline constexpr u32 kTipc     = 15;
+inline constexpr u32 kNs       = 16;
 inline constexpr u32 kVi       = 114;
 inline constexpr u32 kTime     = 116;
 inline constexpr u32 kAccount  = 124;
+inline constexpr u32 kMii      = 126;
 inline constexpr u32 kAm       = 128;
 inline constexpr u32 kAudio    = 153;
 inline constexpr u32 kHid      = 202;
@@ -121,5 +123,18 @@ inline constexpr Result kOutOfSessions            {result_module::kAudio, 5};
 namespace acc_result {
 inline constexpr Result kUserNotFound             {result_module::kAccount, 100};
 }  // namespace acc_result
+
+// NS results (module 16)
+namespace ns_result {
+inline constexpr Result kApplicationNotFound      {result_module::kNs, 80};
+inline constexpr Result kControlDataNotFound      {result_module::kNs, 3910};
+inline constexpr Result kNotPermittedPort         {result_module::kNs, 8179};
+}  // namespace ns_result
+
+// Mii results (module 126)
+namespace mii_result {
+inline constexpr Result kNotFound                 {result_module::kMii, 4};
+inline constexpr Result kDatabaseFull             {result_module::kMii, 109};
+}  // namespace mii_result
 
 }  // namespace wasmnx::runtime

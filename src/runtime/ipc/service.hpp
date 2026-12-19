@@ -26,6 +26,9 @@ struct IpcContext {
     // Domain mode, or creates a new KClientSession move handle if session is in standard mode!
     Result PushInterface(std::shared_ptr<IService> sub_svc);
 
+    // Resolve an incoming sub-interface passed via Domain in_object_ids or a client session move/copy handle
+    std::shared_ptr<IService> PopInInterface(std::size_t idx = 0) const;
+
     // Add a kernel object handle (KReadableEvent, KSharedMemory, etc.) as a copy handle
     Result PushCopyHandle(std::shared_ptr<KAutoObject> obj);
 

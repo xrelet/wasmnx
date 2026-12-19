@@ -313,33 +313,98 @@ private:
     HorizonServices& services_;
 };
 
+struct ViDisplayInfo {
+    char name[0x40] = "Default";
+    u8 layer_limit_enabled = 1;
+    u8 pad[7]{};
+    u64 layer_limit_max = 1;
+    u64 width = 1920;
+    u64 height = 1080;
+};
+static_assert(sizeof(ViDisplayInfo) == 0x60);
+
+struct ViDisplayModeInfo {
+    u32 width = kDisplayWidth;
+    u32 height = kDisplayHeight;
+    f32 refresh_rate = 60.0f;
+    u32 unknown = 0;
+};
+static_assert(sizeof(ViDisplayModeInfo) == 0x10);
+
 class SystemDisplayService final : public IService {
 public:
     const char* Name() const override { return "ISystemDisplayService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
+            case 1200: {  // GetZOrderCountMin -> i64
+                ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            }
+            case 1202: {  // GetZOrderCountMax -> i64
+                ctx.resp.Push<i64>(100);
+                return svc_result::kSuccess;
+            }
+            case 1203: {  // GetDisplayLogicalResolution -> i32 w, i32 h
+                ctx.resp.Push<i32>(static_cast<i32>(kDisplayWidth));
+                ctx.resp.Push<i32>(static_cast<i32>(kDisplayHeight));
+                return svc_result::kSuccess;
+            }
+            case 1204:  // SetDisplayMagnification
+            case 2201:  // SetLayerPosition
+            case 2203:  // SetLayerSize
             case 2205:  // SetLayerZ
             case 2207:  // SetLayerVisibility
+            case 2209:  // SetLayerAlpha
+            case 2210:  // SetLayerPositionAndSize
+            case 2401:  // CloseIndirectLayer
+            case 2402:  // FlipIndirectLayer
                 return svc_result::kSuccess;
+            case 2010: {  // CreateManagedLayer -> u64 layer_id
+                ctx.resp.Push<u64>(next_layer_id_++);
+                return svc_result::kSuccess;
+            }
+            case 2204: {  // GetLayerZ -> i64
+                ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            }
             case 2312: {  // CreateStrayLayer -> layer_id, parcel_size
                 auto parcel = BuildNativeWindowParcel(1);
-                ctx.WriteOutBuffer(parcel.data(), parcel.size(), 0);
-                ctx.resp.Push<u64>(1);
+                ctx.WriteOutAutoBuffer(parcel.data(), parcel.size(), 0);
+                ctx.resp.Push<u64>(next_layer_id_++);
                 ctx.resp.Push<u64>(parcel.size());
                 return svc_result::kSuccess;
             }
+            case 2400: {  // OpenIndirectLayer -> u64
+                ctx.resp.Push<u64>(1);
+                return svc_result::kSuccess;
+            }
+            case 3000: {  // ListDisplayModes -> (u64 count, OutBuf DisplayModeInfo[])
+                ViDisplayModeInfo mode{};
+                if (ctx.OutAutoBufferSize(0) >= sizeof(mode)) {
+                    ctx.WriteOutAutoBuffer(&mode, sizeof(mode), 0);
+                    ctx.resp.Push<u64>(1);
+                } else {
+                    ctx.resp.Push<u64>(0);
+                }
+                return svc_result::kSuccess;
+            }
             case 3200: {  // GetDisplayMode -> width, height, refresh_rate(f32), unknown
-                ctx.resp.Push<u32>(kDisplayWidth);
-                ctx.resp.Push<u32>(kDisplayHeight);
-                ctx.resp.Push<f32>(60.0f);
-                ctx.resp.Push<u32>(0);
+                ViDisplayModeInfo mode{};
+                ctx.resp.Push(mode);
+                return svc_result::kSuccess;
+            }
+            case 3201: {  // GetDisplayPowerState -> u32 (1 = On)
+                ctx.resp.Push<u32>(1);
                 return svc_result::kSuccess;
             }
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    u64 next_layer_id_ = 1;
 };
 
 class ManagerDisplayService final : public IService {
@@ -359,13 +424,19 @@ public:
             }
             case 2011:  // DestroyManagedLayer
             case 6000:  // AddToLayerStack
+            case 6001:  // RemoveFromLayerStack
             case 6002:  // SetLayerVisibility
+            case 6003:  // SetLayerConfig
                 return svc_result::kSuccess;
             case 2012: {  // CreateStrayLayer -> u64 layer_id, u64 parcel_size
                 auto parcel = BuildNativeWindowParcel(1);
-                ctx.WriteOutBuffer(parcel.data(), parcel.size(), 0);
+                ctx.WriteOutAutoBuffer(parcel.data(), parcel.size(), 0);
                 ctx.resp.Push<u64>(next_layer_id_++);
                 ctx.resp.Push<u64>(parcel.size());
+                return svc_result::kSuccess;
+            }
+            case 2050: {  // CreateIndirectLayer -> u64
+                ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             }
             default:
@@ -391,6 +462,16 @@ public:
                 return ctx.PushInterface(std::make_shared<SystemDisplayService>());
             case 102:  // GetManagerDisplayService
                 return ctx.PushInterface(std::make_shared<ManagerDisplayService>());
+            case 1000: {  // ListDisplays -> (u64 count, OutBuf DisplayInfo[])
+                ViDisplayInfo info{};
+                if (ctx.OutAutoBufferSize(0) >= sizeof(info)) {
+                    ctx.WriteOutAutoBuffer(&info, sizeof(info), 0);
+                    ctx.resp.Push<u64>(1);
+                } else {
+                    ctx.resp.Push<u64>(0);
+                }
+                return svc_result::kSuccess;
+            }
             case 1010:  // OpenDisplay
             case 1011: {  // OpenDefaultDisplay
                 ctx.resp.Push<u64>(1);  // Default display ID = 1
@@ -409,19 +490,33 @@ public:
             }
             case 2020: {  // OpenLayer -> out u64 native_window_size + OutBuffer parcel
                 auto parcel = BuildNativeWindowParcel(1);
-                ctx.WriteOutBuffer(parcel.data(), parcel.size(), 0);
+                ctx.WriteOutAutoBuffer(parcel.data(), parcel.size(), 0);
                 ctx.resp.Push<u64>(parcel.size());
                 return svc_result::kSuccess;
             }
             case 2030: {  // CreateStrayLayer -> out u64 layer_id, u64 native_window_size + OutBuffer parcel
                 auto parcel = BuildNativeWindowParcel(1);
-                ctx.WriteOutBuffer(parcel.data(), parcel.size(), 0);
-                ctx.resp.Push<u64>(1);
+                ctx.WriteOutAutoBuffer(parcel.data(), parcel.size(), 0);
+                ctx.resp.Push<u64>(next_layer_id_++);
                 ctx.resp.Push<u64>(parcel.size());
                 return svc_result::kSuccess;
             }
             case 2102: {  // ConvertScalingMode
                 ctx.resp.Push<u64>(ctx.req.ReadArgOr<u32>(0));
+                return svc_result::kSuccess;
+            }
+            case 2103: {  // GetDefaultDisplayPanelIdentifier (21.0.0+)
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 2450: {  // GetIndirectLayerImageMap -> size, stride
+                ctx.resp.Push<u64>(0);
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 2460: {  // GetIndirectLayerImageRequiredMemoryInfo -> size, alignment
+                ctx.resp.Push<u64>(0x20000);
+                ctx.resp.Push<u64>(0x1000);
                 return svc_result::kSuccess;
             }
             case 5202:    // GetDisplayVsyncEvent
@@ -435,6 +530,7 @@ public:
 
 private:
     HorizonServices& services_;
+    u64 next_layer_id_ = 1;
 };
 
 class ViRootService final : public IService {

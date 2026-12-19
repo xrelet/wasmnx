@@ -124,12 +124,284 @@ HorizonServices::HorizonServices(HorizonKernel& kernel, ServiceProfile profile)
           },
           [&kernel](VAddr va, const void* src, std::size_t sz) -> bool {
               return kernel.Memory().WriteBytes(va, src, sz);
-          })) {
+          })),
+      lib_applet_in_data_event_(KEventPair::Create(false)),
+      lib_applet_interactive_in_event_(KEventPair::Create(false)),
+      lib_applet_extra_storage_event_(KEventPair::Create(false)) {
     hid_shmem_ = kernel_.CreateSharedMemory(0x40000, MemoryPermission::ReadWrite, MemoryPermission::Read);
+    InitDefaultSystemVersion();
     RegisterAll();
 }
 
 HorizonServices::~HorizonServices() = default;
+
+void HorizonServices::InitDefaultSystemVersion() {
+    system_version_raw_.fill(0);
+    // Default valid Firmware 23.6.0 SystemVersion (0x100 bytes)
+    system_version_raw_[0] = 23;  // major
+    system_version_raw_[1] = 6;   // minor
+    system_version_raw_[2] = 0;   // micro
+    system_version_raw_[3] = 0;   // pad
+    system_version_raw_[4] = 1;   // revision_major
+    system_version_raw_[5] = 0;   // revision_minor
+
+    constexpr char kPlatform[] = "NX";
+    constexpr char kHash[] = "wasmnx2360000000000000000000000000000000";
+    constexpr char kDispVer[] = "23.6.0";
+    constexpr char kDispTitle[] = "Nintendo Switch Firmware 23.6.0";
+
+    std::memcpy(system_version_raw_.data() + 0x08, kPlatform, sizeof(kPlatform) - 1);
+    std::memcpy(system_version_raw_.data() + 0x28, kHash, sizeof(kHash) - 1);
+    std::memcpy(system_version_raw_.data() + 0x68, kDispVer, sizeof(kDispVer) - 1);
+    std::memcpy(system_version_raw_.data() + 0x80, kDispTitle, sizeof(kDispTitle) - 1);
+}
+
+void HorizonServices::AttachSystemVersion(std::span<const u8> raw_0x100) {
+    std::lock_guard lock(applet_mutex_);
+    system_version_raw_.fill(0);
+    if (!raw_0x100.empty()) {
+        std::size_t n = std::min<std::size_t>(raw_0x100.size(), system_version_raw_.size());
+        std::memcpy(system_version_raw_.data(), raw_0x100.data(), n);
+    }
+}
+
+std::vector<u8> HorizonServices::BuildDefaultNacp(std::string_view name,
+                                                  std::string_view author,
+                                                  std::string_view version,
+                                                  u64 title_id) {
+    // Exact 0x4000-byte Switch ApplicationControlProperty (NACP)
+    std::vector<u8> nacp(0x4000, 0);
+
+    const std::string_view eff_name = name.empty() ? std::string_view("WasmNX Title") : name;
+    const std::string_view eff_author = author.empty() ? std::string_view("WasmNX") : author;
+    const std::string_view eff_ver = version.empty() ? std::string_view("1.0.0") : version;
+
+    // 16 ApplicationTitle entries @ 0x0000..0x2FFF (stride 0x300: 0x200 Name + 0x100 Publisher)
+    const std::size_t name_len = std::min<std::size_t>(eff_name.size(), 0x1FF);
+    const std::size_t author_len = std::min<std::size_t>(eff_author.size(), 0xFF);
+    for (std::size_t i = 0; i < 16; ++i) {
+        std::size_t base = i * 0x300;
+        std::memcpy(nacp.data() + base + 0x000, eff_name.data(), name_len);
+        std::memcpy(nacp.data() + base + 0x200, eff_author.data(), author_len);
+    }
+
+    // AddOnContentRegistrationType @ 0x3027 = 1 (OnDemand)
+    nacp[0x3027] = 1;
+    // SupportedLanguageFlag @ 0x302C = all 16 languages supported
+    u32 lang_mask = 0x0000FFFFu;
+    std::memcpy(nacp.data() + 0x302C, &lang_mask, sizeof(lang_mask));
+    // Screenshot @ 0x3034 = 0 (Allow), VideoCapture @ 0x3035 = 2 (Enable)
+    nacp[0x3034] = 0;
+    nacp[0x3035] = 2;
+    // PresenceGroupId @ 0x3038
+    std::memcpy(nacp.data() + 0x3038, &title_id, sizeof(title_id));
+    // RatingAge[32] @ 0x3040 = -1 (unrated)
+    std::memset(nacp.data() + 0x3040, 0xFF, 32);
+    // DisplayVersion[16] @ 0x3060
+    const std::size_t ver_len = std::min<std::size_t>(eff_ver.size(), 15);
+    std::memcpy(nacp.data() + 0x3060, eff_ver.data(), ver_len);
+    // AddOnContentBaseId @ 0x3070, SaveDataOwnerId @ 0x3078
+    u64 aoc_base = title_id ? (title_id + 0x1000ULL) : 0ULL;
+    std::memcpy(nacp.data() + 0x3070, &aoc_base, sizeof(aoc_base));
+    std::memcpy(nacp.data() + 0x3078, &title_id, sizeof(title_id));
+    // UserAccountSaveDataSize @ 0x3080 (16 MiB), Journal @ 0x3088 (4 MiB)
+    i64 save_sz = 16LL * 1024 * 1024;
+    i64 journal_sz = 4LL * 1024 * 1024;
+    std::memcpy(nacp.data() + 0x3080, &save_sz, sizeof(save_sz));
+    std::memcpy(nacp.data() + 0x3088, &journal_sz, sizeof(journal_sz));
+    // LogoType @ 0x30F0 = 2 (Nintendo), LogoHandling @ 0x30F1 = 0 (Auto)
+    nacp[0x30F0] = 2;
+    nacp[0x30F1] = 0;
+
+    return nacp;
+}
+
+void HorizonServices::RegisterTitle(InstalledTitleEntry entry) {
+    if (entry.nacp_raw.size() != 0x4000) {
+        entry.nacp_raw = BuildDefaultNacp(entry.name, entry.author, entry.display_version, entry.title_id);
+    }
+    std::lock_guard lock(applet_mutex_);
+    for (auto& existing : titles_) {
+        if (existing.title_id == entry.title_id) {
+            existing = std::move(entry);
+            return;
+        }
+    }
+    titles_.push_back(std::move(entry));
+}
+
+const InstalledTitleEntry* HorizonServices::FindTitle(u64 title_id) const {
+    std::lock_guard lock(applet_mutex_);
+    for (const auto& t : titles_) {
+        if (t.title_id == title_id) return &t;
+    }
+    return nullptr;
+}
+
+void HorizonServices::ClearTitles() {
+    std::lock_guard lock(applet_mutex_);
+    titles_.clear();
+}
+
+void HorizonServices::PushLibraryAppletInData(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_in_data_.push_back(std::move(data));
+    if (lib_applet_in_data_event_.writable) {
+        lib_applet_in_data_event_.writable->Signal();
+    }
+}
+
+void HorizonServices::UnpopLibraryAppletInData(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_in_data_.push_front(std::move(data));
+    if (lib_applet_in_data_event_.writable) {
+        lib_applet_in_data_event_.writable->Signal();
+    }
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletInData() {
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_in_data_.empty()) {
+        if (lib_applet_in_data_event_.writable) {
+            lib_applet_in_data_event_.writable->Clear();
+        }
+        return std::nullopt;
+    }
+    auto data = std::move(lib_applet_in_data_.front());
+    lib_applet_in_data_.pop_front();
+    if (lib_applet_in_data_.empty() && lib_applet_in_data_event_.writable) {
+        lib_applet_in_data_event_.writable->Clear();
+    }
+    return data;
+}
+
+void HorizonServices::PushLibraryAppletOutData(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_out_data_.push_back(std::move(data));
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletOutData() {
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_out_data_.empty()) return std::nullopt;
+    auto data = std::move(lib_applet_out_data_.front());
+    lib_applet_out_data_.pop_front();
+    return data;
+}
+
+void HorizonServices::PushLibraryAppletInteractiveInData(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_interactive_in_.push_back(std::move(data));
+    if (lib_applet_interactive_in_event_.writable) {
+        lib_applet_interactive_in_event_.writable->Signal();
+    }
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletInteractiveInData() {
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_interactive_in_.empty()) {
+        if (lib_applet_interactive_in_event_.writable) {
+            lib_applet_interactive_in_event_.writable->Clear();
+        }
+        return std::nullopt;
+    }
+    auto data = std::move(lib_applet_interactive_in_.front());
+    lib_applet_interactive_in_.pop_front();
+    if (lib_applet_interactive_in_.empty() && lib_applet_interactive_in_event_.writable) {
+        lib_applet_interactive_in_event_.writable->Clear();
+    }
+    return data;
+}
+
+void HorizonServices::PushLibraryAppletInteractiveOutData(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_interactive_out_.push_back(std::move(data));
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletInteractiveOutData() {
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_interactive_out_.empty()) return std::nullopt;
+    auto data = std::move(lib_applet_interactive_out_.front());
+    lib_applet_interactive_out_.pop_front();
+    return data;
+}
+
+void HorizonServices::PushLibraryAppletExtraStorage(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_extra_storage_.push_back(std::move(data));
+    if (lib_applet_extra_storage_event_.writable) {
+        lib_applet_extra_storage_event_.writable->Signal();
+    }
+}
+
+void HorizonServices::UnpopLibraryAppletExtraStorage(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_extra_storage_.push_front(std::move(data));
+    if (lib_applet_extra_storage_event_.writable) {
+        lib_applet_extra_storage_event_.writable->Signal();
+    }
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletExtraStorage() {
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_extra_storage_.empty()) {
+        if (lib_applet_extra_storage_event_.writable) {
+            lib_applet_extra_storage_event_.writable->Clear();
+        }
+        return std::nullopt;
+    }
+    auto data = std::move(lib_applet_extra_storage_.front());
+    lib_applet_extra_storage_.pop_front();
+    if (lib_applet_extra_storage_.empty() && lib_applet_extra_storage_event_.writable) {
+        lib_applet_extra_storage_event_.writable->Clear();
+    }
+    return data;
+}
+
+void HorizonServices::EnqueuePendingLibraryAppletRequest(PendingLibraryAppletRequest req) {
+    std::lock_guard lock(applet_mutex_);
+    pending_lib_applet_reqs_.push_back(std::move(req));
+}
+
+std::optional<PendingLibraryAppletRequest> HorizonServices::PopPendingLibraryAppletRequest() {
+    std::lock_guard lock(applet_mutex_);
+    if (pending_lib_applet_reqs_.empty()) return std::nullopt;
+    auto req = std::move(pending_lib_applet_reqs_.front());
+    pending_lib_applet_reqs_.erase(pending_lib_applet_reqs_.begin());
+    return req;
+}
+
+u32 HorizonServices::EffectiveSystemAppletKind() const {
+    if (system_applet_kind_ != 0) return system_applet_kind_;
+    switch (kernel_.Process().ProgramId()) {
+        case 0x0100000000001000ULL: return 0x03u;  // SystemAppletMenu (qlaunch)
+        case 0x0100000000001003ULL: return 0x0Cu;  // LibraryAppletController
+        case 0x0100000000001005ULL: return 0x0Eu;  // LibraryAppletError
+        case 0x0100000000001006ULL: return 0x10u;  // LibraryAppletPlayerSelect
+        case 0x0100000000001008ULL: return 0x11u;  // LibraryAppletSwkbd
+        case 0x0100000000001009ULL: return 0x12u;  // LibraryAppletMiiEdit
+        default: return 0x03u;
+    }
+}
+
+std::string HorizonServices::AccountNickname() const {
+    std::lock_guard lock(applet_mutex_);
+    return account_nickname_;
+}
+
+void HorizonServices::SetAccountNickname(std::string nickname) {
+    std::lock_guard lock(applet_mutex_);
+    account_nickname_ = std::move(nickname);
+}
+
+std::string HorizonServices::DeviceNickname() const {
+    std::lock_guard lock(applet_mutex_);
+    return device_nickname_;
+}
+
+void HorizonServices::SetDeviceNickname(std::string nickname) {
+    std::lock_guard lock(applet_mutex_);
+    device_nickname_ = std::move(nickname);
+}
 
 std::shared_ptr<KSharedMemory> HorizonServices::EnsureSharedFontMemory() {
     if (!shared_font_shmem_) {
@@ -174,6 +446,9 @@ void HorizonServices::RegisterAll() {
     RegisterApmSetTimeAccServices(kernel_, *this);
     RegisterAudrenServices(kernel_, *this);
     RegisterLmNvdrvMiscServices(kernel_, *this);
+    if (AllowSystemAppletServices()) {
+        RegisterSystemAppletServices(kernel_, *this);
+    }
 }
 
 // ============================================================================
@@ -183,6 +458,7 @@ namespace {
 
 class SmUserService final : public IService {
 public:
+    explicit SmUserService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "sm:"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -207,17 +483,26 @@ public:
                 if (!svc) {
                     // Horizon SDK probes privileged tiers first (vi:m -> vi:s -> vi:u, pctl:s -> pctl:a -> pctl:r -> pctl, etc.)
                     // and only falls back to the unprivileged user tier when sm: returns ResultNotAllowed (0x1015)!
-                    static constexpr std::string_view kPrivilegedServices[] = {
-                        "vi:m", "vi:s", "pctl:s", "pctl:a", "pctl:r",
-                        "appletAE", "set:sys", "time:s", "time:a", "time:r",
-                        "acc:u1", "acc:su", "nvdrv:a", "nvdrv:s", "nvdrv:t",
-                        "friend:a", "friend:m", "friend:s", "prepo:a", "prepo:s",
-                        "nifm:a", "nifm:s", "bsd:s", "hid:dbg", "hid:sys",
-                        "caps:a", "caps:c", "caps:sc", "caps:ss", "pl:s",
-                    };
-                    for (std::string_view priv : kPrivilegedServices) {
-                        if (svc_name == priv) {
-                            return sm_result::kNotAllowed;
+                    if (services_.Profile() == ServiceProfile::Application) {
+                        static constexpr std::string_view kPrivilegedServices[] = {
+                            "vi:m", "vi:s", "pctl:s", "pctl:a", "pctl:r",
+                            "appletAE", "set:sys", "time:s", "time:a", "time:r",
+                            "acc:u1", "acc:su", "nvdrv:a", "nvdrv:s", "nvdrv:t",
+                            "friend:a", "friend:m", "friend:s", "prepo:a", "prepo:m", "prepo:s",
+                            "nifm:a", "nifm:s", "bsd:a", "bsd:s", "bsdcfg", "hid:dbg", "hid:sys",
+                            "caps:a", "caps:c", "caps:sc", "caps:ss", "pl:s",
+                            "ns:am2", "ns:su", "mii:e", "miiimg", "psm", "lbl",
+                            "pdm:qry", "news:m", "notif:s", "bcat:m", "nim:shp",
+                            "olsc:s", "ovln:snd", "npns:s", "btm:sys", "erpt:c", "erpt:r",
+                            "fatal:u", "ngc:u", "ngct:s", "ldn:m", "ldn:s", "lp2p:m",
+                            "nfc:sys", "nfp:sys", "irs", "audctl", "audin:u", "ntc",
+                            "nsd:u", "htc", "htc:tenv", "htcs:sys", "capmtp", "mig:usr",
+                            "eupld:r", "banana", "sfdnsres",
+                        };
+                        for (std::string_view priv : kPrivilegedServices) {
+                            if (svc_name == priv) {
+                                return sm_result::kNotAllowed;
+                            }
                         }
                     }
                     ctx.kernel.AppendLog(std::string("[sm:] Unregistered service requested: ") + std::string(svc_name));
@@ -240,14 +525,15 @@ public:
     }
 
 private:
+    HorizonServices& services_;
     bool registered_ = false;
 };
 
 }  // namespace
 
-void RegisterSmService(HorizonKernel& kernel, HorizonServices&) {
-    kernel.RegisterNamedPort("sm:", []() {
-        return std::make_shared<SmUserService>();
+void RegisterSmService(HorizonKernel& kernel, HorizonServices& services) {
+    kernel.RegisterNamedPort("sm:", [&services]() {
+        return std::make_shared<SmUserService>(services);
     });
 }
 
