@@ -582,15 +582,16 @@ void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& servi
     kernel.RegisterService("apm", [&services]() { return std::make_shared<ApmManagerService>(services); });
     kernel.RegisterService("apm:p", [&services]() { return std::make_shared<ApmManagerService>(services); });
     kernel.RegisterService("set", [&services]() { return std::make_shared<SetService>(services); });
-    kernel.RegisterService("set:sys", []() { return std::make_shared<SetSysService>(); });
-
     kernel.RegisterService("time:u", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:u"); });
-    kernel.RegisterService("time:s", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:s"); });
-    kernel.RegisterService("time:a", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:a"); });
-    kernel.RegisterService("time:r", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:r"); });
-
     kernel.RegisterService("acc:u0", [&services]() { return std::make_shared<AccountService>(services); });
-    kernel.RegisterService("acc:u1", [&services]() { return std::make_shared<AccountService>(services); });
+
+    if (services.AllowSystemAppletServices()) {
+        kernel.RegisterService("set:sys", []() { return std::make_shared<SetSysService>(); });
+        kernel.RegisterService("time:s", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:s"); });
+        kernel.RegisterService("time:a", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:a"); });
+        kernel.RegisterService("time:r", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:r"); });
+        kernel.RegisterService("acc:u1", [&services]() { return std::make_shared<AccountService>(services); });
+    }
 }
 
 }  // namespace wasmnx::runtime

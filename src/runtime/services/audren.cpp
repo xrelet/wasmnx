@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <vector>
+
+#ifdef WASMNX_HAS_AUDIO_DSP
+#include "audio/audren_dsp.hpp"
+#endif
 
 namespace wasmnx::runtime {
 
@@ -245,6 +250,37 @@ private:
             return audio_result::kInsufficientBuffer;
         }
 
+#ifdef WASMNX_HAS_AUDIO_DSP
+        if (!dsp_init_attempted_) {
+            dsp_init_attempted_ = true;
+            auto candidate = std::make_unique<audio::AudioRendererDsp>();
+            std::array<u8, sizeof(AudioRendererConfigRaw)> cfg_bytes{};
+            std::memcpy(cfg_bytes.data(), &cfg_, sizeof(cfg_bytes));
+            if (candidate->Initialize(cfg_bytes, audio::GuestMemory::Bind(ctx.memory)).IsSuccess()) {
+                dsp_ = std::move(candidate);
+            }
+        }
+        if (dsp_) {
+            std::vector<u8> dsp_out(dsp_->OutputSize(), 0);
+            if (dsp_->RequestUpdateAudioRenderer(input, dsp_out).IsSuccess()) {
+                if (started_) {
+                    audio::StereoFrame frame{};
+                    if (dsp_->RenderFrame(frame).IsSuccess()) {
+                        services_.AudioRing().PushFramesF32(frame.data(), audio::FrameSamples);
+                    }
+                    elapsed_frames_++;
+                    if (system_event_.writable) system_event_.writable->Signal();
+                }
+                if (auto_buf) {
+                    ctx.WriteOutAutoBuffer(dsp_out.data(), dsp_out.size(), 0);
+                } else {
+                    ctx.WriteOutBuffer(dsp_out.data(), dsp_out.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+        }
+#endif
+
         UpdateDataHeaderRaw in_hdr{};
         std::memcpy(&in_hdr, input.data(), sizeof(in_hdr));
 
@@ -436,6 +472,160 @@ private:
     i32 rendering_time_limit_ = 100;
     u64 elapsed_frames_ = 0;
     std::vector<VoicePlaybackState> voice_states_;
+#ifdef WASMNX_HAS_AUDIO_DSP
+    bool dsp_init_attempted_ = false;
+    std::unique_ptr<audio::AudioRendererDsp> dsp_;
+#endif
+};
+
+// ============================================================================
+// audout:u (IAudioOutManager / IAudioOut)
+// ============================================================================
+class AudioOutService final : public IService {
+public:
+    AudioOutService(HorizonServices& services, u32 sample_rate, u32 channels)
+        : services_(services),
+          sample_rate_(sample_rate ? sample_rate : 48000),
+          channels_(channels ? channels : 2),
+          release_event_(KEventPair::Create(true)) {
+        services_.AudioRing().SetSampleRate(sample_rate_);
+    }
+
+    const char* Name() const override { return "IAudioOut"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetAudioOutState (0 = Started, 1 = Stopped)
+                ctx.resp.Push<u32>(started_ ? 0u : 1u);
+                return svc_result::kSuccess;
+            case 1:  // Start
+                started_ = true;
+                if (release_event_.writable) release_event_.writable->Signal();
+                return svc_result::kSuccess;
+            case 2:  // Stop
+                started_ = false;
+                return svc_result::kSuccess;
+            case 3:  // AppendAudioOutBuffer
+            case 7: {  // AppendAudioOutBufferAuto
+                const u64 tag = ctx.req.ReadArgOr<u64>(0, 0);
+                std::vector<u8> buf_desc = (ctx.req.command_id == 7) ? ctx.ReadInAutoBuffer(0) : ctx.ReadInBuffer(0);
+                if (buf_desc.size() >= 0x20) {
+                    u64 data_addr = 0, data_size = 0;
+                    std::memcpy(&data_addr, buf_desc.data() + 0x08, 8);
+                    std::memcpy(&data_size, buf_desc.data() + 0x18, 8);
+                    if (data_addr != 0 && data_size >= 4 && data_size <= 256 * 1024) {
+                        std::vector<i16> pcm(data_size / 2);
+                        if (ctx.memory.ReadBytes(data_addr, pcm.data(), pcm.size() * 2)) {
+                            const u32 frames = static_cast<u32>(pcm.size() / std::max(1u, channels_));
+                            if (channels_ == 2) {
+                                services_.AudioRing().PushFramesS16(pcm.data(), frames);
+                            } else {
+                                std::vector<i16> stereo(static_cast<std::size_t>(frames) * 2);
+                                for (u32 i = 0; i < frames; ++i) {
+                                    stereo[i * 2 + 0] = pcm[i];
+                                    stereo[i * 2 + 1] = pcm[i];
+                                }
+                                services_.AudioRing().PushFramesS16(stereo.data(), frames);
+                            }
+                        }
+                    }
+                }
+                released_tags_.push_back(tag);
+                if (release_event_.writable) release_event_.writable->Signal();
+                return svc_result::kSuccess;
+            }
+            case 4:  // RegisterBufferEvent -> CopyHandle
+                return ctx.PushCopyHandle(release_event_.readable);
+            case 5:  // GetReleasedAudioOutBuffers
+            case 8: {  // GetReleasedAudioOutBuffersAuto
+                const u32 count = static_cast<u32>(released_tags_.size());
+                if (count > 0) {
+                    if (ctx.req.command_id == 8) {
+                        ctx.WriteOutAutoBuffer(released_tags_.data(), count * sizeof(u64), 0);
+                    } else {
+                        ctx.WriteOutBuffer(released_tags_.data(), count * sizeof(u64), 0);
+                    }
+                    released_tags_.clear();
+                }
+                ctx.resp.Push<u32>(count);
+                return svc_result::kSuccess;
+            }
+            case 6: {  // ContainsAudioOutBuffer
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 9: {  // GetAudioOutBufferCount
+                ctx.resp.Push<u32>(static_cast<u32>(released_tags_.size()));
+                return svc_result::kSuccess;
+            }
+            case 10: {  // GetAudioOutPlayedSampleCount
+                ctx.resp.Push<u64>(services_.AudioRing().TotalFramesPushed());
+                return svc_result::kSuccess;
+            }
+            case 12:  // SetAudioOutVolume
+                volume_ = ctx.req.ReadArgOr<f32>(0, 1.0f);
+                return svc_result::kSuccess;
+            case 13:  // GetAudioOutVolume
+                ctx.resp.Push<f32>(volume_);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+    u32 sample_rate_ = 48000;
+    u32 channels_ = 2;
+    bool started_ = false;
+    f32 volume_ = 1.0f;
+    KEventPair release_event_;
+    std::vector<u64> released_tags_;
+};
+
+class AudioOutManagerService final : public IService {
+public:
+    explicit AudioOutManagerService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "audout:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:    // ListAudioOuts
+            case 2: {  // ListAudioOutsAuto
+                char name[0x100] = "AudioStereoJackOutput";
+                if (ctx.req.command_id == 2) {
+                    ctx.WriteOutAutoBuffer(name, sizeof(name), 0);
+                } else {
+                    ctx.WriteOutBuffer(name, sizeof(name), 0);
+                }
+                ctx.resp.Push<u32>(1);
+                return svc_result::kSuccess;
+            }
+            case 1:    // OpenAudioOut
+            case 3: {  // OpenAudioOutAuto
+                const u32 req_sr = ctx.req.ReadArgOr<u32>(0, 48000);
+                const u16 req_ch = ctx.req.ReadArgOr<u16>(4, 2);
+                const u32 sr = req_sr ? req_sr : 48000;
+                const u32 ch = req_ch ? req_ch : 2;
+                char name[0x100] = "AudioStereoJackOutput";
+                if (ctx.req.command_id == 3) {
+                    ctx.WriteOutAutoBuffer(name, sizeof(name), 0);
+                } else {
+                    ctx.WriteOutBuffer(name, sizeof(name), 0);
+                }
+                ctx.resp.Push<u32>(sr);
+                ctx.resp.Push<u32>(ch);
+                ctx.resp.Push<u32>(2);  // PcmInt16
+                ctx.resp.Push<u32>(1);  // Stopped
+                return ctx.PushInterface(std::make_shared<AudioOutService>(services_, sr, ch));
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
 };
 
 // ============================================================================
@@ -488,6 +678,9 @@ private:
 void RegisterAudrenServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("audren:u", [&services]() {
         return std::make_shared<AudioRendererManagerService>(services);
+    });
+    kernel.RegisterService("audout:u", [&services]() {
+        return std::make_shared<AudioOutManagerService>(services);
     });
 }
 

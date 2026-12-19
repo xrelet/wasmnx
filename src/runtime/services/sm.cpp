@@ -111,8 +111,9 @@ std::string VirtualFileSystem::NormalizePath(std::string_view path) {
 // ============================================================================
 // HorizonServices lifecycle
 // ============================================================================
-HorizonServices::HorizonServices(HorizonKernel& kernel)
+HorizonServices::HorizonServices(HorizonKernel& kernel, ServiceProfile profile)
     : kernel_(kernel),
+      profile_(profile),
       save_fs_(std::make_shared<VirtualFileSystem>()),
       sd_fs_(std::make_shared<VirtualFileSystem>()),
       vsync_event_(KEventPair::Create(true)),
@@ -122,6 +123,23 @@ HorizonServices::HorizonServices(HorizonKernel& kernel)
 }
 
 HorizonServices::~HorizonServices() = default;
+
+std::shared_ptr<KSharedMemory> HorizonServices::EnsureSharedFontMemory() {
+    if (!shared_font_shmem_) {
+        shared_font_shmem_ = kernel_.CreateSharedMemory(0x1100000, MemoryPermission::ReadWrite, MemoryPermission::Read);
+    }
+    return shared_font_shmem_;
+}
+
+void HorizonServices::AttachSharedFont(std::span<const u8> packed_image,
+                                       const std::array<SharedFontEntryInfo, 6>& entries) {
+    shared_font_entries_ = entries;
+    auto shmem = EnsureSharedFontMemory();
+    if (shmem && !packed_image.empty()) {
+        const u64 n = std::min<u64>(packed_image.size(), shmem->Size());
+        shmem->WriteHost(0, packed_image.data(), n);
+    }
+}
 
 void HorizonServices::MountRomFs(std::shared_ptr<fs::IStorage> romfs_storage) {
     romfs_storage_ = std::move(romfs_storage);

@@ -25,6 +25,10 @@ target_include_directories(wasmnx_runtime PUBLIC
     ${CMAKE_SOURCE_DIR}/src
 )
 target_link_libraries(wasmnx_runtime PUBLIC dynarmic_a64_ir)
+if(TARGET wasmnx_audio)
+    target_link_libraries(wasmnx_runtime PUBLIC wasmnx_audio)
+    target_compile_definitions(wasmnx_runtime PRIVATE WASMNX_HAS_AUDIO_DSP=1)
+endif()
 
 if(EMSCRIPTEN)
     # Build a standalone WASM64 link check executable to verify zero unresolved symbols on em++

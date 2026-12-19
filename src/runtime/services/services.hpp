@@ -71,11 +71,34 @@ struct VirtualFileSystem {
     static std::string NormalizePath(std::string_view path);
 };
 
+// Service access profile:
+//   Application  - lean retail game SAC surface (no privileged vi:m/appletAE/set:sys/time:s)
+//   SystemApplet - unlocks system applet services (e.g. for qlaunch Home Menu bring-up)
+enum class ServiceProfile : u32 {
+    Application = 0,
+    SystemApplet = 1,
+};
+
+struct SharedFontEntryInfo {
+    u32 offset = 0;
+    u32 size = 0;
+    bool loaded = false;
+};
+
 // Central Horizon HLE Service Registry & Shared State
 class HorizonServices {
 public:
-    explicit HorizonServices(HorizonKernel& kernel);
+    explicit HorizonServices(HorizonKernel& kernel, ServiceProfile profile = ServiceProfile::Application);
     ~HorizonServices();
+
+    ServiceProfile Profile() const { return profile_; }
+    bool AllowSystemAppletServices() const { return profile_ == ServiceProfile::SystemApplet; }
+
+    // Attach packed 0x1100000 SharedFont image from FirmwarePackage (Track C)
+    void AttachSharedFont(std::span<const u8> packed_image, const std::array<SharedFontEntryInfo, 6>& entries);
+    std::shared_ptr<KSharedMemory> EnsureSharedFontMemory();
+    std::shared_ptr<KSharedMemory> SharedFontMemory() const { return shared_font_shmem_; }
+    const std::array<SharedFontEntryInfo, 6>& SharedFontEntries() const { return shared_font_entries_; }
 
     // Attach game RomFS (from loaded NSP/NCA) so fsp-srv OpenDataStorageByCurrentProcess serves real game data!
     void MountRomFs(std::shared_ptr<fs::IStorage> romfs_storage);
@@ -115,6 +138,10 @@ private:
     void RegisterAll();
 
     HorizonKernel& kernel_;
+    ServiceProfile profile_ = ServiceProfile::Application;
+
+    std::shared_ptr<KSharedMemory> shared_font_shmem_;
+    std::array<SharedFontEntryInfo, 6> shared_font_entries_{};
 
     std::shared_ptr<fs::IStorage> romfs_storage_;
     std::shared_ptr<fs::RomFs> romfs_;

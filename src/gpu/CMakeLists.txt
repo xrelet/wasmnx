@@ -11,6 +11,10 @@ target_include_directories(wasmnx_gpu PUBLIC
 )
 
 target_compile_features(wasmnx_gpu PUBLIC cxx_std_20)
+if(TARGET shader_wgsl)
+    target_link_libraries(wasmnx_gpu PUBLIC shader_wgsl)
+    target_compile_definitions(wasmnx_gpu PRIVATE WASMNX_HAS_YUZU_SHADER_WGSL=1)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(wasmnx_gpu PRIVATE -Wall -Wextra -Wpedantic)

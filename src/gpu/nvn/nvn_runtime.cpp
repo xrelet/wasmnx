@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#ifdef WASMNX_HAS_YUZU_SHADER_WGSL
+#include "shader_wgsl/maxwell_to_wgsl.hpp"
+#endif
 
 namespace wasmnx::gpu {
 
@@ -1195,7 +1198,39 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     opts.depth_minus_one_to_one = depth_m1_1;
     opts.compute = compute_info;
 
-    CompiledWgslShader compiled = CompileMaxwellToWgsl(shader_bytes, opts);
+    CompiledWgslShader compiled{};
+#ifdef WASMNX_HAS_YUZU_SHADER_WGSL
+    if (stage == GpuShaderStage::Vertex || stage == GpuShaderStage::Fragment || stage == GpuShaderStage::Compute) {
+        try {
+            MaxwellShaderOptions yuzu_opts{};
+            yuzu_opts.workgroup_size = {compute_info.workgroup_x, compute_info.workgroup_y, compute_info.workgroup_z};
+            yuzu_opts.compute_shared_memory_size = compute_info.shared_memory_size;
+            yuzu_opts.compute_local_memory_size = compute_info.local_memory_size;
+            yuzu_opts.flip_y = flip_y;
+            yuzu_opts.depth_minus_one_to_one = depth_m1_1;
+            CompiledWgsl yuzu_res = CompileMaxwellShaderToWgsl(shader_bytes, static_cast<u32>(stage), yuzu_opts);
+            if (!yuzu_res.wgsl.empty()) {
+                compiled.success = true;
+                compiled.wgsl = std::move(yuzu_res.wgsl);
+                compiled.stage = stage;
+                compiled.used_cbuf_mask = yuzu_res.cbuf_mask;
+                compiled.used_ssbo_mask = yuzu_res.ssbo_mask;
+                for (u32 ti = 0; ti < yuzu_res.texture_cbuf_offsets.size(); ++ti) {
+                    TextureBindingInfo tb{};
+                    tb.binding_index = ti;
+                    tb.cbuf_offset = yuzu_res.texture_cbuf_offsets[ti];
+                    tb.is_bindless = true;
+                    compiled.textures.push_back(tb);
+                }
+            }
+        } catch (...) {
+            compiled.success = false;
+        }
+    }
+#endif
+    if (!compiled.success) {
+        compiled = CompileMaxwellToWgsl(shader_bytes, opts);
+    }
     const u32 shader_id = next_shader_id_++;
     shader_hash_to_id_[key] = shader_id;
     cmd_writer_.EmitCreateShaderModule(shader_id, static_cast<u32>(stage), compiled.wgsl);

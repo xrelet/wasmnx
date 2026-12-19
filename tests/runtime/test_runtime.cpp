@@ -387,7 +387,7 @@ void TestKernelAndServices() {
     // Connect to sm:
     Handle sm_h = ConnectSm(kernel, ctx);
 
-    // 1. set & set:sys (test TIPC on sm: too!)
+    // 1. set (test TIPC on sm: too!) and verify privileged services (vi:m, set:sys, appletAE) are gated off in Application profile
     Handle set_h = GetService(kernel, ctx, sm_h, "set", true);
     {
         ParsedIpcResponse resp{};
@@ -397,16 +397,17 @@ void TestKernelAndServices() {
         CHECK(resp.ReadOut(0, lang));
         CHECK(std::memcmp(&lang, "en-US", 5) == 0);
     }
-    Handle setsys_h = GetService(kernel, ctx, sm_h, "set:sys");
+    // Privileged non-application services should NOT be registered in default Application profile
     {
-        VAddr fw_buf = scratch + 0x1000;
         ParsedIpcResponse resp{};
-        CHECK(SendIpc(kernel, ctx, setsys_h,
-                      IpcRequestBuilder().SetCommand(3).AddRecvStatic(fw_buf, 0x100), resp));
-        CHECK(resp.result.IsSuccess());
-        char platform[0x20]{};
-        CHECK(mem.ReadBytes(fw_buf + 8, platform, 3));
-        CHECK(std::strcmp(platform, "NX") == 0);
+        u64 svc_name = 0;
+        std::memcpy(&svc_name, "vi:m", 4);
+        CHECK(SendIpc(kernel, ctx, sm_h, IpcRequestBuilder().SetCommand(1).Push<u64>(svc_name), resp));
+        CHECK(resp.result.IsFailure());
+        svc_name = 0;
+        std::memcpy(&svc_name, "set:sys", 7);
+        CHECK(SendIpc(kernel, ctx, sm_h, IpcRequestBuilder().SetCommand(1).Push<u64>(svc_name), resp));
+        CHECK(resp.result.IsFailure());
     }
 
     // 2. time:u -> GetStandardUserSystemClock -> GetCurrentTime & GetTimeZoneService -> ToCalendarTimeWithMyRule
@@ -763,7 +764,9 @@ void TestKernelAndServices() {
         CHECK(resp.move_handles.size() == 1);
 
         CHECK(GetService(kernel, ctx, sm_h, "aoc:u") != kInvalidHandle);
-        CHECK(GetService(kernel, ctx, sm_h, "pctl:a") != kInvalidHandle);
+        CHECK(GetService(kernel, ctx, sm_h, "pctl") != kInvalidHandle);
+        CHECK(GetService(kernel, ctx, sm_h, "audout:u") != kInvalidHandle);
+        CHECK(GetService(kernel, ctx, sm_h, "pl:u") != kInvalidHandle);
         CHECK(GetService(kernel, ctx, sm_h, "friend:u") != kInvalidHandle);
         CHECK(GetService(kernel, ctx, sm_h, "prepo:u") != kInvalidHandle);
     }

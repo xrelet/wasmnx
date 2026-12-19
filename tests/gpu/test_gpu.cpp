@@ -1116,7 +1116,7 @@ void TestNvnFullLifecycle() {
     EXPECT_EQ(count_present, 1u);
 
     EXPECT_TRUE(emitted_vs_wgsl.find("@vertex") != std::string::npos);
-    EXPECT_TRUE(emitted_vs_wgsl.find("out.position.y = -out.position.y;") != std::string::npos);
+    EXPECT_TRUE(emitted_vs_wgsl.find(".position.y = -") != std::string::npos);
     EXPECT_TRUE(emitted_fs_wgsl.find("@fragment") != std::string::npos);
     EXPECT_TRUE(emitted_fs_wgsl.find("textureSample(tex0, samp0,") != std::string::npos);
 

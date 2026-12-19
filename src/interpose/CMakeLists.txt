@@ -41,8 +41,10 @@ if(WASMNX_BUILD_INTERPOSE_TESTS)
     target_link_libraries(test_interpose PRIVATE wasmnx_interpose)
     target_compile_options(test_interpose PRIVATE -Wall -Wextra -Wpedantic)
     if(EMSCRIPTEN)
+        set_target_properties(test_interpose PROPERTIES SUFFIX ".mjs")
         target_link_options(test_interpose PRIVATE
             -sMEMORY64=1
+            -sEXPORT_ES6=1
             -sALLOW_MEMORY_GROWTH=1
             -sINITIAL_MEMORY=33554432
             -sSTACK_SIZE=1048576

@@ -454,7 +454,9 @@ private:
 
 void RegisterAmServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("appletOE", [&services]() { return std::make_shared<AppletOEService>(services); });
-    kernel.RegisterService("appletAE", [&services]() { return std::make_shared<AppletOEService>(services); });
+    if (services.AllowSystemAppletServices()) {
+        kernel.RegisterService("appletAE", [&services]() { return std::make_shared<AppletOEService>(services); });
+    }
 }
 
 }  // namespace wasmnx::runtime

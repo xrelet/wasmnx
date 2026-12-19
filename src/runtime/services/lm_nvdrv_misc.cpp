@@ -319,36 +319,96 @@ public:
     }
 };
 
+class SharedFontService final : public IService {
+public:
+    explicit SharedFontService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "pl:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // RequestLoad(font_type)
+                return svc_result::kSuccess;
+            }
+            case 1: {  // GetLoadState(font_type) -> u32 (1 = Loaded)
+                ctx.resp.Push<u32>(1);
+                return svc_result::kSuccess;
+            }
+            case 2: {  // GetSize(font_type) -> u32
+                const u32 type = ctx.req.ReadArgOr<u32>(0, 0);
+                const u32 sz = (type < 6) ? services_.SharedFontEntries()[type].size : 0;
+                ctx.resp.Push<u32>(sz);
+                return svc_result::kSuccess;
+            }
+            case 3: {  // GetSharedMemoryAddressOffset(font_type) -> u32
+                const u32 type = ctx.req.ReadArgOr<u32>(0, 0);
+                const u32 off = (type < 6) ? services_.SharedFontEntries()[type].offset : 0;
+                ctx.resp.Push<u32>(off);
+                return svc_result::kSuccess;
+            }
+            case 4: {  // GetSharedMemoryNativeHandle -> CopyHandle
+                auto shmem = services_.EnsureSharedFontMemory();
+                return ctx.PushCopyHandle(std::move(shmem));
+            }
+            case 5: {  // GetSharedFontInOrderOfPriority(language_code) -> (u8 loaded, u32 count, buffers: types/offsets/sizes)
+                const auto& entries = services_.SharedFontEntries();
+                u32 types[6] = {0, 1, 2, 3, 4, 5};
+                u32 offsets[6]{};
+                u32 sizes[6]{};
+                u32 count = 0;
+                for (u32 i = 0; i < 6; ++i) {
+                    if (entries[i].loaded && entries[i].size > 0) {
+                        types[count] = i;
+                        offsets[count] = entries[i].offset;
+                        sizes[count] = entries[i].size;
+                        ++count;
+                    }
+                }
+                ctx.WriteOutBuffer(types, sizeof(u32) * 6, 0);
+                ctx.WriteOutBuffer(offsets, sizeof(u32) * 6, 1);
+                ctx.WriteOutBuffer(sizes, sizeof(u32) * 6, 2);
+                ctx.resp.Push<u32>(1);      // loaded flag (padded to u32)
+                ctx.resp.Push<u32>(count);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+};
+
 }  // namespace
 
-void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices&) {
-    kernel.RegisterService("lm", []() { return std::make_shared<LmService>(); });
-
-    kernel.RegisterService("nvdrv",   []() { return std::make_shared<NvDrvService>("nvdrv"); });
-    kernel.RegisterService("nvdrv:a", []() { return std::make_shared<NvDrvService>("nvdrv:a"); });
-    kernel.RegisterService("nvdrv:s", []() { return std::make_shared<NvDrvService>("nvdrv:s"); });
-    kernel.RegisterService("nvdrv:t", []() { return std::make_shared<NvDrvService>("nvdrv:t"); });
-
-    kernel.RegisterService("aoc:u", []() { return std::make_shared<AocService>(); });
-
-    kernel.RegisterService("pctl",   []() { return std::make_shared<PctlFactoryService>(); });
-    kernel.RegisterService("pctl:a", []() { return std::make_shared<PctlFactoryService>(); });
-    kernel.RegisterService("pctl:s", []() { return std::make_shared<PctlFactoryService>(); });
-    kernel.RegisterService("pctl:r", []() { return std::make_shared<PctlFactoryService>(); });
-
+void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& services) {
+    // Application SAC services (lean retail surface)
+    kernel.RegisterService("lm",       []() { return std::make_shared<LmService>(); });
+    kernel.RegisterService("nvdrv",    []() { return std::make_shared<NvDrvService>("nvdrv"); });
+    kernel.RegisterService("aoc:u",    []() { return std::make_shared<AocService>(); });
+    kernel.RegisterService("pctl",     []() { return std::make_shared<PctlFactoryService>(); });
     kernel.RegisterService("friend:u", []() { return std::make_shared<FriendFactoryService>(); });
-    kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>(); });
+    kernel.RegisterService("prepo:u",  []() { return std::make_shared<GenericStubService>("prepo:u"); });
+    kernel.RegisterService("nifm:u",   []() { return std::make_shared<NifmStaticService>(); });
+    kernel.RegisterService("ssl",      []() { return std::make_shared<GenericStubService>("ssl"); });
+    kernel.RegisterService("bsd:u",    []() { return std::make_shared<GenericStubService>("bsd:u"); });
+    kernel.RegisterService("pl:u",     [&services]() { return std::make_shared<SharedFontService>(services); });
+    kernel.RegisterService("bcat:u",   []() { return std::make_shared<GenericStubService>("bcat:u"); });
+    kernel.RegisterService("caps:su",  []() { return std::make_shared<GenericStubService>("caps:su"); });
+    kernel.RegisterService("csrng",    []() { return std::make_shared<GenericStubService>("csrng"); });
+    kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
 
-    kernel.RegisterService("prepo:u", []() { return std::make_shared<GenericStubService>("prepo:u"); });
-    kernel.RegisterService("prepo:a", []() { return std::make_shared<GenericStubService>("prepo:a"); });
-
-    kernel.RegisterService("nifm:u",  []() { return std::make_shared<NifmStaticService>(); });
-    kernel.RegisterService("ssl",     []() { return std::make_shared<GenericStubService>("ssl"); });
-    kernel.RegisterService("bsd:u",   []() { return std::make_shared<GenericStubService>("bsd:u"); });
-    kernel.RegisterService("pl:u",    []() { return std::make_shared<GenericStubService>("pl:u"); });
-    kernel.RegisterService("pcv",     []() { return std::make_shared<GenericStubService>("pcv"); });
-    kernel.RegisterService("bcat:u",  []() { return std::make_shared<GenericStubService>("bcat:u"); });
-    kernel.RegisterService("caps:su", []() { return std::make_shared<GenericStubService>("caps:su"); });
+    if (services.AllowSystemAppletServices()) {
+        kernel.RegisterService("nvdrv:a",  []() { return std::make_shared<NvDrvService>("nvdrv:a"); });
+        kernel.RegisterService("nvdrv:s",  []() { return std::make_shared<NvDrvService>("nvdrv:s"); });
+        kernel.RegisterService("nvdrv:t",  []() { return std::make_shared<NvDrvService>("nvdrv:t"); });
+        kernel.RegisterService("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
+        kernel.RegisterService("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
+        kernel.RegisterService("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
+        kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>(); });
+        kernel.RegisterService("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
+        kernel.RegisterService("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
+    }
 }
 
 }  // namespace wasmnx::runtime
