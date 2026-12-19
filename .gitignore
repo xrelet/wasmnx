@@ -1,0 +1,14 @@
+build/
+build-*/
+*.o
+*.a
+*.wasm
+*.js
+*.mjs.map
+node_modules/
+dist/
+.env
+*.keys
+*.nsp
+*.xci
+*.nca
