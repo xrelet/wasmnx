@@ -174,8 +174,8 @@ void NvnRuntime::DeviceFinalize(const GuestMemCallbacks&, VAddr) {}
 
 void NvnRuntime::DeviceGetInteger(const GuestMemCallbacks& mem, VAddr, i32 pname, VAddr out_val) {
     if (out_val == 0) return;
-    const i32 v = (pname >= 0 && static_cast<size_t>(pname) < kNvnDeviceInfoValues.size())
-                      ? kNvnDeviceInfoValues[static_cast<size_t>(pname)]
+    const i32 v = (pname >= 0 && static_cast<size_t>(pname) < device_info_.size())
+                      ? device_info_[static_cast<size_t>(pname)]
                       : 0;
     mem.Write<i32>(out_val, v);
 }
@@ -323,6 +323,10 @@ VAddr NvnRuntime::MemoryPoolMap(const GuestMemCallbacks& mem, VAddr pool) {
     if (mem.Read<i32>(pool + nvn_off::kPoolFlags) & kNvnPoolCpuNoAccess) {
         return 0;
     }
+    const u32 pool_id = mem.Read<u32>(pool + nvn_off::kPoolHostId);
+    if (auto it = pools_.find(pool_id); it != pools_.end()) {
+        it->second.cpu_mapped = true;
+    }
     return mem.Read<u64>(pool + nvn_off::kPoolStorage);
 }
 
@@ -332,6 +336,16 @@ void NvnRuntime::MemoryPoolFlushMappedRange(const GuestMemCallbacks& mem, VAddr 
     if (it != pools_.end() && size > 0 && offset < it->second.size) {
         const u64 clamped = std::min(size, it->second.size - offset);
         it->second.dirty_ranges.push_back({offset, clamped});
+        const u64 flush_end = offset + clamped;
+        for (auto& [tid, tex] : textures_) {
+            if (tex.pool_id == pool_id && tex.storage_size > 0) {
+                const u64 tex_start = tex.pool_offset;
+                const u64 tex_end = tex.pool_offset + tex.storage_size;
+                if (tex_start < flush_end && offset < tex_end) {
+                    tex.dirty_upload = true;
+                }
+            }
+        }
     }
 }
 
@@ -2096,15 +2110,59 @@ void NvnRuntime::QueueFinalize(const GuestMemCallbacks& mem, VAddr queue) {
     }
 }
 
-void NvnRuntime::FlushDirtyPoolsAndTextures() {
+PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size,
+                                           PAddr fallback_ram_offset) {
+    if (cpu_va == 0 || size == 0) {
+        return fallback_ram_offset;
+    }
+    // Check if [cpu_va, cpu_va + size) is physically contiguous in ram_ at its CURRENT PTEs
+    const PAddr first_pa = mem.Translate(cpu_va);
+    if (first_pa != 0) {
+        bool contiguous = true;
+        const u64 first_page = cpu_va & ~0xFFFULL;
+        const u64 last_page = (cpu_va + size - 1) & ~0xFFFULL;
+        const PAddr base_page_pa = first_pa & ~0xFFFULL;
+        for (u64 page = first_page + 0x1000ULL; page <= last_page; page += 0x1000ULL) {
+            const PAddr p = mem.Translate(page);
+            if (p != base_page_pa + (page - first_page)) {
+                contiguous = false;
+                break;
+            }
+        }
+        if (contiguous) {
+            return first_pa;
+        }
+    }
+    // Scattered/demand-paged guest pages: gather into our fixed contiguous upload ring inside WASM linear memory
+    if (!upload_staging_.empty() && size <= upload_staging_.size()) {
+        const size_t aligned = static_cast<size_t>((size + 15ULL) & ~15ULL);
+        if (upload_staging_cursor_ + aligned > upload_staging_.size()) {
+            upload_staging_cursor_ = 0;
+        }
+        u8* dst = upload_staging_.data() + upload_staging_cursor_;
+        upload_staging_cursor_ += aligned;
+        mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
+        return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
+    }
+    return first_pa != 0 ? first_pa : fallback_ram_offset;
+}
+
+void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
     for (auto& [pid, pool] : pools_) {
         for (const auto& dr : pool.dirty_ranges) {
-            cmd_writer_.EmitUploadBufferData(pid, dr.offset, dr.size, pool.guest_ram_offset + dr.offset);
+            const PAddr ram_off = StageOrResolveGuestRange(
+                mem, pool.cpu_va != 0 ? pool.cpu_va + dr.offset : 0, dr.size,
+                pool.guest_ram_offset + dr.offset);
+            cmd_writer_.EmitUploadBufferData(pid, dr.offset, dr.size, ram_off);
         }
         pool.dirty_ranges.clear();
     }
     for (auto& [tid, tex] : textures_) {
         if (tex.dirty_upload && tex.storage_size > 0) {
+            VAddr tex_cpu_va = 0;
+            if (auto pit = pools_.find(tex.pool_id); pit != pools_.end() && pit->second.cpu_va != 0) {
+                tex_cpu_va = pit->second.cpu_va + tex.pool_offset;
+            }
             GpuCmdUploadTexture pkt{};
             pkt.tex_id = tid;
             pkt.mip_level = 0;
@@ -2112,7 +2170,7 @@ void NvnRuntime::FlushDirtyPoolsAndTextures() {
             pkt.is_block_linear = tex.is_pitch ? 0u : 1u;
             pkt.gob_height_log2 = tex.gob_y_log2;
             pkt.row_stride = tex.stride;
-            pkt.guest_ram_offset = tex.guest_ram_offset;
+            pkt.guest_ram_offset = StageOrResolveGuestRange(mem, tex_cpu_va, tex.storage_size, tex.guest_ram_offset);
             pkt.byte_size = tex.storage_size;
             cmd_writer_.EmitUploadTexture(pkt);
             tex.dirty_upload = false;
@@ -2248,7 +2306,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u64 sz = cmd.a1 > 0 ? cmd.a1 : res->max_size;
                     if (res->cpu_accessible && sz > 0) {
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, res->ram_offset);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, sz, res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, ram_off);
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindVertexBuffer, 0, cmd.u0, res->pool_id, res->offset, sz);
                 }
@@ -2258,7 +2317,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u64 sz = cmd.a1 > 0 ? cmd.a1 : res->max_size;
                     if (res->cpu_accessible && sz > 0) {
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, res->ram_offset);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, sz, res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, ram_off);
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cmd.u1, res->pool_id, res->offset, sz);
                 }
@@ -2268,7 +2328,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u64 sz = cmd.a1 > 0 ? cmd.a1 : res->max_size;
                     if (res->cpu_accessible && sz > 0) {
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, res->ram_offset);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, sz, res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, ram_off);
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindStorageBuffer, cmd.u0, cmd.u1, res->pool_id, res->offset, sz);
                 }
@@ -2292,6 +2353,13 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto sp = samp_pools_.find(st.active_samp_pool_id); sp != samp_pools_.end()) {
                     if (auto si = sp->second.slot_to_resource_id.find(samp_slot); si != sp->second.slot_to_resource_id.end()) {
                         samp_id = si->second;
+                    }
+                }
+                if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
+                    if (auto pit = pools_.find(tit->second.pool_id);
+                        pit != pools_.end() && pit->second.cpu_mapped &&
+                        (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        tit->second.dirty_upload = true;
                     }
                 }
                 cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1, tex_id, samp_id);
@@ -2359,20 +2427,21 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 cmd_writer_.EmitClearDepthStencil(cmd.f0, cmd.u0, cmd.u1);
                 break;
             case RecordedOp::DrawArrays: {
-                FlushDirtyPoolsAndTextures();
+                FlushDirtyPoolsAndTextures(mem);
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
                 FlushGraphicsStateBeforeDraw(st, topo);
                 cmd_writer_.EmitDrawArrays(topo, cmd.u1, cmd.u2, cmd.u3, cmd.u4);
                 break;
             }
             case RecordedOp::DrawElements: {
-                FlushDirtyPoolsAndTextures();
+                FlushDirtyPoolsAndTextures(mem);
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u32 elem_bytes = cmd.u1 == 0 ? 1u : (cmd.u1 == 1 ? 2u : 4u);
                     const u64 sz = std::min<u64>(static_cast<u64>(cmd.u2) * elem_bytes, res->max_size);
                     if (res->cpu_accessible && sz > 0) {
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, res->ram_offset);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, sz, res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, sz, ram_off);
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindIndexBuffer, 0, 0, res->pool_id, res->offset, sz, cmd.u1);
                 }
@@ -2381,7 +2450,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             }
             case RecordedOp::DispatchCompute:
-                FlushDirtyPoolsAndTextures();
+                FlushDirtyPoolsAndTextures(mem);
                 cmd_writer_.EmitDispatchCompute(st.cs_id, cmd.u0, cmd.u1, cmd.u2);
                 break;
             case RecordedOp::CopyBufferToBuffer: {
@@ -2424,7 +2493,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     if (res->cpu_va != 0 && !cmd.bytes.empty()) {
                         mem.WriteBytes(res->cpu_va, cmd.bytes.data(), cmd.bytes.size());
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, cmd.bytes.size(), res->ram_offset);
+                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, cmd.bytes.size(), res->ram_offset);
+                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, cmd.bytes.size(), ram_off);
                     }
                 }
                 break;
@@ -2458,7 +2528,7 @@ void NvnRuntime::QueueSubmitCommands(const GuestMemCallbacks& mem, VAddr queue, 
     NvnQueueHost* q = GetQueue(mem, queue);
     if (!q || num_commands <= 0 || handles == 0) return;
 
-    FlushDirtyPoolsAndTextures();
+    FlushDirtyPoolsAndTextures(mem);
 
     for (i32 i = 0; i < num_commands; ++i) {
         const u64 h = mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL);
@@ -2469,19 +2539,19 @@ void NvnRuntime::QueueSubmitCommands(const GuestMemCallbacks& mem, VAddr queue, 
     }
 }
 
-void NvnRuntime::QueueFlush(const GuestMemCallbacks&, VAddr) {
-    FlushDirtyPoolsAndTextures();
+void NvnRuntime::QueueFlush(const GuestMemCallbacks& mem, VAddr) {
+    FlushDirtyPoolsAndTextures(mem);
 }
 
-void NvnRuntime::QueueFinish(const GuestMemCallbacks&, VAddr) {
-    FlushDirtyPoolsAndTextures();
+void NvnRuntime::QueueFinish(const GuestMemCallbacks& mem, VAddr) {
+    FlushDirtyPoolsAndTextures(mem);
 }
 
 void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, VAddr window, i32 tex_index) {
     NvnQueueHost* q = GetQueue(mem, queue);
     NvnWindowHost* w = GetWindow(mem, window);
     if (!q || !w) return;
-    FlushDirtyPoolsAndTextures();
+    FlushDirtyPoolsAndTextures(mem);
 
     u32 tex_id = 0;
     if (tex_index >= 0 && tex_index < w->num_textures && tex_index < 8) {

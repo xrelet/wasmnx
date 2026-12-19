@@ -10,7 +10,7 @@ endif()
 
 set(modules "${CMAKE_CURRENT_BINARY_DIR}/wgsl")
 file(MAKE_DIRECTORY "${modules}")
-add_test(NAME shader_wgsl.translate COMMAND test_shader_wgsl WORKING_DIRECTORY "${modules}")
+add_test(NAME shader_wgsl.translate COMMAND test_shader_wgsl --out-dir "${modules}" WORKING_DIRECTORY "${modules}")
 set_tests_properties(shader_wgsl.translate PROPERTIES FIXTURES_SETUP shader_modules TIMEOUT 60)
 
 # Build the image under validator/ and pass -DWASMNX_NAGA_IMAGE=wasmnx-naga

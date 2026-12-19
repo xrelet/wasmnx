@@ -222,13 +222,21 @@ public:
     void ExclClear(abi::CpuContext* ctx);
 
 private:
+    // Private PTE flag (bit 4, ignored by WASM64 fast-path which only checks bits 0..3):
+    // marks a demand-zero copy-on-write page backed by zero_page_pa_ (read-only in PT until first write).
+    static constexpr u64 kPteDemandZero = 1ULL << 4;
+
     static u64 PermToPteBits(MemoryPermission perm);
     static bool IsPageAligned(u64 v) { return (v & abi::kPageMask) == 0; }
     static bool IsValidVaRange(VAddr va, u64 size);
 
     void InitAllocator();
     void SetPte(VAddr page_va, PAddr pa, MemoryPermission perm, bool valid);
+    void SetDemandZeroPte(VAddr page_va, MemoryPermission logical_perm);
     void ClearPte(VAddr page_va);
+    bool MaterializeDemandZeroLocked(VAddr page_va);
+    Result MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
+                                    MemoryAttribute attr = MemoryAttribute::None);
 
     // VMA region map manipulation (caller holds mutex_)
     bool IsRangeFreeLocked(VAddr va, u64 size) const;
@@ -251,6 +259,7 @@ private:
     // Physical page pool (page index 0 corresponds to kGuestPhysAllocBase)
     u64 total_phys_pages_ = 0;
     u64 used_phys_pages_ = 0;
+    PAddr zero_page_pa_ = 0;
     std::vector<u32> page_refcounts_;
     std::vector<u64> free_page_stack_;
 

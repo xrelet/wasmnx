@@ -452,10 +452,10 @@ void TestKernelAndServices() {
         u8 focus = 0;
         CHECK(resp.ReadOut(0, focus) && focus == 1);
 
-        // ApplicationFunctions (cmd 20) -> PopLaunchParameter(1) -> IStorage -> Open -> Read AccountPreselectedUser
+        // ApplicationFunctions (cmd 20) -> PopLaunchParameter(2 = PreselectedUser) -> IStorage -> Open -> Read AccountPreselectedUser
         CHECK(SendIpc(kernel, ctx, proxy_h, IpcRequestBuilder().SetCommand(20), resp));
         Handle appfn_h = resp.move_handles[0];
-        CHECK(SendIpc(kernel, ctx, appfn_h, IpcRequestBuilder().SetCommand(1).Push<u32>(1), resp));
+        CHECK(SendIpc(kernel, ctx, appfn_h, IpcRequestBuilder().SetCommand(1).Push<u32>(2), resp));
         CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
         Handle st_h = resp.move_handles[0];
         CHECK(SendIpc(kernel, ctx, st_h, IpcRequestBuilder().SetCommand(0), resp));

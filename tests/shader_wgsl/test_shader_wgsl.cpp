@@ -1,7 +1,10 @@
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include "maxwell_fixtures.hpp"
 #include "shader_wgsl/maxwell_to_wgsl.hpp"
@@ -26,7 +29,8 @@ void Check(bool ok, const std::string& message) {
     }
 }
 
-void Translate(const std::string& name, std::span<const u8> bytes, u32 stage, u32 cbuf, u32 ssbo,
+void Translate(const std::filesystem::path& out_dir, const std::string& name,
+               std::span<const u8> bytes, u32 stage, u32 cbuf, u32 ssbo,
                const std::vector<u32>& textures, std::initializer_list<std::string_view> expected,
                const MaxwellShaderOptions& options = {}) {
     std::cout << "Compiling " << name << std::endl;
@@ -37,10 +41,12 @@ void Translate(const std::string& name, std::span<const u8> bytes, u32 stage, u3
           name + " texture metadata");
     Check(out.wgsl.find("fn main(") != std::string::npos, name + " missing entry point");
     Check(out.wgsl == CompileMaxwellShaderToWgsl(bytes, stage, options).wgsl, name + " unstable output");
-    std::ofstream file{name + ".wgsl"};
-    file << out.wgsl;
-    file.close();
-    Check(file.good(), name + " failed to write WGSL");
+    if (!out_dir.empty()) {
+        std::ofstream file{out_dir / (name + ".wgsl")};
+        file << out.wgsl;
+        file.close();
+        Check(file.good(), name + " failed to write WGSL");
+    }
     for (const auto token : expected) {
         Check(out.wgsl.find(token) != std::string::npos, name + " missing " + std::string{token});
     }
@@ -76,43 +82,43 @@ void CheckFailures() {
     Reject(Binary({0xef9500003907ff04, 0xeedc200000070402, kExit}), 2); // NVN slot 8
 }
 
-void Run() {
-    Translate("vertex", Vertex(), 0, 8, 0, {},
+void Run(const std::filesystem::path& out_dir) {
+    Translate(out_dir, "vertex", Vertex(), 0, 8, 0, {},
               {"@vertex", "@location(1)", "@builtin(position)", "@group(0) @binding(3)",
                "array<vec4<u32>, 2>", " * ", " + ", "result.attr0.x"});
-    Translate("vertex_last", Vertex(15), 0, 1u << 15, 0, {},
+    Translate(out_dir, "vertex_last", Vertex(15), 0, 1u << 15, 0, {},
               {"@group(0) @binding(15)", "result.position.y = -result.position.y;"},
               {.flip_y = true, .depth_minus_one_to_one = false});
-    Translate("fragment", Fragment(), 1, 0, 0, {32, 40},
+    Translate(out_dir, "fragment", Fragment(), 1, 0, 0, {32, 40},
               {"@fragment", "@group(1) @binding(0)", "@group(1) @binding(1)",
                "@group(1) @binding(2)", "@group(1) @binding(3)", "textureSample(tex0, samp0",
                "textureSampleLevel(tex1, samp1", "result.color0.w"});
-    Translate("conditional", ConditionalFragment(), 1, 0, 0, {},
+    Translate(out_dir, "conditional", ConditionalFragment(), 1, 0, 0, {},
               {"@interpolate(flat)", "@builtin(frag_depth)", "@builtin(sample_mask)",
                "if (", "incoming_", "1065353216u", "4294967295u"});
-    Translate("discard", DiscardFragment(), 1, 0, 0, {}, {"if (", "discard;"});
-    Translate("fetch", FetchFragment(), 1, 0, 0, {32},
+    Translate(out_dir, "discard", DiscardFragment(), 1, 0, 0, {}, {"if (", "discard;"});
+    Translate(out_dir, "fetch", FetchFragment(), 1, 0, 0, {32},
               {"textureDimensions(", "textureLoad(", "_ = samp0;"});
-    Translate("gather", GatherFragment(), 1, 0, 0, {32}, {"textureGather(2, tex0, samp0"});
-    Translate("depth", DepthCompareFragment(), 1, 0, 0, {32},
+    Translate(out_dir, "gather", GatherFragment(), 1, 0, 0, {32}, {"textureGather(2, tex0, samp0"});
+    Translate(out_dir, "depth", DepthCompareFragment(), 1, 0, 0, {32},
               {"@interpolate(linear)", "texture_depth_2d", "sampler_comparison", "textureSampleCompare"});
-    Translate("compute", Compute(), 2, 1, 1, {},
+    Translate(out_dir, "compute", Compute(), 2, 1, 1, {},
               {"@compute @workgroup_size(32, 1, 1)", "@builtin(local_invocation_id)",
                "@builtin(workgroup_id)", "@group(0) @binding(0)", "@group(0) @binding(16)",
                "var<storage, read_write>", "sb0["}, compute);
-    Translate("loop", LoopCompute(), 2, 1, 1, {}, {"loop {", "incoming_", "break;", "sb0["}, compute);
-    Translate("local", LocalCompute(), 2, 3, 1, {},
+    Translate(out_dir, "loop", LoopCompute(), 2, 1, 1, {}, {"loop {", "incoming_", "break;", "sb0["}, compute);
+    Translate(out_dir, "local", LocalCompute(), 2, 3, 1, {},
               {"@binding(1)", "cb1: array<vec4<u32>, 4096>", "local_mem: array<u32, 2>", "extractBits"},
               {.workgroup_size = {32, 1, 1}, .compute_local_memory_size = 8});
-    Translate("shared", SharedCompute(), 2, 1, 1, {},
+    Translate(out_dir, "shared", SharedCompute(), 2, 1, 1, {},
               {"var<workgroup> scratch: array<u32, 32>", "workgroupBarrier()", " ^ "}, compute);
-    Translate("atomic", AtomicCompute(), 2, 1, 1, {},
+    Translate(out_dir, "atomic", AtomicCompute(), 2, 1, 1, {},
               {"array<atomic<u32>>", "atomicAdd(&sb0["}, compute);
-    Translate("shared_atomic", SharedAtomicCompute(), 2, 1, 1, {},
+    Translate(out_dir, "shared_atomic", SharedAtomicCompute(), 2, 1, 1, {},
               {"var<workgroup> scratch: array<atomic<u32>", "atomicAdd(&scratch["}, compute);
-    Translate("sparse", SparseCompute(), 2, 1, 128, {},
+    Translate(out_dir, "sparse", SparseCompute(), 2, 1, 128, {},
               {"@group(0) @binding(23)", "extractBits(bitcast<i32>", "atomicCompareExchangeWeak", "insertBits"});
-    Translate("warp", WarpCompute(), 2, 1, 1, {},
+    Translate(out_dir, "warp", WarpCompute(), 2, 1, 1, {},
               {"@builtin(local_invocation_index)", "ballot(thread_id,", "shuffle(thread_id,"},
               {.workgroup_size = {48, 1, 1}});
     CheckFailures();
@@ -122,9 +128,15 @@ void Run() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        Run();
+        std::filesystem::path out_dir;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view{argv[i]} == "--out-dir" && i + 1 < argc) {
+                out_dir = argv[++i];
+            }
+        }
+        Run(out_dir);
         std::cout << "Shader translation and rejection tests passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -53,11 +53,16 @@ public:
 
     // Host logging hook (captures svcOutputDebugString and lm::Log packets)
     void SetLogCallback(LogCallback cb) { log_callback_ = std::move(cb); }
+    void SetTraceIpc(bool enabled) { trace_ipc_ = enabled; }
     void AppendLog(std::string_view msg);
     const std::vector<std::string>& Logs() const { return logs_; }
 
     // Main AArch64 SVC entry point (HostImport::Svc)
     void DispatchSvc(abi::CpuContext* ctx, u32 svc_id);
+
+    // Cooperative multi-thread scheduler poll: wakes threads whose sync handles
+    // signaled or whose finite wait deadlines expired. Returns count of Running threads.
+    u32 PollWaitingThreads(bool expire_earliest_timeout_if_stalled = false);
 
     // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
     Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size);
@@ -137,6 +142,7 @@ private:
 
     std::vector<std::string> logs_;
     LogCallback log_callback_;
+    bool trace_ipc_ = false;
 
     mutable std::recursive_mutex mutex_;
 };

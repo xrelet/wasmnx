@@ -92,6 +92,38 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
     std::array<TableLoadInfo, 32> tbl_load;
     std::array<TargetExprInfo, 32> target_expr;
 
+    // Seed const_reg with loop-invariant ADR/ADRP+ADD bases hoisted into the function prologue/preheader
+    const VAddr pre_start = (block_start_va > func_start_va && (block_start_va - func_start_va) <= 4096)
+                                ? func_start_va
+                                : (block_start_va > 4096 ? block_start_va - 4096 : func_start_va);
+    for (VAddr pc = pre_start; pc < block_start_va; pc += 4) {
+        if (pc < base_vaddr) break;
+        u32 insn = 0;
+        if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
+        const u32 rd = insn & 0x1Fu;
+        const u32 rn = (insn >> 5) & 0x1Fu;
+        if ((insn & 0x1F000000u) == 0x10000000u) {
+            const bool is_adrp = (insn >> 31) != 0;
+            const u64 immlo = (insn >> 29) & 0x3u;
+            const u64 immhi = (insn >> 5) & 0x7FFFFu;
+            const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
+            const_reg[rd] = is_adrp ? ((pc & ~0xFFFULL) + static_cast<u64>(imm << 12))
+                                    : (pc + static_cast<u64>(imm));
+        } else if ((insn & 0xFF800000u) == 0x91000000u) {
+            const u64 imm12 = (insn >> 10) & 0xFFFu;
+            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+            if (const_reg[rn].has_value()) {
+                const_reg[rd] = *const_reg[rn] + (imm12 << shift);
+            }
+        } else if ((insn & 0xFF800000u) == 0xD1000000u) {
+            const u64 imm12 = (insn >> 10) & 0xFFFu;
+            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+            if (const_reg[rn].has_value()) {
+                const_reg[rd] = *const_reg[rn] - (imm12 << shift);
+            }
+        }
+    }
+
     for (VAddr pc = block_start_va; pc < block_end_va; pc += 4) {
         if (pc < base_vaddr) break;
         u32 insn = 0;
@@ -329,24 +361,54 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
         add_entry(fn_off, 0, {});
     }
 
-    // 4. Relocations pointing into .text
+    // 4. Relocations pointing into .text (including initial .got.plt PLT0 target)
+    std::unordered_set<u64> plt0_candidates;
     for (const auto& rel : mod.relocations) {
         if (rel.type == kRAarch64Relative && rel.addend >= 0) {
             add_entry(static_cast<u64>(rel.addend), 0, {});
-        } else if ((rel.type == kRAarch64Abs64 || rel.type == kRAarch64GlobDat ||
-                    rel.type == kRAarch64JumpSlot) &&
-                   rel.sym_index < mod.symbols.size()) {
-            const auto& sym = mod.symbols[rel.sym_index];
-            if (sym.IsDefined()) {
-                const i64 target = static_cast<i64>(sym.offset) + rel.addend;
-                if (target >= 0) {
-                    add_entry(static_cast<u64>(target), sym.size, sym.name);
+        } else if (rel.type == kRAarch64Abs64 || rel.type == kRAarch64GlobDat ||
+                   rel.type == kRAarch64JumpSlot) {
+            if (rel.type == kRAarch64JumpSlot && rel.offset + 8 <= mod.image.size()) {
+                u64 init_val = 0;
+                std::memcpy(&init_val, mod.image.data() + rel.offset, 8);
+                if (is_valid_code_off(init_val)) {
+                    add_entry(init_val, 0, {});
+                    plt0_candidates.insert(init_val);
+                }
+            }
+            if (rel.sym_index < mod.symbols.size()) {
+                const auto& sym = mod.symbols[rel.sym_index];
+                if (sym.IsDefined()) {
+                    const i64 target = static_cast<i64>(sym.offset) + rel.addend;
+                    if (target >= 0) {
+                        add_entry(static_cast<u64>(target), sym.size, sym.name);
+                    }
                 }
             }
         }
     }
 
-    // 5. Linear scan of AArch64 BL targets in .text
+    // 4b. Standard AArch64 PLT stubs following each PLT0 (+0x20, stride 0x10):
+    //     ADRP X16, ... ; LDR X17, [X16, #imm] ; ADD X16, X16, #imm ; BR X17 (0xd61f0220)
+    for (u64 plt0 : plt0_candidates) {
+        for (u64 stub = plt0 + 0x20; stub + 0x10 <= text_end; stub += 0x10) {
+            u32 i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+            if (!ReadU32Image(mod, stub + 0, i0) || !ReadU32Image(mod, stub + 4, i1) ||
+                !ReadU32Image(mod, stub + 8, i2) || !ReadU32Image(mod, stub + 12, i3)) {
+                break;
+            }
+            const bool is_adrp_x16 = (i0 & 0x9F00001Fu) == 0x90000010u;
+            const bool is_ldr_x17  = (i1 & 0xFFC003FFu) == 0xF9400211u;
+            const bool is_add_x16  = (i2 & 0xFF8003FFu) == 0x91000210u;
+            const bool is_br_x17   = (i3 == 0xD61F0220u);
+            if (!is_adrp_x16 || !is_ldr_x17 || !is_add_x16 || !is_br_x17) {
+                break;
+            }
+            add_entry(stub, 0x10, {});
+        }
+    }
+
+    // 5. Linear scan of AArch64 BL targets (and rtld's `bl +8; .word rel32` PC-rel idiom) in .text
     for (u64 off = text_start; off + 4 <= text_end; off += 4) {
         u32 insn = 0;
         if (!ReadU32Image(mod, off, insn)) break;
@@ -356,6 +418,16 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
             const i64 target = static_cast<i64>(off) + disp;
             if (target >= 0) {
                 add_entry(static_cast<u64>(target), 0, {});
+            }
+            // Nintendo rtld PIC idiom: `bl .+8; .word rel32` followed by `ldr wN, [x30]; sxtw; add`
+            if (insn == 0x94000002u && off + 8 <= text_end) {
+                u32 rel_raw = 0;
+                if (ReadU32Image(mod, off + 4, rel_raw)) {
+                    const i64 pic_target = static_cast<i64>(off + 4) + static_cast<i32>(rel_raw);
+                    if (pic_target >= 0 && is_valid_code_off(static_cast<u64>(pic_target))) {
+                        add_entry(static_cast<u64>(pic_target), 0, {});
+                    }
+                }
             }
         }
     }

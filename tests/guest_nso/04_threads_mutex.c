@@ -54,6 +54,11 @@ static void horizon_mutex_lock(volatile uint32_t* mtx) {
             : "r"(mtx)
             : "memory");
 
+        if ((cur & ~HANDLE_WAIT_MASK) == tag) {
+            __asm__ volatile("clrex" ::: "memory");
+            return;
+        }
+
         if (cur == 0u) {
             __asm__ volatile(
                 "stlxr %w0, %w1, [%2]\n"

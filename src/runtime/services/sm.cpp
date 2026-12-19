@@ -198,6 +198,21 @@ public:
 
                 auto svc = ctx.kernel.CreateServiceByName(svc_name);
                 if (!svc) {
+                    // Horizon SDK probes privileged tiers first (vi:m -> vi:s -> vi:u, pctl:s -> pctl:a -> pctl:r -> pctl, etc.)
+                    // and only falls back to the unprivileged user tier when sm: returns ResultNotAllowed (0x1015)!
+                    static constexpr std::string_view kPrivilegedServices[] = {
+                        "vi:m", "vi:s", "pctl:s", "pctl:a", "pctl:r",
+                        "appletAE", "set:sys", "time:s", "time:a", "time:r",
+                        "acc:u1", "acc:su", "nvdrv:a", "nvdrv:s", "nvdrv:t",
+                        "friend:a", "friend:m", "friend:s", "prepo:a", "prepo:s",
+                        "nifm:a", "nifm:s", "bsd:s", "hid:dbg", "hid:sys",
+                        "caps:a", "caps:c", "caps:sc", "caps:ss", "pl:s",
+                    };
+                    for (std::string_view priv : kPrivilegedServices) {
+                        if (svc_name == priv) {
+                            return sm_result::kNotAllowed;
+                        }
+                    }
                     ctx.kernel.AppendLog(std::string("[sm:] Unregistered service requested: ") + std::string(svc_name));
                     return sm_result::kNotRegistered;
                 }

@@ -4,6 +4,8 @@
 #include <tuple>
 #include <type_traits>
 
+#include "interpose/nvn_exports_table.hpp"
+
 namespace wasmnx::gpu {
 
 namespace {
@@ -546,6 +548,11 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnWindowGetNativeWindow", WindowGetNativeWindow);
 
     // ---- Sync & Event ----
+    NVN_NOOP("nvnDeviceApplyDeferredFinalizes");
+    // Legacy NVN 53 API: nvnQueueAcquireTexture(NVNqueue* queue, NVNwindow* window, int* textureIndex)
+    NVN_CUSTOM("nvnQueueAcquireTexture", {
+        ctx.x[0] = static_cast<u32>(d.runtime_.WindowAcquireTexture(mem, ctx.x[1], 0, ctx.x[2]));
+    });
     NVN_FN("nvnSyncInitialize", SyncInitialize);
     NVN_FN("nvnSyncFinalize", SyncFinalize);
     NVN_NOOP("nvnSyncSetDebugLabel");
@@ -559,6 +566,14 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnEventSignal", EventSignal);
     NVN_FN("nvnEventGetMemoryPool", EventGetMemoryPool);
     NVN_FN("nvnEventGetMemoryOffset", EventGetMemoryOffset);
+
+    // Register any remaining canonical NVN exports from the 535-entry table as safe stubs
+    // so nvnDeviceGetProcAddress never returns NULL for valid NVN symbols.
+    for (const auto& exp : interpose::kNvnExports) {
+        if (name_to_index_.find(exp.name) == name_to_index_.end()) {
+            Register(exp.name, exp.return_type == interpose::AbiType::Void ? &NoopHandler : &RetZeroHandler);
+        }
+    }
 
 #undef NVN_CUSTOM
 #undef NVN_FIELD

@@ -129,6 +129,10 @@ public:
     VAddr EntryPc() const { return proc_info_.entry_pc; }
     u64 SvcCount() const { return svc_count_; }
     u64 InterposeCount() const { return interpose_count_; }
+    void SetTrace(bool enabled) {
+        trace_ = enabled;
+        kernel_.SetTraceIpc(enabled);
+    }
     const std::string& LastError() const { return last_error_; }
 
 private:
@@ -150,6 +154,7 @@ private:
 
     runtime::LoadedProcessInfo proc_info_;
     std::vector<LoadedRecompiledModule> modules_;
+    std::vector<VAddr> nvn_private0_vas_;
 
     // Guest PC -> env.dispatch table slot (0 = fallback)
     std::unordered_map<VAddr, u32> pc_to_slot_;
@@ -159,6 +164,7 @@ private:
 
     u64 svc_count_ = 0;
     u64 interpose_count_ = 0;
+    bool trace_ = false;
     std::string last_error_;
 };
 

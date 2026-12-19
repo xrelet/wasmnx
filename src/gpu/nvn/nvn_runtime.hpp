@@ -87,6 +87,7 @@ struct NvnPoolInfo {
     u64 size = 0;
     i32 flags = 0;
     bool is_virtual = false;
+    bool cpu_mapped = false;
     struct DirtyRange { u64 offset; u64 size; };
     std::vector<DirtyRange> dirty_ranges;
 };
@@ -242,6 +243,15 @@ public:
     i32  DeviceInitialize(const GuestMemCallbacks& mem, VAddr device, VAddr builder);
     void DeviceFinalize(const GuestMemCallbacks& mem, VAddr device);
     void DeviceGetInteger(const GuestMemCallbacks& mem, VAddr device, i32 pname, VAddr out_val);
+    void SetDeviceInfo(i32 pname, i32 value) {
+        if (pname >= 0 && static_cast<size_t>(pname) < device_info_.size()) {
+            device_info_[static_cast<size_t>(pname)] = value;
+        }
+    }
+    void EnableUploadStaging(size_t bytes) {
+        upload_staging_.assign(bytes, 0);
+        upload_staging_cursor_ = 0;
+    }
     void DeviceSetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device, i32 mode);
     i32  DeviceGetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device);
     void DeviceSetDepthMode(const GuestMemCallbacks& mem, VAddr device, i32 mode);
@@ -560,10 +570,14 @@ private:
     u32 CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> shader_bytes,
                              const ComputeShaderInfo& compute_info);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
-    void FlushDirtyPoolsAndTextures();
+    void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
+    PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset);
     void FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo);
 
     GpuCmdWriter cmd_writer_;
+    std::vector<u8> upload_staging_;
+    size_t upload_staging_cursor_ = 0;
+    std::array<i32, 105> device_info_ = kNvnDeviceInfoValues;
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero
     u64 timestamp_ns_ = 1000000ULL;

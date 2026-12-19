@@ -72,7 +72,7 @@ constexpr u64 MakeLangCode(const char* s) {
     return v;
 }
 
-constexpr std::array<u64, 15> kAvailableLanguages = {
+constexpr std::array<u64, 17> kAvailableLanguages = {
     MakeLangCode("ja"),
     MakeLangCode("en-US"),
     MakeLangCode("fr"),
@@ -88,6 +88,8 @@ constexpr std::array<u64, 15> kAvailableLanguages = {
     MakeLangCode("en-GB"),
     MakeLangCode("fr-CA"),
     MakeLangCode("es-419"),
+    MakeLangCode("zh-Hans"),
+    MakeLangCode("zh-Hant"),
 };
 
 class SetService final : public IService {

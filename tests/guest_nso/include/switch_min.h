@@ -245,8 +245,8 @@ static inline Result svcWaitSynchronization(int32_t* index, const Handle* handle
     register uint64_t x2 __asm__("x2") = (uint64_t)(uint32_t)handle_count;
     register uint64_t x3 __asm__("x3") = (uint64_t)timeout;
     __asm__ volatile("svc #0x18"
-                     : "+r"(x0), "+r"(x1)
-                     : "r"(x2), "r"(x3)
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     :
                      : "x4", "x5", "x6", "x7", "memory");
     if (index) {
         *index = (int32_t)x1;
@@ -259,8 +259,8 @@ static inline Result svcArbitrateLock(Handle owner_handle, volatile uint32_t* mu
     register uint64_t x1 __asm__("x1") = (uint64_t)mutex_addr;
     register uint64_t x2 __asm__("x2") = (uint64_t)tag;
     __asm__ volatile("svc #0x1A"
-                     : "+r"(x0)
-                     : "r"(x1), "r"(x2)
+                     : "+r"(x0), "+r"(x1), "+r"(x2)
+                     :
                      : "x3", "x4", "x5", "x6", "x7", "memory");
     return (Result)x0;
 }

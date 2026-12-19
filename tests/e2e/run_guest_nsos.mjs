@@ -149,9 +149,15 @@ async function runGuestNso(emuFactory, name, nsoBytes) {
   const totalSlots = trampMeta.next_free_slot + guestMeta.functions.length + 16;
   const dispatchTable = new WebAssembly.Table({ initial: totalSlots, element: "anyfunc" });
 
-  // Direct WASM-to-WASM HostImport wiring (ZERO JS crossings — raw [native code] WASM exports!)
+  const hasJspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+  const useJspi = hasJspi && name === "04_threads_mutex";
+
+  const ramMem = getRamMem(emu);
+  const dv = new DataView(ramMem.buffer);
+
+  // Direct WASM-to-WASM HostImport wiring (ZERO JS crossings on fast path!)
   const envImports = {
-    ram: getRamMem(emu),
+    ram: ramMem,
     pt: ptMem,
     dispatch: dispatchTable,
     svc: emu._wasmnx_host_svc,
@@ -173,6 +179,98 @@ async function runGuestNso(emuFactory, name, nsoBytes) {
     fp_helper: emu._wasmnx_host_fp_helper,
     vec_helper: emu._wasmnx_host_vec_helper,
   };
+
+  const startedThreads = new Set();
+  const parkedResolvers = new Map();
+  let stopAll = false;
+  let pumpScheduled = false;
+  let promisingRun = null;
+
+  function findThreadIdx(ctxBig) {
+    const n = emu._wasmnx_emu_thread_count();
+    for (let i = 0; i < n; ++i) {
+      if (emu._wasmnx_emu_thread_ctx_ptr(i) === ctxBig) return i;
+    }
+    return -1;
+  }
+
+  function schedulePump() {
+    if (pumpScheduled) return;
+    pumpScheduled = true;
+    queueMicrotask(pumpScheduler);
+  }
+
+  function launchNewThreads() {
+    const n = emu._wasmnx_emu_thread_count();
+    for (let i = 0; i < n; ++i) {
+      if (startedThreads.has(i)) continue;
+      if (emu._wasmnx_emu_thread_state(i) === 1) {
+        startedThreads.add(i);
+        const tCtx = emu._wasmnx_emu_thread_ctx_ptr(i);
+        promisingRun(tCtx).then(() => {
+          if (i === 0) {
+            stopAll = true;
+            for (const [k, r] of parkedResolvers) {
+              dv.setUint32(Number(emu._wasmnx_emu_thread_ctx_ptr(k)) + kOffHaltReason, 1, true);
+              r();
+            }
+            parkedResolvers.clear();
+          }
+          schedulePump();
+        });
+      }
+    }
+  }
+
+  function pumpScheduler() {
+    pumpScheduled = false;
+    if (stopAll) return;
+    launchNewThreads();
+    emu._wasmnx_emu_poll_scheduler(0);
+    let wokeAny = false;
+    for (const [tIdx, resolve] of Array.from(parkedResolvers.entries())) {
+      if (emu._wasmnx_emu_thread_state(tIdx) === 1) {
+        parkedResolvers.delete(tIdx);
+        dv.setUint32(Number(emu._wasmnx_emu_thread_ctx_ptr(tIdx)) + kOffHaltReason, 0, true);
+        resolve();
+        wokeAny = true;
+      }
+    }
+    if (!wokeAny && parkedResolvers.size > 0) {
+      let anyActive = false;
+      const n = emu._wasmnx_emu_thread_count();
+      for (let i = 0; i < n; ++i) {
+        if (emu._wasmnx_emu_thread_state(i) === 1 && !parkedResolvers.has(i)) anyActive = true;
+      }
+      if (!anyActive) {
+        emu._wasmnx_emu_poll_scheduler(1);
+        for (const [tIdx, resolve] of Array.from(parkedResolvers.entries())) {
+          if (emu._wasmnx_emu_thread_state(tIdx) === 1) {
+            parkedResolvers.delete(tIdx);
+            dv.setUint32(Number(emu._wasmnx_emu_thread_ctx_ptr(tIdx)) + kOffHaltReason, 0, true);
+            resolve();
+          }
+        }
+      }
+    }
+  }
+
+  if (useJspi) {
+    envImports.svc = new WebAssembly.Suspending((ctxBig, imm) => {
+      emu._wasmnx_host_svc(ctxBig, imm);
+      if (imm === 0x09 || imm === 0x0a || imm === 0x1b || imm === 0x1d || imm === 0x11) {
+        schedulePump();
+      }
+      const hr = dv.getUint32(Number(ctxBig) + kOffHaltReason, true);
+      if (hr === 3 && !stopAll) {
+        const tIdx = findThreadIdx(ctxBig);
+        return new Promise((resolve) => {
+          parkedResolvers.set(tIdx, resolve);
+          schedulePump();
+        });
+      }
+    });
+  }
 
   // Instantiate trampolines & populate slots 0..next_free_slot-1
   const trampInst = (await WebAssembly.instantiate(trampBytes, { env: envImports })).instance;
@@ -196,13 +294,19 @@ async function runGuestNso(emuFactory, name, nsoBytes) {
   writeU64(emu, ctxPtr + BigInt(kOffPc), entryPc);
 
   const runT0 = performance.now();
-  // Run until halt (svcExitProcess sets halt_reason = 1)
-  let steps = 0;
-  while (steps < 100000) {
-    const hr = readU32(emu, ctxPtr + BigInt(kOffHaltReason));
-    if (hr !== 0) break;
-    guestInst.exports.run(ctxPtr);
-    steps++;
+  if (useJspi) {
+    promisingRun = WebAssembly.promising(guestInst.exports.run);
+    startedThreads.add(0);
+    await promisingRun(ctxPtr);
+  } else {
+    // Run until halt (svcExitProcess sets halt_reason = 1)
+    let steps = 0;
+    while (steps < 100000) {
+      const hr = readU32(emu, ctxPtr + BigInt(kOffHaltReason));
+      if (hr !== 0) break;
+      guestInst.exports.run(ctxPtr);
+      steps++;
+    }
   }
   const runMs = performance.now() - runT0;
 
@@ -280,7 +384,21 @@ async function main() {
       assert(r.svcCount >= 10, "expected full sm/set/time/hid/fsp-srv IPC sequence");
     }
 
-    // 4. 05_nvn_triangle.nso
+    // 4. 04_threads_mutex.nso (multi-threaded Horizon mutex + LDAXR/STLXR + condvar via WASM JSPI)
+    if (typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function") {
+      const nso = buildGuestNso(tmpDir, "04_threads_mutex.c");
+      const r = await runGuestNso(emuFactory, "04_threads_mutex", nso);
+      console.log(
+        `[04_threads_mutex] halt=${r.haltReason} x0=0x${r.x0.toString(16)} svcs=${r.svcCount} recomp=${r.recompMs.toFixed(1)}ms run=${r.runMs.toFixed(2)}ms logs=${JSON.stringify(r.logs)}`
+      );
+      assert.equal(r.haltReason, 1, "expected HaltReason::Exit");
+      assert.equal(r.x0, 0n, "04_threads_mutex returned non-zero");
+      assert(r.logs.some((l) => l.includes("PASS")), "expected 04_threads_mutex PASS log");
+    } else {
+      console.log("[04_threads_mutex] skipped (run node with --experimental-wasm-jspi to execute multi-thread fiber test)");
+    }
+
+    // 5. 05_nvn_triangle.nso
     {
       const nso = buildGuestNso(tmpDir, "05_nvn_triangle.c");
       const r = await runGuestNso(emuFactory, "05_nvn_triangle", nso);
@@ -305,7 +423,8 @@ async function main() {
       assert(decoded.wgslShaders.some((s) => s.wgsl.includes("@fragment")), "missing @fragment WGSL");
     }
 
-    console.log("\nALL 4 END-TO-END REAL AARCH64 SWITCH GUEST NSO TESTS PASSED IN WASM64 V8!");
+    const totalPassed = typeof WebAssembly.Suspending === "function" ? 5 : 4;
+    console.log(`\nALL ${totalPassed} END-TO-END REAL AARCH64 SWITCH GUEST NSO TESTS PASSED IN WASM64 V8!`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

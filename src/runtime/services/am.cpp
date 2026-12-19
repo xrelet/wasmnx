@@ -321,9 +321,8 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 1: {  // PopLaunchParameter(u32 kind) -> IStorage
-                u32 kind = ctx.req.ReadArgOr<u32>(0, 1);
-                if (kind == 1 && !popped_account_param_) {
-                    popped_account_param_ = true;
+                u32 kind = ctx.req.ReadArgOr<u32>(0, 0);
+                if (kind == 2) {  // LaunchParameterKind::PreselectedUser
                     // AccountPreselectedUser (0x88 bytes)
                     std::vector<u8> buf(0x88, 0);
                     u32 magic = 0xC79497CAu;

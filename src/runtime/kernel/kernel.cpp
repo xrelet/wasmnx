@@ -1,6 +1,7 @@
 #include "runtime/kernel/kernel.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include "runtime/host_helpers.hpp"
@@ -432,10 +433,8 @@ void HorizonKernel::SvcExitThread(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcSleepThread(abi::CpuContext* ctx) {
-    i64 ns = static_cast<i64>(ctx->x[0]);
-    if (ns > 0) {
-        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
-    }
+    // Always yield cooperatively (0 / -1 / -2 are Horizon yield hints; >0 is sleep)
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
     ClearCallerRegs(ctx, 0);
 }
 
@@ -662,15 +661,29 @@ void HorizonKernel::SvcWaitSynchronization(abi::CpuContext* ctx) {
         }
     }
 
-    // None signaled: return TimedOut if timeout == 0, else yield cooperatively
+    // None signaled: return TimedOut if timeout == 0, else block until signaled or deadline expires
     if (timeout_ns == 0) {
         ctx->x[0] = svc_result::kTimedOut.raw;
         ctx->x[1] = 0;
-    } else {
-        ctx->x[0] = svc_result::kTimedOut.raw;
-        ctx->x[1] = 0;
-        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+        ClearCallerRegs(ctx, 2);
+        return;
     }
+
+    if (cur_thread) {
+        std::lock_guard lock(mutex_);
+        cur_thread->WaitingSyncObjects() = std::move(objs);
+        if (timeout_ns > 0) {
+            const u64 delta_ticks = (static_cast<u64>(timeout_ns) * 192ULL) / 10000ULL;
+            cur_thread->SetWaitDeadlineTick(GetCntpct() + std::max<u64>(delta_ticks, 1ULL));
+            cur_thread->SetHasWaitDeadline(true);
+        } else {
+            cur_thread->SetHasWaitDeadline(false);
+        }
+        cur_thread->SetState(ThreadState::Waiting);
+    }
+    ctx->x[0] = svc_result::kTimedOut.raw;
+    ctx->x[1] = 0;
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
     ClearCallerRegs(ctx, 2);
 }
 
@@ -713,8 +726,14 @@ void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
         return;
     }
 
-    // If the owner is gone or unlocked, grant directly to tag
+    // If the owner is self, gone, or terminated, never deadlock on self
+    auto self = CurrentThread(ctx);
     auto owner = process_->Handles().Get<KThread>(owner_handle);
+    if (owner && self && owner.get() == self.get()) {
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
     if (!owner || owner->State() == ThreadState::Terminated) {
         memory_.Write<u32>(addr, tag);
         ctx->x[0] = svc_result::kSuccess.raw;
@@ -722,7 +741,7 @@ void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
         return;
     }
 
-    if (auto self = CurrentThread(ctx)) {
+    if (self) {
         self->SetWaitingMutexAddr(addr);
         self->SetState(ThreadState::Waiting);
         mutex_waiters_[addr].push_back(self);
@@ -803,12 +822,118 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
     if (auto self = CurrentThread(ctx)) {
         self->SetWaitingMutexAddr(mutex_addr);
         self->SetWaitingCondVarAddr(cv_key);
+        if (timeout_ns > 0) {
+            const u64 delta_ticks = (static_cast<u64>(timeout_ns) * 192ULL) / 10000ULL;
+            self->SetWaitDeadlineTick(GetCntpct() + std::max<u64>(delta_ticks, 1ULL));
+            self->SetHasWaitDeadline(true);
+        } else {
+            self->SetHasWaitDeadline(false);
+        }
         self->SetState(ThreadState::Waiting);
         cv_waiters_[cv_key].push_back(self);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
     ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
     ClearCallerRegs(ctx, 1);
+}
+
+u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
+    std::lock_guard lock(mutex_);
+    const u64 now = GetCntpct();
+
+    auto wake_cv_timeout = [&](const std::shared_ptr<KThread>& t) {
+        const VAddr cv_key = t->WaitingCondVarAddr();
+        const VAddr maddr = t->WaitingMutexAddr();
+        if (auto it = cv_waiters_.find(cv_key); it != cv_waiters_.end()) {
+            auto& q = it->second;
+            q.erase(std::remove(q.begin(), q.end(), t), q.end());
+            if (q.empty()) cv_waiters_.erase(it);
+        }
+        t->SetWaitingCondVarAddr(0);
+        t->SetHasWaitDeadline(false);
+        if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+            tctx->x[0] = svc_result::kTimedOut.raw;
+        }
+        u32 cur = 0;
+        memory_.Read<u32>(maddr, cur);
+        if (cur == 0) {
+            memory_.Write<u32>(maddr, t->SelfHandle());
+            t->SetWaitingMutexAddr(0);
+            t->SetState(ThreadState::Running);
+        } else {
+            memory_.Write<u32>(maddr, cur | kHandleWaitMask);
+            mutex_waiters_[maddr].push_back(t);
+        }
+    };
+
+    auto pass = [&](bool force_expire) {
+        u32 running = 0;
+        for (const auto& t : process_->Threads()) {
+            if (!t) continue;
+            if (t->State() == ThreadState::Running) {
+                ++running;
+                continue;
+            }
+            if (t->State() != ThreadState::Waiting) continue;
+
+            // Check WaitSynchronization waiters
+            auto& objs = t->WaitingSyncObjects();
+            if (!objs.empty()) {
+                if (t->SyncCancelled()) {
+                    t->SetSyncCancelled(false);
+                    objs.clear();
+                    t->SetHasWaitDeadline(false);
+                    if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                        tctx->x[0] = svc_result::kCancelled.raw;
+                        tctx->x[1] = 0;
+                    }
+                    t->SetState(ThreadState::Running);
+                    ++running;
+                    continue;
+                }
+                bool woken = false;
+                for (std::size_t i = 0; i < objs.size(); ++i) {
+                    if (objs[i] && objs[i]->IsSignaled()) {
+                        objs.clear();
+                        t->SetHasWaitDeadline(false);
+                        if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                            tctx->x[0] = svc_result::kSuccess.raw;
+                            tctx->x[1] = static_cast<u64>(i);
+                        }
+                        t->SetState(ThreadState::Running);
+                        ++running;
+                        woken = true;
+                        break;
+                    }
+                }
+                if (!woken && t->HasWaitDeadline() && (force_expire || now >= t->WaitDeadlineTick())) {
+                    objs.clear();
+                    t->SetHasWaitDeadline(false);
+                    if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                        tctx->x[0] = svc_result::kTimedOut.raw;
+                        tctx->x[1] = 0;
+                    }
+                    t->SetState(ThreadState::Running);
+                    ++running;
+                }
+                continue;
+            }
+
+            // Check CondVar finite timeout waiters
+            if (t->WaitingCondVarAddr() != 0 && t->HasWaitDeadline() &&
+                (force_expire || now >= t->WaitDeadlineTick())) {
+                wake_cv_timeout(t);
+                if (t->State() == ThreadState::Running) ++running;
+            }
+        }
+        return running;
+    };
+
+    u32 running = pass(false);
+    if (running == 0 && expire_earliest_timeout_if_stalled) {
+        running = pass(true);
+    }
+    return running;
 }
 
 void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
@@ -900,7 +1025,7 @@ Result HorizonKernel::HandleControlCommand(KClientSession& session, const Parsed
         }
         case 2:    // CloneCurrentObject
         case 4: {  // CloneCurrentObjectEx
-            auto cloned = std::make_shared<KClientSession>(session.RootService());
+            auto cloned = session.Clone();
             Handle out_h = kInvalidHandle;
             Result r = process_->Handles().Add(std::move(cloned), out_h);
             if (r.IsFailure()) return r;
@@ -935,6 +1060,18 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
     ParsedIpcRequest req{};
     Result parse_res = ParsedIpcRequest::Parse(buf.data(), buf.size(), session->IsDomain(), process_->Pid(), req);
     if (parse_res.IsFailure()) {
+        if (trace_ipc_) {
+            u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            std::memcpy(&w0, buf.data() + 0, 4);
+            std::memcpy(&w1, buf.data() + 4, 4);
+            std::memcpy(&w2, buf.data() + 8, 4);
+            std::memcpy(&w3, buf.data() + 12, 4);
+            char b[192];
+            std::snprintf(b, sizeof(b), "[ipc] PARSE FAIL h=0x%x root=%s dom=%d res=0x%x hdr=%08x %08x %08x %08x",
+                          session_handle, session->RootService() ? session->RootService()->Name() : "?",
+                          session->IsDomain() ? 1 : 0, parse_res.raw, w0, w1, w2, w3);
+            AppendLog(b);
+        }
         BuiltIpcResponse err_resp{};
         err_resp.result = parse_res;
         err_resp.Serialize(buf.data(), buf.size(), session->IsDomain(), req.is_tipc, req.is_control);
@@ -943,6 +1080,12 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
     }
 
     if (req.is_close) {
+        if (trace_ipc_) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "[ipc] CLOSE h=0x%x root=%s",
+                          session_handle, session->RootService() ? session->RootService()->Name() : "?");
+            AppendLog(b);
+        }
         session->Close();
         return svc_result::kSessionClosed;
     }
@@ -952,6 +1095,13 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
         // Note: ConvertCurrentObjectToDomain changes session->IsDomain() to true,
         // but its own reply is ALWAYS non-domain (is_control = true).
         resp.result = HandleControlCommand(*session, req, resp);
+        if (trace_ipc_) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "[ipc] CTRL h=0x%x root=%s cmd=%u -> 0x%x",
+                          session_handle, session->RootService() ? session->RootService()->Name() : "?",
+                          req.command_id, resp.result.raw);
+            AppendLog(b);
+        }
         resp.Serialize(buf.data(), buf.size(), false, false, true);
         memory_.WriteBytes(msg_buf_va, buf.data(), msg_buf_size);
         return svc_result::kSuccess;
@@ -971,9 +1121,27 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
 
     if (!target) {
         resp.result = sf_result::kDomainObjectNotFound;
+        if (trace_ipc_) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "[ipc] h=0x%x oid=%u cmd=%u -> DomainObjectNotFound",
+                          session_handle, req.domain_object_id, req.command_id);
+            AppendLog(b);
+        }
     } else {
         IpcContext ipc_ctx{*this, memory_, *session, req, resp};
         resp.result = target->HandleCommand(ipc_ctx);
+        if (trace_ipc_) {
+            u64 arg0 = req.raw_data.size() >= 8 ? req.ReadArgOr<u64>(0, 0)
+                                                : static_cast<u64>(req.ReadArgOr<u32>(0, 0));
+            char b[192];
+            std::snprintf(b, sizeof(b), "[ipc] h=0x%x %s%s cmd=%u arg0=0x%llx -> 0x%x (h=%zu/%zu obj=%zu)",
+                          session_handle, target->Name(),
+                          req.is_domain ? "[dom]" : "",
+                          req.command_id, static_cast<unsigned long long>(arg0), resp.result.raw,
+                          resp.copy_handles.size(), resp.move_handles.size(),
+                          resp.out_object_ids.size());
+            AppendLog(b);
+        }
     }
 
     resp.Serialize(buf.data(), buf.size(), session->IsDomain(), req.is_tipc, false);
@@ -1077,8 +1245,8 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 5:  // HeapRegionSize
             out = abi::kHeapRegionSize;
             break;
-        case 6:  // TotalMemorySize
-            out = memory_.TotalPhysicalBytes();
+        case 6:  // TotalMemorySize (retail Switch application memory pool = 3.25 GiB)
+            out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
             break;
         case 7:  // UsedMemorySize
             out = memory_.UsedPhysicalBytes();
@@ -1124,7 +1292,7 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
             out = 0;
             break;
         case 21:  // TotalNonSystemMemorySize
-            out = memory_.TotalPhysicalBytes();
+            out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
             break;
         case 22:  // UsedNonSystemMemorySize
             out = memory_.UsedPhysicalBytes();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "common/nso_format.hpp"
@@ -52,6 +53,7 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     gpu_mem_cb_.read_fn = &GpuMemRead;
     gpu_mem_cb_.write_fn = &GpuMemWrite;
     gpu_mem_cb_.translate_fn = &GpuMemTranslate;
+    gpu_.Runtime().EnableUploadStaging(32ULL * 1024 * 1024);
 
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
 }
@@ -224,7 +226,14 @@ bool WasmNxEmulator::LoadLoadedNsosAndLink(const std::vector<runtime::fs::Loaded
 }
 
 void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
-    // Parse each module's MOD0/ELF dynamic section to build the global symbol map and apply relocations
+    // Parse each module's MOD0/ELF dynamic section to locate nvnPrivate0 (and
+    // apply relocations when booting standalone NSOs without rtld).
+    // When rtld is present as module 0, Horizon's real rtld performs dynamic
+    // linking and lazy PLT setup itself: pre-applying R_AARCH64_JUMP_SLOT would
+    // clobber the initial PLT0 offsets that rtld validates (causing svcBreak).
+    const bool has_rtld = !modules_.empty() && modules_[0].name == "rtld";
+    nvn_private0_vas_.clear();
+
     std::vector<loader::LoadedModule> parsed_mods(modules_.size());
     std::unordered_map<std::string, VAddr> global_symbols;
 
@@ -242,12 +251,34 @@ void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
         // Disable NVN inline command-buffer fastpaths if module exports nvnPrivate0 (Switch NVN ABI style)
         if (parsed_mods[i].nvn_private0_offset.has_value()) {
             const VAddr priv_va = base + *parsed_mods[i].nvn_private0_offset;
+            nvn_private0_vas_.push_back(priv_va);
             const u32 zero = 0;
             memory_.WriteBytes(priv_va, &zero, sizeof(zero));
         }
+
+        // Auto-detect game's NintendoSDK NVN API major version from sdk/subsdk .rodata
+        // (NintendoSDK 1.x-10.x use NVN 53.x; NintendoSDK 11.x+ use NVN 55.x)
+        static constexpr std::string_view kNvnTag = "NintendoSDK_NVN-";
+        const auto& img = parsed_mods[i].image;
+        const std::string_view img_sv(reinterpret_cast<const char*>(img.data()), img.size());
+        const size_t pos = img_sv.find(kNvnTag);
+        if (pos != std::string_view::npos && pos + kNvnTag.size() < img_sv.size()) {
+            const int sdk_major = std::atoi(img_sv.data() + pos + kNvnTag.size());
+            if (sdk_major > 0 && sdk_major < 11) {
+                gpu_.Runtime().SetDeviceInfo(0, 53);   // NVN_DEVICE_INFO_API_MAJOR_VERSION
+                gpu_.Runtime().SetDeviceInfo(1, 300);  // NVN_DEVICE_INFO_API_MINOR_VERSION
+            } else if (sdk_major >= 11) {
+                gpu_.Runtime().SetDeviceInfo(0, 55);
+                gpu_.Runtime().SetDeviceInfo(1, 13);
+            }
+        }
     }
 
-    // Override nvnBootstrapLoader globally so PLT/GOT imports in main/subsdk resolve directly to our hook PC!
+    if (has_rtld) {
+        return;
+    }
+
+    // Override nvnBootstrapLoader globally so PLT/GOT imports in standalone NSOs resolve directly to our hook PC!
     global_symbols["nvnBootstrapLoader"] =
         gpu::NvnDispatcher::HookIdToGuestPc(abi::kHookNvnBootstrapLoader);
 
@@ -418,6 +449,16 @@ abi::CpuContext* WasmNxEmulator::MainThreadContext() {
 void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
     if (!ctx) return;
     ++svc_count_;
+    if (trace_ && svc_count_ <= 200) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[svc#%llu] id=0x%02x x0=0x%llx x1=0x%llx x2=0x%llx pc=0x%llx",
+                      static_cast<unsigned long long>(svc_count_), imm,
+                      static_cast<unsigned long long>(ctx->x[0]),
+                      static_cast<unsigned long long>(ctx->x[1]),
+                      static_cast<unsigned long long>(ctx->x[2]),
+                      static_cast<unsigned long long>(ctx->pc));
+        kernel_.AppendLog(buf);
+    }
     if (imm == 0x07) {  // svcExitProcess: preserve X0 return value for test inspection
         const u64 exit_code = ctx->x[0];
         kernel_.DispatchSvc(ctx, imm);
@@ -451,11 +492,43 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     ctx->pc = ctx->x[30];
     if (hook_id == abi::kHookNvnBootstrapLoader ||
         (hook_id >= abi::kHookNvnBase && hook_id < abi::kHookNvnBase + 0x1000u)) {
-        if (!gpu_.Invoke(*ctx, gpu_mem_cb_, hook_id)) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "[nvn] Unhandled hook_id=0x%x", hook_id);
+        if (hook_id == abi::kHookNvnBootstrapLoader) {
+            const u32 zero = 0;
+            for (VAddr priv_va : nvn_private0_vas_) {
+                memory_.WriteBytes(priv_va, &zero, sizeof(zero));
+            }
+        }
+        const u64 x0_in = ctx->x[0];
+        const u64 x1_in = ctx->x[1];
+        const bool ok = gpu_.Invoke(*ctx, gpu_mem_cb_, hook_id);
+        const std::string_view name = (hook_id == abi::kHookNvnBootstrapLoader)
+            ? std::string_view("nvnBootstrapLoader")
+            : gpu_.GetExportName(hook_id);
+        if (!ok) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "[nvn] UNHANDLED hook_id=0x%x (%.*s) x0=0x%llx x1=0x%llx",
+                          hook_id, static_cast<int>(name.size()), name.data(),
+                          static_cast<unsigned long long>(x0_in), static_cast<unsigned long long>(x1_in));
             kernel_.AppendLog(buf);
             ctx->x[0] = 0;
+        } else if (trace_ && interpose_count_ <= 900) {
+            if (name != "nvnDeviceGetProcAddress") {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "[nvn#%llu] %.*s (0x%x) x0=0x%llx x1=0x%llx -> ret=0x%llx",
+                              static_cast<unsigned long long>(interpose_count_),
+                              static_cast<int>(name.size()), name.data(), hook_id,
+                              static_cast<unsigned long long>(x0_in),
+                              static_cast<unsigned long long>(x1_in),
+                              static_cast<unsigned long long>(ctx->x[0]));
+                kernel_.AppendLog(buf);
+            } else if (ctx->x[0] == 0) {
+                std::string sym;
+                memory_.ReadCString(x1_in, sym, 128);
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "[nvn#%llu] GetProcAddress MISS: '%s'",
+                              static_cast<unsigned long long>(interpose_count_), sym.c_str());
+                kernel_.AppendLog(buf);
+            }
         }
         return;
     }
@@ -469,19 +542,57 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
 }
 
 u64 WasmNxEmulator::MemReadSlow(abi::CpuContext* ctx, VAddr va, u32 size) {
-    return memory_.MemReadSlow(ctx, va, size);
+    u64 v = memory_.MemReadSlow(ctx, va, size);
+    if (ctx && ctx->halt_reason == static_cast<u32>(abi::HaltReason::MemFault)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[mem] READ FAULT va=0x%llx sz=%u pc=0x%llx used_ram=%lluMB/%lluMB",
+                      static_cast<unsigned long long>(va), size,
+                      static_cast<unsigned long long>(ctx->pc),
+                      static_cast<unsigned long long>(memory_.UsedPhysicalBytes() >> 20),
+                      static_cast<unsigned long long>(memory_.TotalPhysicalBytes() >> 20));
+        kernel_.AppendLog(buf);
+    }
+    return v;
 }
 
 void WasmNxEmulator::MemWriteSlow(abi::CpuContext* ctx, VAddr va, u64 val, u32 size) {
     memory_.MemWriteSlow(ctx, va, val, size);
+    if (ctx && ctx->halt_reason == static_cast<u32>(abi::HaltReason::MemFault)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[mem] WRITE FAULT va=0x%llx sz=%u pc=0x%llx used_ram=%lluMB/%lluMB",
+                      static_cast<unsigned long long>(va), size,
+                      static_cast<unsigned long long>(ctx->pc),
+                      static_cast<unsigned long long>(memory_.UsedPhysicalBytes() >> 20),
+                      static_cast<unsigned long long>(memory_.TotalPhysicalBytes() >> 20));
+        kernel_.AppendLog(buf);
+    }
 }
 
 runtime::U128 WasmNxEmulator::MemRead128(abi::CpuContext* ctx, VAddr va) {
-    return memory_.MemRead128(ctx, va);
+    auto v = memory_.MemRead128(ctx, va);
+    if (ctx && ctx->halt_reason == static_cast<u32>(abi::HaltReason::MemFault)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[mem] READ128 FAULT va=0x%llx pc=0x%llx used_ram=%lluMB/%lluMB",
+                      static_cast<unsigned long long>(va),
+                      static_cast<unsigned long long>(ctx->pc),
+                      static_cast<unsigned long long>(memory_.UsedPhysicalBytes() >> 20),
+                      static_cast<unsigned long long>(memory_.TotalPhysicalBytes() >> 20));
+        kernel_.AppendLog(buf);
+    }
+    return v;
 }
 
 void WasmNxEmulator::MemWrite128(abi::CpuContext* ctx, VAddr va, u64 lo, u64 hi) {
     memory_.MemWrite128(ctx, va, runtime::U128{lo, hi});
+    if (ctx && ctx->halt_reason == static_cast<u32>(abi::HaltReason::MemFault)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[mem] WRITE128 FAULT va=0x%llx pc=0x%llx used_ram=%lluMB/%lluMB",
+                      static_cast<unsigned long long>(va),
+                      static_cast<unsigned long long>(ctx->pc),
+                      static_cast<unsigned long long>(memory_.UsedPhysicalBytes() >> 20),
+                      static_cast<unsigned long long>(memory_.TotalPhysicalBytes() >> 20));
+        kernel_.AppendLog(buf);
+    }
 }
 
 u64 WasmNxEmulator::ExclRead(abi::CpuContext* ctx, VAddr va, u32 size) {

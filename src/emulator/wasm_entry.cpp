@@ -102,6 +102,30 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_count() {
     return g_emu ? g_emu->ModuleCount() : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_module_base_va(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? m->base_va : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_module_name(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? m->name.c_str() : "";
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_module_raw_ptr(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? m->raw_nso_bytes.data() : nullptr;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_raw_size(uint32_t mod_idx) {
+    auto* m = g_emu ? g_emu->GetModule(mod_idx) : nullptr;
+    return m ? static_cast<uint32_t>(m->raw_nso_bytes.size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_trace(int enabled) {
+    if (g_emu) g_emu->SetTrace(enabled != 0);
+}
+
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_build_trampolines() {
     if (!g_emu) return 0;
     g_trampolines = g_emu->BuildInterposeTrampolines();
@@ -201,6 +225,41 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_svc_count() {
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_interpose_count() {
     return g_emu ? g_emu->InterposeCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_count() {
+    if (!g_emu) return 0;
+    return static_cast<uint32_t>(g_emu->Kernel().Process().Threads().size());
+}
+
+EMSCRIPTEN_KEEPALIVE void* wasmnx_emu_thread_ctx_ptr(uint32_t idx) {
+    if (!g_emu) return nullptr;
+    const auto& threads = g_emu->Kernel().Process().Threads();
+    if (idx >= threads.size() || !threads[idx]) return nullptr;
+    return g_emu->Memory().GetCpuContext(threads[idx]->Slot());
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_state(uint32_t idx) {
+    if (!g_emu) return 3;
+    const auto& threads = g_emu->Kernel().Process().Threads();
+    if (idx >= threads.size() || !threads[idx]) return 3;
+    return static_cast<uint32_t>(threads[idx]->State());
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_poll_scheduler(int expire_if_stalled) {
+    if (!g_emu) return 0;
+    return g_emu->Kernel().PollWaitingThreads(expire_if_stalled != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_signal_vsync() {
+    if (g_emu) g_emu->Services().SignalVsync();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_write_hid(uint32_t offset, const uint8_t* data, uint32_t size) {
+    if (!g_emu || !data || size == 0) return;
+    if (auto shmem = g_emu->Services().HidSharedMemory()) {
+        shmem->WriteHost(offset, data, size);
+    }
 }
 
 // ============================================================================

@@ -187,49 +187,64 @@ private:
 
 class KClientSession final : public KAutoObject {
 public:
+    struct DomainState {
+        bool is_domain = false;
+        u32 next_domain_id = 2;
+        std::unordered_map<u32, std::shared_ptr<IService>> objects;
+    };
+
     explicit KClientSession(std::shared_ptr<IService> root_service)
-        : KAutoObject(KObjectType::ClientSession), root_service_(std::move(root_service)) {}
+        : KAutoObject(KObjectType::ClientSession),
+          root_service_(std::move(root_service)),
+          domain_(std::make_shared<DomainState>()) {}
+
+    KClientSession(std::shared_ptr<IService> root_service, std::shared_ptr<DomainState> domain)
+        : KAutoObject(KObjectType::ClientSession),
+          root_service_(std::move(root_service)),
+          domain_(std::move(domain)) {}
+
+    std::shared_ptr<KClientSession> Clone() const {
+        return std::make_shared<KClientSession>(root_service_, domain_);
+    }
 
     std::shared_ptr<IService> RootService() const { return root_service_; }
-    bool IsDomain() const { return is_domain_; }
+    bool IsDomain() const { return domain_ && domain_->is_domain; }
 
     // Control cmd 0: ConvertCurrentObjectToDomain -> returns root domain object ID (1)
     u32 ConvertToDomain() {
-        if (!is_domain_) {
-            is_domain_ = true;
-            next_domain_id_ = 2;
-            domain_objects_[1] = root_service_;
+        if (!domain_->is_domain) {
+            domain_->is_domain = true;
+            domain_->next_domain_id = 2;
+            domain_->objects[1] = root_service_;
         }
         return 1;
     }
 
     u32 AddDomainObject(std::shared_ptr<IService> obj) {
-        u32 id = next_domain_id_++;
-        domain_objects_[id] = std::move(obj);
+        u32 id = domain_->next_domain_id++;
+        domain_->objects[id] = std::move(obj);
         return id;
     }
 
     std::shared_ptr<IService> GetDomainObject(u32 id) const {
-        auto it = domain_objects_.find(id);
-        return (it != domain_objects_.end()) ? it->second : nullptr;
+        if (!domain_) return nullptr;
+        auto it = domain_->objects.find(id);
+        return (it != domain_->objects.end()) ? it->second : nullptr;
     }
 
     bool RemoveDomainObject(u32 id) {
-        return domain_objects_.erase(id) > 0;
+        return domain_ && domain_->objects.erase(id) > 0;
     }
 
     bool IsClosed() const { return closed_; }
     void Close() {
         closed_ = true;
-        domain_objects_.clear();
         root_service_.reset();
     }
 
 private:
     std::shared_ptr<IService> root_service_;
-    bool is_domain_ = false;
-    u32 next_domain_id_ = 2;
-    std::unordered_map<u32, std::shared_ptr<IService>> domain_objects_;
+    std::shared_ptr<DomainState> domain_;
     bool closed_ = false;
 };
 
@@ -310,12 +325,19 @@ public:
     bool SyncCancelled() const { return sync_cancelled_; }
     void SetSyncCancelled(bool c) { sync_cancelled_ = c; }
 
-    // Wait state for cooperative scheduler / mutex / condvar arbitration
+    // Wait state for cooperative scheduler / mutex / condvar / sync arbitration
     VAddr WaitingMutexAddr() const { return wait_mutex_addr_; }
     void SetWaitingMutexAddr(VAddr a) { wait_mutex_addr_ = a; }
 
     VAddr WaitingCondVarAddr() const { return wait_cv_addr_; }
     void SetWaitingCondVarAddr(VAddr a) { wait_cv_addr_ = a; }
+
+    std::vector<std::shared_ptr<KSynchronizationObject>>& WaitingSyncObjects() { return wait_sync_objs_; }
+    const std::vector<std::shared_ptr<KSynchronizationObject>>& WaitingSyncObjects() const { return wait_sync_objs_; }
+    u64 WaitDeadlineTick() const { return wait_deadline_tick_; }
+    void SetWaitDeadlineTick(u64 t) { wait_deadline_tick_ = t; }
+    bool HasWaitDeadline() const { return has_wait_deadline_; }
+    void SetHasWaitDeadline(bool b) { has_wait_deadline_ = b; }
 
 private:
     u32 slot_ = 0;
@@ -333,6 +355,9 @@ private:
     bool sync_cancelled_ = false;
     VAddr wait_mutex_addr_ = 0;
     VAddr wait_cv_addr_ = 0;
+    std::vector<std::shared_ptr<KSynchronizationObject>> wait_sync_objs_;
+    u64 wait_deadline_tick_ = 0;
+    bool has_wait_deadline_ = false;
 };
 
 // Horizon process handle table (up to 1024 concurrent live handles)

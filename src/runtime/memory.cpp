@@ -55,6 +55,14 @@ void GuestMemory::InitAllocator() {
     for (u64 i = 0; i < total_phys_pages_; ++i) {
         free_page_stack_[static_cast<std::size_t>(i)] = total_phys_pages_ - 1 - i;
     }
+    // Reserve 1 permanently-zeroed physical page for demand-zero COW mappings (svcSetHeapSize)
+    if (!free_page_stack_.empty()) {
+        u64 zidx = free_page_stack_.back();
+        free_page_stack_.pop_back();
+        page_refcounts_[static_cast<std::size_t>(zidx)] = 0x7FFFFFFFu;
+        zero_page_pa_ = abi::kGuestPhysAllocBase + (zidx << abi::kPageShift);
+        std::memset(ram_ + zero_page_pa_, 0, abi::kPageSize);
+    }
 }
 
 abi::CpuContext* GuestMemory::GetCpuContext(u32 slot) {
@@ -121,6 +129,63 @@ void GuestMemory::SetPte(VAddr page_va, PAddr pa, MemoryPermission perm, bool va
     }
 }
 
+void GuestMemory::SetDemandZeroPte(VAddr page_va, MemoryPermission logical_perm) {
+    u64 idx = page_va >> abi::kPageShift;
+    if (idx >= pt_entries_) return;
+    // Expose Read/Exec as requested, NEVER Write (writes trap to MemWriteSlow -> MaterializeDemandZeroLocked)
+    const MemoryPermission hw_perm = logical_perm & static_cast<MemoryPermission>(~static_cast<u32>(MemoryPermission::Write));
+    const bool valid = (logical_perm != MemoryPermission::None);
+    u64 entry = (zero_page_pa_ & abi::kPteAddrMask) | PermToPteBits(hw_perm) |
+                (valid ? abi::kPteValid : 0ULL) | kPteDemandZero;
+    pt_[idx] = entry;
+    if (pte_mirror_fn_) {
+        const u64 biased = ((pte_ram_bias_ + (zero_page_pa_ & abi::kPteAddrMask)) & abi::kPteAddrMask) |
+                           (entry & abi::kPageMask);
+        pte_mirror_fn_(pte_mirror_user_, idx, biased);
+    }
+}
+
+bool GuestMemory::MaterializeDemandZeroLocked(VAddr page_va) {
+    page_va &= ~abi::kPageMask;
+    const u64 idx = page_va >> abi::kPageShift;
+    if (idx >= pt_entries_) return false;
+    const u64 pte = pt_[idx];
+    if ((pte & kPteDemandZero) == 0) {
+        return true;
+    }
+    const MappedRegion* reg = FindRegionLocked(page_va);
+    if (!reg || !HasPerm(reg->permission, MemoryPermission::Write)) {
+        return false;
+    }
+    if (free_page_stack_.empty()) {
+        return false;
+    }
+    const u64 page_idx = free_page_stack_.back();
+    free_page_stack_.pop_back();
+    page_refcounts_[static_cast<std::size_t>(page_idx)] = 1;
+    ++used_phys_pages_;
+    const PAddr pa = abi::kGuestPhysAllocBase + (page_idx << abi::kPageShift);
+    std::memset(ram_ + pa, 0, abi::kPageSize);
+    SetPte(page_va, pa, reg->permission, reg->permission != MemoryPermission::None);
+    return true;
+}
+
+Result GuestMemory::MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState state,
+                                             MemoryPermission perm, MemoryAttribute attr) {
+    if (!IsPageAligned(va)) return svc_result::kInvalidAddress;
+    if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
+    if (!IsValidVaRange(va, size)) return svc_result::kInvalidMemoryRegion;
+    if (!IsRangeFreeLocked(va, size)) return svc_result::kInvalidMemoryRegion;
+    if (zero_page_pa_ == 0) return svc_result::kOutOfMemory;
+
+    const u64 num_pages = size >> abi::kPageShift;
+    for (u64 i = 0; i < num_pages; ++i) {
+        SetDemandZeroPte(va + (i << abi::kPageShift), perm);
+    }
+    InsertRegionLocked(MappedRegion{va, size, state, perm, attr, 0, 0});
+    return svc_result::kSuccess;
+}
+
 void GuestMemory::ClearPte(VAddr page_va) {
     u64 idx = page_va >> abi::kPageShift;
     if (idx < pt_entries_) {
@@ -162,7 +227,7 @@ Result GuestMemory::AllocatePhysicalPages(u64 page_count, std::vector<PAddr>& ou
 void GuestMemory::RetainPhysicalPages(const std::vector<PAddr>& pages) {
     std::lock_guard lock(mutex_);
     for (PAddr pa : pages) {
-        if (pa < abi::kGuestPhysAllocBase || pa >= ram_size_) continue;
+        if (pa == zero_page_pa_ || pa < abi::kGuestPhysAllocBase || pa >= ram_size_) continue;
         u64 page_idx = (pa - abi::kGuestPhysAllocBase) >> abi::kPageShift;
         if (page_idx < total_phys_pages_) {
             page_refcounts_[static_cast<std::size_t>(page_idx)]++;
@@ -173,7 +238,7 @@ void GuestMemory::RetainPhysicalPages(const std::vector<PAddr>& pages) {
 void GuestMemory::ReleasePhysicalPages(const std::vector<PAddr>& pages) {
     std::lock_guard lock(mutex_);
     for (PAddr pa : pages) {
-        if (pa < abi::kGuestPhysAllocBase || pa >= ram_size_) continue;
+        if (pa == zero_page_pa_ || pa < abi::kGuestPhysAllocBase || pa >= ram_size_) continue;
         u64 page_idx = (pa - abi::kGuestPhysAllocBase) >> abi::kPageShift;
         if (page_idx < total_phys_pages_ && page_refcounts_[static_cast<std::size_t>(page_idx)] > 0) {
             if (--page_refcounts_[static_cast<std::size_t>(page_idx)] == 0) {
@@ -386,7 +451,7 @@ Result GuestMemory::UnmapPages(VAddr va, u64 size) {
         VAddr page_va = va + (i << abi::kPageShift);
         u64 pte = ReadPte(page_va);
         PAddr pa = pte & abi::kPteAddrMask;
-        if (pa >= abi::kGuestPhysAllocBase) {
+        if ((pte & kPteDemandZero) == 0 && pa != zero_page_pa_ && pa >= abi::kGuestPhysAllocBase) {
             to_release.push_back(pa);
         }
         ClearPte(page_va);
@@ -424,7 +489,12 @@ Result GuestMemory::SetPermission(VAddr va, u64 size, MemoryPermission perm) {
     bool valid = (perm != MemoryPermission::None);
     for (u64 i = 0; i < num_pages; ++i) {
         VAddr page_va = va + (i << abi::kPageShift);
-        PAddr pa = ReadPte(page_va) & abi::kPteAddrMask;
+        u64 pte = ReadPte(page_va);
+        if ((pte & kPteDemandZero) != 0) {
+            SetDemandZeroPte(page_va, perm);
+            continue;
+        }
+        PAddr pa = pte & abi::kPteAddrMask;
         if (pa != 0) {
             SetPte(page_va, pa, perm, valid);
         }
@@ -473,7 +543,9 @@ Result GuestMemory::SetHeapSize(u64 size, VAddr& out_heap_base) {
     if (size > current_heap_size_) {
         VAddr map_va = abi::kHeapRegionBase + current_heap_size_;
         u64 delta = size - current_heap_size_;
-        Result r = MapPages(map_va, delta, MemoryState::Normal, MemoryPermission::ReadWrite);
+        // Use demand-zero COW pages so retail games can reserve multi-GiB Horizon heaps
+        // (e.g. 1.75-3.25 GiB) without exhausting browser/WASM64 physical RAM!
+        Result r = MapDemandZeroPagesLocked(map_va, delta, MemoryState::Normal, MemoryPermission::ReadWrite);
         if (r.IsFailure()) return r;
         current_heap_size_ = size;
     } else if (size < current_heap_size_) {
@@ -537,7 +609,13 @@ Result GuestMemory::MapMemory(VAddr dst, VAddr src, u64 size) {
     u64 num_pages = size >> abi::kPageShift;
     std::vector<PAddr> src_pages(static_cast<std::size_t>(num_pages));
     for (u64 i = 0; i < num_pages; ++i) {
-        PAddr pa = ReadPte(src + (i << abi::kPageShift)) & abi::kPteAddrMask;
+        VAddr page_va = src + (i << abi::kPageShift);
+        if ((ReadPte(page_va) & kPteDemandZero) != 0) {
+            if (!MaterializeDemandZeroLocked(page_va)) {
+                return svc_result::kOutOfMemory;
+            }
+        }
+        PAddr pa = ReadPte(page_va) & abi::kPteAddrMask;
         if (pa < abi::kGuestPhysAllocBase) {
             return svc_result::kInvalidCurrentMemory;
         }
@@ -664,6 +742,11 @@ Result GuestMemory::LockTransferMemory(VAddr va, u64 size, MemoryPermission owne
     bool valid = (owner_perm != MemoryPermission::None);
     for (u64 i = 0; i < num_pages; ++i) {
         VAddr page_va = va + (i << abi::kPageShift);
+        if ((ReadPte(page_va) & kPteDemandZero) != 0) {
+            if (!MaterializeDemandZeroLocked(page_va)) {
+                return svc_result::kOutOfMemory;
+            }
+        }
         PAddr pa = ReadPte(page_va) & abi::kPteAddrMask;
         if (pa < abi::kGuestPhysAllocBase) return svc_result::kInvalidCurrentMemory;
         out_pages[static_cast<std::size_t>(i)] = pa;
@@ -822,7 +905,15 @@ bool GuestMemory::WriteBytes(VAddr va, const void* src, u64 size) {
     while (remaining > 0) {
         PAddr pa = 0;
         if (!Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
-            return false;
+            if (cur < abi::kVaSize && (ReadPte(cur) & kPteDemandZero) != 0) {
+                std::lock_guard lock(mutex_);
+                if (!MaterializeDemandZeroLocked(cur) ||
+                    !Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
         u64 page_rem = abi::kPageSize - (cur & abi::kPageMask);
         u64 chunk = std::min(remaining, page_rem);
@@ -840,12 +931,18 @@ bool GuestMemory::ZeroBytes(VAddr va, u64 size) {
     u64 remaining = size;
     VAddr cur = va;
     while (remaining > 0) {
-        PAddr pa = 0;
-        if (!Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
-            return false;
-        }
         u64 page_rem = abi::kPageSize - (cur & abi::kPageMask);
         u64 chunk = std::min(remaining, page_rem);
+        PAddr pa = 0;
+        if (!Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
+            if (cur < abi::kVaSize && (ReadPte(cur) & kPteDemandZero) != 0) {
+                // Already zeroed — skip materializing!
+                cur += chunk;
+                remaining -= chunk;
+                continue;
+            }
+            return false;
+        }
         std::memset(ram_ + pa, 0, static_cast<std::size_t>(chunk));
         cur += chunk;
         remaining -= chunk;
