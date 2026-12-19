@@ -1,0 +1,290 @@
+#include "emit_texture.hpp"
+
+#include <stdexcept>
+#include <string_view>
+
+#include <fmt/format.h>
+
+#include "emit_wgsl.hpp"
+#include "shader_recompiler/frontend/ir/modifiers.h"
+#include "shader_recompiler/frontend/ir/program.h"
+
+namespace wasmnx::gpu::wgsl {
+namespace {
+namespace IR = Shader::IR;
+using Shader::TextureDescriptor;
+using Shader::TextureType;
+using enum Shader::TextureType;
+using enum Shader::IR::Opcode;
+using fmt::format;
+
+constexpr u32 kMaxTextures = 16;
+
+std::string TextureDeclaration(const TextureDescriptor& desc) {
+    if (desc.is_multisample) {
+        if (desc.type != Color2D || desc.is_depth) {
+            throw std::invalid_argument("Unsupported multisampled texture type");
+        }
+        return "texture_multisampled_2d<f32>";
+    }
+    std::string_view dimension;
+    switch (desc.type) {
+    case Color1D: dimension = "1d"; break;
+    case Color2D: dimension = "2d"; break;
+    case ColorArray2D: dimension = "2d_array"; break;
+    case Color3D: dimension = "3d"; break;
+    case ColorCube: dimension = "cube"; break;
+    case ColorArrayCube: dimension = "cube_array"; break;
+    default:
+        throw std::invalid_argument("Unsupported sampled texture dimension");
+    }
+    if (!desc.is_depth) {
+        return format("texture_{}<f32>", dimension);
+    }
+    if (desc.type == Color1D || desc.type == Color3D) {
+        throw std::invalid_argument("Unsupported depth texture dimension");
+    }
+    return format("texture_depth_{}", dimension);
+}
+
+// WGSL requires sample and gather offsets to be constant expressions. Recreate
+// the vector from the folded IR components instead of referencing an SSA local.
+std::string ConstantOffset(const IR::Value& offset, IR::Opcode expected, size_t first = 0) {
+    const auto* vector = offset.TryInstRecursive();
+    if (!vector || vector->GetOpcode() != expected) {
+        throw std::invalid_argument("Expected a constant vector for texture offset");
+    }
+    const size_t width = expected == CompositeConstructU32x3 ? 3 : 2;
+    std::string result = format(", vec{}<i32>(", width);
+    for (size_t i = 0; i < width; ++i) {
+        const auto component = vector->Arg(first + i).Resolve();
+        if (!component.IsImmediate() || component.Type() != IR::Type::U32) {
+            throw std::invalid_argument("Dynamic texture sampling offset");
+        }
+        const auto value = static_cast<i32>(component.U32());
+        if (value < -8 || value > 7) {
+            throw std::invalid_argument("Texture sampling offset is outside [-8, 7]");
+        }
+        result += format("{}{}", i ? ", " : "", value);
+    }
+    return result + ")";
+}
+
+std::string SampleOffset(TextureType type, const IR::Value& offset) {
+    if (offset.IsEmpty()) {
+        return {};
+    }
+    if (type != Color2D && type != ColorArray2D && type != Color3D) {
+        throw std::invalid_argument("Unsupported sampling offset for texture dimension");
+    }
+    return ConstantOffset(offset, type == Color3D ? CompositeConstructU32x3 : CompositeConstructU32x2);
+}
+
+std::string Dimensions(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot) {
+    std::string dims = desc.is_multisample
+        ? format("textureDimensions(tex{})", slot)
+        : format("textureDimensions(tex{}, {})", slot, Value(inst.Arg(1)));
+    switch (desc.type) {
+    case Color1D:
+        dims += ", 0u, 0u";
+        break;
+    case ColorArray2D:
+    case ColorArrayCube:
+        dims += format(", textureNumLayers(tex{})", slot);
+        break;
+    case Color3D:
+        break;
+    default:
+        dims += ", 0u";
+        break;
+    }
+    std::string mips = "0u";
+    if (!inst.Arg(2).U1()) {
+        mips = desc.is_multisample ? "1u" : format("textureNumLevels(tex{})", slot);
+    }
+    return format("vec4<u32>({}, {})", dims, mips);
+}
+
+std::string Fetch(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot) {
+    if (desc.type == ColorCube || desc.type == ColorArrayCube || desc.is_depth) {
+        throw std::invalid_argument("Unsupported texel fetch on cube or comparison texture");
+    }
+    const auto coord = Value(inst.Arg(1));
+    std::string texel = desc.type == ColorArray2D ? coord + ".xy" : coord;
+    if (!inst.Arg(2).IsEmpty()) {
+        // Fold literal adds here because WGSL rejects overflowing constant
+        // expressions. At runtime, unsigned coordinate addition wraps.
+        if (desc.type == Color1D && inst.Arg(1).IsImmediate() && inst.Arg(2).IsImmediate()) {
+            texel = format("{}u", inst.Arg(1).U32() + inst.Arg(2).U32());
+        } else {
+            texel += " + " + Value(inst.Arg(2));
+        }
+    }
+    if (desc.type == ColorArray2D) {
+        texel += ", " + coord + ".z";
+    }
+    const bool has_sample_index = !inst.Arg(4).IsEmpty();
+    if (desc.is_multisample != has_sample_index) {
+        throw std::invalid_argument("Inconsistent multisample texture access");
+    }
+    const auto index = Value(inst.Arg(desc.is_multisample ? 4 : 3));
+    return format("textureLoad(tex{}, {}, {})", slot, texel, index);
+}
+
+std::string Sample(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot, bool fragment) {
+    const auto flags = inst.Flags<IR::TextureInstInfo>();
+    const auto op = inst.GetOpcode();
+    const bool compare = op == ImageSampleDrefImplicitLod || op == ImageSampleDrefExplicitLod ||
+                         op == ImageGatherDref;
+    if (desc.is_multisample || desc.is_depth != compare || flags.has_lod_clamp) {
+        throw std::invalid_argument("Unsupported texture sampling mode");
+    }
+    const auto coord = Value(inst.Arg(1));
+    std::string args = format("tex{}, samp{}, ", slot, slot);
+    if (desc.type == ColorArray2D) {
+        args += format("{}.xy, i32({}.z)", coord, coord);
+    } else if (desc.type == ColorArrayCube) {
+        args += format("{}.xyz, i32({}.w)", coord, coord);
+    } else {
+        args += coord;
+    }
+    const auto offset = [&](size_t i) { return SampleOffset(desc.type, inst.Arg(i)); };
+    switch (op) {
+    case ImageSampleImplicitLod:
+        // Maxwell uses mip zero outside the fragment stage.
+        if (!fragment) {
+            return format("textureSampleLevel({}, 0.0{})", args, offset(3));
+        }
+        if (flags.has_bias) {
+            if (desc.type == Color1D) {
+                throw std::invalid_argument("Bias on a 1D texture sample");
+            }
+            return format("textureSampleBias({}, {}{})", args, Value(inst.Arg(2)), offset(3));
+        }
+        return format("textureSample({}{})", args, offset(3));
+    case ImageSampleExplicitLod:
+        return format("textureSampleLevel({}, {}{})", args, Value(inst.Arg(2)), offset(3));
+    case ImageSampleDrefImplicitLod:
+    case ImageSampleDrefExplicitLod: {
+        const auto lod = inst.Arg(3).Resolve();
+        const bool zero = lod.IsImmediate() && lod.Type() == IR::Type::F32 && lod.F32() == 0.0f;
+        if (flags.has_bias || (op == ImageSampleDrefExplicitLod && !zero)) {
+            throw std::invalid_argument("WGSL depth comparison requires implicit LOD or level zero");
+        }
+        const bool level_zero = !fragment || op == ImageSampleDrefExplicitLod;
+        return format("textureSampleCompare{}({}, {}{})", level_zero ? "Level" : "",
+                      args, Value(inst.Arg(2)), offset(4));
+    }
+    case ImageGather:
+    case ImageGatherDref: {
+        if (desc.type == Color1D || desc.type == Color3D) {
+            throw std::invalid_argument("Unsupported texture gather dimension");
+        }
+        const auto gather = compare
+            ? format("textureGatherCompare({}, {}", args, Value(inst.Arg(4)))
+            : format("textureGather({}, {}", flags.gather_component.Value(), args);
+        if (inst.Arg(3).IsEmpty()) {
+            return gather + offset(2) + ")";
+        }
+        if (desc.type != Color2D && desc.type != ColorArray2D) {
+            throw std::invalid_argument("Per-texel gather offsets require a 2D texture");
+        }
+        // TLD4.PTP selects the minimum (u,v) texel of four separate footprints.
+        // WGSL puts that texel in the last component of each gather.
+        std::string result = "vec4<f32>(";
+        for (size_t i = 0; i < 4; ++i) {
+            const auto delta = ConstantOffset(inst.Arg(2 + i / 2), CompositeConstructU32x4,
+                                              2 * (i % 2));
+            result += format("{}{}{}).w", i ? ", " : "", gather, delta);
+        }
+        return result + ")";
+    }
+    case ImageGradient: {
+        // Maxwell packs derivatives as (du/dx, du/dy, dv/dx, dv/dy).
+        const auto grad = Value(inst.Arg(2));
+        if (flags.num_derivatives == 2 && (desc.type == Color2D || desc.type == ColorArray2D)) {
+            return format("textureSampleGrad({}, {}.xz, {}.yw{})", args, grad, grad, offset(3));
+        }
+        if (flags.num_derivatives == 3 && desc.type == Color3D) {
+            // The IR folding pass puts (dw/dx, dw/dy) in the offset operand.
+            return format("textureSampleGrad({0}, vec3<f32>({1}.xz, {2}.x), "
+                          "vec3<f32>({1}.yw, {2}.y))", args, grad, Value(inst.Arg(3)));
+        }
+        throw std::invalid_argument("Unsupported texture gradient dimension");
+    }
+    default:
+        throw std::invalid_argument(format("Unsupported texture opcode {}", IR::NameOf(op)));
+    }
+}
+
+} // namespace
+
+void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
+    const auto& info = program.info;
+    if (!info.image_descriptors.empty() || !info.image_buffer_descriptors.empty() ||
+        !info.texture_buffer_descriptors.empty()) {
+        throw std::invalid_argument("No WebGPU binding for storage images or texture buffers");
+    }
+    out.texture_count = 0;
+    out.texture_cbuf_offsets.clear();
+    for (const auto& desc : info.texture_descriptors) {
+        if (!desc.count || desc.count > kMaxTextures - out.texture_count) {
+            throw std::invalid_argument("Invalid texture count for WebGPU");
+        }
+        if (desc.has_secondary || desc.shift_left) {
+            throw std::invalid_argument("Split or shifted texture handles are unsupported");
+        }
+        if (desc.cbuf_index >= 16 || (desc.cbuf_offset & 3u) || desc.size_shift > 15 ||
+            (desc.count > 1 && desc.size_shift < 2)) {
+            throw std::invalid_argument("Invalid texture handle bank, offset or stride");
+        }
+        const auto type = TextureDeclaration(desc);
+        for (u32 i = 0; i < desc.count; ++i) {
+            const auto offset = static_cast<u64>(desc.cbuf_offset) + (i << desc.size_shift);
+            if (offset >= 0x10000) {
+                throw std::invalid_argument("Texture handle exceeds constant buffer");
+            }
+            const auto slot = out.texture_count++;
+            out.texture_cbuf_offsets.push_back(static_cast<u32>(offset));
+            out.wgsl += format("@group(1) @binding({}) var tex{}: {};\n", 2 * slot, slot, type);
+            out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * slot + 1,
+                               slot, desc.is_depth ? "sampler_comparison" : "sampler");
+        }
+    }
+}
+
+std::string EmitTexture(const Shader::IR::Program& program, const Shader::IR::Inst& inst) {
+    const auto& descriptors = program.info.texture_descriptors;
+    const auto flags = inst.Flags<IR::TextureInstInfo>();
+    const auto index = flags.descriptor_index.Value();
+    if (index >= descriptors.size() || descriptors[index].type != flags.type) {
+        throw std::invalid_argument("Invalid texture descriptor index or dimension");
+    }
+    const auto& desc = descriptors[index];
+    u32 base = 0;
+    for (u32 i = 0; i < index; ++i) {
+        base += descriptors[i].count;
+    }
+    const auto emit = [&](u32 slot) {
+        switch (inst.GetOpcode()) {
+        case ImageQueryDimensions: return Dimensions(desc, inst, slot);
+        case ImageFetch: return Fetch(desc, inst, slot);
+        case ImageQueryLod:
+            throw std::invalid_argument("WGSL has no texture LOD query");
+        default: return Sample(desc, inst, slot, program.stage == Shader::Stage::Fragment);
+        }
+    };
+
+    // Core WebGPU has no indexed sampler arrays. Sample each pair in uniform
+    // control flow so a varying index does not invalidate implicit derivatives.
+    auto result = emit(base);
+    if (desc.count > 1) {
+        const auto selector = Value(inst.Arg(0));
+        for (u32 i = 1; i < desc.count; ++i) {
+            result = format("select({}, {}, {} == {}u)", result, emit(base + i), selector, i);
+        }
+    }
+    return result;
+}
+
+} // namespace wasmnx::gpu::wgsl

@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(shader_recompiler LANGUAGES CXX)
+endif()
+
+if(NOT TARGET fmt::fmt)
+    set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(../dynarmic/externals/fmt fmt EXCLUDE_FROM_ALL)
+    target_compile_definitions(fmt PUBLIC FMT_CONSTEVAL=)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(fmt PUBLIC -Wno-deprecated-literal-operator)
+    endif()
+    if(EMSCRIPTEN)
+        target_compile_options(fmt PRIVATE -sMEMORY64=1)
+    endif()
+endif()
+
+# Keep the platform-specific host backends out of the portable IR library.
+file(GLOB_RECURSE shader_sources CONFIGURE_DEPENDS
+    shader_recompiler/frontend/*.cpp
+    shader_recompiler/ir_opt/*.cpp)
+add_library(shader_recompiler STATIC ${shader_sources})
+target_compile_features(shader_recompiler PUBLIC cxx_std_20)
+target_include_directories(shader_recompiler PUBLIC . compat)
+target_link_libraries(shader_recompiler PUBLIC fmt::fmt)
+target_precompile_headers(shader_recompiler PRIVATE shader_recompiler/precompiled_headers.h)
+if(EMSCRIPTEN)
+    target_compile_options(shader_recompiler PUBLIC -sMEMORY64=1 -msimd128 -mrelaxed-simd -fwasm-exceptions)
+    target_link_options(shader_recompiler PUBLIC -sMEMORY64=1 -fwasm-exceptions)
+endif()

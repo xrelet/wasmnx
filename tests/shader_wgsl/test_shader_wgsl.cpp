@@ -1,0 +1,134 @@
+#include <fstream>
+#include <initializer_list>
+#include <iostream>
+#include <stdexcept>
+
+#include "maxwell_fixtures.hpp"
+#include "shader_wgsl/maxwell_to_wgsl.hpp"
+
+#ifdef __EMSCRIPTEN__
+static_assert(sizeof(void*) == 8, "These tests require Emscripten MEMORY64");
+#ifndef __wasm_relaxed_simd__
+#error Expected relaxed SIMD
+#endif
+#endif
+
+namespace {
+using namespace wasmnx;
+using namespace wasmnx::gpu;
+using namespace wasmnx::gpu::fixtures;
+
+constexpr MaxwellShaderOptions compute{.workgroup_size = {32, 1, 1}, .compute_shared_memory_size = 128};
+
+void Check(bool ok, const std::string& message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+void Translate(const std::string& name, std::span<const u8> bytes, u32 stage, u32 cbuf, u32 ssbo,
+               const std::vector<u32>& textures, std::initializer_list<std::string_view> expected,
+               const MaxwellShaderOptions& options = {}) {
+    std::cout << "Compiling " << name << std::endl;
+    const auto out = CompileMaxwellShaderToWgsl(bytes, stage, options);
+    Check(out.cbuf_mask == cbuf, name + " uniform buffer mask");
+    Check(out.ssbo_mask == ssbo, name + " storage buffer mask");
+    Check(out.texture_count == textures.size() && out.texture_cbuf_offsets == textures,
+          name + " texture metadata");
+    Check(out.wgsl.find("fn main(") != std::string::npos, name + " missing entry point");
+    Check(out.wgsl == CompileMaxwellShaderToWgsl(bytes, stage, options).wgsl, name + " unstable output");
+    std::ofstream file{name + ".wgsl"};
+    file << out.wgsl;
+    file.close();
+    Check(file.good(), name + " failed to write WGSL");
+    for (const auto token : expected) {
+        Check(out.wgsl.find(token) != std::string::npos, name + " missing " + std::string{token});
+    }
+}
+
+void Reject(std::span<const u8> bytes, u32 stage, const MaxwellShaderOptions& options = {}) {
+    try {
+        (void)CompileMaxwellShaderToWgsl(bytes, stage, options);
+    } catch (const std::exception& e) {
+        Check(*e.what() != '\0', "Missing translation diagnostic");
+        return;
+    }
+    throw std::runtime_error("Invalid shader compiled successfully");
+}
+
+void CheckFailures() {
+    Reject({}, 2);
+    Reject(Vertex(), 3);
+    Reject(Fragment(), 0);
+    Reject(Compute(), 1);
+    auto truncated = Vertex();
+    truncated.pop_back();
+    Reject(truncated, 0);
+    Reject(Binary({0, kExit}), 2);
+    Reject(Binary({0x50b0000000070f00}), 2); // No EXIT
+    Reject(Binary({0xe24000004007000f}), 2); // BRA outside the shader
+    Reject(Binary({0xe2400fffff07000f}), 2); // BRA to itself, no reachable EXIT
+    Reject(Binary({0xe2600fffff070000, kExit}), 2); // Recursive CAL
+    Reject(Vertex(16), 0); // First binding reserved for storage
+    Reject(Vertex(31), 0); // Outside the Maxwell constant buffer table
+    Reject(Compute(), 2, {.workgroup_size = {32, 32, 1}});
+    Reject(SharedCompute(), 2, {.compute_shared_memory_size = 0});
+    Reject(Binary({0xef9500003907ff04, 0xeedc200000070402, kExit}), 2); // NVN slot 8
+}
+
+void Run() {
+    Translate("vertex", Vertex(), 0, 8, 0, {},
+              {"@vertex", "@location(1)", "@builtin(position)", "@group(0) @binding(3)",
+               "array<vec4<u32>, 2>", " * ", " + ", "result.attr0.x"});
+    Translate("vertex_last", Vertex(15), 0, 1u << 15, 0, {},
+              {"@group(0) @binding(15)", "result.position.y = -result.position.y;"},
+              {.flip_y = true, .depth_minus_one_to_one = false});
+    Translate("fragment", Fragment(), 1, 0, 0, {32, 40},
+              {"@fragment", "@group(1) @binding(0)", "@group(1) @binding(1)",
+               "@group(1) @binding(2)", "@group(1) @binding(3)", "textureSample(tex0, samp0",
+               "textureSampleLevel(tex1, samp1", "result.color0.w"});
+    Translate("conditional", ConditionalFragment(), 1, 0, 0, {},
+              {"@interpolate(flat)", "@builtin(frag_depth)", "@builtin(sample_mask)",
+               "if (", "incoming_", "1065353216u", "4294967295u"});
+    Translate("discard", DiscardFragment(), 1, 0, 0, {}, {"if (", "discard;"});
+    Translate("fetch", FetchFragment(), 1, 0, 0, {32},
+              {"textureDimensions(", "textureLoad(", "_ = samp0;"});
+    Translate("gather", GatherFragment(), 1, 0, 0, {32}, {"textureGather(2, tex0, samp0"});
+    Translate("depth", DepthCompareFragment(), 1, 0, 0, {32},
+              {"@interpolate(linear)", "texture_depth_2d", "sampler_comparison", "textureSampleCompare"});
+    Translate("compute", Compute(), 2, 1, 1, {},
+              {"@compute @workgroup_size(32, 1, 1)", "@builtin(local_invocation_id)",
+               "@builtin(workgroup_id)", "@group(0) @binding(0)", "@group(0) @binding(16)",
+               "var<storage, read_write>", "sb0["}, compute);
+    Translate("loop", LoopCompute(), 2, 1, 1, {}, {"loop {", "incoming_", "break;", "sb0["}, compute);
+    Translate("local", LocalCompute(), 2, 3, 1, {},
+              {"@binding(1)", "cb1: array<vec4<u32>, 4096>", "local_mem: array<u32, 2>", "extractBits"},
+              {.workgroup_size = {32, 1, 1}, .compute_local_memory_size = 8});
+    Translate("shared", SharedCompute(), 2, 1, 1, {},
+              {"var<workgroup> scratch: array<u32, 32>", "workgroupBarrier()", " ^ "}, compute);
+    Translate("atomic", AtomicCompute(), 2, 1, 1, {},
+              {"array<atomic<u32>>", "atomicAdd(&sb0["}, compute);
+    Translate("shared_atomic", SharedAtomicCompute(), 2, 1, 1, {},
+              {"var<workgroup> scratch: array<atomic<u32>", "atomicAdd(&scratch["}, compute);
+    Translate("sparse", SparseCompute(), 2, 1, 128, {},
+              {"@group(0) @binding(23)", "extractBits(bitcast<i32>", "atomicCompareExchangeWeak", "insertBits"});
+    Translate("warp", WarpCompute(), 2, 1, 1, {},
+              {"@builtin(local_invocation_index)", "ballot(thread_id,", "shuffle(thread_id,"},
+              {.workgroup_size = {48, 1, 1}});
+    CheckFailures();
+    const auto simple = CompileMaxwellShaderToWgsl(Compute(), 2);
+    Check(simple.wgsl.find("@workgroup_size(1, 1, 1)") != std::string::npos,
+          "Default workgroup size or recovery after failure");
+}
+} // namespace
+
+int main() {
+    try {
+        Run();
+        std::cout << "Shader translation and rejection tests passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}
