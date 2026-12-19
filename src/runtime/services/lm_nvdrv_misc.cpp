@@ -301,19 +301,49 @@ private:
     KEventPair event_;
 };
 
+class FriendNotificationService final : public IService {
+public:
+    FriendNotificationService() : event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "INotificationService"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 1:  // Clear
+                return svc_result::kSuccess;
+            case 2:  // Pop -> 0x10 zero bytes
+                ctx.resp.PushZero(0x10);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
 class FriendFactoryService final : public IService {
 public:
-    const char* Name() const override { return "friend:u"; }
+    explicit FriendFactoryService(const char* name = "friend:u") : name_(name) {}
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // CreateFriendService
+                return ctx.PushInterface(std::make_shared<FriendSessionService>());
             case 1:  // CreateNotificationService
+                return ctx.PushInterface(std::make_shared<FriendNotificationService>());
+            case 2:  // CreateDaemonSuspendSessionService
                 return ctx.PushInterface(std::make_shared<FriendSessionService>());
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    const char* name_;
 };
 
 // ============================================================================
@@ -453,8 +483,14 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
         kernel.RegisterService("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
         kernel.RegisterService("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
         kernel.RegisterService("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
-        kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>(); });
+        kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
+        kernel.RegisterService("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
         kernel.RegisterService("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
+        kernel.RegisterService("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
+        kernel.RegisterService("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });
+        kernel.RegisterService("nifm:s",   []() { return std::make_shared<NifmStaticService>(); });
+        kernel.RegisterService("bsd:a",    []() { return std::make_shared<GenericStubService>("bsd:a"); });
+        kernel.RegisterService("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
         kernel.RegisterService("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
     }
 }

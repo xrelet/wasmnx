@@ -2,11 +2,15 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/types.hpp"
@@ -86,6 +90,23 @@ struct SharedFontEntryInfo {
     bool loaded = false;
 };
 
+// Installed title metadata served via ns:am2 (qlaunch Home Menu grid & control data)
+struct InstalledTitleEntry {
+    u64 title_id = 0;
+    std::string name;
+    std::string author;
+    std::string display_version;
+    std::vector<u8> nacp_raw;      // 0x4000 bytes (synthesized if empty)
+    std::vector<u8> icon_jpeg;     // JPEG bytes for Home Menu icon
+};
+
+// Captures a game/applet's request to launch an LLE Library Applet (swkbd, miiEdit, playerSelect, etc.)
+struct PendingLibraryAppletRequest {
+    u32 applet_id = 0;
+    u32 mode = 0;
+    std::vector<std::vector<u8>> in_data_buffers;
+};
+
 // Central Horizon HLE Service Registry & Shared State
 class HorizonServices {
 public:
@@ -94,6 +115,60 @@ public:
 
     ServiceProfile Profile() const { return profile_; }
     bool AllowSystemAppletServices() const { return profile_ == ServiceProfile::SystemApplet; }
+
+    // Title registry (served via ns:am2 for Home Menu & application control data)
+    void RegisterTitle(InstalledTitleEntry entry);
+    const std::vector<InstalledTitleEntry>& Titles() const { return titles_; }
+    const InstalledTitleEntry* FindTitle(u64 title_id) const;
+    void ClearTitles();
+    static std::vector<u8> BuildDefaultNacp(std::string_view name,
+                                            std::string_view author,
+                                            std::string_view version,
+                                            u64 title_id = 0);
+
+    // SystemVersion 0x100-byte binary blob (served via set:sys GetFirmwareVersion / GetFirmwareVersion2)
+    void AttachSystemVersion(std::span<const u8> raw_0x100);
+    const std::array<u8, 0x100>& SystemVersionRaw() const { return system_version_raw_; }
+
+    // Library Applet IStorage channels (used by swkbd, miiEdit, playerSelect, controller, error)
+    void PushLibraryAppletInData(std::vector<u8> data);
+    void UnpopLibraryAppletInData(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopLibraryAppletInData();
+
+    void PushLibraryAppletOutData(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopLibraryAppletOutData();
+
+    void PushLibraryAppletInteractiveInData(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopLibraryAppletInteractiveInData();
+
+    void PushLibraryAppletInteractiveOutData(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopLibraryAppletInteractiveOutData();
+
+    void PushLibraryAppletExtraStorage(std::vector<u8> data);
+    void UnpopLibraryAppletExtraStorage(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopLibraryAppletExtraStorage();
+
+    KEventPair& LibraryAppletInDataEvent() { return lib_applet_in_data_event_; }
+    KEventPair& LibraryAppletInteractiveInDataEvent() { return lib_applet_interactive_in_event_; }
+    KEventPair& LibraryAppletExtraStorageEvent() { return lib_applet_extra_storage_event_; }
+
+    // Title launch capture (when qlaunch asks IApplicationCreator / IHomeMenuFunctions to launch a game)
+    void SetRequestedLaunchTitleId(u64 title_id) { requested_launch_title_id_.store(title_id, std::memory_order_release); }
+    u64 RequestedLaunchTitleId() const { return requested_launch_title_id_.load(std::memory_order_acquire); }
+    void ClearRequestedLaunchTitleId() { requested_launch_title_id_.store(0, std::memory_order_release); }
+
+    // Pending library applet launch requests initiated by callers via ILibraryAppletCreator
+    void EnqueuePendingLibraryAppletRequest(PendingLibraryAppletRequest req);
+    const std::vector<PendingLibraryAppletRequest>& PendingLibraryAppletRequests() const { return pending_lib_applet_reqs_; }
+    std::optional<PendingLibraryAppletRequest> PopPendingLibraryAppletRequest();
+
+    // Active system/library applet kind (e.g. 0x0F/0x03=qlaunch, 0x11=swkbd, 0x12=miiEdit, 0x10=playerSelect, 0x0C=controller, 0x0E=error)
+    void SetSystemAppletKind(u32 applet_id) { system_applet_kind_ = applet_id; }
+    u32 SystemAppletKind() const { return system_applet_kind_; }
+    u32 EffectiveSystemAppletKind() const;
+
+    void SetLibraryAppletExitRequested(bool v) { lib_applet_exit_requested_.store(v, std::memory_order_release); }
+    bool LibraryAppletExitRequested() const { return lib_applet_exit_requested_.load(std::memory_order_acquire); }
 
     // Attach packed 0x1100000 SharedFont image from FirmwarePackage (Track C)
     void AttachSharedFont(std::span<const u8> packed_image, const std::array<SharedFontEntryInfo, 6>& entries);
@@ -134,14 +209,22 @@ public:
     u8 OperationMode() const { return operation_mode_; }
     void SetOperationMode(u8 mode) { operation_mode_ = mode; }  // 0=Handheld, 1=Docked
 
-    // Default user UID (128-bit Switch account ID)
+    // Default user UID (128-bit Switch account ID) & profile nickname
     std::array<u8, 16> DefaultUserId() const { return default_uid_; }
+    std::string AccountNickname() const;
+    void SetAccountNickname(std::string nickname);
 
-    // Language & settings
+    // Language & system settings
     u64 LanguageCode() const { return language_code_; }  // e.g. "en-US\0\0\0"
+    void SetLanguageCode(u64 lang) { language_code_ = lang; }
+    i32 ColorSetId() const { return color_set_id_; }
+    void SetColorSetId(i32 id) { color_set_id_ = id; }
+    std::string DeviceNickname() const;
+    void SetDeviceNickname(std::string nickname);
 
 private:
     void RegisterAll();
+    void InitDefaultSystemVersion();
 
     HorizonKernel& kernel_;
     ServiceProfile profile_ = ServiceProfile::Application;
@@ -166,8 +249,28 @@ private:
     AudioRingBuffer audio_ring_;
     std::unique_ptr<video::VideoSubsystem> video_;
 
+    // System Applet & Library Applet shared state
+    mutable std::mutex applet_mutex_;
+    std::vector<InstalledTitleEntry> titles_;
+    std::array<u8, 0x100> system_version_raw_{};
+    std::deque<std::vector<u8>> lib_applet_in_data_;
+    std::deque<std::vector<u8>> lib_applet_out_data_;
+    std::deque<std::vector<u8>> lib_applet_interactive_in_;
+    std::deque<std::vector<u8>> lib_applet_interactive_out_;
+    std::deque<std::vector<u8>> lib_applet_extra_storage_;
+    KEventPair lib_applet_in_data_event_;
+    KEventPair lib_applet_interactive_in_event_;
+    KEventPair lib_applet_extra_storage_event_;
+    std::atomic<u64> requested_launch_title_id_{0};
+    std::vector<PendingLibraryAppletRequest> pending_lib_applet_reqs_;
+    u32 system_applet_kind_ = 0;
+    std::atomic<bool> lib_applet_exit_requested_{false};
+
     u8 operation_mode_ = 0;  // 0 = Handheld, 1 = Docked
     u64 language_code_ = 0x00000053552D6E65ULL;  // "en-US" little-endian
+    i32 color_set_id_ = 1;  // 0 = BasicWhite, 1 = BasicBlack
+    std::string device_nickname_ = "WasmNX";
+    std::string account_nickname_ = "WasmNX";
     std::array<u8, 16> default_uid_{
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x57, 0x41, 0x53, 0x4D, 0x4E, 0x58, 0x00, 0x01
@@ -183,5 +286,6 @@ void RegisterAmServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterAudrenServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& services);
+void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& services);
 
 }  // namespace wasmnx::runtime

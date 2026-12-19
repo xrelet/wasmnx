@@ -149,83 +149,6 @@ private:
     HorizonServices& services_;
 };
 
-struct FirmwareVersionStruct {
-    u8 major = 18;
-    u8 minor = 1;
-    u8 micro = 0;
-    u8 pad0 = 0;
-    u8 rev_major = 0;
-    u8 rev_minor = 0;
-    u8 pad1[2]{};
-    char platform[0x20] = "NX";
-    char version_hash[0x40] = "wasmnx0000000000000000000000000000000000";
-    char display_version[0x18] = "18.1.0";
-    char display_title[0x80] = "Nintendo Switch Firmware 18.1.0";
-};
-static_assert(sizeof(FirmwareVersionStruct) == 0x100);
-
-class SetSysService final : public IService {
-public:
-    const char* Name() const override { return "set:sys"; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 3:    // GetFirmwareVersion
-            case 4: {  // GetFirmwareVersion2
-                FirmwareVersionStruct fv{};
-                if (ctx.OutPointerSize(0) > 0) {
-                    ctx.WriteOutPointer(&fv, sizeof(fv), 0);
-                } else {
-                    ctx.WriteOutAutoBuffer(&fv, sizeof(fv), 0);
-                }
-                return svc_result::kSuccess;
-            }
-            case 23: {  // GetColorSetId -> i32 (0 = BasicWhite, 1 = BasicBlack)
-                ctx.resp.Push<i32>(color_set_id_);
-                return svc_result::kSuccess;
-            }
-            case 24: {  // SetColorSetId
-                color_set_id_ = ctx.req.ReadArgOr<i32>(0, 0);
-                return svc_result::kSuccess;
-            }
-            case 35: {  // GetVibrationMasterVolume -> f32
-                ctx.resp.Push<f32>(1.0f);
-                return svc_result::kSuccess;
-            }
-            case 37: {  // GetSettingsItemValueSize -> u64
-                ctx.resp.Push<u64>(0);
-                return svc_result::kSuccess;
-            }
-            case 38: {  // GetSettingsItemValue -> u64 actual_size
-                ctx.resp.Push<u64>(0);
-                return svc_result::kSuccess;
-            }
-            case 53: {  // GetDeviceTimeZoneLocationName -> char[0x24]
-                char tz[0x24] = "UTC";
-                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), tz, tz + sizeof(tz));
-                return svc_result::kSuccess;
-            }
-            case 62: {  // GetDebugModeFlag -> bool
-                ctx.resp.Push<u8>(0);
-                return svc_result::kSuccess;
-            }
-            case 68: {  // GetSerialNumber -> char[0x18]
-                char sn[0x18] = "XAW00000000000";
-                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), sn, sn + sizeof(sn));
-                return svc_result::kSuccess;
-            }
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    i32 color_set_id_ = 1;  // Dark theme
-};
-
-// ============================================================================
-// time:u / time:s / time:a / time:r
-// ============================================================================
 i64 CurrentPosixSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -253,6 +176,280 @@ struct SystemClockContext {
     SteadyClockTimePoint steady_time_point{};
 };
 static_assert(sizeof(SystemClockContext) == 0x20);
+
+struct TvSettingsStruct {
+    u32 flags = 0;
+    u32 tv_resolution = 0;      // Auto
+    u32 hdmi_content_type = 4;  // Game
+    u32 rgb_range = 1;          // Full
+    u32 cmu_mode = 0;           // None
+    f32 tv_underscan = 1.0f;
+    f32 tv_gamma = 1.0f;
+    f32 contrast_ratio = 1.0f;
+};
+static_assert(sizeof(TvSettingsStruct) == 0x20);
+
+struct SleepSettingsStruct {
+    u32 flags = 0;
+    u32 handheld_sleep_plan = 5;  // Never
+    u32 console_sleep_plan = 5;   // Never
+};
+static_assert(sizeof(SleepSettingsStruct) == 0x0C);
+
+struct NotificationSettingsStruct {
+    u32 flags = 0;
+    u32 volume = 1;  // Low
+    u32 head_hour = 9;
+    u32 head_minute = 0;
+    u32 tail_hour = 21;
+    u32 tail_minute = 0;
+};
+static_assert(sizeof(NotificationSettingsStruct) == 0x18);
+
+struct HomeMenuSchemeStruct {
+    u32 main_color = 0xFF2D2D2Du;
+    u32 back_color = 0xFF1E1E1Eu;
+    u32 sub_color = 0xFF3A3A3Au;
+    u32 bezel_color = 0xFF101010u;
+    u32 extra_color = 0xFF00C3E3u;
+};
+static_assert(sizeof(HomeMenuSchemeStruct) == 0x14);
+
+class SetSysService final : public IService {
+public:
+    explicit SetSysService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "set:sys"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // SetLanguageCode(u64 lang)
+                u64 lang = ctx.req.ReadArgOr<u64>(0, services_.LanguageCode());
+                if (lang != 0) services_.SetLanguageCode(lang);
+                return svc_result::kSuccess;
+            }
+            case 3:    // GetFirmwareVersion (0x100 bytes; clears revision_minor byte [5])
+            case 4: {  // GetFirmwareVersion2 (exact 0x100 bytes)
+                auto fv = services_.SystemVersionRaw();
+                if (ctx.req.command_id == 3) {
+                    fv[5] = 0;
+                }
+                if (ctx.OutPointerSize(0) > 0) {
+                    ctx.WriteOutPointer(fv.data(), fv.size(), 0);
+                } else {
+                    ctx.WriteOutAutoBuffer(fv.data(), fv.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 7: {  // GetLockScreenFlag -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 9: {  // GetBacklightSettings -> 0x2C bytes
+                std::array<u8, 0x2C> bl{};
+                f32 one = 1.0f;
+                std::memcpy(bl.data() + 4, &one, sizeof(one));
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), bl.begin(), bl.end());
+                return svc_result::kSuccess;
+            }
+            case 13: {  // GetExternalSteadyClockSourceId -> ClockSourceId (16 bytes)
+                SteadyClockTimePoint tp{};
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(),
+                                         tp.clock_source_id.begin(), tp.clock_source_id.end());
+                return svc_result::kSuccess;
+            }
+            case 14:  // SetExternalSteadyClockSourceId
+            case 40:  // SetTvSettings
+            case 54:  // SetDeviceTimeZoneLocationName
+            case 72:  // SetSleepSettings
+            case 105: // SetExternalSteadyClockInternalOffset
+            case 151: // SetDeviceTimeZoneLocationUpdatedTime
+                return svc_result::kSuccess;
+            case 15:    // GetUserSystemClockContext
+            case 58: {  // GetNetworkSystemClockContext
+                SystemClockContext c{};
+                c.offset = CurrentPosixSeconds() - CurrentSteadySeconds();
+                c.steady_time_point.time_point = CurrentSteadySeconds();
+                ctx.resp.Push(c);
+                return svc_result::kSuccess;
+            }
+            case 17: {  // GetAccountSettings -> AccountSettings (4 bytes)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 19: {  // GetAudioVolume -> AudioVolume (8 bytes)
+                ctx.resp.Push<f32>(1.0f);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 23: {  // GetColorSetId -> i32 (0 = BasicWhite, 1 = BasicBlack)
+                ctx.resp.Push<i32>(services_.ColorSetId());
+                return svc_result::kSuccess;
+            }
+            case 24: {  // SetColorSetId
+                services_.SetColorSetId(ctx.req.ReadArgOr<i32>(0, 1));
+                return svc_result::kSuccess;
+            }
+            case 29: {  // GetNotificationSettings -> NotificationSettings (0x18 bytes)
+                NotificationSettingsStruct ns{};
+                ctx.resp.Push(ns);
+                return svc_result::kSuccess;
+            }
+            case 31: {  // GetAccountNotificationSettings -> i32 count = 0
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            }
+            case 35: {  // GetVibrationMasterVolume -> f32
+                ctx.resp.Push<f32>(vibration_master_volume_);
+                return svc_result::kSuccess;
+            }
+            case 36: {  // SetVibrationMasterVolume
+                vibration_master_volume_ = ctx.req.ReadArgOr<f32>(0, 1.0f);
+                return svc_result::kSuccess;
+            }
+            case 37: {  // GetSettingsItemValueSize -> u64
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 38: {  // GetSettingsItemValue -> u64 actual_size
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 39: {  // GetTvSettings -> TvSettings (0x20 bytes)
+                TvSettingsStruct tv{};
+                ctx.resp.Push(tv);
+                return svc_result::kSuccess;
+            }
+            case 41: {  // GetAccountNotificationSettings (alt) -> i32 count = 0
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            }
+            case 43: {  // GetAudioOutputMode -> i32 (1 = Stereo)
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 47:    // GetForceMuteOnHeadphoneRemoved / GetQuestFlag -> bool (false)
+            case 49: {  // GetQuestFlag -> bool (false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 51: {  // GetInitialSystemAppletProgramId -> u64 (qlaunch)
+                ctx.resp.Push<u64>(0x0100000000001000ULL);
+                return svc_result::kSuccess;
+            }
+            case 52: {  // GetOverlayDispProgramId -> u64
+                ctx.resp.Push<u64>(0x010000000000100CULL);
+                return svc_result::kSuccess;
+            }
+            case 53: {  // GetDeviceTimeZoneLocationName -> char[0x24]
+                char tz[0x24] = "UTC";
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), tz, tz + sizeof(tz));
+                return svc_result::kSuccess;
+            }
+            case 60: {  // IsUserSystemClockAutomaticCorrectionEnabled -> bool
+                ctx.resp.Push<u8>(1);
+                return svc_result::kSuccess;
+            }
+            case 62: {  // GetDebugModeFlag -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 68: {  // GetSerialNumber -> char[0x18]
+                char sn[0x18] = "XAW00000000000";
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), sn, sn + sizeof(sn));
+                return svc_result::kSuccess;
+            }
+            case 71: {  // GetSleepSettings -> SleepSettings (0x0C bytes)
+                SleepSettingsStruct ss{};
+                ctx.resp.Push(ss);
+                return svc_result::kSuccess;
+            }
+            case 77: {  // GetDeviceNickName -> OutBuf(0x80)
+                std::array<u8, 0x80> nick{};
+                std::string cur = services_.DeviceNickname();
+                std::size_t n = std::min<std::size_t>(cur.size(), nick.size() - 1);
+                std::memcpy(nick.data(), cur.data(), n);
+                if (ctx.OutAutoBufferSize(0) > 0) {
+                    ctx.WriteOutAutoBuffer(nick.data(), nick.size(), 0);
+                } else {
+                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), nick.begin(), nick.end());
+                }
+                return svc_result::kSuccess;
+            }
+            case 78: {  // SetDeviceNickName(InBuf 0x80)
+                std::string nick = ctx.ReadInPath(0);
+                if (!nick.empty()) services_.SetDeviceNickname(std::move(nick));
+                return svc_result::kSuccess;
+            }
+            case 79: {  // GetProductModel -> i32 (1 = NX)
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 90: {  // GetMiiAuthorId -> Uuid (16 bytes)
+                auto uid = services_.DefaultUserId();
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uid.begin(), uid.end());
+                return svc_result::kSuccess;
+            }
+            case 106: {  // GetExternalSteadyClockInternalOffset -> i64
+                ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            }
+            case 118:    // GetPrimaryAlbumStorage / ThemeId
+            case 168: {  // GetThemeId -> 0x80 bytes
+                if (ctx.OutAutoBufferSize(0) > 0) {
+                    std::array<u8, 0x80> theme{};
+                    ctx.WriteOutAutoBuffer(theme.data(), theme.size(), 0);
+                } else if (ctx.req.command_id == 168) {
+                    ctx.resp.PushZero(0x80);
+                } else {
+                    ctx.resp.Push<i32>(0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 138:    // GetWebInspectorFlag -> bool
+            case 186: {  // GetMemoryUsageRateFlag -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 139:    // GetAllowedSslHosts -> i32 count = 0
+            case 315: {  // GetHttpAuthConfigs -> i32 count = 0
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            }
+            case 140: {  // GetHostFsMountPoint -> OutBuf(0x100)
+                std::array<u8, 0x100> mp{};
+                ctx.WriteOutAutoBuffer(mp.data(), mp.size(), 0);
+                return svc_result::kSuccess;
+            }
+            case 150:    // GetDeviceTimeZoneLocationUpdatedTime -> SteadyClockTimePoint (0x18)
+            case 152: {  // GetUserSystemClockAutomaticCorrectionUpdatedTime -> SteadyClockTimePoint (0x18)
+                SteadyClockTimePoint tp{};
+                tp.time_point = CurrentSteadySeconds();
+                ctx.resp.Push(tp);
+                return svc_result::kSuccess;
+            }
+            case 154:    // GetWirelessLanEnableFlag / GetPlatformRegion -> i32(1)
+            case 187: {  // GetPlatformRegion -> i32 (1 = Global)
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 174: {  // GetHomeMenuScheme -> HomeMenuScheme (0x14 bytes)
+                HomeMenuSchemeStruct scheme{};
+                ctx.resp.Push(scheme);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+    f32 vibration_master_volume_ = 1.0f;
+};
+
+// ============================================================================
+// time:u / time:s / time:a / time:r
+// ============================================================================
 
 struct CalendarTime {
     i16 year = 2026;
@@ -437,33 +634,88 @@ private:
 };
 
 // ============================================================================
-// acc:u0 / acc:u1
+// acc:u0 / acc:u1 / acc:su
 // ============================================================================
 struct AccountProfileBase {
     std::array<u8, 16> uid{};
     u64 last_edit_timestamp = 0;
-    char nickname[32] = "WasmNX";
+    char nickname[32]{};
 };
 static_assert(sizeof(AccountProfileBase) == 0x38);
 
-class AccountProfileService final : public IService {
+AccountProfileBase MakeAccountProfileBase(const HorizonServices& services, std::array<u8, 16> uid) {
+    AccountProfileBase base{};
+    base.uid = uid;
+    std::string nick = services.AccountNickname();
+    if (nick.empty()) nick = "WasmNX";
+    std::size_t n = std::min<std::size_t>(nick.size(), sizeof(base.nickname) - 1);
+    std::memcpy(base.nickname, nick.data(), n);
+    return base;
+}
+
+class AccountNotifierService final : public IService {
 public:
-    explicit AccountProfileService(std::array<u8, 16> uid) : uid_(uid) {}
-    const char* Name() const override { return "IProfile"; }
+    AccountNotifierService() : event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "acc::INotifier"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetSystemEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
+class AccountAsyncContextService final : public IService {
+public:
+    AccountAsyncContextService() : event_(KEventPair::Create(true)) {}
+    const char* Name() const override { return "acc::IAsyncContext"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetSystemEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 1:  // Cancel
+            case 3:  // GetResult
+                return svc_result::kSuccess;
+            case 2:  // HasDone -> bool
+                ctx.resp.Push<u8>(1);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
+class AccountProfileService : public IService {
+public:
+    AccountProfileService(HorizonServices& services, std::array<u8, 16> uid, bool editor = false)
+        : services_(services), uid_(uid), editor_(editor) {}
+    const char* Name() const override { return editor_ ? "IProfileEditor" : "IProfile"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // Get -> out ProfileBase + OutPointer(0x80 UserData)
-                AccountProfileBase base{};
-                base.uid = uid_;
+                AccountProfileBase base = MakeAccountProfileBase(services_, uid_);
                 ctx.resp.Push(base);
                 std::array<u8, 0x80> user_data{};
-                ctx.WriteOutPointer(user_data.data(), user_data.size(), 0);
+                if (ctx.OutPointerSize(0) > 0) {
+                    ctx.WriteOutPointer(user_data.data(), user_data.size(), 0);
+                } else {
+                    ctx.WriteOutAutoBuffer(user_data.data(), user_data.size(), 0);
+                }
                 return svc_result::kSuccess;
             }
             case 1: {  // GetBase -> out ProfileBase
-                AccountProfileBase base{};
-                base.uid = uid_;
+                AccountProfileBase base = MakeAccountProfileBase(services_, uid_);
                 ctx.resp.Push(base);
                 return svc_result::kSuccess;
             }
@@ -475,46 +727,92 @@ public:
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
             }
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    std::array<u8, 16> uid_;
-};
-
-class AccountManagerForAppService final : public IService {
-public:
-    const char* Name() const override { return "IManagerForApplication"; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 0:  // CheckAvailability
-            case 160:  // StoreOpenContext
-                return svc_result::kSuccess;
-            case 1:  // GetAccountId -> u64
-                ctx.resp.Push<u64>(0x0000000100000001ULL);
-                return svc_result::kSuccess;
-            case 130: {  // GetNintendoAccountUserResourceCacheForApplication
-                ctx.resp.Push<u64>(0x0000000100000001ULL);
-                std::array<u8, 0x68> cache{};
-                ctx.WriteOutPointer(cache.data(), cache.size(), 0);
+            case 100:    // IProfileEditor::Store(ProfileBase, InPointer UserData)
+            case 101: {  // IProfileEditor::StoreWithImage(ProfileBase, InPointer UserData, InBuf Image)
+                if (editor_) {
+                    AccountProfileBase base{};
+                    if (ctx.req.ReadArg(0, base)) {
+                        base.nickname[sizeof(base.nickname) - 1] = '\0';
+                        if (base.nickname[0] != '\0') {
+                            services_.SetAccountNickname(base.nickname);
+                        }
+                    }
+                }
                 return svc_result::kSuccess;
             }
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    HorizonServices& services_;
+    std::array<u8, 16> uid_;
+    bool editor_ = false;
+};
+
+class AccountManagerService final : public IService {
+public:
+    explicit AccountManagerService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:    // CheckAvailability
+            case 160:  // StoreOpenContext
+                return svc_result::kSuccess;
+            case 1:    // GetAccountId -> u64
+            case 120:  // GetNintendoAccountId -> u64
+                ctx.resp.Push<u64>(0x0000000100000001ULL);
+                return svc_result::kSuccess;
+            case 2:    // EnsureIdTokenCacheAsync -> IAsyncContext
+            case 140:  // SyncAccountInfoAsync -> IAsyncContext
+                return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
+            case 3: {  // LoadIdTokenCache -> u32 size
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 130: {  // GetNintendoAccountUserResourceCacheForApplication
+                ctx.resp.Push<u64>(0x0000000100000001ULL);
+                std::array<u8, 0x68> cache{};
+                ctx.WriteOutPointer(cache.data(), cache.size(), 0);
+                return svc_result::kSuccess;
+            }
+            case 200: {  // IsLinkedWithNintendoAccount -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
 };
 
 class AccountService final : public IService {
 public:
-    explicit AccountService(HorizonServices& services) : services_(services) {}
-    const char* Name() const override { return "acc:u0"; }
+    AccountService(HorizonServices& services, const char* name, bool is_system_service)
+        : services_(services), name_(name), is_system_service_(is_system_service) {}
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
         auto uid = services_.DefaultUserId();
+        auto write_single_uid = [&]() {
+            u64 cap = ctx.OutPointerSize(0);
+            if (cap == 0) cap = ctx.OutAutoBufferSize(0);
+            if (cap >= 16) {
+                std::vector<u8> buf(static_cast<std::size_t>(cap), 0);
+                std::memcpy(buf.data(), uid.data(), 16);
+                if (ctx.OutPointerSize(0) > 0) {
+                    ctx.WriteOutPointer(buf.data(), buf.size(), 0);
+                } else {
+                    ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
+                }
+            }
+        };
+
         switch (ctx.req.command_id) {
             case 0: {  // GetUserCount -> i32
                 ctx.resp.Push<i32>(1);
@@ -528,20 +826,10 @@ public:
             }
             case 2:    // ListAllUsers
             case 3:    // ListOpenUsers
+            case 60:   // ListOpenContextStoredUsers (acc:u1/su)
             case 131:  // ListOpenContextStoredUsers
-            case 141: {  // ListQualifiedUsers
-                // Write default UID into C pointer buffer (16 bytes per UID, rest zeroed)
-                u64 cap = ctx.OutPointerSize(0);
-                if (cap == 0) cap = ctx.OutAutoBufferSize(0);
-                if (cap >= 16) {
-                    std::vector<u8> buf(static_cast<std::size_t>(cap), 0);
-                    std::memcpy(buf.data(), uid.data(), 16);
-                    if (ctx.OutPointerSize(0) > 0) {
-                        ctx.WriteOutPointer(buf.data(), buf.size(), 0);
-                    } else {
-                        ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
-                    }
-                }
+            case 141: {  // ListQualifiedUsers (acc:u0)
+                write_single_uid();
                 return svc_result::kSuccess;
             }
             case 4:    // GetLastOpenedUser -> Uid (16 bytes)
@@ -550,24 +838,77 @@ public:
                 return svc_result::kSuccess;
             }
             case 5: {  // GetProfile(Uid) -> IProfile
-                return ctx.PushInterface(std::make_shared<AccountProfileService>(uid));
+                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, uid, false));
+            }
+            case 6: {  // GetProfileDigest(Uid) -> 16 bytes
+                ctx.resp.PushZero(16);
+                return svc_result::kSuccess;
             }
             case 50: {  // IsUserRegistrationRequestPermitted -> bool
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             }
-            case 100:  // InitializeApplicationInfo
-            case 140:  // InitializeApplicationInfoRestricted
-            case 160:  // InitializeApplicationInfoV2
+            case 100: {  // acc:u0 InitializeApplicationInfo; acc:u1/su GetUserRegistrationNotifier
+                if (is_system_service_) {
+                    return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+                }
+                return svc_result::kSuccess;
+            }
+            case 101: {  // acc:u0 GetBaasAccountManagerForApplication; acc:u1/su GetUserStateChangeNotifier
+                if (is_system_service_) {
+                    return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+                }
+                return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForApplication"));
+            }
+            case 102: {  // GetBaasAccountManagerForSystemService(Uid) -> IManagerForSystemService
+                return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForSystemService"));
+            }
+            case 103:    // GetBaasUserAvailabilityChangeNotifier -> INotifier
+            case 104: {  // GetProfileUpdateNotifier(Uid) -> INotifier
+                return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+            }
+            case 105: {  // CheckNetworkServiceAvailabilityAsync -> IAsyncContext
+                return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
+            }
             case 110:  // StoreSaveDataThumbnail
             case 111:  // ClearSaveDataThumbnail
+            case 112:  // LoadSaveDataThumbnail
+            case 160:  // InitializeApplicationInfoV2
+            case 200:  // BeginUserRegistration
+            case 201:  // CompleteUserRegistration
+            case 202:  // CancelUserRegistration
+            case 203:  // DeleteUser
+            case 204:  // SetUserPosition
+            case 206:  // CompleteUserRegistrationForcibly
+            case 299:  // SuspendBackgroundDaemon
                 return svc_result::kSuccess;
-            case 101:  // GetBaasAccountManagerForApplication / GetManagerForApplication
+            case 113: {  // GetSaveDataThumbnailExistence -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
             case 130:  // LoadOpenContext
-                return ctx.PushInterface(std::make_shared<AccountManagerForAppService>());
+                return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForApplication"));
+            case 140: {  // acc:u0 InitializeApplicationInfoRestricted; acc:u1/su ListQualifiedUsers
+                if (is_system_service_) {
+                    write_single_uid();
+                }
+                return svc_result::kSuccess;
+            }
             case 150: {  // IsUserAccountSwitchLocked -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
+            }
+            case 190: {  // GetUserLastOpenedApplication -> u32, u64
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 205: {  // GetProfileEditor(Uid) -> IProfileEditor
+                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, uid, true));
+            }
+            case 250: {  // GetBaasAccountAdministrator(Uid) -> IAdministrator
+                return ctx.PushInterface(std::make_shared<AccountManagerService>("IAdministrator"));
             }
             default:
                 return svc_result::kSuccess;
@@ -576,6 +917,8 @@ public:
 
 private:
     HorizonServices& services_;
+    const char* name_;
+    bool is_system_service_ = false;
 };
 
 }  // namespace
@@ -585,14 +928,21 @@ void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& servi
     kernel.RegisterService("apm:p", [&services]() { return std::make_shared<ApmManagerService>(services); });
     kernel.RegisterService("set", [&services]() { return std::make_shared<SetService>(services); });
     kernel.RegisterService("time:u", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:u"); });
-    kernel.RegisterService("acc:u0", [&services]() { return std::make_shared<AccountService>(services); });
+    kernel.RegisterService("acc:u0", [&services]() {
+        return std::make_shared<AccountService>(services, "acc:u0", false);
+    });
 
     if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("set:sys", []() { return std::make_shared<SetSysService>(); });
+        kernel.RegisterService("set:sys", [&services]() { return std::make_shared<SetSysService>(services); });
         kernel.RegisterService("time:s", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:s"); });
         kernel.RegisterService("time:a", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:a"); });
         kernel.RegisterService("time:r", [&kernel]() { return std::make_shared<TimeStaticService>(kernel, "time:r"); });
-        kernel.RegisterService("acc:u1", [&services]() { return std::make_shared<AccountService>(services); });
+        kernel.RegisterService("acc:u1", [&services]() {
+            return std::make_shared<AccountService>(services, "acc:u1", true);
+        });
+        kernel.RegisterService("acc:su", [&services]() {
+            return std::make_shared<AccountService>(services, "acc:su", true);
+        });
     }
 }
 

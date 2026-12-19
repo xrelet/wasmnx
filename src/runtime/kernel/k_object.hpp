@@ -177,6 +177,25 @@ public:
     MemoryPermission OwnerPermission() const { return owner_perm_; }
     const std::vector<PAddr>& PhysicalPages() const { return phys_pages_; }
 
+    // Direct host read from backing physical pages (works even when owner permission is None)
+    bool ReadHost(u64 offset, void* dst, u64 size) const {
+        if (!mem_ || offset + size > size_) return false;
+        u8* out = static_cast<u8*>(dst);
+        u64 cur = offset;
+        u64 rem = size;
+        while (rem > 0) {
+            std::size_t p_idx = static_cast<std::size_t>(cur >> abi::kPageShift);
+            if (p_idx >= phys_pages_.size()) return false;
+            u64 p_off = cur & abi::kPageMask;
+            u64 chunk = std::min(rem, abi::kPageSize - p_off);
+            std::memcpy(out, mem_->RamData() + phys_pages_[p_idx] + p_off, static_cast<std::size_t>(chunk));
+            out += chunk;
+            cur += chunk;
+            rem -= chunk;
+        }
+        return true;
+    }
+
 private:
     GuestMemory* mem_ = nullptr;
     VAddr owner_va_ = 0;

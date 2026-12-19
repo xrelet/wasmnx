@@ -22,6 +22,29 @@ Result IpcContext::PushInterface(std::shared_ptr<IService> sub_svc) {
     return PushMoveHandle(std::move(sub_session));
 }
 
+std::shared_ptr<IService> IpcContext::PopInInterface(std::size_t idx) const {
+    if (req.is_domain) {
+        if (idx >= req.in_object_ids.size()) return nullptr;
+        return session.GetDomainObject(req.in_object_ids[idx]);
+    }
+    Handle h = kInvalidHandle;
+    bool from_move = false;
+    if (idx < req.move_handles.size()) {
+        h = req.move_handles[idx];
+        from_move = true;
+    } else if (idx < req.copy_handles.size()) {
+        h = req.copy_handles[idx];
+    } else {
+        return nullptr;
+    }
+    auto client_sess = kernel.Process().Handles().Get<KClientSession>(h);
+    auto svc = client_sess ? client_sess->RootService() : nullptr;
+    if (from_move && client_sess) {
+        kernel.Process().Handles().Close(h);
+    }
+    return svc;
+}
+
 Result IpcContext::PushCopyHandle(std::shared_ptr<KAutoObject> obj) {
     Handle h = kInvalidHandle;
     Result r = kernel.Process().Handles().Add(std::move(obj), h);
