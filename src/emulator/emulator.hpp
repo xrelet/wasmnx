@@ -44,6 +44,17 @@ struct TrampolineModule {
     u32 next_free_slot = 1;
 };
 
+struct ExtractedNspMetadata {
+    u64 title_id = 0;
+    u32 version = 0;
+    std::string name;
+    std::string author;
+    std::string display_version;
+    std::vector<u8> cnmt_raw;
+    std::vector<u8> nacp_raw;
+    std::vector<u8> icon_jpeg;
+};
+
 // Unified WasmNX full-stack emulator engine.
 // Combines GuestMemory (zero-copy WASM64 ram + mirrored pt), HorizonKernel, HorizonServices
 // (with Track B audren DSP + Track C firmware SharedFont), NvnDispatcher (with Track A Yuzu
@@ -66,8 +77,32 @@ public:
     gpu::NvnDispatcher& Gpu() { return gpu_; }
     const runtime::LoadedProcessInfo& ProcessInfo() const { return proc_info_; }
 
-    // Configure optional firmware ZIP (extracts SharedFonts -> attaches to pl:u)
+    // Configure optional firmware ZIP (extracts SharedFonts -> pl:u, SystemVersion -> set:sys)
     bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
+
+    // Load any Switch System / Library Applet (e.g. qlaunch 0x0100000000001000, swkbd 0x1008, miiEdit 0x1009)
+    // directly from an attached or provided Firmware.*.zip archive with auto-detected static NVN hooks.
+    bool LoadFirmwareApplet(u64 program_id,
+                            std::span<const u8> zip_bytes,
+                            std::string_view prod_keys_text);
+
+    // Register installed titles in ns:am2 for Home Menu (qlaunch) display.
+    bool RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
+                       std::string_view display_version, std::span<const u8> icon_jpeg = {});
+    bool RegisterVgcTitle(u64 title_id, u32 version, bool inserted,
+                          std::string_view name, std::string_view author,
+                          std::string_view display_version,
+                          std::span<const u8> nacp_raw = {},
+                          std::span<const u8> icon_jpeg = {});
+    void ClearTitles();
+    bool RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
+                                    std::string_view prod_keys_text);
+    bool ExtractNspMetadata(std::span<const u8> nsp_bytes,
+                            std::string_view prod_keys_text,
+                            ExtractedNspMetadata& out);
+    static bool ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
+                                           runtime::fs::KeyStore& keys,
+                                           ExtractedNspMetadata& out);
 
     // Load a single standalone NSO (e.g. Track D guest test NSOs)
     bool LoadSingleNso(std::string_view name, std::span<const u8> nso_bytes,

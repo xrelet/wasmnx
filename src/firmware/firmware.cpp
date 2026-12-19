@@ -167,6 +167,7 @@ void FirmwarePackage::Reset() {
     shared_fonts_.Reset();
     zip_reader_ = ZipReader{};
     applets_.clear();
+    system_data_entries_.clear();
     scanned_nca_count_ = 0;
     decrypted_nca_count_ = 0;
     last_error_.clear();
@@ -174,7 +175,8 @@ void FirmwarePackage::Reset() {
 
 bool FirmwarePackage::LoadFromZipMemory(std::span<const u8> zip_bytes,
                                         const runtime::fs::KeyStore& keys) {
-    auto storage = std::make_shared<runtime::fs::MemoryStorage>(zip_bytes.data(), zip_bytes.size());
+    auto storage = std::make_shared<runtime::fs::MemoryStorage>(
+        std::vector<u8>(zip_bytes.begin(), zip_bytes.end()));
     return LoadFromZipStorage(std::move(storage), keys);
 }
 
@@ -227,6 +229,13 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         });
     };
 
+    auto record_system_data = [&](u64 data_id, const std::string& entry_name, u64 nca_size) {
+        auto it = system_data_entries_.find(data_id);
+        if (it == system_data_entries_.end() || nca_size > it->second.nca_size) {
+            system_data_entries_[data_id] = SystemDataEntryInfo{entry_name, nca_size};
+        }
+    };
+
     for (const auto& entry : zip_reader_.Entries()) {
         if (entry.is_directory) continue;
         if (!EndsWithCaseInsensitive(entry.name, ".nca")) continue;
@@ -276,6 +285,9 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
             }
 
             if (peek_type != runtime::fs::NcaContentType::Data) continue;
+            if (peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
+                record_system_data(peek_pid, entry.name, entry.uncompressed_size);
+            }
             if (peek_pid != kSystemVersionProgramId &&
                 peek_pid != kTimeZoneBinaryProgramId &&
                 !IsFontSystemDataProgramId(peek_pid)) {
@@ -302,6 +314,9 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         }
 
         if (nca.ContentType() != runtime::fs::NcaContentType::Data) continue;
+        if (nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
+            record_system_data(pid, entry.name, entry.uncompressed_size);
+        }
 
         if (pid == kSystemVersionProgramId) {
             runtime::fs::RomFs romfs;
@@ -425,6 +440,44 @@ bool FirmwarePackage::LoadApplet(u64 program_id,
     }
     out.romfs_storage = nca.OpenRomFsStorage(nullptr);
     return true;
+}
+
+bool FirmwarePackage::HasSystemData(u64 data_id) const {
+    return system_data_entries_.find(data_id) != system_data_entries_.end();
+}
+
+std::vector<u64> FirmwarePackage::SystemDataIds() const {
+    std::vector<u64> ids;
+    ids.reserve(system_data_entries_.size());
+    for (const auto& kv : system_data_entries_) {
+        ids.push_back(kv.first);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+std::shared_ptr<runtime::fs::IStorage> FirmwarePackage::OpenSystemDataRomFs(
+    u64 data_id, const runtime::fs::KeyStore& keys) const {
+    if (!zip_reader_.IsOpen() || !keys.HasHeaderKey()) {
+        return nullptr;
+    }
+    auto it = system_data_entries_.find(data_id);
+    if (it == system_data_entries_.end()) {
+        return nullptr;
+    }
+    const ZipEntry* ze = zip_reader_.FindEntry(it->second.nca_entry);
+    if (!ze) {
+        return nullptr;
+    }
+    auto nca_storage = zip_reader_.OpenEntryStorage(*ze);
+    if (!nca_storage) {
+        return nullptr;
+    }
+    runtime::fs::Nca nca;
+    if (!nca.Open(std::move(nca_storage), keys)) {
+        return nullptr;
+    }
+    return nca.OpenRomFsStorage(nullptr);
 }
 
 bool FirmwarePackage::ExtractSystemVersion(const runtime::fs::RomFs& romfs) {

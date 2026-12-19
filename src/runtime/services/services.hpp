@@ -90,14 +90,18 @@ struct SharedFontEntryInfo {
     bool loaded = false;
 };
 
-// Installed title metadata served via ns:am2 (qlaunch Home Menu grid & control data)
+// Installed title metadata served via ns:am2 (qlaunch Home Menu grid, VGC status & control data)
 struct InstalledTitleEntry {
     u64 title_id = 0;
+    u32 version = 0x70000;
+    bool vgc_inserted = true;      // true = NSP mounted (inserted VGC); false = cached metadata only (ejected VGC)
+    i64 last_updated = 0;          // timestamp for sorting ListApplicationRecord descending
     std::string name;
     std::string author;
     std::string display_version;
     std::vector<u8> nacp_raw;      // 0x4000 bytes (synthesized if empty)
     std::vector<u8> icon_jpeg;     // JPEG bytes for Home Menu icon
+    std::vector<u8> cnmt_raw;      // optional raw .cnmt bytes
 };
 
 // Captures a game/applet's request to launch an LLE Library Applet (swkbd, miiEdit, playerSelect, etc.)
@@ -181,6 +185,11 @@ public:
     std::shared_ptr<fs::IStorage> RomFsStorage() const { return romfs_storage_; }
     std::shared_ptr<fs::RomFs> MountedRomFs() const { return romfs_; }
 
+    // On-demand Firmware SystemData RomFS provider (for fsp-srv OpenDataStorageByDataId)
+    using SystemDataRomFsProvider = std::function<std::shared_ptr<fs::IStorage>(u64 data_id)>;
+    void SetSystemDataRomFsProvider(SystemDataRomFsProvider provider);
+    std::shared_ptr<fs::IStorage> OpenSystemDataRomFs(u64 data_id) const;
+
     // Virtual SD & SaveData access
     std::shared_ptr<VirtualFileSystem> SaveDataFs() const { return save_fs_; }
     std::shared_ptr<VirtualFileSystem> SdCardFs() const { return sd_fs_; }
@@ -234,6 +243,8 @@ private:
 
     std::shared_ptr<fs::IStorage> romfs_storage_;
     std::shared_ptr<fs::RomFs> romfs_;
+    SystemDataRomFsProvider system_data_provider_;
+    mutable std::map<u64, std::shared_ptr<fs::IStorage>> system_data_cache_;
     std::shared_ptr<VirtualFileSystem> save_fs_;
     std::shared_ptr<VirtualFileSystem> sd_fs_;
 

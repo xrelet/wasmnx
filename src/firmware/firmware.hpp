@@ -134,6 +134,13 @@ public:
     const FirmwareAppletInfo* FindApplet(u64 program_id) const;
     bool LoadApplet(u64 program_id, const runtime::fs::KeyStore& keys, FirmwareAppletPackage& out) const;
 
+    // On-demand decryption & RomFS mount for any SystemData NCA (e.g. 0100000000000800..0830)
+    // served via fsp-srv OpenDataStorageByDataId.
+    bool HasSystemData(u64 data_id) const;
+    std::vector<u64> SystemDataIds() const;
+    std::shared_ptr<runtime::fs::IStorage> OpenSystemDataRomFs(
+        u64 data_id, const runtime::fs::KeyStore& keys) const;
+
     std::size_t ScannedNcaCount() const { return scanned_nca_count_; }
     std::size_t DecryptedNcaCount() const { return decrypted_nca_count_; }
     const std::string& LastError() const { return last_error_; }
@@ -153,6 +160,11 @@ private:
 
     ZipReader zip_reader_{};
     std::vector<FirmwareAppletInfo> applets_;
+    struct SystemDataEntryInfo {
+        std::string nca_entry;
+        u64 nca_size = 0;
+    };
+    std::unordered_map<u64, SystemDataEntryInfo> system_data_entries_;
 
     std::size_t scanned_nca_count_ = 0;
     std::size_t decrypted_nca_count_ = 0;

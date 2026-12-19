@@ -763,6 +763,22 @@ void TestRealFirmware23_6_0(const std::string& fw_zip_path, const std::string& p
         }
     }
 
+    // Verify SystemData RomFS on-demand indexing & mounting (for fsp-srv OpenDataStorageByDataId)
+    CHECK(fw.HasSystemData(FirmwarePackage::kSystemVersionProgramId));
+    CHECK(fw.HasSystemData(FirmwarePackage::kTimeZoneBinaryProgramId));
+    CHECK(fw.HasSystemData(FirmwarePackage::kFontStandardId));
+    CHECK(fw.SystemDataIds().size() >= 10);
+    {
+        auto sysver_st = fw.OpenSystemDataRomFs(FirmwarePackage::kSystemVersionProgramId, keys);
+        CHECK(sysver_st != nullptr && sysver_st->GetSize() > 0);
+        if (sysver_st) {
+            runtime::fs::RomFs sysver_rfs;
+            CHECK(sysver_rfs.Open(sysver_st));
+            auto f = sysver_rfs.OpenFile("/file");
+            CHECK(f != nullptr && f->GetSize() >= sizeof(SystemVersionRaw));
+        }
+    }
+
     // Verify LoadApplet on qlaunch, swkbd, miiEdit (checking non-empty raw_nsos, npdm_bytes, romfs_storage)
     const u64 load_check_pids[] = {
         0x0100000000001000ULL,  // qlaunch

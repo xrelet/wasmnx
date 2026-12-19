@@ -124,6 +124,7 @@ private:
 
     std::array<bool, abi::kMaxThreads> thread_slots_{};
     u64 next_thread_id_ = 1;
+    VAddr user_exception_ctx_va_ = 0;
 
     std::unordered_map<std::string, std::shared_ptr<KClientPort>> named_ports_;
     std::unordered_map<std::string, ServiceFactory> services_;

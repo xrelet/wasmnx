@@ -1,6 +1,7 @@
 #include "runtime/services/services.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace wasmnx::runtime {
@@ -55,6 +56,8 @@ public:
                 ctx.resp.PushZero(0x40);
                 return svc_result::kSuccess;
             }
+            case 10:  // BatchRead (FW 23.0.0+ IStorageForBatchRead)
+                return fs_result::kUnsupportedOperation;
             default:
                 return sf_result::kUnknownCommandId;
         }
@@ -415,6 +418,21 @@ public:
     Result HandleCommand(IpcContext&) override { return svc_result::kSuccess; }
 };
 
+class SaveDataInfoReaderService final : public IService {
+public:
+    const char* Name() const override { return "ISaveDataInfoReader"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // ReadSaveDataInfo -> (i64 count, OutBuf SaveDataInfo[0x60])
+                ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
 // ============================================================================
 // fsp-srv (IFileSystemProxy)
 // ============================================================================
@@ -448,12 +466,47 @@ public:
             case 53:  // OpenReadOnlySaveDataFileSystem
             case 64:  // OpenSaveDataInternalStorageFileSystem
                 return ctx.PushInterface(std::make_shared<VirtualFileSystemService>(services_.SaveDataFs()));
+            case 60:  // OpenSaveDataInfoReader
+            case 61:  // OpenSaveDataInfoReaderBySaveDataSpaceId
+            case 62:  // OpenSaveDataInfoReaderOnlyCacheStorage
+            case 65:  // OpenSaveDataInfoReaderWithFilter
+                return ctx.PushInterface(std::make_shared<SaveDataInfoReaderService>());
             case 200:  // OpenDataStorageByCurrentProcess -> RomFS IStorage
-            case 201:  // OpenDataStorageByProgramId
-            case 202:  // OpenDataStorageByDataId
             case 203:  // OpenPatchDataStorageByCurrentProcess
             case 205:  // OpenDataStorageWithProgramIndex
+            case 210:  // OpenDataStorageByCurrentProcessForBatchRead (FW 23.0.0+)
+            case 212:  // OpenDataStorageWithProgramIndexForBatchRead (FW 23.0.0+)
+            case 213:  // OpenDataStorageByPathForBatchRead (FW 23.0.0+)
                 return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));
+            case 201:  // OpenDataStorageByProgramId(u64 program_id)
+            case 211: { // OpenDataStorageByProgramIdForBatchRead(u64 program_id)
+                u64 pid = ctx.req.ReadArgOr<u64>(0, 0);
+                if (pid != 0 && pid != ctx.kernel.Process().ProgramId()) {
+                    if (auto sys_st = services_.OpenSystemDataRomFs(pid)) {
+                        return ctx.PushInterface(std::make_shared<StorageService>(std::move(sys_st)));
+                    }
+                }
+                return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));
+            }
+            case 202: {  // OpenDataStorageByDataId(u8 storage_id @ 0, u64 data_id @ 8)
+                u64 data_id = ctx.req.ReadArgOr<u64>(8, 0);
+                if (data_id != 0) {
+                    if (auto sys_st = services_.OpenSystemDataRomFs(data_id)) {
+                        char b[96];
+                        std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> mounted (%llu B)",
+                                      static_cast<unsigned long long>(data_id),
+                                      static_cast<unsigned long long>(sys_st->GetSize()));
+                        ctx.kernel.AppendLog(b);
+                        return ctx.PushInterface(std::make_shared<StorageService>(std::move(sys_st)));
+                    }
+                    char b[96];
+                    std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> NOT FOUND",
+                                  static_cast<unsigned long long>(data_id));
+                    ctx.kernel.AppendLog(b);
+                    return fs_result::kPathNotFound;
+                }
+                return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));
+            }
             case 601:  // QuerySaveDataTotalSize
                 ctx.resp.Push<i64>(16LL * 1024 * 1024);
                 return svc_result::kSuccess;

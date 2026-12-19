@@ -1328,7 +1328,7 @@ void TestSystemAppletServices() {
                       resp));
         CHECK(resp.result.IsSuccess());
         CHECK(mem.ReadOr<u64>(view_out_va + 0x00) == kSonicTid);
-        CHECK(mem.ReadOr<u32>(view_out_va + 0x0C) == 1u);
+        CHECK(mem.ReadOr<u32>(view_out_va + 0x0C) == 0x401f17u);
 
         // IsAnyApplicationEntityInstalled (cmd 1300), CountApplicationContentMeta (600), Total/FreeSpace (47/48), Event (2)
         CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(1300).Push<u64>(kSonicTid), resp));
@@ -1772,6 +1772,367 @@ void TestSystemAppletServices() {
     std::printf("  PASS\n");
 }
 
+void TestVgcAndQlaunchRuntime() {
+    std::printf("[Test] VGC ns:am2, SvcSleepThread, SystemData fsp-srv, set:sys FW 20-23.5...\n");
+
+    // 1. SvcSleepThread, SvcWaitProcessWideKeyAtomic/Signal, SvcSignalEvent quirk, SvcGetInfo(20)
+    {
+        GuestMemory mem(16 * 1024 * 1024);
+        HorizonKernel kernel(mem);
+        kernel.Process().SetProgramId(0x0100000000001000ULL);  // qlaunch (system applet)
+
+        Handle main_h = kInvalidHandle;
+        std::shared_ptr<KThread> main_t;
+        CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x20000, 44, 0, main_h, &main_t).IsSuccess());
+        main_t->SetState(ThreadState::Running);
+        abi::CpuContext* ctx = mem.GetCpuContext(main_t->Slot());
+        CHECK(ctx != nullptr);
+
+        // Positive ns sleep -> ThreadState::Waiting + IsSleeping() + HaltReason::Yield
+        ctx->halt_reason = 0;
+        ctx->x[0] = 10'000'000ULL;  // 10 ms
+        kernel.DispatchSvc(ctx, 0x0B);
+        CHECK(ctx->halt_reason == static_cast<u32>(abi::HaltReason::Yield));
+        CHECK(main_t->State() == ThreadState::Waiting);
+        CHECK(main_t->IsSleeping());
+
+        // PollWaitingThreads(expire_earliest_timeout_if_stalled=true) wakes sleeping thread
+        CHECK(kernel.PollWaitingThreads(true) >= 1);
+        CHECK(main_t->State() == ThreadState::Running);
+        CHECK(!main_t->IsSleeping());
+
+        // Zero / negative ns -> cooperative yield while staying Running
+        for (i64 yield_arg : {0LL, -1LL, -2LL}) {
+            ctx->halt_reason = 0;
+            ctx->x[0] = static_cast<u64>(yield_arg);
+            kernel.DispatchSvc(ctx, 0x0B);
+            CHECK(ctx->halt_reason == static_cast<u32>(abi::HaltReason::Yield));
+            CHECK(main_t->State() == ThreadState::Running);
+            CHECK(!main_t->IsSleeping());
+        }
+
+        // SvcSignalEvent invalid handle quirk: kSuccess for system applet (01000000000010xx),
+        // kInvalidHandle for retail application
+        ctx->x[0] = kInvalidHandle;
+        kernel.DispatchSvc(ctx, 0x11);
+        CHECK(Result{static_cast<u32>(ctx->x[0])}.IsSuccess());
+
+        kernel.Process().SetProgramId(0x01009AA000FAA000ULL);  // Retail title
+        ctx->x[0] = kInvalidHandle;
+        kernel.DispatchSvc(ctx, 0x11);
+        CHECK(Result{static_cast<u32>(ctx->x[0])} == svc_result::kInvalidHandle);
+        kernel.Process().SetProgramId(0x0100000000001000ULL);
+
+        // SvcWaitProcessWideKeyAtomic / SvcSignalProcessWideKey cv_key flag maintenance
+        CHECK(mem.MapPages(abi::kHeapRegionBase, 0x10000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+        const VAddr mtx_va = abi::kHeapRegionBase + 0x100;
+        const VAddr cv_va  = abi::kHeapRegionBase + 0x104;
+        CHECK(mem.Write<u32>(mtx_va, main_h));
+        CHECK(mem.Write<u32>(cv_va, 0u));
+
+        ctx->halt_reason = 0;
+        ctx->x[0] = mtx_va;
+        ctx->x[1] = cv_va;
+        ctx->x[2] = main_h;
+        ctx->x[3] = static_cast<u64>(-1LL);
+        kernel.DispatchSvc(ctx, 0x1C);
+        CHECK(main_t->State() == ThreadState::Waiting);
+        CHECK(mem.ReadOr<u32>(cv_va) == 1u);
+
+        // Create second thread to signal the process-wide key
+        Handle t2_h = kInvalidHandle;
+        std::shared_ptr<KThread> t2;
+        CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x40000, 44, 0, t2_h, &t2).IsSuccess());
+        t2->SetState(ThreadState::Running);
+        abi::CpuContext* ctx2 = mem.GetCpuContext(t2->Slot());
+        ctx2->x[0] = cv_va;
+        ctx2->x[1] = 1;
+        kernel.DispatchSvc(ctx2, 0x1D);
+        CHECK(Result{static_cast<u32>(ctx2->x[0])}.IsSuccess());
+        CHECK(main_t->State() == ThreadState::Running);
+        CHECK(mem.ReadOr<u32>(cv_va) == 0u);
+
+        // SvcGetInfo(20) UserExceptionContextAddress maps a readable/writable page
+        ctx->x[1] = 20;
+        ctx->x[2] = 0;
+        ctx->x[3] = 0;
+        kernel.DispatchSvc(ctx, 0x29);
+        CHECK(Result{static_cast<u32>(ctx->x[0])}.IsSuccess());
+        const VAddr exc_va = ctx->x[1];
+        CHECK(exc_va != 0);
+        CHECK(mem.Write<u64>(exc_va, 0x123456789ABCDEF0ULL));
+        CHECK(mem.ReadOr<u64>(exc_va) == 0x123456789ABCDEF0ULL);
+    }
+
+    // 2. VGC Inserted vs Not-Inserted ns:am2, SystemData fsp-srv, set:sys FW 20-23.5
+    {
+        GuestMemory mem(32 * 1024 * 1024);
+        HorizonKernel kernel(mem, 0x0100000000001000ULL);
+        HorizonServices services(kernel, ServiceProfile::SystemApplet);
+
+        CHECK(mem.MapPages(abi::kHeapRegionBase, 0x200000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+        Handle main_h = kInvalidHandle;
+        std::shared_ptr<KThread> main_t;
+        CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h, &main_t).IsSuccess());
+        main_t->SetState(ThreadState::Running);
+        abi::CpuContext* ctx = mem.GetCpuContext(main_t->Slot());
+
+        auto close_handle = [](HorizonKernel& k, abi::CpuContext* c, Handle h) {
+            c->x[0] = h;
+            k.DispatchSvc(c, 0x16);
+        };
+
+        // Connect sm:
+        VAddr sm_name_va = abi::kHeapRegionBase + 0x100;
+        CHECK(mem.WriteBytes(sm_name_va, "sm:", 4));
+        ctx->x[1] = sm_name_va;
+        kernel.DispatchSvc(ctx, 0x1F);
+        CHECK(Result{static_cast<u32>(ctx->x[0])}.IsSuccess());
+        Handle sm_h = static_cast<Handle>(ctx->x[1]);
+        ParsedIpcResponse resp{};
+        CHECK(SendIpc(kernel, ctx, sm_h, IpcRequestBuilder().SetCommand(0).SetSendPid(true).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess());
+
+        // Register 1 Inserted VGC (last_updated=200) + 1 Not-Inserted/Ejected VGC (last_updated=300)
+        constexpr u64 kTidInserted = 0x01009AA000FAA000ULL;
+        constexpr u64 kTidEjected  = 0x01009AA000FAB000ULL;
+        std::vector<u8> icon_ins = {0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0xFF, 0xD9};
+        std::vector<u8> icon_ej  = {0xFF, 0xD8, 0xFF, 0xE0, 0x33, 0x44, 0x55, 0xFF, 0xD9};
+
+        InstalledTitleEntry ins{};
+        ins.title_id = kTidInserted;
+        ins.version = 0x70000u;
+        ins.vgc_inserted = true;
+        ins.last_updated = 200;
+        ins.name = "Sonic Mania";
+        ins.author = "Sega";
+        ins.display_version = "1.0.4";
+        ins.icon_jpeg = icon_ins;
+        services.RegisterTitle(std::move(ins));
+
+        InstalledTitleEntry ej{};
+        ej.title_id = kTidEjected;
+        ej.version = 0x50000u;
+        ej.vgc_inserted = false;
+        ej.last_updated = 300;
+        ej.name = "Ejected VGC Demo";
+        ej.author = "WasmNX";
+        ej.display_version = "2.0.0";
+        ej.icon_jpeg = icon_ej;
+        services.RegisterTitle(std::move(ej));
+
+        Handle nsam2_h = GetService(kernel, ctx, sm_h, "ns:am2");
+        CHECK(nsam2_h != kInvalidHandle);
+
+        // IReadOnlyApplicationRecordInterface (cmd 7991) -> cmd 3 ListApplicationRecord (FW 20+)
+        CHECK(SendIpc(kernel, ctx, nsam2_h, IpcRequestBuilder().SetCommand(7991), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle ro_rec_h = resp.move_handles[0];
+
+        VAddr rec_va = abi::kHeapRegionBase + 0x20000;
+        CHECK(SendIpc(kernel, ctx, ro_rec_h,
+                      IpcRequestBuilder().SetCommand(3).Push<i32>(0).AddRecvBuffer(rec_va, 0x18 * 4),
+                      resp));
+        i32 rec_cnt = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, rec_cnt) && rec_cnt == 2);
+        // Sorted descending by last_updated: Ejected (300, event=5) then Inserted (200, event=3)
+        CHECK(mem.ReadOr<u64>(rec_va + 0x00) == kTidEjected);
+        CHECK(mem.ReadOr<u8>(rec_va + 0x08) == 5u);
+        CHECK(mem.ReadOr<i64>(rec_va + 0x10) == 300);
+        CHECK(mem.ReadOr<u64>(rec_va + 0x18) == kTidInserted);
+        CHECK(mem.ReadOr<u8>(rec_va + 0x20) == 3u);
+        CHECK(mem.ReadOr<i64>(rec_va + 0x28) == 200);
+        close_handle(kernel, ctx, ro_rec_h);
+
+        // IApplicationManagerInterface (cmd 7996) -> GetApplicationView V20 (cmd 1706, 0x58B)
+        // and GetApplicationViewWithPromotionInfo V20 (cmd 1704, 0x78B)
+        CHECK(SendIpc(kernel, ctx, nsam2_h, IpcRequestBuilder().SetCommand(7996), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle app_man_h = resp.move_handles[0];
+
+        VAddr tids_va = abi::kHeapRegionBase + 0x21000;
+        VAddr v20_va  = abi::kHeapRegionBase + 0x22000;
+        VAddr v20p_va = abi::kHeapRegionBase + 0x23000;
+        CHECK(mem.Write<u64>(tids_va + 0, kTidInserted));
+        CHECK(mem.Write<u64>(tids_va + 8, kTidEjected));
+
+        CHECK(SendIpc(kernel, ctx, app_man_h,
+                      IpcRequestBuilder().SetCommand(1706).AddSendBuffer(tids_va, 16).AddRecvBuffer(v20_va, 0x58 * 2),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.ReadOr<u64>(v20_va + 0x00) == kTidInserted);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x08) == 0x70000u);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x0C) == 0x401f17u);
+        CHECK(mem.ReadOr<u64>(v20_va + 0x58 + 0x00) == kTidEjected);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x58 + 0x08) == 0x50000u);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x58 + 0x0C) == 0x001f07u);
+
+        CHECK(SendIpc(kernel, ctx, app_man_h,
+                      IpcRequestBuilder().SetCommand(1704).AddSendBuffer(tids_va, 16).AddRecvBuffer(v20p_va, 0x78 * 2),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.ReadOr<u64>(v20p_va + 0x00) == kTidInserted);
+        CHECK(mem.ReadOr<u32>(v20p_va + 0x0C) == 0x401f17u);
+        CHECK(mem.ReadOr<u64>(v20p_va + 0x78 + 0x00) == kTidEjected);
+        CHECK(mem.ReadOr<u32>(v20p_va + 0x78 + 0x0C) == 0x001f07u);
+
+        // FW 20-23.5 VGC cmds (4022, 4088, 4023, 4042, 3250, 3251, 3261)
+        CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(4022), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(4088), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(4042), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1 && resp.move_handles.size() == 1);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        close_handle(kernel, ctx, resp.move_handles[0]);
+        CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(3250), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(3261), resp));
+        u8 b3261 = 1;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, b3261) && b3261 == 0);
+
+        // IReadOnlyApplicationControlDataInterface (cmd 7989) -> cmd 5 (V2), cmd 19/23 (V3), cmd 10/13 (tmem)
+        CHECK(SendIpc(kernel, ctx, nsam2_h, IpcRequestBuilder().SetCommand(7989), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle ro_ctrl_h = resp.move_handles[0];
+
+        VAddr ctrl_va = abi::kHeapRegionBase + 0x40000;
+        // cmd 19 (GetApplicationControlData3) with flag1=1 on Ejected VGC
+        u64 arg0_flag1 = (1ULL << 8) | 1ULL;  // source=1, flag1=1
+        CHECK(SendIpc(kernel, ctx, ro_ctrl_h,
+                      IpcRequestBuilder().SetCommand(19).Push<u64>(arg0_flag1).Push<u64>(kTidEjected).AddRecvBuffer(ctrl_va, 0x8000),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        u32 out_fa = 0, out_fb = 0, out_sz = 0;
+        CHECK(resp.ReadOut(0, out_fa) && out_fa == 0x10001u);
+        CHECK(resp.ReadOut(4, out_fb) && out_fb == 0x10001u);
+        CHECK(resp.ReadOut(8, out_sz) && out_sz == 0x4000u + icon_ej.size());
+        std::vector<u8> got_ej_icon(icon_ej.size());
+        CHECK(mem.ReadBytes(ctrl_va + 0x4000, got_ej_icon.data(), got_ej_icon.size()));
+        CHECK(got_ej_icon == icon_ej);
+
+        // cmd 5 (GetApplicationControlData2) with flag1=1 on Inserted VGC
+        CHECK(SendIpc(kernel, ctx, ro_ctrl_h,
+                      IpcRequestBuilder().SetCommand(5).Push<u64>(arg0_flag1).Push<u64>(kTidInserted).AddRecvBuffer(ctrl_va, 0x8000),
+                      resp));
+        u64 packed_v2 = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, packed_v2));
+        CHECK((packed_v2 >> 32) == 0x4000u + icon_ins.size());
+        CHECK((packed_v2 & 0xFFu) == 1u);
+
+        // cmd 10 (ListApplicationIcon) & cmd 13 (ListApplicationTitle) via KTransferMemory
+        VAddr tmem_va = abi::kHeapRegionBase + 0x60000;
+        ctx->x[1] = tmem_va;
+        ctx->x[2] = 0x10000;
+        ctx->x[3] = static_cast<u32>(MemoryPermission::ReadWrite);
+        kernel.DispatchSvc(ctx, 0x15);  // SvcCreateTransferMemory
+        CHECK(Result{static_cast<u32>(ctx->x[0])}.IsSuccess());
+        Handle tmem_h = static_cast<Handle>(ctx->x[1]);
+
+        CHECK(SendIpc(kernel, ctx, ro_ctrl_h,
+                      IpcRequestBuilder().SetCommand(10).AddSendBuffer(tids_va, 16).AddCopyHandle(tmem_h),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1 && resp.move_handles.size() == 1);
+        CHECK(mem.ReadOr<u64>(tmem_va + 0x00) == 2ULL);
+        CHECK(mem.ReadOr<u64>(tmem_va + 0x08) == icon_ins.size());
+        CHECK(mem.ReadOr<u64>(tmem_va + 0x10) == icon_ej.size());
+        std::vector<u8> tmem_icon0(icon_ins.size()), tmem_icon1(icon_ej.size());
+        CHECK(mem.ReadBytes(tmem_va + 0x18, tmem_icon0.data(), tmem_icon0.size()));
+        CHECK(mem.ReadBytes(tmem_va + 0x18 + icon_ins.size(), tmem_icon1.data(), tmem_icon1.size()));
+        CHECK(tmem_icon0 == icon_ins && tmem_icon1 == icon_ej);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        close_handle(kernel, ctx, resp.move_handles[0]);
+
+        CHECK(SendIpc(kernel, ctx, ro_ctrl_h,
+                      IpcRequestBuilder().SetCommand(13).AddSendBuffer(tids_va, 16).AddCopyHandle(tmem_h),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1 && resp.move_handles.size() == 1);
+        char t0_name[32]{}, t1_name[32]{};
+        CHECK(mem.ReadBytes(tmem_va + 0x000, t0_name, sizeof(t0_name)));
+        CHECK(mem.ReadBytes(tmem_va + 0x300, t1_name, sizeof(t1_name)));
+        CHECK(std::strcmp(t0_name, "Sonic Mania") == 0);
+        CHECK(std::strcmp(t1_name, "Ejected VGC Demo") == 0);
+        close_handle(kernel, ctx, resp.copy_handles[0]);
+        close_handle(kernel, ctx, resp.move_handles[0]);
+        close_handle(kernel, ctx, tmem_h);
+
+        close_handle(kernel, ctx, ro_ctrl_h);
+        close_handle(kernel, ctx, app_man_h);
+        close_handle(kernel, ctx, nsam2_h);
+
+        // fsp-srv OpenDataStorageByDataId (cmd 202) + OpenSaveDataInfoReaderBySaveDataSpaceId (cmd 61)
+        const std::vector<u8> sysdata_payload = {'S', 'Y', 'S', 'D', 'A', 'T', 'A', '!'};
+        services.SetSystemDataRomFsProvider([&](u64 data_id) -> std::shared_ptr<fs::IStorage> {
+            if (data_id == 0x010000000000081EULL) {
+                return std::make_shared<fs::MemoryStorage>(sysdata_payload);
+            }
+            return nullptr;
+        });
+        Handle fsp_h = GetService(kernel, ctx, sm_h, "fsp-srv");
+        CHECK(fsp_h != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, fsp_h,
+                      IpcRequestBuilder().SetCommand(202).Push<u64>(3ULL).Push<u64>(0x010000000000081EULL),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle st_h = resp.move_handles[0];
+        VAddr rd_va = abi::kHeapRegionBase + 0x80000;
+        CHECK(SendIpc(kernel, ctx, st_h,
+                      IpcRequestBuilder().SetCommand(0).Push<i64>(0).Push<i64>(8).AddRecvBuffer(rd_va, 8),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        std::vector<u8> got_sd(8);
+        CHECK(mem.ReadBytes(rd_va, got_sd.data(), 8) && got_sd == sysdata_payload);
+        close_handle(kernel, ctx, st_h);
+
+        CHECK(SendIpc(kernel, ctx, fsp_h, IpcRequestBuilder().SetCommand(61).Push<u8>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle sdir_h = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sdir_h, IpcRequestBuilder().SetCommand(0).AddRecvBuffer(rd_va, 0x60), resp));
+        i64 sd_cnt = -1;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, sd_cnt) && sd_cnt == 0);
+        close_handle(kernel, ctx, sdir_h);
+        close_handle(kernel, ctx, fsp_h);
+
+        // set:sys GetInitialLaunchSettings (cmd 75) + GetEulaVersions (cmd 21)
+        Handle setsys_h = GetService(kernel, ctx, sm_h, "set:sys");
+        CHECK(setsys_h != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(75), resp));
+        CHECK(resp.result.IsSuccess() && resp.raw_data.size() >= 0x20);
+        u32 init_flags = 0;
+        CHECK(resp.ReadOut(0, init_flags) && init_flags == 0x00010101u);
+
+        VAddr eula_va = abi::kHeapRegionBase + 0x81000;
+        CHECK(SendIpc(kernel, ctx, setsys_h,
+                      IpcRequestBuilder().SetCommand(21).AddRecvBuffer(eula_va, 0x30 * 5),
+                      resp));
+        i32 eula_cnt = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, eula_cnt) && eula_cnt == 5);
+        CHECK(mem.ReadOr<u32>(eula_va + 0x00) == 0x7FFF0000u);
+        close_handle(kernel, ctx, setsys_h);
+
+        close_handle(kernel, ctx, sm_h);
+    }
+
+    // 3. ServiceProfile::Application isolation check (privileged applet services remain hidden)
+    {
+        GuestMemory mem(8 * 1024 * 1024);
+        HorizonKernel kernel(mem, 0x01009AA000FAA000ULL);
+        HorizonServices services(kernel, ServiceProfile::Application);
+        CHECK(!services.AllowSystemAppletServices());
+        CHECK(!kernel.HasService("ns:vm"));
+        CHECK(!kernel.HasService("stpl:u"));
+        CHECK(!kernel.HasService("news:p"));
+        CHECK(!kernel.HasService("appletAE"));
+        CHECK(kernel.HasService("appletOE"));
+        CHECK(kernel.HasService("fsp-srv"));
+    }
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1782,6 +2143,7 @@ int main() {
     TestKeyStoreDerivation();
     TestRetailNsp();
     TestSystemAppletServices();
+    TestVgcAndQlaunchRuntime();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

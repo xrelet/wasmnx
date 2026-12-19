@@ -215,6 +215,24 @@ struct HomeMenuSchemeStruct {
 };
 static_assert(sizeof(HomeMenuSchemeStruct) == 0x14);
 
+struct InitialLaunchSettingsStruct {
+    // Bit 0: InitialLaunchCompletionFlag, Bit 8: InitialLaunchUserAdditionFlag, Bit 16: InitialLaunchTimestampFlag
+    u32 flags = 0x00010101u;
+    u32 pad = 0;
+    SteadyClockTimePoint timestamp{};
+};
+static_assert(sizeof(InitialLaunchSettingsStruct) == 0x20);
+
+struct EulaVersionStruct {
+    u32 version = 0x7FFF0000u;  // Major version 0x7FFF satisfies all FW EULA checks
+    i32 region_code = 1;        // 0=JPN, 1=USA, 2=EUR, 3=AUS, 4=HTK
+    i32 clock_type = 0;         // NetworkSystemClock
+    u32 pad = 0;
+    i64 network_clock_time = 0;
+    SteadyClockTimePoint steady_clock_time{};
+};
+static_assert(sizeof(EulaVersionStruct) == 0x30);
+
 class SetSysService final : public IService {
 public:
     explicit SetSysService(HorizonServices& services) : services_(services) {}
@@ -281,6 +299,28 @@ public:
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
             }
+            case 21: {  // GetEulaVersions -> (i32 count, OutBuf EulaVersion[0x30])
+                const u64 out_cap = ctx.OutAutoBufferSize(0);
+                const std::size_t max_entries = static_cast<std::size_t>(out_cap / sizeof(EulaVersionStruct));
+                const std::size_t count = std::min<std::size_t>(max_entries, 5);
+                if (count > 0) {
+                    std::vector<EulaVersionStruct> entries(count);
+                    const i64 posix_now = CurrentPosixSeconds();
+                    const i64 steady_now = CurrentSteadySeconds();
+                    for (std::size_t i = 0; i < count; ++i) {
+                        entries[i].version = 0x7FFF0000u;
+                        entries[i].region_code = static_cast<i32>(i);
+                        entries[i].clock_type = 0;
+                        entries[i].network_clock_time = posix_now;
+                        entries[i].steady_clock_time.time_point = steady_now;
+                    }
+                    ctx.WriteOutAutoBuffer(entries.data(), entries.size() * sizeof(EulaVersionStruct), 0);
+                }
+                ctx.resp.Push<i32>(static_cast<i32>(count));
+                return svc_result::kSuccess;
+            }
+            case 22:  // SetEulaVersions
+                return svc_result::kSuccess;
             case 23: {  // GetColorSetId -> i32 (0 = BasicWhite, 1 = BasicBlack)
                 ctx.resp.Push<i32>(services_.ColorSetId());
                 return svc_result::kSuccess;
@@ -363,6 +403,14 @@ public:
                 ctx.resp.Push(ss);
                 return svc_result::kSuccess;
             }
+            case 75: {  // GetInitialLaunchSettings -> InitialLaunchSettings (0x20 bytes)
+                InitialLaunchSettingsStruct init{};
+                init.timestamp.time_point = CurrentSteadySeconds();
+                ctx.resp.Push(init);
+                return svc_result::kSuccess;
+            }
+            case 76:  // SetInitialLaunchSettings
+                return svc_result::kSuccess;
             case 77: {  // GetDeviceNickName -> OutBuf(0x80)
                 std::array<u8, 0x80> nick{};
                 std::string cur = services_.DeviceNickname();
@@ -435,6 +483,13 @@ public:
             case 174: {  // GetHomeMenuScheme -> HomeMenuScheme (0x14 bytes)
                 HomeMenuSchemeStruct scheme{};
                 ctx.resp.Push(scheme);
+                return svc_result::kSuccess;
+            }
+            case 185:    // FW 20.0+
+            case 201:    // GetFieldTestingFlag -> bool(false)
+            case 319:    // FW 20.0+
+            case 321: {  // FW 20.0+
+                ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
             }
             default:

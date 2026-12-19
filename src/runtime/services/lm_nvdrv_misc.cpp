@@ -234,6 +234,9 @@ private:
 // ============================================================================
 class PctlSessionService final : public IService {
 public:
+    PctlSessionService()
+        : play_timer_event_(KEventPair::Create(false)),
+          unlinked_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IParentalControlService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -244,20 +247,56 @@ public:
             case 1003:  // ConfirmResumeApplicationPermission
             case 1004:  // ConfirmSnsPostPermission
             case 1005:  // ConfirmSystemSettingsPermission
+            case 1064:  // NotifyWrongPinCodeInputManyTimes
+            case 1065:  // CancelNetworkRequest
+            case 1067:  // ClearUnlinkedEvent
+            case 1452:  // SetPlayTimerSettings
                 return svc_result::kSuccess;
             case 1006:  // IsRestrictionTemporaryUnlocked
             case 1018:  // IsFreeCommunicationDefaultOnFeatureSupported
+            case 1063:  // IsPlayTimerAlarmDisabled
+            case 1454:  // IsPlayTimerAlarmDisabled (v2)
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             case 1007:  // RevertRestrictionTemporaryUnlocked
             case 1031:  // IsRestrictionEnabled -> false
             case 1032:  // GetSafetyLevel -> 0
+            case 1471:  // IsPlayTimerEnabled -> false
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
+            case 1061:  // GetPlayTimerSettings -> PlayTimerSettings (0x44 bytes)
+            case 1451: {  // GetPlayTimerSettings (FW 18+/20+ -> 0x44 bytes)
+                std::array<u8, 0x44> settings{};
+                if (ctx.OutAutoBufferSize(0) >= settings.size()) {
+                    ctx.WriteOutAutoBuffer(settings.data(), settings.size(), 0);
+                } else {
+                    ctx.resp.PushZero(settings.size());
+                }
+                return svc_result::kSuccess;
+            }
+            case 1062:  // GetPlayTimerEventToRequestSuspension -> CopyHandle
+            case 1453:  // GetPlayTimerEventToRequestSuspension (v2)
+            case 1457:  // GetPlayTimerEventToRequestSuspension (FW 18+/20+)
+                return ctx.PushCopyHandle(play_timer_event_.readable);
+            case 1066:  // GetUnlinkedEvent -> CopyHandle
+                return ctx.PushCopyHandle(unlinked_event_.readable);
+            case 1403: {  // GetRestrictionSettings -> 0x34 bytes
+                std::array<u8, 0x34> restr{};
+                if (ctx.OutAutoBufferSize(0) >= restr.size()) {
+                    ctx.WriteOutAutoBuffer(restr.data(), restr.size(), 0);
+                } else {
+                    ctx.resp.PushZero(restr.size());
+                }
+                return svc_result::kSuccess;
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    KEventPair play_timer_event_;
+    KEventPair unlinked_event_;
 };
 
 class PctlFactoryService final : public IService {
@@ -290,6 +329,7 @@ public:
             case 10100:  // GetFriendListIds -> out i32 count = 0
             case 10101:  // GetFriendList -> out i32 count = 0
             case 10400:  // GetBlockedUserListIds -> out i32 count = 0
+            case 20108:  // FW 20.0+ friend query -> i32(0)
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
             default:
@@ -427,23 +467,70 @@ public:
                 auto shmem = services_.EnsureSharedFontMemory();
                 return ctx.PushCopyHandle(std::move(shmem));
             }
-            case 5: {  // GetSharedFontInOrderOfPriority(language_code) -> (u8 loaded, u32 count, buffers: types/offsets/sizes)
+            case 5: {  // GetSharedFontInOrderOfPriority(language_code)
                 const auto& entries = services_.SharedFontEntries();
-                u32 types[6] = {0, 1, 2, 3, 4, 5};
+                // Priority order: NintendoExtension (5) first, then Standard (0), then CJK fallbacks.
+                static constexpr u32 kOrder[6] = {5, 0, 2, 1, 3, 4};
+                u32 types[6]{};
                 u32 offsets[6]{};
                 u32 sizes[6]{};
                 u32 count = 0;
-                for (u32 i = 0; i < 6; ++i) {
-                    if (entries[i].loaded && entries[i].size > 0) {
-                        types[count] = i;
-                        offsets[count] = entries[i].offset;
-                        sizes[count] = entries[i].size;
+                for (u32 idx : kOrder) {
+                    if (entries[idx].loaded && entries[idx].size > 0) {
+                        types[count] = idx;
+                        offsets[count] = entries[idx].offset;
+                        sizes[count] = entries[idx].size;
                         ++count;
                     }
                 }
-                ctx.WriteOutBuffer(types, sizeof(u32) * 6, 0);
-                ctx.WriteOutBuffer(offsets, sizeof(u32) * 6, 1);
-                ctx.WriteOutBuffer(sizes, sizeof(u32) * 6, 2);
+                const std::size_t bytes = sizeof(u32) * count;
+                if (bytes > 0) {
+                    ctx.WriteOutAutoBuffer(types, bytes, 0);
+                    ctx.WriteOutAutoBuffer(offsets, bytes, 1);
+                    ctx.WriteOutAutoBuffer(sizes, bytes, 2);
+                }
+                ctx.resp.Push<u32>(1);      // loaded flag (padded to u32)
+                ctx.resp.Push<u32>(count);
+                return svc_result::kSuccess;
+            }
+            case 6: {  // GetSharedFontInOrderOfPriorityForSystem(language_code)
+                const auto& entries = services_.SharedFontEntries();
+                u64 lang_raw = ctx.req.ReadArgOr<u64>(0, 0);
+                char lang_buf[9]{};
+                std::memcpy(lang_buf, &lang_raw, 8);
+                std::string_view lang(lang_buf);
+
+                // Select only the shared fonts needed for the active system language so system
+                // applets (qlaunch's fixed 47.58 MiB BSS heap) do not waste ~1 MiB of FontHeap
+                // on unused CJK FreeType work buffers when running in Latin/Japanese locales.
+                std::vector<u32> order;
+                if (lang == "zh-Hans" || lang == "zh-CN") {
+                    order = {5, 2, 1, 0};
+                } else if (lang == "zh-Hant" || lang == "zh-TW") {
+                    order = {5, 3, 0};
+                } else if (lang == "ko") {
+                    order = {5, 4, 0};
+                } else {
+                    order = {5, 0};
+                }
+                u32 types[6]{};
+                u32 offsets[6]{};
+                u32 sizes[6]{};
+                u32 count = 0;
+                for (u32 idx : order) {
+                    if (idx < 6 && entries[idx].loaded && entries[idx].size > 0) {
+                        types[count] = idx;
+                        offsets[count] = entries[idx].offset;
+                        sizes[count] = entries[idx].size;
+                        ++count;
+                    }
+                }
+                const std::size_t bytes = sizeof(u32) * count;
+                if (bytes > 0) {
+                    ctx.WriteOutAutoBuffer(types, bytes, 0);
+                    ctx.WriteOutAutoBuffer(offsets, bytes, 1);
+                    ctx.WriteOutAutoBuffer(sizes, bytes, 2);
+                }
                 ctx.resp.Push<u32>(1);      // loaded flag (padded to u32)
                 ctx.resp.Push<u32>(count);
                 return svc_result::kSuccess;
@@ -455,6 +542,52 @@ public:
 
 private:
     HorizonServices& services_;
+};
+
+class BcatSubService final : public IService {
+public:
+    explicit BcatSubService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:   // CreateFileService (on IDeliveryCacheStorageService) / GetProgress (IBcatService)
+                if (std::string_view(name_) == "IDeliveryCacheStorageService") {
+                    return ctx.PushInterface(std::make_shared<GenericStubService>("IDeliveryCacheFileService"));
+                }
+                return svc_result::kSuccess;
+            case 1:   // CreateDirectoryService (on IDeliveryCacheStorageService)
+                if (std::string_view(name_) == "IDeliveryCacheStorageService") {
+                    return ctx.PushInterface(std::make_shared<GenericStubService>("IDeliveryCacheDirectoryService"));
+                }
+                return svc_result::kSuccess;
+            case 10:  // EnumerateDeliveryCacheDirectory -> i32 count = 0
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+};
+
+class BcatUserCreatorService final : public IService {
+public:
+    const char* Name() const override { return "bcat:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // CreateBcatService
+                return ctx.PushInterface(std::make_shared<BcatSubService>("IBcatService"));
+            case 1:  // CreateDeliveryCacheStorageService
+            case 2:  // CreateDeliveryCacheStorageServiceWithApplicationId
+                return ctx.PushInterface(std::make_shared<BcatSubService>("IDeliveryCacheStorageService"));
+            default:
+                return svc_result::kSuccess;
+        }
+    }
 };
 
 }  // namespace
@@ -471,7 +604,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("ssl",      []() { return std::make_shared<GenericStubService>("ssl"); });
     kernel.RegisterService("bsd:u",    []() { return std::make_shared<GenericStubService>("bsd:u"); });
     kernel.RegisterService("pl:u",     [&services]() { return std::make_shared<SharedFontService>(services); });
-    kernel.RegisterService("bcat:u",   []() { return std::make_shared<GenericStubService>("bcat:u"); });
+    kernel.RegisterService("bcat:u",   []() { return std::make_shared<BcatUserCreatorService>(); });
     kernel.RegisterService("caps:su",  []() { return std::make_shared<GenericStubService>("caps:su"); });
     kernel.RegisterService("csrng",    []() { return std::make_shared<GenericStubService>("csrng"); });
     kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
@@ -485,6 +618,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
         kernel.RegisterService("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
         kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
         kernel.RegisterService("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
+        kernel.RegisterService("friend:s", []() { return std::make_shared<FriendFactoryService>("friend:s"); });
         kernel.RegisterService("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
         kernel.RegisterService("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
         kernel.RegisterService("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });

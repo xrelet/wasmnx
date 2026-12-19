@@ -76,32 +76,134 @@ constexpr std::array<u64, 16> kNacpLanguageCodes = {
 
 struct NsApplicationRecord {
     u64 application_id = 0;  // 0x00
-    u8 type = 3;             // 0x08 (3 = Installed)
-    u8 unknown = 0;          // 0x09
+    u8 last_event = 3;       // 0x08 (3 = Installed, 5 = GameCardNotInserted, 16 = GameCard)
+    u8 attributes = 0;       // 0x09
     u8 pad[6]{};             // 0x0A
-    u64 view_flags = 0;      // 0x10
+    i64 last_updated = 0;    // 0x10
 };
 static_assert(sizeof(NsApplicationRecord) == 0x18);
 
-struct NsApplicationView {
-    u64 application_id = 0;         // 0x00
-    u32 version = 0;                // 0x08
-    u32 flags = 0x00000001u;        // 0x0C (valid / launchable)
-    u8 download_state[0x10]{};      // 0x10
-    u8 download_progress[0x10]{};   // 0x20
-    u32 unk30 = 0;                  // 0x30
-    u32 unk34 = 0;                  // 0x34
-    u8 reserved[0x18]{};            // 0x38..0x4F
-};
-static_assert(sizeof(NsApplicationView) == 0x50);
+constexpr u32 kAppViewFlagsVgcInserted = 0x401f17u;
+constexpr u32 kAppViewFlagsVgcEjected  = 0x001f07u;
 
-struct NsApplicationViewWithPromotionInfo {
-    NsApplicationView view{};       // 0x00..0x4F
+struct NsApplicationViewV19 {
+    u64 application_id = 0;         // 0x00
+    u32 version = 0x70000;          // 0x08
+    u32 flags = kAppViewFlagsVgcInserted;  // 0x0C
+    u8 download_state[0x20]{};      // 0x10
+    u8 download_progress[0x20]{};   // 0x30
+};
+static_assert(sizeof(NsApplicationViewV19) == 0x50);
+
+struct NsApplicationViewWithPromotionInfoV19 {
+    NsApplicationViewV19 view{};    // 0x00..0x4F
     u8 promotion_info[0x20]{};      // 0x50..0x6F
 };
-static_assert(sizeof(NsApplicationViewWithPromotionInfo) == 0x70);
+static_assert(sizeof(NsApplicationViewWithPromotionInfoV19) == 0x70);
 
-Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u64 title_id, bool push_icon_size) {
+struct NsApplicationViewV20 {
+    u64 application_id = 0;         // 0x00
+    u32 version = 0x70000;          // 0x08
+    u32 flags = kAppViewFlagsVgcInserted;  // 0x0C
+    u32 unk = 0;                    // 0x10
+    u32 pad = 0;                    // 0x14
+    u8 download_state[0x20]{};      // 0x18
+    u8 download_progress[0x20]{};   // 0x38
+};
+static_assert(sizeof(NsApplicationViewV20) == 0x58);
+
+struct NsApplicationViewWithPromotionInfoV20 {
+    NsApplicationViewV20 view{};    // 0x00..0x57
+    u8 promotion_info[0x20]{};      // 0x58..0x77
+};
+static_assert(sizeof(NsApplicationViewWithPromotionInfoV20) == 0x78);
+
+struct NsApplicationRightsOnClient {
+    u64 application_id = 0;         // 0x00
+    std::array<u8, 16> uid{};       // 0x08
+    u8 flags = 0;                   // 0x18
+    u8 flags2 = 0;                  // 0x19
+    u8 pad[6]{};                    // 0x1A
+};
+static_assert(sizeof(NsApplicationRightsOnClient) == 0x20);
+
+class NsAsyncResultService final : public IService {
+public:
+    const char* Name() const override { return "ns::IAsyncResult"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetResult
+            case 1:  // Cancel
+                return svc_result::kSuccess;
+            case 2:  // IsAvailable -> bool(true)
+                ctx.resp.Push<u8>(1);
+                return svc_result::kSuccess;
+            case 3: {  // GetErrorContext
+                u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x400)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
+class NsAsyncValueService final : public IService {
+public:
+    explicit NsAsyncValueService(std::vector<u8> value_bytes)
+        : value_bytes_(std::move(value_bytes)) {}
+    const char* Name() const override { return "ns::IAsyncValue"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // GetSize -> u64
+                ctx.resp.Push<u64>(static_cast<u64>(value_bytes_.size()));
+                return svc_result::kSuccess;
+            }
+            case 1: {  // Get -> OutAutoBuffer (or raw_data fallback)
+                if (ctx.OutAutoBufferSize(0) > 0) {
+                    if (!value_bytes_.empty()) {
+                        ctx.WriteOutAutoBuffer(value_bytes_.data(), value_bytes_.size(), 0);
+                    }
+                } else if (!value_bytes_.empty()) {
+                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(),
+                                             value_bytes_.begin(), value_bytes_.end());
+                }
+                return svc_result::kSuccess;
+            }
+            case 2:  // Cancel
+                return svc_result::kSuccess;
+            case 3: {  // GetErrorContext
+                u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x400)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    std::vector<u8> value_bytes_;
+};
+
+enum class ControlDataMode {
+    Legacy,        // cmd 0 / 400: out u32 actual_size
+    WithIconSize,  // cmd 3 / 4 / 407: out u32 actual_size, u32 icon_size
+    V2,            // cmd 5 / 408: out u64 ((u64(actual_size) << 32) | flag1)
+    V3,            // cmd 19 / 23 (FW 23.0+): out u32(0x10001), u32(flag1==1 ? 0x10001 : 0), u32(actual_size)
+};
+
+Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u64 title_id,
+                                   ControlDataMode mode, u8 flag1 = 0) {
     const InstalledTitleEntry* entry = services.FindTitle(title_id);
     if (!entry) {
         return ns_result::kControlDataNotFound;
@@ -128,9 +230,34 @@ Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u
 
     const u32 actual_size = static_cast<u32>(to_write);
     const u32 icon_size = (to_write > 0x4000) ? static_cast<u32>(to_write - 0x4000) : 0u;
-    ctx.resp.Push<u32>(actual_size);
-    if (push_icon_size) {
-        ctx.resp.Push<u32>(icon_size);
+    {
+        char logbuf[160];
+        std::snprintf(logbuf, sizeof(logbuf),
+                      "[ns:am2] ControlData(tid=0x%016llx, mode=%d, flag1=%u, inserted=%d) -> %u B (icon=%u B)",
+                      static_cast<unsigned long long>(title_id), static_cast<int>(mode),
+                      static_cast<unsigned>(flag1), entry->vgc_inserted ? 1 : 0,
+                      actual_size, icon_size);
+        ctx.kernel.AppendLog(logbuf);
+    }
+    switch (mode) {
+        case ControlDataMode::Legacy:
+            ctx.resp.Push<u32>(actual_size);
+            break;
+        case ControlDataMode::WithIconSize:
+            ctx.resp.Push<u32>(actual_size);
+            ctx.resp.Push<u32>(icon_size);
+            break;
+        case ControlDataMode::V2: {
+            const u64 packed = (static_cast<u64>(actual_size) << 32) | static_cast<u64>(flag1);
+            ctx.resp.Push<u64>(packed);
+            break;
+        }
+        case ControlDataMode::V3: {
+            ctx.resp.Push<u32>(0x10001u);
+            ctx.resp.Push<u32>(flag1 == 1 ? 0x10001u : 0u);
+            ctx.resp.Push<u32>(actual_size);
+            break;
+        }
     }
     return svc_result::kSuccess;
 }
@@ -145,14 +272,16 @@ u8 PickDesiredLanguage(u32 bitmask) {
 
 class NsReadOnlyControlDataService final : public IService {
 public:
-    explicit NsReadOnlyControlDataService(HorizonServices& services) : services_(services) {}
+    explicit NsReadOnlyControlDataService(HorizonServices& services)
+        : services_(services),
+          async_done_event_(KEventPair::Create(true)) {}
     const char* Name() const override { return "IReadOnlyApplicationControlDataInterface"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // GetApplicationControlData(u8 source, u64 application_id) -> (u32 size, OutBuf)
                 u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
-                return WriteApplicationControlData(services_, ctx, app_id, false);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::Legacy);
             }
             case 1: {  // GetApplicationDesiredLanguage(u32 bitmask) -> u8
                 u32 mask = ctx.req.ReadArgOr<u32>(0, 1);
@@ -166,9 +295,94 @@ public:
                 return svc_result::kSuccess;
             }
             case 3:    // GetApplicationControlDataWithIconSize (17.0.0+)
-            case 4: {  // GetApplicationControlData2 (19.0.0+)
+            case 4: {  // GetApplicationControlDataWithIconSizeEx (19.0.0+)
                 u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
-                return WriteApplicationControlData(services_, ctx, app_id, true);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::WithIconSize);
+            }
+            case 5: {  // GetApplicationControlData2(u8 source, u8 flag1, u8 flag2, ..., u64 app_id)
+                u8 flag1 = ctx.req.ReadArgOr<u8>(1, 0);
+                u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::V2, flag1);
+            }
+            case 10: {  // ListApplicationIcon(InBuf u64[] app_ids, CopyHandle KTransferMemory) -> (Event, IAsyncValue)
+                auto in_bytes = ctx.ReadInAutoBuffer(0);
+                const std::size_t count = in_bytes.size() / sizeof(u64);
+                std::shared_ptr<KTransferMemory> tmem;
+                if (!ctx.req.copy_handles.empty()) {
+                    tmem = ctx.kernel.Process().Handles().Get<KTransferMemory>(ctx.req.copy_handles[0]);
+                }
+
+                if (tmem && tmem->Size() >= sizeof(u64)) {
+                    const u64 tmem_sz = tmem->Size();
+                    const u64 header_bytes = (1ULL + count) * sizeof(u64);
+                    std::vector<u64> sizes(count, 0);
+                    u64 data_cursor = header_bytes;
+
+                    for (std::size_t i = 0; i < count; ++i) {
+                        u64 tid = 0;
+                        std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                        const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                        if (entry && !entry->icon_jpeg.empty() &&
+                            data_cursor + entry->icon_jpeg.size() <= tmem_sz) {
+                            tmem->WriteHost(data_cursor, entry->icon_jpeg.data(), entry->icon_jpeg.size());
+                            sizes[i] = static_cast<u64>(entry->icon_jpeg.size());
+                            data_cursor += entry->icon_jpeg.size();
+                        }
+                    }
+
+                    u64 count_u64 = static_cast<u64>(count);
+                    tmem->WriteHost(0, &count_u64, sizeof(u64));
+                    if (count > 0 && header_bytes <= tmem_sz) {
+                        tmem->WriteHost(sizeof(u64), sizes.data(), count * sizeof(u64));
+                    }
+                }
+
+                std::vector<u8> val(sizeof(u64), 0);
+                u64 count_u64 = static_cast<u64>(count);
+                std::memcpy(val.data(), &count_u64, sizeof(u64));
+                Result r = ctx.PushCopyHandle(async_done_event_.readable);
+                if (r.IsFailure()) return r;
+                return ctx.PushInterface(std::make_shared<NsAsyncValueService>(std::move(val)));
+            }
+            case 13: {  // ListApplicationTitle(InBuf u64[] app_ids, CopyHandle KTransferMemory) -> (Event, IAsyncValue)
+                auto in_bytes = ctx.ReadInAutoBuffer(0);
+                const std::size_t count = in_bytes.size() / sizeof(u64);
+                std::shared_ptr<KTransferMemory> tmem;
+                if (!ctx.req.copy_handles.empty()) {
+                    tmem = ctx.kernel.Process().Handles().Get<KTransferMemory>(ctx.req.copy_handles[0]);
+                }
+
+                std::size_t written_count = 0;
+                if (tmem) {
+                    const u64 tmem_sz = tmem->Size();
+                    std::array<u8, 0x300> blank{};
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const u64 off = static_cast<u64>(i) * 0x300ULL;
+                        if (off + 0x300ULL > tmem_sz) break;
+                        u64 tid = 0;
+                        std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                        const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                        if (entry && entry->nacp_raw.size() >= 0x300) {
+                            tmem->WriteHost(off, entry->nacp_raw.data(), 0x300);
+                        } else {
+                            tmem->WriteHost(off, blank.data(), blank.size());
+                        }
+                        ++written_count;
+                    }
+                }
+
+                std::vector<u8> val(sizeof(u64), 0);
+                u64 count_u64 = static_cast<u64>(written_count);
+                std::memcpy(val.data(), &count_u64, sizeof(u64));
+                Result r = ctx.PushCopyHandle(async_done_event_.readable);
+                if (r.IsFailure()) return r;
+                return ctx.PushInterface(std::make_shared<NsAsyncValueService>(std::move(val)));
+            }
+            case 19:    // GetApplicationControlData3 (FW 23.0.0+)
+            case 23: {  // GetApplicationControlData3Ex (FW 23.0.0+)
+                u8 flag1 = ctx.req.ReadArgOr<u8>(1, 0);
+                u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::V3, flag1);
             }
             default:
                 return svc_result::kSuccess;
@@ -177,6 +391,7 @@ public:
 
 private:
     HorizonServices& services_;
+    KEventPair async_done_event_;
 };
 
 class NsContentManagementService final : public IService {
@@ -216,60 +431,125 @@ private:
     HorizonServices& services_;
 };
 
+Result WriteApplicationRecordList(HorizonServices& services, IpcContext& ctx) {
+    i32 offset = ctx.req.ReadArgOr<i32>(0, 0);
+    if (offset < 0) offset = 0;
+    const auto& titles = services.Titles();
+    std::vector<std::size_t> order(titles.size());
+    for (std::size_t i = 0; i < titles.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return titles[a].last_updated > titles[b].last_updated;
+    });
+
+    const u64 out_cap = ctx.OutAutoBufferSize(0);
+    const std::size_t max_entries = static_cast<std::size_t>(out_cap / sizeof(NsApplicationRecord));
+
+    std::vector<NsApplicationRecord> recs;
+    if (static_cast<std::size_t>(offset) < order.size() && max_entries > 0) {
+        const std::size_t count = std::min(max_entries, order.size() - static_cast<std::size_t>(offset));
+        recs.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& entry = titles[order[static_cast<std::size_t>(offset) + i]];
+            NsApplicationRecord r{};
+            r.application_id = entry.title_id;
+            r.last_event = entry.vgc_inserted ? 3 : 5;  // 3=Installed (VGC inserted), 5=GameCardNotInserted (VGC ejected)
+            r.attributes = 0;
+            r.last_updated = entry.last_updated;
+            recs.push_back(r);
+        }
+        ctx.WriteOutAutoBuffer(recs.data(), recs.size() * sizeof(NsApplicationRecord), 0);
+    }
+    {
+        char logbuf[128];
+        std::snprintf(logbuf, sizeof(logbuf),
+                      "[ns:am2] ListApplicationRecord(offset=%d) -> %zu/%zu records",
+                      offset, recs.size(), titles.size());
+        ctx.kernel.AppendLog(logbuf);
+    }
+    ctx.resp.Push<i32>(static_cast<i32>(recs.size()));
+    return svc_result::kSuccess;
+}
+
+class NsReadOnlyApplicationRecordService final : public IService {
+public:
+    explicit NsReadOnlyApplicationRecordService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "IReadOnlyApplicationRecordInterface"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // HasApplicationRecord(u64 app_id) -> bool
+                u64 app_id = ctx.req.ReadArgOr<u64>(0, 0);
+                ctx.resp.Push<u8>(services_.FindTitle(app_id) ? 1 : 0);
+                return svc_result::kSuccess;
+            }
+            case 1:  // NotifyApplicationFailure
+                return svc_result::kSuccess;
+            case 2: {  // IsDataCorruptedResult -> bool(false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 3:  // ListApplicationRecord (FW 20.0.0+) -> (i32 count, OutBuf NsApplicationRecord[0x18])
+                return WriteApplicationRecordList(services_, ctx);
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+};
+
 class NsApplicationManagerService final : public IService {
 public:
     explicit NsApplicationManagerService(HorizonServices& services)
         : services_(services),
-          record_update_event_(KEventPair::Create(false)) {}
+          record_update_event_(KEventPair::Create(true)),
+          sd_mount_event_(KEventPair::Create(false)),
+          gamecard_event_(KEventPair::Create(false)),
+          vgc_event_4022_(KEventPair::Create(true)),
+          vgc_event_4088_(KEventPair::Create(true)),
+          vgc_event_4042_(KEventPair::Create(true)),
+          fw235_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IApplicationManagerInterface"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // ListApplicationRecord(i32 entry_offset) -> (i32 count, OutBuf ApplicationRecord[0x18])
-                i32 offset = ctx.req.ReadArgOr<i32>(0, 0);
-                if (offset < 0) offset = 0;
-                const auto& titles = services_.Titles();
-                const u64 out_cap = ctx.OutAutoBufferSize(0);
-                const std::size_t max_entries = static_cast<std::size_t>(out_cap / sizeof(NsApplicationRecord));
-
-                std::vector<NsApplicationRecord> recs;
-                if (static_cast<std::size_t>(offset) < titles.size() && max_entries > 0) {
-                    const std::size_t count = std::min(max_entries, titles.size() - static_cast<std::size_t>(offset));
-                    recs.reserve(count);
-                    for (std::size_t i = 0; i < count; ++i) {
-                        NsApplicationRecord r{};
-                        r.application_id = titles[static_cast<std::size_t>(offset) + i].title_id;
-                        r.type = 3;  // Installed
-                        r.unknown = 0;
-                        r.view_flags = 0;
-                        recs.push_back(r);
-                    }
-                    ctx.WriteOutAutoBuffer(recs.data(), recs.size() * sizeof(NsApplicationRecord), 0);
-                }
-                ctx.resp.Push<i32>(static_cast<i32>(recs.size()));
-                return svc_result::kSuccess;
+                return WriteApplicationRecordList(services_, ctx);
             }
             case 1: {  // GenerateApplicationRecordCount -> i32
                 ctx.resp.Push<i32>(static_cast<i32>(services_.Titles().size()));
                 return svc_result::kSuccess;
             }
-            case 2:    // GetApplicationRecordUpdateSystemEvent -> CopyHandle
-            case 16: { // GetApplicationRecordUpdateSystemEvent / GameCardUpdateDetectionEvent -> CopyHandle
+            case 2: {  // GetApplicationRecordUpdateSystemEvent -> CopyHandle (pre-signalled!)
                 return ctx.PushCopyHandle(record_update_event_.readable);
             }
             case 3:      // GetApplicationViewDeprecated
             case 1700:   // GetApplicationViewDeprecated
-            case 1701: { // GetApplicationView(InBuf u64[] app_ids) -> OutBuf NsApplicationView[0x50]
-                return HandleGetApplicationView(ctx, false);
+            case 1701: { // GetApplicationViewDeprecated(InBuf u64[] app_ids) -> OutBuf NsApplicationViewV19[0x50]
+                return HandleGetApplicationViewV19(ctx, false);
             }
             case 11: {  // GetApplicationControlData (legacy alias) OR CalculateApplicationOccupiedSize
                 if (ctx.OutAutoBufferSize(0) >= 0x4000 && ctx.req.raw_data.size() >= 16) {
                     u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
-                    return WriteApplicationControlData(services_, ctx, app_id, false);
+                    return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::Legacy);
                 }
                 ctx.resp.PushZero(0x20);
                 return svc_result::kSuccess;
             }
+            case 16:   // PushApplicationRecord
+            case 38:   // CheckApplicationLaunchVersion
+            case 43:   // CheckSdCardMountStatus
+            case 904:  // CheckApplicationLaunchRights
+            case 2100: // FW 20+ result check
+            case 3255: // FW 23.5
+            case 3256:
+            case 3257:
+            case 3259:
+            case 3260:
+            case 4053: // FW 20-23 VGC
+            case 4105:
+                return svc_result::kSuccess;
             case 19:    // GetApplicationDesiredLanguage
             case 55: {  // GetApplicationDesiredLanguage(u32 bitmask) -> u8
                 u32 mask = ctx.req.ReadArgOr<u32>(0, 1);
@@ -284,17 +564,32 @@ public:
                 return svc_result::kSuccess;
             }
             case 29:     // GetApplicationRightsOnClient (alias)
-            case 2050: { // GetApplicationRightsOnClient -> u32 count = 0
-                ctx.resp.Push<u32>(0);
+            case 2050: { // GetApplicationRightsOnClient -> (u32 count, OutBuf ApplicationRightsOnClient[0x20])
+                u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                if (app_id == 0) app_id = ctx.req.ReadArgOr<u64>(0, 0);
+                if (ctx.OutAutoBufferSize(0) >= sizeof(NsApplicationRightsOnClient)) {
+                    NsApplicationRightsOnClient rights{};
+                    rights.application_id = app_id;
+                    rights.uid = services_.DefaultUserId();
+                    ctx.WriteOutAutoBuffer(&rights, sizeof(rights), 0);
+                    ctx.resp.Push<u32>(1);
+                } else {
+                    ctx.resp.Push<u32>(0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 40: {  // GetApplicationLogoData -> u64(0)
+                ctx.resp.Push<u64>(0);
                 return svc_result::kSuccess;
             }
             case 41:     // IsAnyApplicationEntityInstalled (alias)
-            case 1300: { // IsAnyApplicationEntityInstalled -> bool
-                u64 app_id = ctx.req.ReadArgOr<u64>(0, 0);
-                bool installed = (app_id != 0) ? (services_.FindTitle(app_id) != nullptr)
-                                               : !services_.Titles().empty();
-                ctx.resp.Push<u8>(installed ? 1 : 0);
+            case 1300:   // IsAnyApplicationEntityInstalled -> bool(true)
+            case 2520: { // FW 20+ -> bool(true)
+                ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
+            }
+            case 44: {  // GetSdCardMountStatusChangedEvent -> CopyHandle
+                return ctx.PushCopyHandle(sd_mount_event_.readable);
             }
             case 47: {  // GetTotalSpaceSize(u8 storage_id) -> i64
                 ctx.resp.Push<i64>(32LL * 1024 * 1024 * 1024);
@@ -304,23 +599,46 @@ public:
                 ctx.resp.Push<i64>(24LL * 1024 * 1024 * 1024);
                 return svc_result::kSuccess;
             }
+            case 52:   // GetGameCardUpdateDetectionEvent
+            case 505:  // GetGameCardMountFailureEvent
+            case 511:  // GetGameCardWakenReadyEvent
+                return ctx.PushCopyHandle(gamecard_event_.readable);
+            case 71: {  // GetStorageSize -> (i64 total, i64 free)
+                ctx.resp.Push<i64>(32LL * 1024 * 1024 * 1024);
+                ctx.resp.Push<i64>(24LL * 1024 * 1024 * 1024);
+                return svc_result::kSuccess;
+            }
             case 302: {  // LaunchLibraryApplet(u64 program_id) -> u64 pid
                 ctx.resp.Push<u64>(ctx.kernel.Process().Pid());
                 return svc_result::kSuccess;
             }
-            case 400: {  // GetApplicationControlData (Horizon OS / Ryujinx) OR GetApplicationView if InBuf provided
+            case 400: {  // GetApplicationControlData OR GetApplicationView if InBuf provided
                 if (!ctx.req.send_buffers.empty() || !ctx.req.send_statics.empty()) {
-                    return HandleGetApplicationView(ctx, false);
+                    return HandleGetApplicationViewV19(ctx, false);
                 }
                 u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
-                return WriteApplicationControlData(services_, ctx, app_id, false);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::Legacy);
             }
-            case 417:    // GetApplicationViewWithPromotionInfo (alias) / InvalidateAllApplicationControlCacheOfTheStage
-            case 1703:   // GetApplicationViewWithPromotionInfoDeprecated
-            case 1704: { // GetApplicationViewWithPromotionInfo
-                if (!ctx.req.send_buffers.empty() || !ctx.req.send_statics.empty()) {
-                    return HandleGetApplicationView(ctx, true);
+            case 407: {  // GetApplicationControlDataWithIconSize
+                u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::WithIconSize);
+            }
+            case 408: {  // GetApplicationControlData2
+                u8 flag1 = ctx.req.ReadArgOr<u8>(1, 0);
+                u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::V2, flag1);
+            }
+            case 417:  // InvalidateAllApplicationControlCacheOfTheStage
+            case 419: {
+                if (ctx.OutAutoBufferSize(0) >= 0x4000 && ctx.req.raw_data.size() >= 16) {
+                    u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
+                    return WriteApplicationControlData(services_, ctx, app_id, ControlDataMode::Legacy);
                 }
+                return svc_result::kSuccess;
+            }
+            case 512:   // IsGameCardApplicationRunning -> bool(false)
+            case 3261: { // FW 23.5 -> bool(false)
+                ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             }
             case 600: {  // CountApplicationContentMeta(u64 app_id) -> i32
@@ -333,44 +651,147 @@ public:
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
             }
+            case 906: {  // IsApplicationUpdateRequested -> (bool false, u32 0)
+                ctx.resp.Push<u8>(0);
+                ctx.resp.PushZero(3);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 936:   // -> u64(0)
+            case 4023: { // FW 20-23 VGC -> u64(0)
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 1703: {  // GetApplicationViewWithPromotionInfoDeprecated (0x70B)
+                return HandleGetApplicationViewV19(ctx, true);
+            }
+            case 1704: {  // GetApplicationViewWithPromotionInfo (FW 20.0.0+: 0x78B)
+                return HandleGetApplicationViewV20(ctx, true);
+            }
+            case 1706: {  // GetApplicationView (FW 20.0.0+: 0x58B)
+                return HandleGetApplicationViewV20(ctx, false);
+            }
+            case 3250: {  // FW 23.5 event -> CopyHandle
+                return ctx.PushCopyHandle(fw235_event_.readable);
+            }
+            case 3251:
+            case 3253:
+            case 3254:
+            case 3258:
+            case 3262: {  // FW 23.5 -> s64(0)
+                ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            }
+            case 4022: { // FW 20-23 VGC pre-signalled event
+                return ctx.PushCopyHandle(vgc_event_4022_.readable);
+            }
+            case 4088: { // FW 20-23 VGC pre-signalled event
+                return ctx.PushCopyHandle(vgc_event_4088_.readable);
+            }
+            case 4042: {  // FW 20-23 VGC -> (CopyHandle pre-signalled event, IAsyncResult)
+                Result r = ctx.PushCopyHandle(vgc_event_4042_.readable);
+                if (r.IsFailure()) return r;
+                return ctx.PushInterface(std::make_shared<NsAsyncResultService>());
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
-    Result HandleGetApplicationView(IpcContext& ctx, bool with_promotion) {
+    u32 ViewFlagsForTitle(const InstalledTitleEntry* entry) const {
+        if (!entry) return 0u;
+        return entry->vgc_inserted ? kAppViewFlagsVgcInserted : kAppViewFlagsVgcEjected;
+    }
+
+    u32 ViewVersionForTitle(const InstalledTitleEntry* entry) const {
+        if (!entry) return 0u;
+        return entry->version ? entry->version : 0x70000u;
+    }
+
+    Result HandleGetApplicationViewV19(IpcContext& ctx, bool with_promotion) {
         auto in_bytes = ctx.ReadInAutoBuffer(0);
         const std::size_t in_count = in_bytes.size() / sizeof(u64);
         const u64 out_cap = ctx.OutAutoBufferSize(0);
 
         if (!with_promotion) {
-            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationView));
+            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationViewV19));
             const std::size_t n = std::min(in_count, max_out);
-            std::vector<NsApplicationView> views(n);
+            std::vector<NsApplicationViewV19> views(n);
             for (std::size_t i = 0; i < n; ++i) {
                 u64 tid = 0;
                 std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                const InstalledTitleEntry* entry = services_.FindTitle(tid);
                 views[i].application_id = tid;
-                views[i].version = 0;
-                views[i].flags = services_.FindTitle(tid) ? 0x00000001u : 0u;
+                views[i].version = ViewVersionForTitle(entry);
+                views[i].flags = ViewFlagsForTitle(entry);
             }
             if (!views.empty()) {
-                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationView), 0);
+                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewV19), 0);
             }
         } else {
-            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationViewWithPromotionInfo));
+            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationViewWithPromotionInfoV19));
             const std::size_t n = std::min(in_count, max_out);
-            std::vector<NsApplicationViewWithPromotionInfo> views(n);
+            std::vector<NsApplicationViewWithPromotionInfoV19> views(n);
             for (std::size_t i = 0; i < n; ++i) {
                 u64 tid = 0;
                 std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                const InstalledTitleEntry* entry = services_.FindTitle(tid);
                 views[i].view.application_id = tid;
-                views[i].view.version = 0;
-                views[i].view.flags = services_.FindTitle(tid) ? 0x00000001u : 0u;
+                views[i].view.version = ViewVersionForTitle(entry);
+                views[i].view.flags = ViewFlagsForTitle(entry);
             }
             if (!views.empty()) {
-                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewWithPromotionInfo), 0);
+                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewWithPromotionInfoV19), 0);
+            }
+        }
+        return svc_result::kSuccess;
+    }
+
+    Result HandleGetApplicationViewV20(IpcContext& ctx, bool with_promotion) {
+        auto in_bytes = ctx.ReadInAutoBuffer(0);
+        const std::size_t in_count = in_bytes.size() / sizeof(u64);
+        const u64 out_cap = ctx.OutAutoBufferSize(0);
+
+        if (!with_promotion) {
+            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationViewV20));
+            const std::size_t n = std::min(in_count, max_out);
+            std::vector<NsApplicationViewV20> views(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                u64 tid = 0;
+                std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                views[i].application_id = tid;
+                views[i].version = ViewVersionForTitle(entry);
+                views[i].flags = ViewFlagsForTitle(entry);
+                char logbuf[128];
+                std::snprintf(logbuf, sizeof(logbuf),
+                              "[ns:am2] GetApplicationViewV20[%zu]: tid=0x%016llx flags=0x%x",
+                              i, static_cast<unsigned long long>(tid), views[i].flags);
+                ctx.kernel.AppendLog(logbuf);
+            }
+            if (!views.empty()) {
+                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewV20), 0);
+            }
+        } else {
+            const std::size_t max_out = static_cast<std::size_t>(out_cap / sizeof(NsApplicationViewWithPromotionInfoV20));
+            const std::size_t n = std::min(in_count, max_out);
+            std::vector<NsApplicationViewWithPromotionInfoV20> views(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                u64 tid = 0;
+                std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
+                const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                views[i].view.application_id = tid;
+                views[i].view.version = ViewVersionForTitle(entry);
+                views[i].view.flags = ViewFlagsForTitle(entry);
+                char logbuf[144];
+                std::snprintf(logbuf, sizeof(logbuf),
+                              "[ns:am2] GetApplicationViewWithPromoV20[%zu]: tid=0x%016llx flags=0x%x",
+                              i, static_cast<unsigned long long>(tid), views[i].view.flags);
+                ctx.kernel.AppendLog(logbuf);
+            }
+            if (!views.empty()) {
+                ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewWithPromotionInfoV20), 0);
             }
         }
         return svc_result::kSuccess;
@@ -378,6 +799,12 @@ private:
 
     HorizonServices& services_;
     KEventPair record_update_event_;
+    KEventPair sd_mount_event_;
+    KEventPair gamecard_event_;
+    KEventPair vgc_event_4022_;
+    KEventPair vgc_event_4088_;
+    KEventPair vgc_event_4042_;
+    KEventPair fw235_event_;
 };
 
 class NsServiceGetterService final : public IService {
@@ -394,7 +821,7 @@ public:
             case 7989:  // GetReadOnlyApplicationControlDataInterface
                 return ctx.PushInterface(std::make_shared<NsReadOnlyControlDataService>(services_));
             case 7991:  // GetReadOnlyApplicationRecordInterface
-                return ctx.PushInterface(std::make_shared<NsApplicationManagerService>(services_));
+                return ctx.PushInterface(std::make_shared<NsReadOnlyApplicationRecordService>(services_));
             case 7992:  // GetECommerceInterface
                 return ctx.PushInterface(std::make_shared<StubSubService>("IECommerceInterface"));
             case 7993:  // GetApplicationVersionInterface
@@ -420,6 +847,24 @@ public:
 private:
     HorizonServices& services_;
     std::shared_ptr<NsApplicationManagerService> direct_am_;
+};
+
+class NsVulnerabilityManagerService final : public IService {
+public:
+    const char* Name() const override { return "ns:vm"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 1200:  // NeedsUpdateVulnerability -> bool(false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            case 1202:  // GetSafeSystemVersion -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
 };
 
 class NsSystemUpdateService final : public IService {
@@ -1042,9 +1487,12 @@ public:
             case 5:  // QueryPlayStatisticsByApplicationIdAndUserAccountId -> 0x28 bytes
                 ctx.resp.PushZero(0x28);
                 return svc_result::kSuccess;
-            case 6:  // QueryLastPlayTime -> i32 count = 0
-            case 7:  // QueryPlayEvent -> i32 count = 0
-            case 8:  // GetAvailablePlayEventRange -> i32, i32
+            case 6:   // QueryLastPlayTime -> i32 count = 0
+            case 7:   // QueryPlayEvent -> i32 count = 0
+            case 8:   // GetAvailablePlayEventRange -> i32, i32
+            case 17:  // QueryApplicationPlayStatisticsForSystemV0 (FW 20+) -> i32 count = 0
+            case 18:  // QueryLastPlayTimeV0 (FW 20+) -> i32 count = 0
+            case 19:  // QueryApplicationPlayStatisticsByUserAccountIdForSystemV0 (FW 20+) -> i32 count = 0
                 ctx.resp.Push<i32>(0);
                 if (ctx.req.command_id == 8) ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
@@ -1075,7 +1523,8 @@ public:
 
 class NewsServiceCreator final : public IService {
 public:
-    const char* Name() const override { return "news:m"; }
+    explicit NewsServiceCreator(const char* name = "news:m") : name_(name) {}
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
@@ -1093,6 +1542,9 @@ public:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    const char* name_;
 };
 
 class CapsAlbumAccessorService final : public IService {
@@ -1122,6 +1574,7 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 1000:  // OpenNotificationSystemEventAccessor -> INotificationSystemEventAccessor
+            case 1040:  // OpenNotificationSystemEventAccessor (FW 18+/20+) -> INotificationSystemEventAccessor
                 return ctx.PushInterface(std::make_shared<EventHolderSubService>("INotificationSystemEventAccessor"));
             case 1010: {  // TryPopNotifiedApplicationId -> (u8 found, pad[7], u64 app_id)
                 ctx.resp.Push<u64>(0);
@@ -1172,27 +1625,63 @@ public:
     }
 };
 
+class OlscTransferTaskListController final : public IService {
+public:
+    OlscTransferTaskListController() : event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "ITransferTaskListController"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:   // GetTransferTaskCount -> u32(0)
+            case 1:   // GetTransferTaskList -> u32(0)
+            case 10:  // ListTransferTask -> i32(0)
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 2:   // GetTransferTaskEvent -> CopyHandle
+            case 14:  // GetEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 5:   // GetNativeHandleHolder / GetCurrentTransferTaskEventHolder -> INativeHandleHolder
+            case 9:   // GetNativeHandleHolder -> INativeHandleHolder (cmd 0 -> CopyHandle)
+                return ctx.PushInterface(std::make_shared<EventHolderSubService>("olsc::INativeHandleHolder"));
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
 class OlscSystemService final : public IService {
 public:
-    const char* Name() const override { return "olsc:s"; }
+    explicit OlscSystemService(const char* name = "olsc:s") : name_(name) {}
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:   // OpenTransferTaskListController
-                return ctx.PushInterface(std::make_shared<StubSubService>("ITransferTaskListController"));
+                return ctx.PushInterface(std::make_shared<OlscTransferTaskListController>());
             case 1:   // OpenRemoteStorageController
                 return ctx.PushInterface(std::make_shared<StubSubService>("IRemoteStorageController"));
             case 2:   // OpenDaemonController
                 return ctx.PushInterface(std::make_shared<StubSubService>("IDaemonController"));
             case 10:  // OpenDataTransferPolicyInfoListController
                 return ctx.PushInterface(std::make_shared<StubSubService>("IDataTransferPolicyInfoListController"));
+            case 27:  // FW 20.0+ olsc query -> bool(false) / u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
             case 100: // ListLastTransferTaskErrorInfo -> i32 count = 0
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
+            case 10000: // OpenServiceObject / GetServiceInterface (FW 10.0+ olsc:s)
+                return ctx.PushInterface(std::make_shared<OlscSystemService>("olsc::IService"));
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    const char* name_;
 };
 
 class OvlnSenderService final : public IService {
@@ -1237,7 +1726,9 @@ private:
 
 class BtmSystemCoreService final : public IService {
 public:
-    BtmSystemCoreService() : event_(KEventPair::Create(false)) {}
+    BtmSystemCoreService()
+        : radio_event_(KEventPair::Create(false)),
+          pairing_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IBtmSystemCore"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -1245,20 +1736,30 @@ public:
             case 0:   // StartGamepadPairing
             case 1:   // CancelGamepadPairing
             case 2:   // ClearGamepadPairingDatabase
+            case 4:   // EnableRadio
+            case 5:   // DisableRadio
                 return svc_result::kSuccess;
             case 3:   // GetPairedGamepadCount -> u8(0)
+            case 6:   // IsRadioEnabled -> bool(false)
+            case 9:   // IsGamepadPairingStarted -> bool(false)
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
-            case 10:  // AcquireRadioEvent -> CopyHandle
-            case 11:  // AcquireGamepadPairingEvent -> CopyHandle
-                return ctx.PushCopyHandle(event_.readable);
+            case 7: { // AcquireRadioEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(radio_event_.readable);
+            }
+            case 8: { // AcquireGamepadPairingEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(pairing_event_.readable);
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
-    KEventPair event_;
+    KEventPair radio_event_;
+    KEventPair pairing_event_;
 };
 
 class BtmSystemService final : public IService {
@@ -1493,6 +1994,8 @@ public:
                 return svc_result::kSuccess;
             case 17: // AcquireTargetNotification -> CopyHandle
                 return ctx.PushCopyHandle(target_notif_event_.readable);
+            case 5000: // FW 18+/20+ OpenAudioController -> IAudioController
+                return ctx.PushInterface(std::make_shared<AudCtlService>());
             default:
                 return svc_result::kSuccess;
         }
@@ -1665,6 +2168,7 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     // Core Home Menu / Library Applet services
     kernel.RegisterService("ns:am2",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
     kernel.RegisterService("ns:su",   []() { return std::make_shared<NsSystemUpdateService>(); });
+    kernel.RegisterService("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
     kernel.RegisterService("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
     kernel.RegisterService("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
     kernel.RegisterService("hid:sys", []() { return std::make_shared<HidSystemServerService>(); });
@@ -1673,7 +2177,11 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
 
     // Remaining qlaunch / swkbd / miiEdit SAC services
     kernel.RegisterService("pdm:qry",  []() { return std::make_shared<PdmQueryService>(); });
-    kernel.RegisterService("news:m",   []() { return std::make_shared<NewsServiceCreator>(); });
+    kernel.RegisterService("news:m",   []() { return std::make_shared<NewsServiceCreator>("news:m"); });
+    kernel.RegisterService("news:p",   []() { return std::make_shared<NewsServiceCreator>("news:p"); });
+    kernel.RegisterService("news:c",   []() { return std::make_shared<NewsServiceCreator>("news:c"); });
+    kernel.RegisterService("news:a",   []() { return std::make_shared<NewsServiceCreator>("news:a"); });
+    kernel.RegisterService("news:v",   []() { return std::make_shared<NewsServiceCreator>("news:v"); });
     kernel.RegisterService("caps:a",   []() { return std::make_shared<CapsAlbumAccessorService>(); });
     kernel.RegisterService("notif:s",  []() { return std::make_shared<NotifSystemService>(); });
     kernel.RegisterService("bcat:m",   []() { return std::make_shared<BcatServiceCreator>(); });
@@ -1707,6 +2215,8 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("eupld:r",  []() { return std::make_shared<StubSubService>("eupld:r"); });
     kernel.RegisterService("banana",   []() { return std::make_shared<StubSubService>("banana"); });
     kernel.RegisterService("sfdnsres", []() { return std::make_shared<SfdnsresService>(); });
+    kernel.RegisterService("stpl:u",   []() { return std::make_shared<StubSubService>("stpl:u"); });
+    kernel.RegisterService("stpl:sys", []() { return std::make_shared<StubSubService>("stpl:sys"); });
 }
 
 }  // namespace wasmnx::runtime

@@ -8,6 +8,20 @@
 
 namespace wasmnx::runtime {
 
+namespace {
+
+u64 NsToTicks(i64 timeout_ns) {
+    if (timeout_ns <= 0) return 0;
+    u64 uns = static_cast<u64>(timeout_ns);
+    constexpr u64 kMaxNs = 100ULL * 365 * 24 * 3600 * 1000000000ULL;
+    if (uns > kMaxNs) uns = kMaxNs;
+    const u64 ticks = (uns / 1000000000ULL) * 19200000ULL +
+                      ((uns % 1000000000ULL) * 192ULL) / 10000ULL;
+    return std::max<u64>(ticks, 1ULL);
+}
+
+}  // namespace
+
 // ============================================================================
 // IpcContext helpers
 // ============================================================================
@@ -159,7 +173,9 @@ HorizonKernel::~HorizonKernel() = default;
 
 void HorizonKernel::AppendLog(std::string_view msg) {
     std::lock_guard lock(mutex_);
-    logs_.emplace_back(msg);
+    if (logs_.size() < 50000) {
+        logs_.emplace_back(msg);
+    }
     if (log_callback_) {
         log_callback_(msg);
     }
@@ -456,7 +472,17 @@ void HorizonKernel::SvcExitThread(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcSleepThread(abi::CpuContext* ctx) {
-    // Always yield cooperatively (0 / -1 / -2 are Horizon yield hints; >0 is sleep)
+    const i64 ns = static_cast<i64>(ctx->x[0]);
+    if (ns > 0) {
+        if (auto cur = CurrentThread(ctx)) {
+            std::lock_guard lock(mutex_);
+            cur->SetSleeping(true);
+            cur->SetWaitDeadlineTick(GetCntpct() + NsToTicks(ns));
+            cur->SetHasWaitDeadline(true);
+            cur->SetState(ThreadState::Waiting);
+        }
+    }
+    // Positive ns puts thread in Waiting until deadline; ns <= 0 (0 / -1 / -2) cooperatively yields while Running.
     ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
     ClearCallerRegs(ctx, 0);
 }
@@ -534,6 +560,11 @@ void HorizonKernel::SvcSignalEvent(abi::CpuContext* ctx) {
         r = svc_result::kSuccess;
     } else if (auto rev = std::dynamic_pointer_cast<KReadableEvent>(obj)) {
         rev->Signal();
+        r = svc_result::kSuccess;
+    }
+    // Horizon OS svcClearEvent behavior for system applets (01000000000010xx):
+    // ignore invalid handle on svcSignalEvent instead of aborting applet startup.
+    if (r.IsFailure() && (process_->ProgramId() & ~0xFFULL) == 0x0100000000001000ULL) {
         r = svc_result::kSuccess;
     }
     ctx->x[0] = r.raw;
@@ -696,8 +727,7 @@ void HorizonKernel::SvcWaitSynchronization(abi::CpuContext* ctx) {
         std::lock_guard lock(mutex_);
         cur_thread->WaitingSyncObjects() = std::move(objs);
         if (timeout_ns > 0) {
-            const u64 delta_ticks = (static_cast<u64>(timeout_ns) * 192ULL) / 10000ULL;
-            cur_thread->SetWaitDeadlineTick(GetCntpct() + std::max<u64>(delta_ticks, 1ULL));
+            cur_thread->SetWaitDeadlineTick(GetCntpct() + NsToTicks(timeout_ns));
             cur_thread->SetHasWaitDeadline(true);
         } else {
             cur_thread->SetHasWaitDeadline(false);
@@ -841,19 +871,21 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         return;
     }
 
-    // Queue waiter on cv_key and yield
+    // Queue waiter on cv_key and yield.
+    // Horizon KConditionVariable sets *cv_key = 1 while waiters exist so userspace
+    // nn::os::InternalConditionVariable::Signal/Broadcast fastpath knows to invoke svcSignalProcessWideKey!
     if (auto self = CurrentThread(ctx)) {
         self->SetWaitingMutexAddr(mutex_addr);
         self->SetWaitingCondVarAddr(cv_key);
         if (timeout_ns > 0) {
-            const u64 delta_ticks = (static_cast<u64>(timeout_ns) * 192ULL) / 10000ULL;
-            self->SetWaitDeadlineTick(GetCntpct() + std::max<u64>(delta_ticks, 1ULL));
+            self->SetWaitDeadlineTick(GetCntpct() + NsToTicks(timeout_ns));
             self->SetHasWaitDeadline(true);
         } else {
             self->SetHasWaitDeadline(false);
         }
         self->SetState(ThreadState::Waiting);
         cv_waiters_[cv_key].push_back(self);
+        memory_.Write<u32>(cv_key, 1u);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
     ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
@@ -870,7 +902,9 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
         if (auto it = cv_waiters_.find(cv_key); it != cv_waiters_.end()) {
             auto& q = it->second;
             q.erase(std::remove(q.begin(), q.end(), t), q.end());
-            if (q.empty()) cv_waiters_.erase(it);
+            const bool empty = q.empty();
+            if (empty) cv_waiters_.erase(it);
+            memory_.Write<u32>(cv_key, empty ? 0u : 1u);
         }
         t->SetWaitingCondVarAddr(0);
         t->SetHasWaitDeadline(false);
@@ -889,7 +923,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
         }
     };
 
-    auto pass = [&](bool force_expire) {
+    auto pass = [&](u64 effective_now) {
         u32 running = 0;
         for (const auto& t : process_->Threads()) {
             if (!t) continue;
@@ -898,6 +932,17 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                 continue;
             }
             if (t->State() != ThreadState::Waiting) continue;
+
+            // Check timed svcSleepThread sleepers
+            if (t->IsSleeping() && t->HasWaitDeadline()) {
+                if (effective_now >= t->WaitDeadlineTick()) {
+                    t->SetSleeping(false);
+                    t->SetHasWaitDeadline(false);
+                    t->SetState(ThreadState::Running);
+                    ++running;
+                }
+                continue;
+            }
 
             // Check WaitSynchronization waiters
             auto& objs = t->WaitingSyncObjects();
@@ -929,7 +974,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                         break;
                     }
                 }
-                if (!woken && t->HasWaitDeadline() && (force_expire || now >= t->WaitDeadlineTick())) {
+                if (!woken && t->HasWaitDeadline() && effective_now >= t->WaitDeadlineTick()) {
                     objs.clear();
                     t->SetHasWaitDeadline(false);
                     if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
@@ -944,7 +989,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
 
             // Check CondVar finite timeout waiters
             if (t->WaitingCondVarAddr() != 0 && t->HasWaitDeadline() &&
-                (force_expire || now >= t->WaitDeadlineTick())) {
+                effective_now >= t->WaitDeadlineTick()) {
                 wake_cv_timeout(t);
                 if (t->State() == ThreadState::Running) ++running;
             }
@@ -952,9 +997,17 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
         return running;
     };
 
-    u32 running = pass(false);
+    u32 running = pass(now);
     if (running == 0 && expire_earliest_timeout_if_stalled) {
-        running = pass(true);
+        u64 earliest = ~0ULL;
+        for (const auto& t : process_->Threads()) {
+            if (t && t->State() == ThreadState::Waiting && t->HasWaitDeadline()) {
+                earliest = std::min(earliest, t->WaitDeadlineTick());
+            }
+        }
+        if (earliest != ~0ULL) {
+            running = pass(std::max(now, earliest));
+        }
     }
     return running;
 }
@@ -972,6 +1025,7 @@ void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
             q.erase(q.begin());
             VAddr maddr = t->WaitingMutexAddr();
             t->SetWaitingCondVarAddr(0);
+            t->SetHasWaitDeadline(false);
 
             // Attempt to hand mutex to woken thread or enqueue on mutex_waiters_
             u32 cur = 0;
@@ -986,7 +1040,11 @@ void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
             }
             if (count > 0) --count;
         }
-        if (q.empty()) cv_waiters_.erase(it);
+        const bool empty = q.empty();
+        if (empty) cv_waiters_.erase(it);
+        memory_.Write<u32>(cv_key, empty ? 0u : 1u);
+    } else {
+        memory_.Write<u32>(cv_key, 0u);
     }
     ClearCallerRegs(ctx, 0);
 }
@@ -1311,9 +1369,17 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 18:  // ProgramId
             out = process_->ProgramId();
             break;
-        case 20:  // UserExceptionContextAddress
-            out = 0;
+        case 20: {  // UserExceptionContextAddress
+            std::lock_guard lock(mutex_);
+            if (user_exception_ctx_va_ == 0) {
+                const VAddr va = abi::kTlsRegionBase + static_cast<u64>(abi::kMaxThreads) * abi::kPageSize;
+                if (memory_.MapPages(va, abi::kPageSize, MemoryState::ThreadLocal, MemoryPermission::ReadWrite).IsSuccess()) {
+                    user_exception_ctx_va_ = va;
+                }
+            }
+            out = user_exception_ctx_va_;
             break;
+        }
         case 21:  // TotalNonSystemMemorySize
             out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
             break;
@@ -1329,11 +1395,29 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 25:  // ThreadTickCount
             out = GetCntpct();
             break;
+        case 26:  // IsSvcPermitted
+            out = 1;
+            break;
+        case 27:  // IoRegionHint
+            out = 0;
+            break;
         case 28:  // AliasRegionExtraSize
+            out = 0;
+            break;
+        case 29:  // RemoteRegionAddress
+        case 30:  // RemoteRegionSize
+        case 31:  // RemoteMemorySize
+        case 32:  // RemoteMemoryUsageMax
+        case 33:  // AllocateAlignment
+        case 34:  // TransferMemoryHint
             out = 0;
             break;
         case 36:  // AddressSpaceSize
             out = abi::kVaSize;
+            break;
+        case 37:  // ShadowStackRegionAddress (FW 20.0+)
+        case 38:  // ShadowStackRegionSize (FW 20.0+)
+            out = 0;
             break;
         default:
             r = svc_result::kInvalidEnumValue;
