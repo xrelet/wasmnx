@@ -1,0 +1,349 @@
+#include "firmware/firmware.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <optional>
+
+#include "firmware/zip_reader.hpp"
+#include "runtime/fs/nca.hpp"
+#include "runtime/fs/romfs.hpp"
+
+namespace wasmnx::firmware {
+
+namespace {
+
+bool EndsWithCaseInsensitive(std::string_view str, std::string_view suffix) {
+    if (str.size() < suffix.size()) return false;
+    const std::size_t off = str.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ReadFixedCString(const char* buf, std::size_t max_len) {
+    std::size_t len = 0;
+    while (len < max_len && buf[len] != '\0') ++len;
+    return std::string(buf, len);
+}
+
+std::string TrimAscii(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+                          s.front() == '\n' || s.front() == '\0')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+                          s.back() == '\n' || s.back() == '\0')) {
+        s.remove_suffix(1);
+    }
+    return std::string(s);
+}
+
+std::string ToLowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::optional<SharedFontType> ClassifyFontFile(u64 program_id, std::string_view filename) {
+    const std::string lower = ToLowerAscii(filename);
+    if (!EndsWithCaseInsensitive(lower, ".bfttf")) {
+        return std::nullopt;
+    }
+
+    // Match explicit Switch firmware font naming first (handles both split and combined font archives).
+    if (lower.find("nintendo_ext2_") != std::string::npos) {
+        // System-only 7th font (SharedFontTypeForSystem::NintendoExtension2), not part of the 6 pl:u app fonts.
+        return std::nullopt;
+    }
+    if (lower.find("nintendo_ext_") != std::string::npos) {
+        return SharedFontType::NintendoExtension;
+    }
+    if (lower.find("_std_") != std::string::npos) {
+        return SharedFontType::Standard;
+    }
+    if (lower.find("_org_zh-cn_") != std::string::npos) {
+        return SharedFontType::ChineseSimplified;
+    }
+    if (lower.find("_ext_zh-cn_") != std::string::npos) {
+        return SharedFontType::ExtendedChineseSimplified;
+    }
+    if (lower.find("_zh-tw_") != std::string::npos) {
+        return SharedFontType::ChineseTraditional;
+    }
+    if (lower.find("_ko_") != std::string::npos) {
+        return SharedFontType::Korean;
+    }
+
+    // Fallback by SystemData Program ID if a future firmware renames a single-font archive.
+    switch (program_id) {
+        case FirmwarePackage::kFontStandardId:           return SharedFontType::Standard;
+        case FirmwarePackage::kFontKoreanId:             return SharedFontType::Korean;
+        case FirmwarePackage::kFontChineseTraditionalId: return SharedFontType::ChineseTraditional;
+        case FirmwarePackage::kFontNintendoExtensionId:  return SharedFontType::NintendoExtension;
+        default:                                         return std::nullopt;
+    }
+}
+
+void CollectZoneInfoRecursive(
+    const runtime::fs::RomFs& romfs,
+    const std::string& romfs_dir,
+    const std::string& rel_prefix,
+    std::unordered_map<std::string, std::vector<u8>, StringHash, std::equal_to<>>& out_map) {
+    std::vector<runtime::fs::RomFsListItem> items;
+    if (!romfs.ListDirectory(romfs_dir, items)) return;
+
+    for (const auto& item : items) {
+        std::string child_romfs = romfs_dir + "/" + item.name;
+        std::string child_rel = rel_prefix.empty() ? item.name : (rel_prefix + "/" + item.name);
+        if (item.is_directory) {
+            CollectZoneInfoRecursive(romfs, child_romfs, child_rel, out_map);
+        } else {
+            auto st = romfs.OpenFile(child_romfs);
+            if (!st) continue;
+            out_map[std::move(child_rel)] = st->ReadAll();
+        }
+    }
+}
+
+bool IsFontSystemDataProgramId(u64 program_id) {
+    // 0100000000000805 = legacy SharedFont (1.x), 0100000000000810..0100000000000816 = Font* / SystemData range
+    return program_id == 0x0100000000000805ULL ||
+           (program_id >= FirmwarePackage::kFontNintendoExtensionId &&
+            program_id <= FirmwarePackage::kSystemUpdateId);
+}
+
+}  // namespace
+
+// ============================================================================
+// TimeZoneDatabase
+// ============================================================================
+bool TimeZoneDatabase::Contains(std::string_view location_name) const {
+    return zoneinfo.find(location_name) != zoneinfo.end();
+}
+
+const std::vector<u8>* TimeZoneDatabase::GetRawTzif(std::string_view location_name) const {
+    auto it = zoneinfo.find(location_name);
+    if (it == zoneinfo.end()) return nullptr;
+    return &it->second;
+}
+
+bool TimeZoneDatabase::ParseRule(std::string_view location_name, TimeZoneRule& out_rule) const {
+    const auto* raw = GetRawTzif(location_name);
+    if (!raw) return false;
+    return TimeZoneParser::ParseTimeZoneBinary(*raw, out_rule);
+}
+
+// ============================================================================
+// FirmwarePackage
+// ============================================================================
+void FirmwarePackage::Reset() {
+    has_system_version_ = false;
+    system_version_ = {};
+    has_timezone_binary_ = false;
+    timezones_ = {};
+    shared_fonts_.Reset();
+    scanned_nca_count_ = 0;
+    decrypted_nca_count_ = 0;
+    last_error_.clear();
+}
+
+bool FirmwarePackage::LoadFromZipMemory(std::span<const u8> zip_bytes,
+                                        const runtime::fs::KeyStore& keys) {
+    auto storage = std::make_shared<runtime::fs::MemoryStorage>(zip_bytes.data(), zip_bytes.size());
+    return LoadFromZipStorage(std::move(storage), keys);
+}
+
+bool FirmwarePackage::LoadFromZipFile(const std::string& zip_path,
+                                      const runtime::fs::KeyStore& keys) {
+    auto storage = runtime::fs::FileStorage::Open(zip_path);
+    if (!storage) {
+        Reset();
+        last_error_ = "Failed to open firmware ZIP file";
+        return false;
+    }
+    return LoadFromZipStorage(std::move(storage), keys);
+}
+
+bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                         const runtime::fs::KeyStore& keys) {
+    Reset();
+
+    if (!keys.HasHeaderKey()) {
+        last_error_ = "KeyStore is missing NCA header key";
+        return false;
+    }
+
+    ZipReader zip;
+    if (!zip.Open(std::move(zip_storage))) {
+        last_error_ = "Failed to parse firmware ZIP archive";
+        return false;
+    }
+
+    bool any_font_added = false;
+
+    for (const auto& entry : zip.Entries()) {
+        if (entry.is_directory) continue;
+        if (!EndsWithCaseInsensitive(entry.name, ".nca")) continue;
+        // Skip Content Meta (.cnmt.nca) containers; SystemData payloads live in Data NCAs.
+        if (EndsWithCaseInsensitive(entry.name, ".cnmt.nca")) continue;
+
+        ++scanned_nca_count_;
+
+        runtime::fs::Nca nca;
+        if (entry.compression_method == ZipReader::kMethodDeflate) {
+            // Peek only the 0xC00-byte NCA header first to avoid inflating irrelevant NCAs.
+            std::vector<u8> hdr_prefix;
+            if (!zip.ExtractEntryPrefix(entry, 0xC00, hdr_prefix) || hdr_prefix.size() < 0xC00) {
+                continue;
+            }
+            auto hdr_storage = std::make_shared<runtime::fs::MemoryStorage>(
+                hdr_prefix.data(), hdr_prefix.size());
+            runtime::fs::Nca peek_nca;
+            if (!peek_nca.Open(std::move(hdr_storage), keys)) continue;
+            ++decrypted_nca_count_;
+
+            if (peek_nca.ContentType() != runtime::fs::NcaContentType::Data) continue;
+            const u64 peek_pid = peek_nca.ProgramId();
+            if (peek_pid != kSystemVersionProgramId &&
+                peek_pid != kTimeZoneBinaryProgramId &&
+                !IsFontSystemDataProgramId(peek_pid)) {
+                continue;
+            }
+
+            auto full_storage = zip.OpenEntryStorage(entry);
+            if (!full_storage || !nca.Open(std::move(full_storage), keys)) continue;
+        } else {
+            auto nca_storage = zip.OpenEntryStorage(entry);
+            if (!nca_storage) continue;
+            if (!nca.Open(std::move(nca_storage), keys)) continue;
+            ++decrypted_nca_count_;
+        }
+
+        if (nca.ContentType() != runtime::fs::NcaContentType::Data) continue;
+
+        const u64 pid = nca.ProgramId();
+        if (pid == kSystemVersionProgramId) {
+            runtime::fs::RomFs romfs;
+            if (nca.OpenRomFs(romfs)) {
+                ExtractSystemVersion(romfs);
+            }
+        } else if (pid == kTimeZoneBinaryProgramId) {
+            runtime::fs::RomFs romfs;
+            if (nca.OpenRomFs(romfs)) {
+                ExtractTimeZoneBinary(romfs);
+            }
+        } else if (IsFontSystemDataProgramId(pid)) {
+            runtime::fs::RomFs romfs;
+            if (nca.OpenRomFs(romfs)) {
+                if (ExtractSharedFonts(pid, romfs)) {
+                    any_font_added = true;
+                }
+            }
+        }
+    }
+
+    if (any_font_added) {
+        if (!shared_fonts_.Pack(/*release_staged=*/true)) {
+            last_error_ = "Failed to pack SharedFonts into 0x1100000 SharedMemory image";
+            return false;
+        }
+    }
+
+    if (!has_system_version_ && !has_timezone_binary_ && !any_font_added) {
+        last_error_ = "No recognizable Switch SystemData NCAs found in ZIP archive";
+        return false;
+    }
+
+    return true;
+}
+
+bool FirmwarePackage::ExtractSystemVersion(const runtime::fs::RomFs& romfs) {
+    auto st = romfs.OpenFile("/file");
+    if (!st || st->GetSize() < sizeof(SystemVersionRaw)) {
+        return false;
+    }
+
+    SystemVersionRaw raw{};
+    if (!st->ReadObject(0, raw)) {
+        return false;
+    }
+
+    SystemVersion sv{};
+    sv.major           = raw.major;
+    sv.minor           = raw.minor;
+    sv.micro           = raw.micro;
+    sv.revision_major  = raw.revision_major;
+    sv.revision_minor  = raw.revision_minor;
+    sv.platform        = ReadFixedCString(raw.platform, sizeof(raw.platform));
+    sv.version_hash    = ReadFixedCString(raw.version_hash, sizeof(raw.version_hash));
+    sv.display_version = ReadFixedCString(raw.display_version, sizeof(raw.display_version));
+    sv.display_title   = ReadFixedCString(raw.display_title, sizeof(raw.display_title));
+    sv.raw             = raw;
+
+    system_version_ = std::move(sv);
+    has_system_version_ = true;
+    return true;
+}
+
+bool FirmwarePackage::ExtractTimeZoneBinary(const runtime::fs::RomFs& romfs) {
+    TimeZoneDatabase db{};
+
+    if (auto ver_st = romfs.OpenFile("/version.txt")) {
+        auto bytes = ver_st->ReadAll();
+        db.version = TrimAscii(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    }
+
+    if (auto list_st = romfs.OpenFile("/binaryList.txt")) {
+        auto bytes = list_st->ReadAll();
+        std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            std::size_t nl = text.find('\n', pos);
+            if (nl == std::string_view::npos) nl = text.size();
+            std::string line = TrimAscii(text.substr(pos, nl - pos));
+            pos = nl + 1;
+            if (!line.empty()) {
+                db.location_names.push_back(std::move(line));
+            }
+        }
+    }
+
+    CollectZoneInfoRecursive(romfs, "/zoneinfo", "", db.zoneinfo);
+
+    if (db.zoneinfo.empty()) {
+        return false;
+    }
+
+    timezones_ = std::move(db);
+    has_timezone_binary_ = true;
+    return true;
+}
+
+bool FirmwarePackage::ExtractSharedFonts(u64 program_id, const runtime::fs::RomFs& romfs) {
+    std::vector<runtime::fs::RomFsListItem> items;
+    if (!romfs.ListDirectory("/", items)) return false;
+
+    bool extracted_any = false;
+    for (const auto& item : items) {
+        if (item.is_directory) continue;
+        auto font_type = ClassifyFontFile(program_id, item.name);
+        if (!font_type) continue;
+
+        auto st = romfs.OpenFile("/" + item.name);
+        if (!st) continue;
+        auto bfttf = st->ReadAll();
+        if (shared_fonts_.AddBfttfFont(*font_type, bfttf, program_id, item.name)) {
+            extracted_any = true;
+        }
+    }
+    return extracted_any;
+}
+
+}  // namespace wasmnx::firmware
