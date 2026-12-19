@@ -1,0 +1,1234 @@
+#include "runtime/kernel/kernel.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include "runtime/host_helpers.hpp"
+
+namespace wasmnx::runtime {
+
+// ============================================================================
+// IpcContext helpers
+// ============================================================================
+Result IpcContext::PushInterface(std::shared_ptr<IService> sub_svc) {
+    if (!sub_svc) return svc_result::kInvalidArgument;
+    if (session.IsDomain()) {
+        u32 oid = session.AddDomainObject(std::move(sub_svc));
+        resp.out_object_ids.push_back(oid);
+        return svc_result::kSuccess;
+    }
+    auto sub_session = std::make_shared<KClientSession>(std::move(sub_svc));
+    return PushMoveHandle(std::move(sub_session));
+}
+
+Result IpcContext::PushCopyHandle(std::shared_ptr<KAutoObject> obj) {
+    Handle h = kInvalidHandle;
+    Result r = kernel.Process().Handles().Add(std::move(obj), h);
+    if (r.IsFailure()) return r;
+    resp.copy_handles.push_back(h);
+    return svc_result::kSuccess;
+}
+
+Result IpcContext::PushMoveHandle(std::shared_ptr<KAutoObject> obj) {
+    Handle h = kInvalidHandle;
+    Result r = kernel.Process().Handles().Add(std::move(obj), h);
+    if (r.IsFailure()) return r;
+    resp.move_handles.push_back(h);
+    return svc_result::kSuccess;
+}
+
+std::vector<u8> IpcContext::ReadInBuffer(std::size_t idx) const {
+    if (idx >= req.send_buffers.size()) return {};
+    const auto& d = req.send_buffers[idx];
+    if (d.address == 0 || d.size == 0) return {};
+    std::vector<u8> buf(static_cast<std::size_t>(d.size));
+    if (!memory.ReadBytes(d.address, buf.data(), d.size)) return {};
+    return buf;
+}
+
+std::vector<u8> IpcContext::ReadInPointer(std::size_t idx) const {
+    if (idx >= req.send_statics.size()) return {};
+    const auto& d = req.send_statics[idx];
+    if (d.address == 0 || d.size == 0) return {};
+    std::vector<u8> buf(static_cast<std::size_t>(d.size));
+    if (!memory.ReadBytes(d.address, buf.data(), d.size)) return {};
+    return buf;
+}
+
+std::vector<u8> IpcContext::ReadInAutoBuffer(std::size_t idx) const {
+    if (idx < req.send_buffers.size() && req.send_buffers[idx].address != 0 && req.send_buffers[idx].size != 0) {
+        return ReadInBuffer(idx);
+    }
+    if (idx < req.send_statics.size() && req.send_statics[idx].address != 0 && req.send_statics[idx].size != 0) {
+        return ReadInPointer(idx);
+    }
+    // Fallback: search any non-empty A or X descriptor
+    for (std::size_t i = 0; i < req.send_buffers.size(); ++i) {
+        if (req.send_buffers[i].address != 0 && req.send_buffers[i].size != 0) return ReadInBuffer(i);
+    }
+    for (std::size_t i = 0; i < req.send_statics.size(); ++i) {
+        if (req.send_statics[i].address != 0 && req.send_statics[i].size != 0) return ReadInPointer(i);
+    }
+    return {};
+}
+
+bool IpcContext::WriteOutBuffer(const void* data, std::size_t size, std::size_t idx) const {
+    if (idx >= req.recv_buffers.size()) return false;
+    const auto& d = req.recv_buffers[idx];
+    if (d.address == 0 || d.size == 0) return false;
+    std::size_t n = static_cast<std::size_t>(std::min<u64>(size, d.size));
+    return memory.WriteBytes(d.address, data, n);
+}
+
+bool IpcContext::WriteOutPointer(const void* data, std::size_t size, std::size_t idx) const {
+    if (idx >= req.recv_statics.size()) return false;
+    const auto& d = req.recv_statics[idx];
+    if (d.address == 0 || d.size == 0) return false;
+    std::size_t n = static_cast<std::size_t>(std::min<u64>(size, d.size));
+    return memory.WriteBytes(d.address, data, n);
+}
+
+bool IpcContext::WriteOutAutoBuffer(const void* data, std::size_t size, std::size_t idx) const {
+    auto d = GetOutAutoDesc(idx);
+    if (d.address == 0 || d.size == 0) return false;
+    std::size_t n = static_cast<std::size_t>(std::min<u64>(size, d.size));
+    return memory.WriteBytes(d.address, data, n);
+}
+
+u64 IpcContext::OutBufferSize(std::size_t idx) const {
+    return idx < req.recv_buffers.size() ? req.recv_buffers[idx].size : 0;
+}
+
+u64 IpcContext::OutPointerSize(std::size_t idx) const {
+    return idx < req.recv_statics.size() ? req.recv_statics[idx].size : 0;
+}
+
+IpcBufferDesc IpcContext::GetOutAutoDesc(std::size_t idx) const {
+    if (idx < req.recv_buffers.size() && req.recv_buffers[idx].address != 0 && req.recv_buffers[idx].size != 0) {
+        return req.recv_buffers[idx];
+    }
+    if (idx < req.recv_statics.size() && req.recv_statics[idx].address != 0 && req.recv_statics[idx].size != 0) {
+        return req.recv_statics[idx];
+    }
+    return {};
+}
+
+u64 IpcContext::OutAutoBufferSize(std::size_t idx) const {
+    return GetOutAutoDesc(idx).size;
+}
+
+std::string IpcContext::ReadInPath(std::size_t idx) const {
+    auto bytes = ReadInAutoBuffer(idx);
+    if (bytes.empty()) return {};
+    std::size_t len = 0;
+    while (len < bytes.size() && bytes[len] != 0) ++len;
+    return std::string(reinterpret_cast<const char*>(bytes.data()), len);
+}
+
+// ============================================================================
+// HorizonKernel
+// ============================================================================
+HorizonKernel::HorizonKernel(GuestMemory& memory, u64 program_id)
+    : memory_(memory), process_(std::make_shared<KProcess>(0x80, program_id)) {}
+
+HorizonKernel::~HorizonKernel() = default;
+
+void HorizonKernel::AppendLog(std::string_view msg) {
+    std::lock_guard lock(mutex_);
+    logs_.emplace_back(msg);
+    if (log_callback_) {
+        log_callback_(msg);
+    }
+}
+
+void HorizonKernel::RegisterNamedPort(const std::string& name, ServiceFactory factory) {
+    std::lock_guard lock(mutex_);
+    named_ports_[name] = std::make_shared<KClientPort>(name, std::move(factory));
+}
+
+void HorizonKernel::RegisterService(const std::string& name, ServiceFactory factory) {
+    std::lock_guard lock(mutex_);
+    services_[name] = std::move(factory);
+}
+
+std::shared_ptr<IService> HorizonKernel::CreateServiceByName(std::string_view name) const {
+    std::lock_guard lock(mutex_);
+    auto it = services_.find(std::string(name));
+    if (it == services_.end() || !it->second) return nullptr;
+    return it->second();
+}
+
+bool HorizonKernel::HasService(std::string_view name) const {
+    std::lock_guard lock(mutex_);
+    return services_.find(std::string(name)) != services_.end();
+}
+
+std::shared_ptr<KSharedMemory> HorizonKernel::CreateSharedMemory(u64 size,
+                                                                 MemoryPermission owner_perm,
+                                                                 MemoryPermission remote_perm) {
+    u64 aligned = (size + abi::kPageMask) & ~abi::kPageMask;
+    if (aligned == 0) aligned = abi::kPageSize;
+    std::vector<PAddr> pages;
+    if (memory_.AllocatePhysicalPages(aligned >> abi::kPageShift, pages).IsFailure()) {
+        return nullptr;
+    }
+    return std::make_shared<KSharedMemory>(memory_, std::move(pages), owner_perm, remote_perm);
+}
+
+Result HorizonKernel::CreateThread(VAddr entry, u64 arg, VAddr stack_top, i32 priority, i32 core_id,
+                                   Handle& out_handle, std::shared_ptr<KThread>* out_thread) {
+    std::lock_guard lock(mutex_);
+    if (priority < 0 || priority > 63) return svc_result::kInvalidPriority;
+    if (core_id == -2) {
+        core_id = 0;  // IdealCoreUseProcessValue
+    } else if (core_id < -1 || core_id > 3) {
+        return svc_result::kInvalidCoreId;
+    }
+
+    u32 slot = abi::kMaxThreads;
+    for (u32 i = 0; i < abi::kMaxThreads; ++i) {
+        if (!thread_slots_[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= abi::kMaxThreads) return svc_result::kOutOfResource;
+
+    // Map per-thread 4 KiB TLS page in kTlsRegionBase
+    VAddr tls_va = abi::kTlsRegionBase + static_cast<u64>(slot) * abi::kPageSize;
+    Result r = memory_.MapPages(tls_va, abi::kPageSize, MemoryState::ThreadLocal, MemoryPermission::ReadWrite);
+    if (r.IsFailure()) return r;
+
+    u64 tid = next_thread_id_++;
+    auto thread = std::make_shared<KThread>(slot, tid, entry, arg, stack_top, tls_va,
+                                            priority, core_id, process_->CoreMask());
+    r = process_->Handles().Add(thread, out_handle);
+    if (r.IsFailure()) {
+        memory_.UnmapPages(tls_va, abi::kPageSize);
+        return r;
+    }
+    thread->SetSelfHandle(out_handle);
+    thread_slots_[slot] = true;
+    process_->Threads().push_back(thread);
+
+    // Initialize CpuContext in Memory 0
+    if (auto* ctx = memory_.GetCpuContext(slot)) {
+        std::memset(ctx, 0, sizeof(abi::CpuContext));
+        ctx->x[0] = arg;
+        ctx->x[1] = out_handle;  // Main thread convention: X1 = main thread handle
+        ctx->sp = stack_top;
+        ctx->pc = entry;
+        ctx->tpidrro_el0 = tls_va;
+        ctx->thread_id = slot;
+        ctx->dczid_el0 = 4;  // 64-byte DC ZVA block size
+    }
+
+    // Store thread handle at TLS + 0x110 (Horizon ThreadLocalRegion convention)
+    memory_.Write<u32>(tls_va + 0x110, out_handle);
+
+    if (out_thread) *out_thread = thread;
+    return svc_result::kSuccess;
+}
+
+std::shared_ptr<KThread> HorizonKernel::FindThreadBySlot(u32 slot) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& t : process_->Threads()) {
+        if (t && t->Slot() == slot) return t;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<KThread> HorizonKernel::CurrentThread(const abi::CpuContext* ctx) const {
+    if (!ctx) return nullptr;
+    return FindThreadBySlot(ctx->thread_id);
+}
+
+std::shared_ptr<KAutoObject> HorizonKernel::ResolveHandle(const abi::CpuContext* ctx, Handle handle) const {
+    if (handle == kCurrentProcessHandle) {
+        return process_;
+    }
+    if (handle == kCurrentThreadHandle) {
+        return CurrentThread(ctx);
+    }
+    return process_->Handles().GetRaw(handle);
+}
+
+void HorizonKernel::ClearCallerRegs(abi::CpuContext* ctx, u32 start_reg) {
+    for (u32 i = start_reg; i < 8; ++i) {
+        ctx->x[i] = 0;
+    }
+}
+
+void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
+    if (!ctx) return;
+
+    switch (svc_id) {
+        case 0x01: SvcSetHeapSize(ctx); break;
+        case 0x02: SvcSetMemoryPermission(ctx); break;
+        case 0x03: SvcSetMemoryAttribute(ctx); break;
+        case 0x04: SvcMapMemory(ctx); break;
+        case 0x05: SvcUnmapMemory(ctx); break;
+        case 0x06: SvcQueryMemory(ctx); break;
+        case 0x07: SvcExitProcess(ctx); break;
+        case 0x08: SvcCreateThread(ctx); break;
+        case 0x09: SvcStartThread(ctx); break;
+        case 0x0A: SvcExitThread(ctx); break;
+        case 0x0B: SvcSleepThread(ctx); break;
+        case 0x0C: SvcGetThreadPriority(ctx); break;
+        case 0x0D: SvcSetThreadPriority(ctx); break;
+        case 0x0E: SvcGetThreadCoreMask(ctx); break;
+        case 0x0F: SvcSetThreadCoreMask(ctx); break;
+        case 0x10: SvcGetCurrentProcessorNumber(ctx); break;
+        case 0x11: SvcSignalEvent(ctx); break;
+        case 0x12: SvcClearEvent(ctx); break;
+        case 0x13: SvcMapSharedMemory(ctx); break;
+        case 0x14: SvcUnmapSharedMemory(ctx); break;
+        case 0x15: SvcCreateTransferMemory(ctx); break;
+        case 0x16: SvcCloseHandle(ctx); break;
+        case 0x17: SvcResetSignal(ctx); break;
+        case 0x18: SvcWaitSynchronization(ctx); break;
+        case 0x19: SvcCancelSynchronization(ctx); break;
+        case 0x1A: SvcArbitrateLock(ctx); break;
+        case 0x1B: SvcArbitrateUnlock(ctx); break;
+        case 0x1C: SvcWaitProcessWideKeyAtomic(ctx); break;
+        case 0x1D: SvcSignalProcessWideKey(ctx); break;
+        case 0x1E: SvcGetSystemTick(ctx); break;
+        case 0x1F: SvcConnectToNamedPort(ctx); break;
+        case 0x21: SvcSendSyncRequest(ctx); break;
+        case 0x22: SvcSendSyncRequestWithUserBuffer(ctx); break;
+        case 0x24: SvcGetProcessId(ctx); break;
+        case 0x25: SvcGetThreadId(ctx); break;
+        case 0x26: SvcBreak(ctx); break;
+        case 0x27: SvcOutputDebugString(ctx); break;
+        case 0x29: SvcGetInfo(ctx); break;
+        case 0x2A:  // FlushEntireDataCache
+            ClearCallerRegs(ctx, 0);
+            break;
+        case 0x2B:  // FlushDataCache
+            ctx->x[0] = svc_result::kSuccess.raw;
+            ClearCallerRegs(ctx, 1);
+            break;
+        case 0x2C: SvcMapPhysicalMemory(ctx); break;
+        case 0x2D: SvcUnmapPhysicalMemory(ctx); break;
+        case 0x32:  // SetThreadActivity
+            ctx->x[0] = svc_result::kSuccess.raw;
+            ClearCallerRegs(ctx, 1);
+            break;
+        case 0x34: SvcWaitForAddress(ctx); break;
+        case 0x35: SvcSignalToAddress(ctx); break;
+        case 0x36:  // SynchronizePreemptionState
+            ClearCallerRegs(ctx, 0);
+            break;
+        default:
+            ctx->x[0] = svc_result::kNotImplemented.raw;
+            ClearCallerRegs(ctx, 1);
+            break;
+    }
+}
+
+void HorizonKernel::SvcSetHeapSize(abi::CpuContext* ctx) {
+    u64 size = ctx->x[1];
+    VAddr out_addr = 0;
+    Result r = memory_.SetHeapSize(size, out_addr);
+    ctx->x[0] = r.raw;
+    ctx->x[1] = out_addr;
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcSetMemoryPermission(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u64 size = ctx->x[1];
+    auto perm = static_cast<MemoryPermission>(static_cast<u32>(ctx->x[2]));
+    Result r = memory_.SetPermission(addr, size, perm);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSetMemoryAttribute(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u64 size = ctx->x[1];
+    u32 mask = static_cast<u32>(ctx->x[2]);
+    u32 attr = static_cast<u32>(ctx->x[3]);
+    Result r = memory_.SetAttribute(addr, size, mask, attr);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcMapMemory(abi::CpuContext* ctx) {
+    VAddr dst = ctx->x[0];
+    VAddr src = ctx->x[1];
+    u64 size = ctx->x[2];
+    Result r = memory_.MapMemory(dst, src, size);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcUnmapMemory(abi::CpuContext* ctx) {
+    VAddr dst = ctx->x[0];
+    VAddr src = ctx->x[1];
+    u64 size = ctx->x[2];
+    Result r = memory_.UnmapMemory(dst, src, size);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcQueryMemory(abi::CpuContext* ctx) {
+    VAddr out_ptr = ctx->x[0];
+    VAddr addr = ctx->x[2];
+    MemoryInfo info{};
+    u32 page_info = 0;
+    Result r = memory_.QueryMemory(addr, info, page_info);
+    if (r.IsSuccess()) {
+        if (!memory_.Write(out_ptr, info)) {
+            r = svc_result::kInvalidPointer;
+        }
+    }
+    ctx->x[0] = r.raw;
+    ctx->x[1] = page_info;
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcExitProcess(abi::CpuContext* ctx) {
+    process_->MarkExited();
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Exit);
+    ClearCallerRegs(ctx, 0);
+}
+
+void HorizonKernel::SvcCreateThread(abi::CpuContext* ctx) {
+    VAddr func = ctx->x[1];
+    u64 arg = ctx->x[2];
+    VAddr stack_bottom = ctx->x[3];
+    i32 priority = static_cast<i32>(ctx->x[4]);
+    i32 core_id = static_cast<i32>(ctx->x[5]);
+    Handle out_h = kInvalidHandle;
+    Result r = CreateThread(func, arg, stack_bottom, priority, core_id, out_h);
+    ctx->x[0] = r.raw;
+    ctx->x[1] = out_h;
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcStartThread(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    Result r = svc_result::kInvalidHandle;
+    if (t) {
+        if (t->State() == ThreadState::Initialized) {
+            t->SetState(ThreadState::Running);
+            r = svc_result::kSuccess;
+        } else {
+            r = svc_result::kInvalidState;
+        }
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcExitThread(abi::CpuContext* ctx) {
+    if (auto t = CurrentThread(ctx)) {
+        t->SetState(ThreadState::Terminated);
+    }
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Exit);
+    ClearCallerRegs(ctx, 0);
+}
+
+void HorizonKernel::SvcSleepThread(abi::CpuContext* ctx) {
+    i64 ns = static_cast<i64>(ctx->x[0]);
+    if (ns > 0) {
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    }
+    ClearCallerRegs(ctx, 0);
+}
+
+void HorizonKernel::SvcGetThreadPriority(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[1]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    if (!t) {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ctx->x[1] = static_cast<u64>(static_cast<u32>(t->Priority()));
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcSetThreadPriority(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    i32 prio = static_cast<i32>(ctx->x[1]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    if (!t) {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+    } else if (prio < 0 || prio > 63) {
+        ctx->x[0] = svc_result::kInvalidPriority.raw;
+    } else {
+        t->SetPriority(prio);
+        ctx->x[0] = svc_result::kSuccess.raw;
+    }
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcGetThreadCoreMask(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[2]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    if (!t) {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ctx->x[1] = static_cast<u64>(static_cast<u32>(t->IdealCore()));
+    ctx->x[2] = t->AffinityMask();
+    ClearCallerRegs(ctx, 3);
+}
+
+void HorizonKernel::SvcSetThreadCoreMask(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    i32 core_id = static_cast<i32>(ctx->x[1]);
+    u64 mask = ctx->x[2];
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    if (!t) {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+    } else {
+        if (core_id == -2) core_id = 0;
+        if (core_id != -3) t->SetIdealCore(core_id);
+        if (mask != 0) t->SetAffinityMask(mask & process_->CoreMask());
+        ctx->x[0] = svc_result::kSuccess.raw;
+    }
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcGetCurrentProcessorNumber(abi::CpuContext* ctx) {
+    auto t = CurrentThread(ctx);
+    ctx->x[0] = t ? static_cast<u64>(static_cast<u32>(t->CurrentCore())) : 0ULL;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSignalEvent(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    auto obj = ResolveHandle(ctx, h);
+    Result r = svc_result::kInvalidHandle;
+    if (auto wev = std::dynamic_pointer_cast<KWritableEvent>(obj)) {
+        wev->Signal();
+        r = svc_result::kSuccess;
+    } else if (auto rev = std::dynamic_pointer_cast<KReadableEvent>(obj)) {
+        rev->Signal();
+        r = svc_result::kSuccess;
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcClearEvent(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    auto obj = ResolveHandle(ctx, h);
+    Result r = svc_result::kInvalidHandle;
+    if (auto wev = std::dynamic_pointer_cast<KWritableEvent>(obj)) {
+        wev->Clear();
+        r = svc_result::kSuccess;
+    } else if (auto rev = std::dynamic_pointer_cast<KReadableEvent>(obj)) {
+        rev->Clear();
+        r = svc_result::kSuccess;
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcMapSharedMemory(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    VAddr addr = ctx->x[1];
+    u64 size = ctx->x[2];
+    auto perm = static_cast<MemoryPermission>(static_cast<u32>(ctx->x[3]));
+    auto shm = process_->Handles().Get<KSharedMemory>(h);
+    Result r = svc_result::kInvalidHandle;
+    if (shm) {
+        if (size != shm->Size()) {
+            r = svc_result::kInvalidSize;
+        } else {
+            r = memory_.MapSharedMemory(addr, shm->PhysicalPages(), perm);
+        }
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcUnmapSharedMemory(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    VAddr addr = ctx->x[1];
+    u64 size = ctx->x[2];
+    auto shm = process_->Handles().Get<KSharedMemory>(h);
+    Result r = svc_result::kInvalidHandle;
+    if (shm) {
+        if (size != shm->Size()) {
+            r = svc_result::kInvalidSize;
+        } else {
+            r = memory_.UnmapSharedMemory(addr, shm->PhysicalPages());
+        }
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcCreateTransferMemory(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[1];
+    u64 size = ctx->x[2];
+    auto perm = static_cast<MemoryPermission>(static_cast<u32>(ctx->x[3]));
+
+    std::vector<PAddr> pages;
+    Result r = memory_.LockTransferMemory(addr, size, perm, pages);
+    Handle out_h = kInvalidHandle;
+    if (r.IsSuccess()) {
+        auto tmem = std::make_shared<KTransferMemory>(memory_, addr, size, perm, std::move(pages));
+        r = process_->Handles().Add(std::move(tmem), out_h);
+        if (r.IsFailure()) {
+            memory_.UnlockTransferMemory(addr, size);
+        }
+    }
+    ctx->x[0] = r.raw;
+    ctx->x[1] = out_h;
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcCloseHandle(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    Result r = process_->Handles().Close(h);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcResetSignal(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    auto obj = ResolveHandle(ctx, h);
+    Result r = svc_result::kInvalidHandle;
+    if (auto sync = std::dynamic_pointer_cast<KSynchronizationObject>(obj)) {
+        if (!sync->IsSignaled()) {
+            r = svc_result::kInvalidState;
+        } else {
+            sync->Clear();
+            r = svc_result::kSuccess;
+        }
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcWaitSynchronization(abi::CpuContext* ctx) {
+    VAddr handles_ptr = ctx->x[1];
+    i32 num_handles = static_cast<i32>(ctx->x[2]);
+    i64 timeout_ns = static_cast<i64>(ctx->x[3]);
+
+    if (num_handles < 0 || num_handles > 0x40) {
+        ctx->x[0] = svc_result::kOutOfRange.raw;
+        ctx->x[1] = 0;
+        ClearCallerRegs(ctx, 2);
+        return;
+    }
+
+    auto cur_thread = CurrentThread(ctx);
+    if (cur_thread && cur_thread->SyncCancelled()) {
+        cur_thread->SetSyncCancelled(false);
+        ctx->x[0] = svc_result::kCancelled.raw;
+        ctx->x[1] = 0;
+        ClearCallerRegs(ctx, 2);
+        return;
+    }
+
+    std::vector<std::shared_ptr<KSynchronizationObject>> objs;
+    objs.reserve(static_cast<std::size_t>(num_handles));
+    for (i32 i = 0; i < num_handles; ++i) {
+        Handle h = kInvalidHandle;
+        if (!memory_.Read<Handle>(handles_ptr + static_cast<u64>(i) * 4, h)) {
+            ctx->x[0] = svc_result::kInvalidPointer.raw;
+            ctx->x[1] = 0;
+            ClearCallerRegs(ctx, 2);
+            return;
+        }
+        auto obj = std::dynamic_pointer_cast<KSynchronizationObject>(ResolveHandle(ctx, h));
+        if (!obj) {
+            ctx->x[0] = svc_result::kInvalidHandle.raw;
+            ctx->x[1] = 0;
+            ClearCallerRegs(ctx, 2);
+            return;
+        }
+        objs.push_back(std::move(obj));
+    }
+
+    // Check if any handle is already signaled
+    for (i32 i = 0; i < num_handles; ++i) {
+        if (objs[static_cast<std::size_t>(i)]->IsSignaled()) {
+            ctx->x[0] = svc_result::kSuccess.raw;
+            ctx->x[1] = static_cast<u64>(static_cast<u32>(i));
+            ClearCallerRegs(ctx, 2);
+            return;
+        }
+    }
+
+    // None signaled: return TimedOut if timeout == 0, else yield cooperatively
+    if (timeout_ns == 0) {
+        ctx->x[0] = svc_result::kTimedOut.raw;
+        ctx->x[1] = 0;
+    } else {
+        ctx->x[0] = svc_result::kTimedOut.raw;
+        ctx->x[1] = 0;
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    }
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcCancelSynchronization(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[0]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    Result r = svc_result::kInvalidHandle;
+    if (t) {
+        t->SetSyncCancelled(true);
+        r = svc_result::kSuccess;
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
+    Handle owner_handle = static_cast<Handle>(ctx->x[0]);
+    VAddr addr = ctx->x[1];
+    u32 tag = static_cast<u32>(ctx->x[2]);
+
+    if ((addr & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    std::lock_guard lock(mutex_);
+    u32 cur_val = 0;
+    if (!memory_.Read<u32>(addr, cur_val)) {
+        ctx->x[0] = svc_result::kInvalidPointer.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    // Horizon ArbitrateLock: if current mutex word != (owner_handle | kHandleWaitMask),
+    // ownership already changed, return Success immediately so guest retries CAS!
+    if (cur_val != (owner_handle | kHandleWaitMask)) {
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    // If the owner is gone or unlocked, grant directly to tag
+    auto owner = process_->Handles().Get<KThread>(owner_handle);
+    if (!owner || owner->State() == ThreadState::Terminated) {
+        memory_.Write<u32>(addr, tag);
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    if (auto self = CurrentThread(ctx)) {
+        self->SetWaitingMutexAddr(addr);
+        self->SetState(ThreadState::Waiting);
+        mutex_waiters_[addr].push_back(self);
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcArbitrateUnlock(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    if ((addr & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    std::lock_guard lock(mutex_);
+    auto it = mutex_waiters_.find(addr);
+    if (it != mutex_waiters_.end() && !it->second.empty()) {
+        auto next = it->second.front();
+        it->second.erase(it->second.begin());
+        bool has_more = !it->second.empty();
+        if (!has_more) mutex_waiters_.erase(it);
+
+        u32 next_val = next->SelfHandle() | (has_more ? kHandleWaitMask : 0u);
+        memory_.Write<u32>(addr, next_val);
+        next->SetWaitingMutexAddr(0);
+        next->SetState(ThreadState::Running);
+    } else {
+        memory_.Write<u32>(addr, 0u);
+    }
+
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
+    VAddr mutex_addr = ctx->x[0];
+    VAddr cv_key = ctx->x[1];
+    u32 tag = static_cast<u32>(ctx->x[2]);
+    i64 timeout_ns = static_cast<i64>(ctx->x[3]);
+
+    if ((mutex_addr & 3ULL) != 0 || (cv_key & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    std::lock_guard lock(mutex_);
+    // Step 1: Atomically release mutex_addr
+    auto mit = mutex_waiters_.find(mutex_addr);
+    if (mit != mutex_waiters_.end() && !mit->second.empty()) {
+        auto next = mit->second.front();
+        mit->second.erase(mit->second.begin());
+        bool has_more = !mit->second.empty();
+        if (!has_more) mutex_waiters_.erase(mit);
+        memory_.Write<u32>(mutex_addr, next->SelfHandle() | (has_more ? kHandleWaitMask : 0u));
+        next->SetWaitingMutexAddr(0);
+        next->SetState(ThreadState::Running);
+    } else {
+        memory_.Write<u32>(mutex_addr, 0u);
+    }
+
+    // Step 2: If timeout == 0, re-acquire mutex and return TimedOut
+    if (timeout_ns == 0) {
+        u32 cur = 0;
+        memory_.Read<u32>(mutex_addr, cur);
+        if (cur == 0) {
+            memory_.Write<u32>(mutex_addr, tag);
+        }
+        ctx->x[0] = svc_result::kTimedOut.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    // Queue waiter on cv_key and yield
+    if (auto self = CurrentThread(ctx)) {
+        self->SetWaitingMutexAddr(mutex_addr);
+        self->SetWaitingCondVarAddr(cv_key);
+        self->SetState(ThreadState::Waiting);
+        cv_waiters_[cv_key].push_back(self);
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
+    VAddr cv_key = ctx->x[0];
+    i32 count = static_cast<i32>(ctx->x[1]);
+
+    std::lock_guard lock(mutex_);
+    auto it = cv_waiters_.find(cv_key);
+    if (it != cv_waiters_.end()) {
+        auto& q = it->second;
+        while (!q.empty() && (count < 0 || count > 0)) {
+            auto t = q.front();
+            q.erase(q.begin());
+            VAddr maddr = t->WaitingMutexAddr();
+            t->SetWaitingCondVarAddr(0);
+
+            // Attempt to hand mutex to woken thread or enqueue on mutex_waiters_
+            u32 cur = 0;
+            memory_.Read<u32>(maddr, cur);
+            if (cur == 0) {
+                memory_.Write<u32>(maddr, t->SelfHandle());
+                t->SetWaitingMutexAddr(0);
+                t->SetState(ThreadState::Running);
+            } else {
+                memory_.Write<u32>(maddr, cur | kHandleWaitMask);
+                mutex_waiters_[maddr].push_back(t);
+            }
+            if (count > 0) --count;
+        }
+        if (q.empty()) cv_waiters_.erase(it);
+    }
+    ClearCallerRegs(ctx, 0);
+}
+
+void HorizonKernel::SvcGetSystemTick(abi::CpuContext* ctx) {
+    ctx->x[0] = GetCntpct();
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcConnectToNamedPort(abi::CpuContext* ctx) {
+    VAddr name_ptr = ctx->x[1];
+    std::string name;
+    if (!memory_.ReadCString(name_ptr, name, 12)) {
+        ctx->x[0] = svc_result::kInvalidPointer.raw;
+        ctx->x[1] = 0;
+        ClearCallerRegs(ctx, 2);
+        return;
+    }
+
+    std::shared_ptr<KClientPort> port;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = named_ports_.find(name);
+        if (it != named_ports_.end()) port = it->second;
+    }
+    if (!port) {
+        ctx->x[0] = svc_result::kNotFound.raw;
+        ctx->x[1] = 0;
+        ClearCallerRegs(ctx, 2);
+        return;
+    }
+
+    auto session = port->Connect();
+    Handle out_h = kInvalidHandle;
+    Result r = session ? process_->Handles().Add(std::move(session), out_h) : svc_result::kOutOfSessions;
+    ctx->x[0] = r.raw;
+    ctx->x[1] = out_h;
+    ClearCallerRegs(ctx, 2);
+}
+
+Result HorizonKernel::HandleControlCommand(KClientSession& session, const ParsedIpcRequest& req, BuiltIpcResponse& resp) {
+    switch (req.command_id) {
+        case 0: {  // ConvertCurrentObjectToDomain
+            u32 root_id = session.ConvertToDomain();
+            resp.Push<u32>(root_id);
+            return svc_result::kSuccess;
+        }
+        case 1: {  // CopyFromCurrentDomain
+            if (!session.IsDomain()) return sf_result::kTargetIsNotDomain;
+            u32 obj_id = req.ReadArgOr<u32>(0);
+            auto obj = session.GetDomainObject(obj_id);
+            if (!obj) return sf_result::kDomainObjectNotFound;
+            auto cloned_session = std::make_shared<KClientSession>(std::move(obj));
+            Handle out_h = kInvalidHandle;
+            Result r = process_->Handles().Add(std::move(cloned_session), out_h);
+            if (r.IsFailure()) return r;
+            resp.move_handles.push_back(out_h);
+            return svc_result::kSuccess;
+        }
+        case 2:    // CloneCurrentObject
+        case 4: {  // CloneCurrentObjectEx
+            auto cloned = std::make_shared<KClientSession>(session.RootService());
+            Handle out_h = kInvalidHandle;
+            Result r = process_->Handles().Add(std::move(cloned), out_h);
+            if (r.IsFailure()) return r;
+            resp.move_handles.push_back(out_h);
+            return svc_result::kSuccess;
+        }
+        case 3: {  // QueryPointerBufferSize
+            resp.Push<u16>(0x500);  // Standard Horizon pointer buffer size
+            resp.Push<u16>(0);
+            return svc_result::kSuccess;
+        }
+        default:
+            return sf_result::kUnknownCommandId;
+    }
+}
+
+Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size) {
+    if (msg_buf_size < 0x20 || msg_buf_size > 0x10000) {
+        return svc_result::kInvalidSize;
+    }
+
+    auto session = process_->Handles().Get<KClientSession>(session_handle);
+    if (!session || session->IsClosed()) {
+        return svc_result::kInvalidHandle;
+    }
+
+    std::vector<u8> buf(static_cast<std::size_t>(msg_buf_size));
+    if (!memory_.ReadBytes(msg_buf_va, buf.data(), msg_buf_size)) {
+        return svc_result::kInvalidPointer;
+    }
+
+    ParsedIpcRequest req{};
+    Result parse_res = ParsedIpcRequest::Parse(buf.data(), buf.size(), session->IsDomain(), process_->Pid(), req);
+    if (parse_res.IsFailure()) {
+        BuiltIpcResponse err_resp{};
+        err_resp.result = parse_res;
+        err_resp.Serialize(buf.data(), buf.size(), session->IsDomain(), req.is_tipc, req.is_control);
+        memory_.WriteBytes(msg_buf_va, buf.data(), msg_buf_size);
+        return svc_result::kSuccess;
+    }
+
+    if (req.is_close) {
+        session->Close();
+        return svc_result::kSessionClosed;
+    }
+
+    BuiltIpcResponse resp{};
+    if (req.is_control) {
+        // Note: ConvertCurrentObjectToDomain changes session->IsDomain() to true,
+        // but its own reply is ALWAYS non-domain (is_control = true).
+        resp.result = HandleControlCommand(*session, req, resp);
+        resp.Serialize(buf.data(), buf.size(), false, false, true);
+        memory_.WriteBytes(msg_buf_va, buf.data(), msg_buf_size);
+        return svc_result::kSuccess;
+    }
+
+    if (req.is_domain && req.domain_type == CmifDomainRequestType::Close) {
+        session->RemoveDomainObject(req.domain_object_id);
+        resp.result = svc_result::kSuccess;
+        resp.Serialize(buf.data(), buf.size(), true, false, false);
+        memory_.WriteBytes(msg_buf_va, buf.data(), msg_buf_size);
+        return svc_result::kSuccess;
+    }
+
+    std::shared_ptr<IService> target = req.is_domain
+        ? session->GetDomainObject(req.domain_object_id)
+        : session->RootService();
+
+    if (!target) {
+        resp.result = sf_result::kDomainObjectNotFound;
+    } else {
+        IpcContext ipc_ctx{*this, memory_, *session, req, resp};
+        resp.result = target->HandleCommand(ipc_ctx);
+    }
+
+    resp.Serialize(buf.data(), buf.size(), session->IsDomain(), req.is_tipc, false);
+    memory_.WriteBytes(msg_buf_va, buf.data(), msg_buf_size);
+    return svc_result::kSuccess;
+}
+
+void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
+    Handle session_handle = static_cast<Handle>(ctx->x[0]);
+    VAddr tls_va = ctx->tpidrro_el0;
+    Result r = HandleSyncRequest(session_handle, tls_va, 0x100);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
+    VAddr buf_addr = ctx->x[0];
+    u64 buf_size = ctx->x[1];
+    Handle session_handle = static_cast<Handle>(ctx->x[2]);
+    Result r = HandleSyncRequest(session_handle, buf_addr, buf_size);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcGetProcessId(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[1]);
+    auto obj = ResolveHandle(ctx, h);
+    if (auto proc = std::dynamic_pointer_cast<KProcess>(obj)) {
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ctx->x[1] = proc->Pid();
+    } else if (std::dynamic_pointer_cast<KThread>(obj)) {
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ctx->x[1] = process_->Pid();
+    } else {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+        ctx->x[1] = 0;
+    }
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcGetThreadId(abi::CpuContext* ctx) {
+    Handle h = static_cast<Handle>(ctx->x[1]);
+    auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
+    if (!t) {
+        ctx->x[0] = svc_result::kInvalidHandle.raw;
+        ctx->x[1] = 0;
+    } else {
+        ctx->x[0] = svc_result::kSuccess.raw;
+        ctx->x[1] = t->ThreadId();
+    }
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
+    u32 reason = static_cast<u32>(ctx->x[0]);
+    constexpr u32 kNotificationOnly = 0x80000000u;
+    if ((reason & kNotificationOnly) == 0) {
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Break);
+    }
+    ClearCallerRegs(ctx, 0);
+}
+
+void HorizonKernel::SvcOutputDebugString(abi::CpuContext* ctx) {
+    VAddr ptr = ctx->x[0];
+    u64 len = ctx->x[1];
+    if (len > 0 && len <= 0x10000) {
+        std::string s(static_cast<std::size_t>(len), '\0');
+        if (memory_.ReadBytes(ptr, s.data(), len)) {
+            AppendLog(s);
+        }
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
+    u32 info_type = static_cast<u32>(ctx->x[1]);
+    Handle handle = static_cast<Handle>(ctx->x[2]);
+    u64 sub_type = ctx->x[3];
+    (void)handle;
+
+    u64 out = 0;
+    Result r = svc_result::kSuccess;
+
+    switch (info_type) {
+        case 0:  // CoreMask
+            out = process_->CoreMask();
+            break;
+        case 1:  // PriorityMask
+            out = process_->PriorityMask();
+            break;
+        case 2:  // AliasRegionAddress
+            out = abi::kAliasRegionBase;
+            break;
+        case 3:  // AliasRegionSize
+            out = abi::kAliasRegionSize;
+            break;
+        case 4:  // HeapRegionAddress
+            out = abi::kHeapRegionBase;
+            break;
+        case 5:  // HeapRegionSize
+            out = abi::kHeapRegionSize;
+            break;
+        case 6:  // TotalMemorySize
+            out = memory_.TotalPhysicalBytes();
+            break;
+        case 7:  // UsedMemorySize
+            out = memory_.UsedPhysicalBytes();
+            break;
+        case 8:  // DebuggerAttached
+            out = 0;
+            break;
+        case 9:  // ResourceLimit
+            out = 0;
+            break;
+        case 10:  // IdleTickCount
+            out = 0;
+            break;
+        case 11:  // RandomEntropy (sub_type 0..3)
+            if (sub_type < 4) {
+                out = random_entropy_[static_cast<std::size_t>(sub_type)];
+            } else {
+                r = svc_result::kInvalidCombination;
+            }
+            break;
+        case 12:  // AslrRegionAddress
+            out = abi::kCodeRegionBase;
+            break;
+        case 13:  // AslrRegionSize
+            out = abi::kCodeRegionSize;
+            break;
+        case 14:  // StackRegionAddress
+            out = abi::kStackRegionBase;
+            break;
+        case 15:  // StackRegionSize
+            out = abi::kStackRegionSize;
+            break;
+        case 16:  // SystemResourceSizeTotal
+            out = 0;
+            break;
+        case 17:  // SystemResourceSizeUsed
+            out = 0;
+            break;
+        case 18:  // ProgramId
+            out = process_->ProgramId();
+            break;
+        case 20:  // UserExceptionContextAddress
+            out = 0;
+            break;
+        case 21:  // TotalNonSystemMemorySize
+            out = memory_.TotalPhysicalBytes();
+            break;
+        case 22:  // UsedNonSystemMemorySize
+            out = memory_.UsedPhysicalBytes();
+            break;
+        case 23:  // IsApplication
+            out = 1;
+            break;
+        case 24:  // FreeThreadCount
+            out = abi::kMaxThreads - process_->Threads().size();
+            break;
+        case 25:  // ThreadTickCount
+            out = GetCntpct();
+            break;
+        case 28:  // AliasRegionExtraSize
+            out = 0;
+            break;
+        case 36:  // AddressSpaceSize
+            out = abi::kVaSize;
+            break;
+        default:
+            r = svc_result::kInvalidEnumValue;
+            break;
+    }
+
+    ctx->x[0] = r.raw;
+    ctx->x[1] = out;
+    ClearCallerRegs(ctx, 2);
+}
+
+void HorizonKernel::SvcMapPhysicalMemory(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u64 size = ctx->x[1];
+    Result r = memory_.MapPages(addr, size, MemoryState::Alias, MemoryPermission::ReadWrite);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcUnmapPhysicalMemory(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u64 size = ctx->x[1];
+    Result r = memory_.UnmapPages(addr, size);
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcWaitForAddress(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u32 arb_type = static_cast<u32>(ctx->x[1]);
+    i64 val = static_cast<i64>(ctx->x[2]);
+    i64 timeout_ns = static_cast<i64>(ctx->x[3]);
+
+    if ((addr & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    i32 cur = 0;
+    if (!memory_.Read<i32>(addr, cur)) {
+        ctx->x[0] = svc_result::kInvalidPointer.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    bool should_wait = false;
+    if (arb_type == 0) {  // WaitIfLessThan
+        should_wait = (cur < static_cast<i32>(val));
+    } else if (arb_type == 1) {  // DecrementAndWaitIfLessThan
+        if (cur < static_cast<i32>(val)) {
+            memory_.Write<i32>(addr, cur - 1);
+            should_wait = true;
+        }
+    } else if (arb_type == 2) {  // WaitIfEqual
+        should_wait = (cur == static_cast<i32>(val));
+    }
+
+    if (!should_wait) {
+        ctx->x[0] = svc_result::kInvalidState.raw;
+    } else if (timeout_ns == 0) {
+        ctx->x[0] = svc_result::kTimedOut.raw;
+    } else {
+        ctx->x[0] = svc_result::kTimedOut.raw;
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    }
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSignalToAddress(abi::CpuContext* ctx) {
+    VAddr addr = ctx->x[0];
+    u32 sig_type = static_cast<u32>(ctx->x[1]);
+    i32 val = static_cast<i32>(ctx->x[2]);
+    if ((addr & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    if (sig_type == 1) {  // SignalAndIncrementIfEqual
+        i32 cur = 0;
+        if (memory_.Read<i32>(addr, cur) && cur == val) {
+            memory_.Write<i32>(addr, cur + 1);
+        }
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+}  // namespace wasmnx::runtime
