@@ -1,0 +1,144 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "common/abi.hpp"
+#include "common/types.hpp"
+#include "runtime/ipc/service.hpp"
+#include "runtime/kernel/k_object.hpp"
+#include "runtime/kernel/results.hpp"
+#include "runtime/memory.hpp"
+
+namespace wasmnx::runtime {
+
+// Horizon OS HLE Kernel + SVC Dispatcher
+class HorizonKernel {
+public:
+    using ServiceFactory = std::function<std::shared_ptr<IService>()>;
+    using LogCallback = std::function<void(std::string_view)>;
+
+    explicit HorizonKernel(GuestMemory& memory, u64 program_id = 0x0100000000000000ULL);
+    ~HorizonKernel();
+
+    GuestMemory& Memory() { return memory_; }
+    const GuestMemory& Memory() const { return memory_; }
+
+    KProcess& Process() { return *process_; }
+    const KProcess& Process() const { return *process_; }
+    std::shared_ptr<KProcess> ProcessPtr() const { return process_; }
+
+    // Create the initial main thread (slot 0) or additional guest threads
+    Result CreateThread(VAddr entry, u64 arg, VAddr stack_top, i32 priority, i32 core_id,
+                        Handle& out_handle, std::shared_ptr<KThread>* out_thread = nullptr);
+    std::shared_ptr<KThread> FindThreadBySlot(u32 slot) const;
+    std::shared_ptr<KThread> CurrentThread(const abi::CpuContext* ctx) const;
+
+    // Shared memory allocation helper (used by HID, Time, Audio, etc.)
+    std::shared_ptr<KSharedMemory> CreateSharedMemory(u64 size,
+                                                      MemoryPermission owner_perm = MemoryPermission::ReadWrite,
+                                                      MemoryPermission remote_perm = MemoryPermission::Read);
+
+    // Named port & SM service registration
+    void RegisterNamedPort(const std::string& name, ServiceFactory factory);
+    void RegisterService(const std::string& name, ServiceFactory factory);
+    std::shared_ptr<IService> CreateServiceByName(std::string_view name) const;
+    bool HasService(std::string_view name) const;
+
+    // Host logging hook (captures svcOutputDebugString and lm::Log packets)
+    void SetLogCallback(LogCallback cb) { log_callback_ = std::move(cb); }
+    void AppendLog(std::string_view msg);
+    const std::vector<std::string>& Logs() const { return logs_; }
+
+    // Main AArch64 SVC entry point (HostImport::Svc)
+    void DispatchSvc(abi::CpuContext* ctx, u32 svc_id);
+
+    // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
+    Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size);
+
+    // Pseudo-handle aware object lookup
+    std::shared_ptr<KAutoObject> ResolveHandle(const abi::CpuContext* ctx, Handle handle) const;
+
+private:
+    Result HandleControlCommand(KClientSession& session, const ParsedIpcRequest& req, BuiltIpcResponse& resp);
+
+    // Individual SVC handlers
+    void SvcSetHeapSize(abi::CpuContext* ctx);
+    void SvcSetMemoryPermission(abi::CpuContext* ctx);
+    void SvcSetMemoryAttribute(abi::CpuContext* ctx);
+    void SvcMapMemory(abi::CpuContext* ctx);
+    void SvcUnmapMemory(abi::CpuContext* ctx);
+    void SvcQueryMemory(abi::CpuContext* ctx);
+    void SvcExitProcess(abi::CpuContext* ctx);
+    void SvcCreateThread(abi::CpuContext* ctx);
+    void SvcStartThread(abi::CpuContext* ctx);
+    void SvcExitThread(abi::CpuContext* ctx);
+    void SvcSleepThread(abi::CpuContext* ctx);
+    void SvcGetThreadPriority(abi::CpuContext* ctx);
+    void SvcSetThreadPriority(abi::CpuContext* ctx);
+    void SvcGetThreadCoreMask(abi::CpuContext* ctx);
+    void SvcSetThreadCoreMask(abi::CpuContext* ctx);
+    void SvcGetCurrentProcessorNumber(abi::CpuContext* ctx);
+    void SvcSignalEvent(abi::CpuContext* ctx);
+    void SvcClearEvent(abi::CpuContext* ctx);
+    void SvcMapSharedMemory(abi::CpuContext* ctx);
+    void SvcUnmapSharedMemory(abi::CpuContext* ctx);
+    void SvcCreateTransferMemory(abi::CpuContext* ctx);
+    void SvcCloseHandle(abi::CpuContext* ctx);
+    void SvcResetSignal(abi::CpuContext* ctx);
+    void SvcWaitSynchronization(abi::CpuContext* ctx);
+    void SvcCancelSynchronization(abi::CpuContext* ctx);
+    void SvcArbitrateLock(abi::CpuContext* ctx);
+    void SvcArbitrateUnlock(abi::CpuContext* ctx);
+    void SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx);
+    void SvcSignalProcessWideKey(abi::CpuContext* ctx);
+    void SvcGetSystemTick(abi::CpuContext* ctx);
+    void SvcConnectToNamedPort(abi::CpuContext* ctx);
+    void SvcSendSyncRequest(abi::CpuContext* ctx);
+    void SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx);
+    void SvcGetProcessId(abi::CpuContext* ctx);
+    void SvcGetThreadId(abi::CpuContext* ctx);
+    void SvcBreak(abi::CpuContext* ctx);
+    void SvcOutputDebugString(abi::CpuContext* ctx);
+    void SvcGetInfo(abi::CpuContext* ctx);
+    void SvcMapPhysicalMemory(abi::CpuContext* ctx);
+    void SvcUnmapPhysicalMemory(abi::CpuContext* ctx);
+    void SvcWaitForAddress(abi::CpuContext* ctx);
+    void SvcSignalToAddress(abi::CpuContext* ctx);
+
+    static void ClearCallerRegs(abi::CpuContext* ctx, u32 start_reg);
+
+    GuestMemory& memory_;
+    std::shared_ptr<KProcess> process_;
+
+    std::array<bool, abi::kMaxThreads> thread_slots_{};
+    u64 next_thread_id_ = 1;
+
+    std::unordered_map<std::string, std::shared_ptr<KClientPort>> named_ports_;
+    std::unordered_map<std::string, ServiceFactory> services_;
+
+    // Mutex & CondVar wait queues (keyed by guest VA)
+    std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> mutex_waiters_;
+    std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> cv_waiters_;
+
+    // Deterministic-yet-varied entropy for InfoType::RandomEntropy
+    std::array<u64, 4> random_entropy_{
+        0x4B7F9A31C2D8E605ULL,
+        0x91E4B0726F3C8A19ULL,
+        0xD3528F0A14E79B6CULL,
+        0x68A1C54E20B9F37DULL
+    };
+
+    std::vector<std::string> logs_;
+    LogCallback log_callback_;
+
+    mutable std::recursive_mutex mutex_;
+};
+
+}  // namespace wasmnx::runtime

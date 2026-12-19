@@ -1,0 +1,494 @@
+#include "runtime/services/services.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace wasmnx::runtime {
+
+namespace {
+
+#pragma pack(push, 1)
+struct AudioRendererConfigRaw {
+    u32 sample_rate = 48000;
+    u32 sample_count = 240;
+    u32 mix_buffer_count = 24;
+    u32 sub_mix_count = 0;
+    u32 voice_count = 24;
+    u32 sink_count = 1;
+    u32 effect_count = 0;
+    u32 perf_frames_count = 0;
+    u8 voice_drop_enabled = 0;
+    u8 unknown21 = 0;
+    u8 rendering_device = 0;
+    u8 execution_mode = 0;
+    u32 splitter_count = 0;
+    i32 splitter_dest_count = 0;
+    u32 external_context_size = 0;
+    u32 revision = 0x31564552u;  // "REV1"
+};
+static_assert(sizeof(AudioRendererConfigRaw) == 0x34);
+
+struct UpdateDataHeaderRaw {
+    i32 revision = 0x31564552;
+    u32 behaviour_size = 0;
+    u32 memory_pools_size = 0;
+    u32 voices_size = 0;
+    u32 voice_resources_size = 0;
+    u32 effects_size = 0;
+    u32 mixes_size = 0;
+    u32 sinks_size = 0;
+    u32 perf_buffer_size = 0;
+    u32 splitter_size = 0;
+    u32 render_info_size = 0;
+    i32 reserved[4]{};
+    u32 total_size = sizeof(UpdateDataHeaderRaw);
+};
+static_assert(sizeof(UpdateDataHeaderRaw) == 0x40);
+
+struct MemoryPoolInParam {
+    u64 cpu_address;
+    u64 size;
+    u32 state;  // 2 = RequestDetach, 4 = RequestAttach
+    u32 reserved[3];
+};
+static_assert(sizeof(MemoryPoolInParam) == 0x20);
+
+struct MemoryPoolOutStatus {
+    u32 state;  // 3 = Detached, 5 = Attached
+    u32 reserved[3];
+};
+static_assert(sizeof(MemoryPoolOutStatus) == 0x10);
+
+struct WaveBufferRaw {
+    u64 address;
+    u64 size;
+    i32 start_sample_offset;
+    i32 end_sample_offset;
+    u8 is_looping;
+    u8 is_end_of_stream;
+    u8 sent_to_server;
+    u8 reserved0;
+    i32 loop_count;
+    u64 context_address;
+    u64 context_size;
+    i32 loop_start_sample_offset;
+    i32 loop_end_sample_offset;
+};
+static_assert(sizeof(WaveBufferRaw) == 0x38);
+
+struct VoiceInParamRaw {
+    i32 id;
+    i32 node_id;
+    u8 is_new;
+    u8 in_use;
+    u8 play_state;     // 0 = Started, 1 = Stopped, 2 = Paused
+    u8 sample_format;  // 1 = PcmInt8, 2 = PcmInt16, 3 = PcmInt24, 4 = PcmInt32, 5 = PcmFloat, 6 = Adpcm
+    u32 sample_rate;
+    u32 priority;
+    u32 sorting_order;
+    u32 channel_count;
+    f32 pitch;
+    f32 volume;
+    u8 biquads[24];
+    u32 wave_buffers_count;
+    u32 wave_buffers_index;
+    u32 reserved1;
+    u64 data_source_state_addr;
+    u64 data_source_state_size;
+    i32 mix_id;
+    u32 splitter_id;
+    WaveBufferRaw wave_buffers[4];
+    i32 channel_resource_ids[6];
+    u8 tail[0x18];
+};
+static_assert(sizeof(VoiceInParamRaw) == 0x170);
+
+struct VoiceOutStatusRaw {
+    u64 played_sample_count = 0;
+    u32 played_wave_buffers_count = 0;
+    u8 voice_drop_flag = 0;
+    u8 reserved[3]{};
+};
+static_assert(sizeof(VoiceOutStatusRaw) == 0x10);
+#pragma pack(pop)
+
+struct VoicePlaybackState {
+    u32 active_wb_idx = 0;
+    f64 sample_cursor = 0.0;
+    u64 played_samples = 0;
+    u32 played_wave_buffers = 0;
+    std::array<bool, 4> wb_consumed{};
+};
+
+// ============================================================================
+// IAudioDevice
+// ============================================================================
+class AudioDeviceService final : public IService {
+public:
+    AudioDeviceService() : event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "IAudioDevice"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:    // ListAudioDeviceName
+            case 6: {  // ListAudioDeviceNameAuto
+                char name[0x100] = "AudioStereoJackOutput";
+                ctx.WriteOutAutoBuffer(name, sizeof(name), 0);
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 1:    // SetAudioDeviceOutputVolume
+            case 7: {  // SetAudioDeviceOutputVolumeAuto
+                volume_ = ctx.req.ReadArgOr<f32>(0, 1.0f);
+                return svc_result::kSuccess;
+            }
+            case 2:    // GetAudioDeviceOutputVolume
+            case 8: {  // GetAudioDeviceOutputVolumeAuto
+                ctx.resp.Push<f32>(volume_);
+                return svc_result::kSuccess;
+            }
+            case 3:    // GetActiveAudioDeviceName
+            case 10: { // GetActiveAudioDeviceNameAuto
+                char name[0x100] = "AudioStereoJackOutput";
+                ctx.WriteOutAutoBuffer(name, sizeof(name), 0);
+                return svc_result::kSuccess;
+            }
+            case 4:    // QueryAudioDeviceSystemEvent
+            case 11: { // QueryAudioDeviceInputEvent
+                return ctx.PushCopyHandle(event_.readable);
+            }
+            case 5: {  // GetActiveChannelCount -> u32
+                ctx.resp.Push<u32>(2);
+                return svc_result::kSuccess;
+            }
+            case 12: { // QueryAudioDeviceOutputEvent
+                return ctx.PushCopyHandle(event_.readable);
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+    f32 volume_ = 1.0f;
+};
+
+// ============================================================================
+// IAudioRenderer
+// ============================================================================
+class AudioRendererService final : public IService {
+public:
+    AudioRendererService(HorizonServices& services, AudioRendererConfigRaw cfg)
+        : services_(services),
+          cfg_(cfg),
+          system_event_(KEventPair::Create(true)) {
+        if (cfg_.sample_rate == 0) cfg_.sample_rate = 48000;
+        if (cfg_.sample_count == 0) cfg_.sample_count = 240;
+        if (cfg_.voice_count == 0) cfg_.voice_count = 24;
+        services_.AudioRing().SetSampleRate(cfg_.sample_rate);
+        voice_states_.resize(std::min<u32>(cfg_.voice_count, 512));
+    }
+
+    const char* Name() const override { return "IAudioRenderer"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetSampleRate
+                ctx.resp.Push<i32>(static_cast<i32>(cfg_.sample_rate));
+                return svc_result::kSuccess;
+            case 1:  // GetSampleCount
+                ctx.resp.Push<i32>(static_cast<i32>(cfg_.sample_count));
+                return svc_result::kSuccess;
+            case 2:  // GetMixBufferCount
+                ctx.resp.Push<i32>(static_cast<i32>(cfg_.mix_buffer_count));
+                return svc_result::kSuccess;
+            case 3:  // GetState (0 = Started, 1 = Stopped)
+                ctx.resp.Push<i32>(started_ ? 0 : 1);
+                return svc_result::kSuccess;
+            case 4:  // RequestUpdateAudioRenderer
+            case 10: // RequestUpdateAudioRendererAuto
+                return HandleUpdate(ctx, ctx.req.command_id == 10);
+            case 5:  // Start
+                started_ = true;
+                if (system_event_.writable) system_event_.writable->Signal();
+                return svc_result::kSuccess;
+            case 6:  // Stop
+                started_ = false;
+                return svc_result::kSuccess;
+            case 7:  // QuerySystemEvent -> CopyHandle
+                return ctx.PushCopyHandle(system_event_.readable);
+            case 8:  // SetRenderingTimeLimit
+                rendering_time_limit_ = ctx.req.ReadArgOr<i32>(0, 100);
+                return svc_result::kSuccess;
+            case 9:  // GetRenderingTimeLimit
+                ctx.resp.Push<i32>(rendering_time_limit_);
+                return svc_result::kSuccess;
+            case 11: // ExecuteAudioRendererRendering
+                return svc_result::kSuccess;
+            case 12: // SetVoiceDropParameter
+                return svc_result::kSuccess;
+            case 13: // GetVoiceDropParameter
+                ctx.resp.Push<f32>(1.0f);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    Result HandleUpdate(IpcContext& ctx, bool auto_buf) {
+        std::vector<u8> input = auto_buf ? ctx.ReadInAutoBuffer(0) : ctx.ReadInBuffer(0);
+        if (input.size() < sizeof(UpdateDataHeaderRaw)) {
+            return audio_result::kInsufficientBuffer;
+        }
+
+        UpdateDataHeaderRaw in_hdr{};
+        std::memcpy(&in_hdr, input.data(), sizeof(in_hdr));
+
+        // Walk input sections in official Horizon order:
+        // Behaviour -> MemoryPools -> VoiceResources -> Voices -> Effects -> Mixes -> Sinks -> Splitter
+        std::size_t in_pos = sizeof(UpdateDataHeaderRaw);
+        auto take_section = [&](u32 sz) -> std::span<const u8> {
+            if (sz == 0 || in_pos + sz > input.size()) return {};
+            auto sp = std::span<const u8>(input.data() + in_pos, sz);
+            in_pos += sz;
+            return sp;
+        };
+
+        (void)take_section(in_hdr.behaviour_size);
+        auto mempool_bytes = take_section(in_hdr.memory_pools_size);
+        (void)take_section(in_hdr.voice_resources_size);
+        auto voice_bytes = take_section(in_hdr.voices_size);
+        auto effect_bytes = take_section(in_hdr.effects_size);
+        (void)take_section(in_hdr.mixes_size);
+        auto sink_bytes = take_section(in_hdr.sinks_size);
+        (void)take_section(in_hdr.splitter_size);
+
+        // Process memory pools
+        std::size_t pool_count = mempool_bytes.size() / sizeof(MemoryPoolInParam);
+        std::vector<MemoryPoolOutStatus> pool_out(pool_count);
+        for (std::size_t i = 0; i < pool_count; ++i) {
+            MemoryPoolInParam mp{};
+            std::memcpy(&mp, mempool_bytes.data() + i * sizeof(MemoryPoolInParam), sizeof(mp));
+            // 4 = RequestAttach -> 5 = Attached; 2 = RequestDetach -> 3 = Detached
+            pool_out[i].state = (mp.state == 4) ? 5u : ((mp.state == 2) ? 3u : mp.state);
+        }
+
+        // Mix active voices into stereo float32 buffer
+        const u32 frames = cfg_.sample_count;
+        std::vector<f32> mix_lr(static_cast<std::size_t>(frames) * 2, 0.0f);
+
+        std::size_t voice_count = voice_bytes.size() / sizeof(VoiceInParamRaw);
+        if (voice_states_.size() < voice_count) {
+            voice_states_.resize(voice_count);
+        }
+        std::vector<VoiceOutStatusRaw> voice_out(voice_count);
+
+        for (std::size_t v = 0; v < voice_count; ++v) {
+            VoiceInParamRaw vp{};
+            std::memcpy(&vp, voice_bytes.data() + v * sizeof(VoiceInParamRaw), sizeof(vp));
+            auto& st = voice_states_[v];
+
+            if (vp.is_new) {
+                st = {};
+                st.active_wb_idx = vp.wave_buffers_index & 3u;
+            }
+
+            if (vp.in_use && vp.play_state == 0 && started_) {
+                u32 wb_idx = st.active_wb_idx & 3u;
+                const auto& wb = vp.wave_buffers[wb_idx];
+                if (wb.address != 0 && wb.size > 0 && wb.end_sample_offset > wb.start_sample_offset) {
+                    u32 ch = std::clamp<u32>(vp.channel_count, 1, 2);
+                    f64 step = static_cast<f64>(vp.sample_rate > 0 ? vp.sample_rate : cfg_.sample_rate) /
+                               static_cast<f64>(cfg_.sample_rate) *
+                               static_cast<f64>(vp.pitch > 0.0f ? vp.pitch : 1.0f);
+                    f32 vol = vp.volume;
+                    i32 start_s = wb.start_sample_offset;
+                    i32 end_s = wb.end_sample_offset;
+                    i32 len_s = end_s - start_s;
+
+                    // Decode PCM16 / PCM8 / Float32 from GuestMemory
+                    for (u32 f = 0; f < frames; ++f) {
+                        i32 s_idx = start_s + static_cast<i32>(st.sample_cursor);
+                        if (s_idx >= end_s) {
+                            if (wb.is_looping && len_s > 0) {
+                                st.sample_cursor = std::fmod(st.sample_cursor, static_cast<f64>(len_s));
+                                s_idx = start_s + static_cast<i32>(st.sample_cursor);
+                            } else {
+                                if (!st.wb_consumed[wb_idx]) {
+                                    st.wb_consumed[wb_idx] = true;
+                                    st.played_wave_buffers++;
+                                    st.active_wb_idx = (wb_idx + 1) & 3u;
+                                    st.sample_cursor = 0.0;
+                                    if (wb.is_end_of_stream) {
+                                        st.played_samples = 0;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+
+                        f32 sl = 0.0f, sr = 0.0f;
+                        if (vp.sample_format == 2) {  // PCM16
+                            u64 byte_off = static_cast<u64>(s_idx) * ch * 2;
+                            if (byte_off + ch * 2 <= wb.size) {
+                                i16 s[2]{};
+                                if (ctx.memory.ReadBytes(wb.address + byte_off, s, ch * 2)) {
+                                    sl = static_cast<f32>(s[0]) / 32768.0f;
+                                    sr = (ch > 1) ? (static_cast<f32>(s[1]) / 32768.0f) : sl;
+                                }
+                            }
+                        } else if (vp.sample_format == 5) {  // Float32
+                            u64 byte_off = static_cast<u64>(s_idx) * ch * 4;
+                            if (byte_off + ch * 4 <= wb.size) {
+                                f32 s[2]{};
+                                if (ctx.memory.ReadBytes(wb.address + byte_off, s, ch * 4)) {
+                                    sl = s[0];
+                                    sr = (ch > 1) ? s[1] : sl;
+                                }
+                            }
+                        } else if (vp.sample_format == 1) {  // PCM8
+                            u64 byte_off = static_cast<u64>(s_idx) * ch;
+                            if (byte_off + ch <= wb.size) {
+                                i8 s[2]{};
+                                if (ctx.memory.ReadBytes(wb.address + byte_off, s, ch)) {
+                                    sl = static_cast<f32>(s[0]) / 128.0f;
+                                    sr = (ch > 1) ? (static_cast<f32>(s[1]) / 128.0f) : sl;
+                                }
+                            }
+                        }
+
+                        mix_lr[f * 2 + 0] += sl * vol;
+                        mix_lr[f * 2 + 1] += sr * vol;
+                        st.sample_cursor += step;
+                        st.played_samples++;
+                    }
+                }
+            }
+
+            voice_out[v].played_sample_count = st.played_samples;
+            voice_out[v].played_wave_buffers_count = st.played_wave_buffers;
+            voice_out[v].voice_drop_flag = 0;
+        }
+
+        if (started_) {
+            for (f32& s : mix_lr) {
+                s = std::clamp(s, -1.0f, 1.0f);
+            }
+            services_.AudioRing().PushFramesF32(mix_lr.data(), frames);
+            elapsed_frames_++;
+            if (system_event_.writable) system_event_.writable->Signal();
+        }
+
+        // Build output buffer: UpdateDataHeader + MemoryPoolsOut + VoicesOut + EffectsOut + SinksOut + BehaviourError + RenderInfo
+        const u32 out_mempool_bytes = static_cast<u32>(pool_out.size() * sizeof(MemoryPoolOutStatus));
+        const u32 out_voice_bytes = static_cast<u32>(voice_out.size() * sizeof(VoiceOutStatusRaw));
+        const u32 out_effect_bytes = effect_bytes.empty() ? 0u : 0x10u * cfg_.effect_count;
+        const u32 out_sink_bytes = sink_bytes.empty() ? 0u : 0x20u * cfg_.sink_count;
+        const u32 out_behav_bytes = 0xB0u;  // BehaviourErrorInfoOutStatus
+        const u32 out_render_info_bytes = 0x10u;
+
+        UpdateDataHeaderRaw out_hdr{};
+        out_hdr.revision = in_hdr.revision;
+        out_hdr.behaviour_size = out_behav_bytes;
+        out_hdr.memory_pools_size = out_mempool_bytes;
+        out_hdr.voices_size = out_voice_bytes;
+        out_hdr.effects_size = out_effect_bytes;
+        out_hdr.sinks_size = out_sink_bytes;
+        out_hdr.render_info_size = out_render_info_bytes;
+        out_hdr.total_size = sizeof(UpdateDataHeaderRaw) + out_mempool_bytes + out_voice_bytes +
+                             out_effect_bytes + out_sink_bytes + out_behav_bytes + out_render_info_bytes;
+
+        std::vector<u8> output(out_hdr.total_size, 0);
+        std::size_t pos = 0;
+        std::memcpy(output.data() + pos, &out_hdr, sizeof(out_hdr));
+        pos += sizeof(out_hdr);
+        if (out_mempool_bytes > 0) {
+            std::memcpy(output.data() + pos, pool_out.data(), out_mempool_bytes);
+            pos += out_mempool_bytes;
+        }
+        if (out_voice_bytes > 0) {
+            std::memcpy(output.data() + pos, voice_out.data(), out_voice_bytes);
+            pos += out_voice_bytes;
+        }
+        pos += out_effect_bytes;
+        pos += out_sink_bytes;
+        pos += out_behav_bytes;
+        if (pos + sizeof(u64) <= output.size()) {
+            std::memcpy(output.data() + pos, &elapsed_frames_, sizeof(u64));
+        }
+
+        if (auto_buf) {
+            ctx.WriteOutAutoBuffer(output.data(), output.size(), 0);
+        } else {
+            ctx.WriteOutBuffer(output.data(), output.size(), 0);
+        }
+        return svc_result::kSuccess;
+    }
+
+    HorizonServices& services_;
+    AudioRendererConfigRaw cfg_{};
+    KEventPair system_event_;
+    bool started_ = false;
+    i32 rendering_time_limit_ = 100;
+    u64 elapsed_frames_ = 0;
+    std::vector<VoicePlaybackState> voice_states_;
+};
+
+// ============================================================================
+// audren:u (IAudioRendererManager)
+// ============================================================================
+class AudioRendererManagerService final : public IService {
+public:
+    explicit AudioRendererManagerService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "audren:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:    // OpenAudioRenderer
+            case 3: {  // OpenAudioRendererForManualExecution
+                AudioRendererConfigRaw cfg{};
+                std::size_t copy_sz = std::min(ctx.req.raw_data.size(), sizeof(cfg));
+                if (copy_sz > 0) {
+                    std::memcpy(&cfg, ctx.req.raw_data.data(), copy_sz);
+                }
+                return ctx.PushInterface(std::make_shared<AudioRendererService>(services_, cfg));
+            }
+            case 1: {  // GetAudioRendererWorkBufferSize -> i64
+                AudioRendererConfigRaw cfg{};
+                std::size_t copy_sz = std::min(ctx.req.raw_data.size(), sizeof(cfg));
+                if (copy_sz > 0) {
+                    std::memcpy(&cfg, ctx.req.raw_data.data(), copy_sz);
+                }
+                u64 sz = 0x10000ULL +
+                         static_cast<u64>(cfg.voice_count) * 0x1000ULL +
+                         static_cast<u64>(cfg.mix_buffer_count) * 0x800ULL +
+                         static_cast<u64>(cfg.effect_count) * 0x1000ULL;
+                sz = (sz + 0xFFFULL) & ~0xFFFULL;
+                ctx.resp.Push<i64>(static_cast<i64>(sz));
+                return svc_result::kSuccess;
+            }
+            case 2:  // GetAudioDeviceService
+            case 4:  // GetAudioDeviceServiceWithRevisionInfo
+                return ctx.PushInterface(std::make_shared<AudioDeviceService>());
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+};
+
+}  // namespace
+
+void RegisterAudrenServices(HorizonKernel& kernel, HorizonServices& services) {
+    kernel.RegisterService("audren:u", [&services]() {
+        return std::make_shared<AudioRendererManagerService>(services);
+    });
+}
+
+}  // namespace wasmnx::runtime
