@@ -14,7 +14,7 @@
     "build:wasm": "gulp buildWasm",
     "build:web": "pnpm --filter @wasmnx/web run build",
     "typecheck": "pnpm --filter @wasmnx/web run typecheck",
-    "test": "node --test web/tests/gpu_cmd.test.mjs",
+    "test": "node --test web/tests/gpu_cmd.test.mjs web/tests/nvdec_webcodecs.test.mjs web/tests/key_vault.test.mjs",
     "test:all": "gulp test",
     "clean": "gulp clean"
   },

@@ -1,12 +1,16 @@
+#include <array>
 #include <bit>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/abi.hpp"
@@ -825,6 +829,145 @@ void TestCryptoVectors() {
 }
 
 // ============================================================================
+// Test 5: KeyStore Master-Key Chain & Source Derivation (Pure Synthetic Keys)
+// ============================================================================
+void TestKeyStoreDerivation() {
+    std::printf("[Test 5] KeyStore master-key chain & source derivation...\n");
+
+    auto to_hex = [](const u8* data, std::size_t len) -> std::string {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(len * 2);
+        for (std::size_t i = 0; i < len; ++i) {
+            out.push_back(kHex[data[i] >> 4]);
+            out.push_back(kHex[data[i] & 0x0F]);
+        }
+        return out;
+    };
+
+    auto make_key128 = [](u8 seed) -> fs::Key128 {
+        fs::Key128 k{};
+        for (std::size_t i = 0; i < 16; ++i) {
+            k[i] = static_cast<u8>((seed * 37u + i * 13u + 5u) & 0xFFu);
+        }
+        return k;
+    };
+
+    // Synthetic 5-generation chain (mk[0] .. mk[4]) and corresponding backward vectors
+    std::array<fs::Key128, 5> synth_mk{};
+    std::array<fs::Key128, 5> synth_vecs{};
+    fs::Key128 zero_block{};
+    for (std::size_t g = 0; g < synth_mk.size(); ++g) {
+        synth_mk[g] = make_key128(static_cast<u8>(0x10 + g));
+    }
+    fs::Aes128EcbEncrypt(synth_mk[0], zero_block.data(), synth_vecs[0].data(), 16);
+    for (std::size_t g = 1; g < synth_mk.size(); ++g) {
+        fs::Aes128EcbEncrypt(synth_mk[g], synth_mk[g - 1].data(), synth_vecs[g].data(), 16);
+    }
+
+    // Synthetic derivation sources (non-secret test fixtures)
+    const fs::Key128 aes_kek_src = make_key128(0x41);
+    const fs::Key128 aes_key_src = make_key128(0x42);
+    const fs::Key128 hdr_kek_src = make_key128(0x43);
+    const fs::Key128 tkek_src    = make_key128(0x44);
+    const fs::Key128 kak_app_src = make_key128(0x45);
+    const fs::Key128 kak_ocn_src = make_key128(0x46);
+    const fs::Key128 kak_sys_src = make_key128(0x47);
+    fs::Key256 hdr_key_src{};
+    for (std::size_t i = 0; i < 32; ++i) hdr_key_src[i] = static_cast<u8>(0x80 + i);
+
+    const std::string sources_text =
+        "aes_kek_generation_source = " + to_hex(aes_kek_src.data(), 16) + "\n" +
+        "aes_key_generation_source = " + to_hex(aes_key_src.data(), 16) + "\n" +
+        "header_kek_source = " + to_hex(hdr_kek_src.data(), 16) + "\n" +
+        "header_key_source = " + to_hex(hdr_key_src.data(), 32) + "\n" +
+        "titlekek_source = " + to_hex(tkek_src.data(), 16) + "\n" +
+        "key_area_key_application_source = " + to_hex(kak_app_src.data(), 16) + "\n" +
+        "key_area_key_ocean_source = " + to_hex(kak_ocn_src.data(), 16) + "\n" +
+        "key_area_key_system_source = " + to_hex(kak_sys_src.data(), 16) + "\n";
+
+    // 1. Validate synthetic vector chain helper (accepts valid key, rejects tampered or zero key)
+    CHECK(fs::KeyStore::TestKeyGenerationWithVectors(synth_mk[4], 4, synth_vecs));
+    fs::Key128 bad_mk4 = synth_mk[4];
+    bad_mk4[0] ^= 0x01;
+    CHECK(!fs::KeyStore::TestKeyGenerationWithVectors(bad_mk4, 4, synth_vecs));
+    CHECK(!fs::KeyStore::TestKeyGenerationWithVectors(zero_block, 4, synth_vecs));
+
+    // 2. Reject a wrong master_key_XX without corrupting an existing master_key_00
+    {
+        fs::KeyStore ks_guard;
+        std::string txt = sources_text +
+                          "master_key_00 = " + to_hex(synth_mk[0].data(), 16) + "\n" +
+                          "master_key_04 = " + to_hex(bad_mk4.data(), 16) + "\n";
+        CHECK(ks_guard.LoadProdKeysText(txt));
+        // Wrong key against production vectors must fail TestKeyGeneration and preserve master_key_00
+        CHECK(!ks_guard.TestKeyGeneration(4));
+        CHECK(ks_guard.GetMasterKey(0) == synth_mk[0]);
+        // Wrong key against synthetic vectors must also fail without touching master_key_00
+        CHECK(!ks_guard.PopulateOldMasterKeysWithVectors(synth_vecs));
+        CHECK(ks_guard.GetMasterKey(0) == synth_mk[0]);
+    }
+
+    // 3. Reference KeyStore loaded directly with all mk[0..4] + sources
+    fs::KeyStore ks_full;
+    {
+        std::string full_txt = sources_text;
+        for (std::size_t g = 0; g < synth_mk.size(); ++g) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "master_key_%02zx = ", g);
+            full_txt += name + to_hex(synth_mk[g].data(), 16) + "\n";
+        }
+        CHECK(ks_full.LoadProdKeysText(full_txt));
+    }
+
+    // Verify synthetic master_key_00 + sources matches direct AES-128-ECB derivation
+    {
+        auto gen_aes_kek = [&](const fs::Key128& mk, const fs::Key128& src) -> fs::Key128 {
+            fs::Key128 k1{}, k2{}, out{};
+            fs::Aes128EcbDecrypt(mk, aes_kek_src.data(), k1.data(), 16);
+            fs::Aes128EcbDecrypt(k1, src.data(), k2.data(), 16);
+            fs::Aes128EcbDecrypt(k2, aes_key_src.data(), out.data(), 16);
+            return out;
+        };
+        fs::Key128 expected_hkek = gen_aes_kek(synth_mk[0], hdr_kek_src);
+        fs::Key256 expected_hkey{};
+        fs::Aes128EcbDecrypt(expected_hkek, hdr_key_src.data(), expected_hkey.data(), 32);
+        CHECK(ks_full.HasHeaderKey());
+        CHECK(ks_full.GetHeaderKey() == expected_hkey);
+
+        fs::Key128 expected_tk0{};
+        fs::Aes128EcbDecrypt(synth_mk[0], tkek_src.data(), expected_tk0.data(), 16);
+        CHECK(ks_full.GetTitleKek(0) == expected_tk0);
+        CHECK(ks_full.GetKeyAreaKey(0, 0) == gen_aes_kek(synth_mk[0], kak_app_src));
+        CHECK(ks_full.GetKeyAreaKey(1, 0) == gen_aes_kek(synth_mk[0], kak_ocn_src));
+        CHECK(ks_full.GetKeyAreaKey(2, 0) == gen_aes_kek(synth_mk[0], kak_sys_src));
+    }
+
+    // 4. Minimal KeyStore loaded with ONLY mk[4] + sources reconstructs mk[0..3] and all derived keys identically
+    {
+        fs::KeyStore ks_min;
+        std::string min_txt = sources_text + "master_key_04 = " + to_hex(synth_mk[4].data(), 16) + "\n";
+        ks_min.LoadProdKeysText(min_txt);
+        CHECK(!ks_min.HasHeaderKey());  // Not yet populated with synthetic vectors
+        CHECK(ks_min.PopulateOldMasterKeysWithVectors(synth_vecs));
+        ks_min.DeriveKeys();
+
+        CHECK(ks_min.HasHeaderKey());
+        CHECK(ks_min.GetHeaderKey() == ks_full.GetHeaderKey());
+        for (std::size_t g = 0; g < synth_mk.size(); ++g) {
+            CHECK(ks_min.GetMasterKey(g) == synth_mk[g]);
+            const u8 key_gen_raw = static_cast<u8>(g + 1);
+            CHECK(ks_min.GetTitleKek(key_gen_raw) == ks_full.GetTitleKek(key_gen_raw));
+            for (u8 kidx = 0; kidx < 3; ++kidx) {
+                CHECK(ks_min.GetKeyAreaKey(kidx, key_gen_raw) == ks_full.GetKeyAreaKey(kidx, key_gen_raw));
+            }
+        }
+    }
+
+    std::printf("  PASS\n");
+}
+
+// ============================================================================
 // Test 6: Optional Retail NSP Decryption & Loading (via WASMNX_TEST_BASE_NSP + WASMNX_TEST_KEYS)
 // SECURITY: NEVER print or log any key bytes!
 // ============================================================================
@@ -843,16 +986,67 @@ void TestRetailNsp() {
     const std::string upd_nsp_path  = (env_upd && env_upd[0] != '\0') ? env_upd : "";
 
     if (!std::filesystem::exists(base_nsp_path) || !std::filesystem::exists(prod_keys_path)) {
-        std::printf("[Test 5] Base NSP or prod.keys not found - skipping retail test.\n");
+        std::printf("[Test 6] Base NSP or prod.keys not found - skipping retail test.\n");
         return;
     }
 
-    std::printf("[Test 5] Retail NSP/NCA/ExeFS/NSO/RomFS decryption & ProcessLoader...\n");
+    std::printf("[Test 6] Retail NSP/NCA/ExeFS/NSO/RomFS decryption & ProcessLoader...\n");
 
     fs::KeyStore keys;
     CHECK(keys.LoadProdKeysFile(prod_keys_path));
     if (std::filesystem::exists(title_keys_path)) {
         keys.LoadTitleKeysFile(title_keys_path);
+    }
+
+    // Verify LibHac minimal-root derivation (8 sources + single highest master_key_XX) derives identical keys
+    {
+        std::ifstream pk_in(prod_keys_path, std::ios::binary);
+        CHECK(static_cast<bool>(pk_in));
+        std::string line;
+        std::string minimal_text;
+        int highest_mk_gen = -1;
+        std::string highest_mk_line;
+        static constexpr std::array<std::string_view, 8> kSources = {
+            "aes_kek_generation_source",
+            "aes_key_generation_source",
+            "header_kek_source",
+            "header_key_source",
+            "titlekek_source",
+            "key_area_key_application_source",
+            "key_area_key_ocean_source",
+            "key_area_key_system_source",
+        };
+        while (std::getline(pk_in, line)) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string_view name(line.data(), eq);
+            while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) name.remove_prefix(1);
+            while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.remove_suffix(1);
+            for (std::string_view src : kSources) {
+                if (name == src) {
+                    minimal_text += line + "\n";
+                    break;
+                }
+            }
+            if (name.size() == 13 && name.substr(0, 11) == "master_key_") {
+                int gen = static_cast<int>(std::strtol(std::string(name.substr(11, 2)).c_str(), nullptr, 16));
+                if (gen >= 0 && gen < static_cast<int>(fs::KeyStore::kMasterKeyVectorCount) && gen > highest_mk_gen) {
+                    highest_mk_gen = gen;
+                    highest_mk_line = line;
+                }
+            }
+        }
+        if (highest_mk_gen >= 0) {
+            minimal_text += highest_mk_line + "\n";
+            fs::KeyStore minimal_keys;
+            CHECK(minimal_keys.LoadProdKeysText(minimal_text));
+            CHECK(minimal_keys.TestKeyGeneration(static_cast<std::size_t>(highest_mk_gen)));
+            CHECK(minimal_keys.GetHeaderKey() == keys.GetHeaderKey());
+            CHECK(minimal_keys.GetTitleKek(0) == keys.GetTitleKek(0));
+            CHECK(minimal_keys.GetKeyAreaKey(0, 0) == keys.GetKeyAreaKey(0, 0));
+            std::printf("  Verified 9-root minimal key chain derivation from master_key_%02x -> all older generations.\n",
+                        highest_mk_gen);
+        }
     }
 
     fs::NspPackage nsp;
@@ -961,6 +1155,7 @@ int main() {
     TestHostHelpers();
     TestKernelAndServices();
     TestCryptoVectors();
+    TestKeyStoreDerivation();
     TestRetailNsp();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;

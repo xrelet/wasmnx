@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,6 +17,7 @@ namespace wasmnx::runtime::fs {
 class KeyStore {
 public:
     static constexpr std::size_t kMaxKeyGenerations = 32;
+    static constexpr std::size_t kMasterKeyVectorCount = 0x17;  // Generations 0x00..0x16 (FW 1.0.0 .. 23.0.0+)
 
     bool LoadProdKeysText(std::string_view text);
     bool LoadProdKeysFile(const std::string& path);
@@ -23,8 +25,17 @@ public:
     bool LoadTitleKeysText(std::string_view text);
     bool LoadTitleKeysFile(const std::string& path);
 
-    // Derive header_key, titlekek_XX, key_area_key_{application,ocean,system}_XX from master_key_XX + sources
+    // Populate older master keys from the highest valid master_key_XX via AES-128-ECB vector chain,
+    // then derive header_key, titlekek_XX, and key_area_key_{application,ocean,system}_XX.
     void DeriveKeys();
+
+    bool TestKeyGeneration(std::size_t gen) const;
+    bool PopulateOldMasterKeys();
+
+    // Testable helpers accepting custom vector tables (no secret keys embedded in tests)
+    static bool TestKeyGenerationWithVectors(const Key128& candidate_key, std::size_t gen,
+                                             std::span<const Key128> vectors);
+    bool PopulateOldMasterKeysWithVectors(std::span<const Key128> vectors);
 
     // Register a decrypted or ticket-encrypted title key for a 16-byte RightsId
     void AddDecryptedTitleKey(const Key128& rights_id, const Key128& title_key);
@@ -32,6 +43,7 @@ public:
 
     bool HasHeaderKey() const { return has_header_key_; }
     Key256 GetHeaderKey() const { return header_key_; }
+    std::optional<Key128> GetMasterKey(std::size_t gen) const;
 
     // key_index: 0=application, 1=ocean, 2=system
     // key_gen_raw: NcaHeader::GetProperKeyGeneration() (0 or 1 -> index 0, 2 -> index 1, ...)
