@@ -1,13 +1,16 @@
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from './input/hid_driver';
 import {
   EmulatorHost,
+  SYSTEM_APPLETS,
   type BootModuleProgress,
   type BootModuleStage,
   type BootPhase,
   type BootProgressState,
+  type LibrarySnapshot,
   type LoadedModuleInfo,
   type LogEntry,
   type TelemetrySnapshot,
+  type VgcTitleRecord,
 } from './runtime/emulator_host';
 import type { VaultSummary } from './runtime/key_vault';
 
@@ -52,6 +55,38 @@ function formatSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+function getTitleMonogram(name: string, titleId: string): string {
+  const words = name
+    .replace(/[^A-Za-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+  if (words.length >= 2) {
+    return `${words[0]![0]!}${words[1]![0]!}`.toUpperCase();
+  }
+  if (words.length === 1 && words[0]!.length >= 2) {
+    return words[0]!.slice(0, 2).toUpperCase();
+  }
+  return titleId.slice(-2).toUpperCase();
+}
+
+function buildLibrarySignature(lib: LibrarySnapshot, bootActive: boolean): string {
+  const parts = [
+    lib.mountedFolderName ?? '',
+    lib.savedFolderName ?? '',
+    lib.hasSavedFolderHandle ? '1' : '0',
+    lib.scanning ? '1' : '0',
+    lib.scanDetail ?? '',
+    bootActive ? '1' : '0',
+  ];
+  for (const t of lib.titles) {
+    parts.push(
+      `${t.titleId}:${t.status}:${t.name}:${t.displayVersion}:${t.updateFileName ?? ''}:${t.iconBase64.length}:${t.cnmtBase64.length}:${t.nacpBase64.length}`,
+    );
+  }
+  return parts.join('|');
+}
+
 class WasmNxShell {
   #host: EmulatorHost;
   #activeTab: InspectorTab = 'console';
@@ -60,6 +95,8 @@ class WasmNxShell {
   #lastLogs: readonly LogEntry[] = [];
   #lastModules: readonly LoadedModuleInfo[] = [];
   #lastVault: VaultSummary | null = null;
+  #lastLibrarySig = '';
+  #appletButtons: HTMLButtonElement[] = [];
   #bootTimerRaf = 0;
   #bootStartedAtMs = 0;
 
@@ -73,9 +110,9 @@ class WasmNxShell {
   #errorTextEl = requireEl<HTMLSpanElement>('error-text');
 
   #inputFilesEl = requireEl<HTMLInputElement>('input-files');
-  #inputVaultEl = requireEl<HTMLInputElement>('input-vault');
   #inputKeysEl = requireEl<HTMLInputElement>('input-keys');
   #inputFirmwareEl = requireEl<HTMLInputElement>('input-firmware');
+  #inputFolderEl = requireEl<HTMLInputElement>('input-folder');
 
   #btnOpenFiles = requireEl<HTMLButtonElement>('btn-open-files');
   #btnPause = requireEl<HTMLButtonElement>('btn-pause');
@@ -87,8 +124,17 @@ class WasmNxShell {
   #btnDismissError = requireEl<HTMLButtonElement>('btn-dismiss-error');
 
   #btnLauncherOpen = requireEl<HTMLButtonElement>('btn-launcher-open');
-  #btnLauncherVault = requireEl<HTMLButtonElement>('btn-launcher-vault');
+  #btnLauncherHome = requireEl<HTMLButtonElement>('btn-launcher-home');
+  #btnLauncherFolder = requireEl<HTMLButtonElement>('btn-launcher-folder');
   #btnLauncherSelfTest = requireEl<HTMLButtonElement>('btn-launcher-selftest');
+  #launcherHomeHintEl = requireEl<HTMLParagraphElement>('launcher-home-hint');
+  #launcherVgcSectionEl = requireEl<HTMLElement>('launcher-vgc-section');
+  #launcherVgcMetaEl = requireEl<HTMLSpanElement>('launcher-vgc-meta');
+  #btnLauncherRemount = requireEl<HTMLButtonElement>('btn-launcher-remount');
+  #btnLauncherRescan = requireEl<HTMLButtonElement>('btn-launcher-rescan');
+  #btnLauncherViewAll = requireEl<HTMLButtonElement>('btn-launcher-view-all');
+  #launcherVgcScanningEl = requireEl<HTMLDivElement>('launcher-vgc-scanning');
+  #launcherVgcGridEl = requireEl<HTMLDivElement>('launcher-vgc-grid');
   #btnLauncherKeysAction = requireEl<HTMLButtonElement>('btn-launcher-keys-action');
   #btnLauncherFwAction = requireEl<HTMLButtonElement>('btn-launcher-fw-action');
   #btnLauncherClearCache = requireEl<HTMLButtonElement>('btn-launcher-clear-cache');
@@ -128,6 +174,16 @@ class WasmNxShell {
   #devStatTimingsEl = requireEl<HTMLDivElement>('dev-stat-timings');
   #logStreamEl = requireEl<HTMLDivElement>('log-stream');
 
+  #storageFolderMetaEl = requireEl<HTMLSpanElement>('storage-folder-meta');
+  #btnStorageSelectFolder = requireEl<HTMLButtonElement>('btn-storage-select-folder');
+  #btnStorageRemountFolder = requireEl<HTMLButtonElement>('btn-storage-remount-folder');
+  #btnStorageRescanFolder = requireEl<HTMLButtonElement>('btn-storage-rescan-folder');
+  #btnStorageClearLibrary = requireEl<HTMLButtonElement>('btn-storage-clear-library');
+  #storageVgcScanningEl = requireEl<HTMLDivElement>('storage-vgc-scanning');
+  #storageVgcListEl = requireEl<HTMLDivElement>('storage-vgc-list');
+  #storageAppletsMetaEl = requireEl<HTMLSpanElement>('storage-applets-meta');
+  #storageAppletGridEl = requireEl<HTMLDivElement>('storage-applet-grid');
+
   #storageVaultBackendEl = requireEl<HTMLSpanElement>('storage-vault-backend');
   #storageKeysSummaryEl = requireEl<HTMLDivElement>('storage-keys-summary');
   #storageTitleKeysSummaryEl = requireEl<HTMLDivElement>('storage-titlekeys-summary');
@@ -162,6 +218,7 @@ class WasmNxShell {
   constructor() {
     this.#host = new EmulatorHost(this.#canvasEl);
     this.#renderControlsTable();
+    this.#renderSystemAppletStrip();
     this.#bindEvents();
     this.#setDrawerOpen(false);
     this.#syncFullscreenButton();
@@ -194,14 +251,45 @@ class WasmNxShell {
     };
 
     wireFileInput(this.#inputFilesEl);
-    wireFileInput(this.#inputVaultEl);
     wireFileInput(this.#inputKeysEl);
     wireFileInput(this.#inputFirmwareEl);
 
+    this.#inputFolderEl.addEventListener('change', () => {
+      const files = this.#inputFolderEl.files;
+      if (files && files.length > 0) {
+        void this.#host.mountNspFolderFiles(Array.from(files));
+        this.#inputFolderEl.value = '';
+      }
+    });
+
     this.#btnOpenFiles.addEventListener('click', () => this.#inputFilesEl.click());
     this.#btnLauncherOpen.addEventListener('click', () => this.#inputFilesEl.click());
-    this.#btnLauncherVault.addEventListener('click', () => this.#inputVaultEl.click());
+    this.#btnLauncherHome.addEventListener('click', () => {
+      void this.#host.bootFirmwareApplet(0x0100000000001000n, 'Home Menu');
+    });
+    this.#btnLauncherFolder.addEventListener('click', () => this.#openGameFolderPicker());
+    this.#btnLauncherRemount.addEventListener('click', () => {
+      void this.#host.remountSavedFolder();
+    });
+    this.#btnLauncherRescan.addEventListener('click', () => {
+      void this.#host.rescanMountedFolder();
+    });
+    this.#btnLauncherViewAll.addEventListener('click', () => {
+      this.#setDrawerOpen(true);
+      this.#setActiveTab('storage');
+    });
     this.#btnLauncherSelfTest.addEventListener('click', () => this.#host.runGpuSelfTest(true));
+
+    this.#btnStorageSelectFolder.addEventListener('click', () => this.#openGameFolderPicker());
+    this.#btnStorageRemountFolder.addEventListener('click', () => {
+      void this.#host.remountSavedFolder();
+    });
+    this.#btnStorageRescanFolder.addEventListener('click', () => {
+      void this.#host.rescanMountedFolder();
+    });
+    this.#btnStorageClearLibrary.addEventListener('click', () => {
+      void this.#host.clearCachedLibrary();
+    });
 
     this.#btnLauncherKeysAction.addEventListener('click', () => {
       if (this.#lastVault?.keysPersisted) {
@@ -518,7 +606,7 @@ class WasmNxShell {
     this.#btnLauncherClearCache.disabled = aotCachedCount === 0;
 
     // Storage tab vault cards
-    this.#storageVaultBackendEl.textContent = 'On this device';
+    this.#storageVaultBackendEl.textContent = 'Saved locally';
     this.#btnStorageForgetKeys.disabled = !hasAnyKeys;
     this.#btnStorageForgetFw.disabled = !vault.firmwarePersisted;
     this.#btnClearCache.disabled = aotCachedCount === 0;
@@ -665,6 +753,8 @@ class WasmNxShell {
 
     // Local Vault & Storage tab
     this.#renderVault(snap.vault, snap.aotCachedCount);
+    this.#renderAppletReadiness(snap.vault, snap.bootProgress.active);
+    this.#renderLibrary(snap.library, snap.bootProgress.active);
 
     // GPU tab
     this.#gpuAdapterEl.textContent = snap.gpu.adapterDescription;
@@ -796,6 +886,290 @@ class WasmNxShell {
       fragment.appendChild(card);
     }
     this.#moduleListEl.appendChild(fragment);
+  }
+
+  #openGameFolderPicker(): void {
+    if (this.#host.supportsDirectoryPicker()) {
+      void this.#host.selectNspFolder();
+    } else {
+      this.#inputFolderEl.click();
+    }
+  }
+
+  #renderSystemAppletStrip(): void {
+    const frag = document.createDocumentFragment();
+    this.#appletButtons = [];
+    for (const applet of SYSTEM_APPLETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'applet-btn';
+      btn.disabled = true;
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'applet-btn-label';
+      labelEl.textContent = applet.label;
+
+      const idEl = document.createElement('span');
+      idEl.className = 'applet-btn-id';
+      idEl.textContent = applet.shortName;
+
+      btn.append(labelEl, idEl);
+      btn.addEventListener('click', () => {
+        void this.#host.bootFirmwareApplet(applet.programId, applet.label);
+      });
+      this.#appletButtons.push(btn);
+      frag.appendChild(btn);
+    }
+    this.#storageAppletGridEl.replaceChildren(frag);
+  }
+
+  #renderAppletReadiness(vault: VaultSummary, bootActive: boolean): void {
+    const canLaunchApplets = vault.keysPersisted && vault.firmwarePersisted;
+    this.#btnLauncherHome.disabled = !canLaunchApplets || bootActive;
+    if (canLaunchApplets) {
+      this.#launcherHomeHintEl.hidden = true;
+      this.#storageAppletsMetaEl.textContent = 'Ready';
+    } else {
+      this.#launcherHomeHintEl.hidden = false;
+      if (!vault.keysPersisted && !vault.firmwarePersisted) {
+        this.#launcherHomeHintEl.textContent =
+          'Add prod.keys and a Firmware ZIP to enable Home Menu and System Applets.';
+        this.#storageAppletsMetaEl.textContent = 'Needs Keys and Firmware';
+      } else if (!vault.keysPersisted) {
+        this.#launcherHomeHintEl.textContent =
+          'Add prod.keys to enable Home Menu and System Applets.';
+        this.#storageAppletsMetaEl.textContent = 'Needs Keys';
+      } else {
+        this.#launcherHomeHintEl.textContent =
+          'Add a Switch Firmware ZIP archive to enable Home Menu and System Applets.';
+        this.#storageAppletsMetaEl.textContent = 'Needs Firmware';
+      }
+    }
+
+    for (const btn of this.#appletButtons) {
+      btn.disabled = !canLaunchApplets || bootActive;
+    }
+  }
+
+  #renderLibrary(lib: LibrarySnapshot, bootActive: boolean): void {
+    const sig = buildLibrarySignature(lib, bootActive);
+    if (sig === this.#lastLibrarySig) {
+      return;
+    }
+    this.#lastLibrarySig = sig;
+
+    const insertedCount = lib.titles.filter((t) => t.status === 'inserted').length;
+    const ejectedCount = lib.titles.length - insertedCount;
+    const canRemount = lib.hasSavedFolderHandle && !lib.mountedFolderName;
+    const isMounted = Boolean(lib.mountedFolderName);
+
+    // Launcher Virtual Game Cards shelf
+    const showLauncherShelf = lib.titles.length > 0 || lib.scanning || canRemount;
+    this.#launcherVgcSectionEl.hidden = !showLauncherShelf;
+    if (showLauncherShelf) {
+      const metaParts: string[] = [];
+      if (lib.mountedFolderName) {
+        metaParts.push(lib.mountedFolderName);
+      } else if (lib.savedFolderName) {
+        metaParts.push(`${lib.savedFolderName} (remount to insert)`);
+      }
+      if (lib.titles.length > 0) {
+        const counts = [`${insertedCount} inserted`];
+        if (ejectedCount > 0) {
+          counts.push(`${ejectedCount} not inserted`);
+        }
+        metaParts.push(counts.join(', '));
+      }
+      this.#launcherVgcMetaEl.textContent = metaParts.join(' · ');
+
+      this.#btnLauncherRemount.hidden = !canRemount;
+      this.#btnLauncherRemount.disabled = lib.scanning;
+      this.#btnLauncherRescan.hidden = !isMounted;
+      this.#btnLauncherRescan.disabled = lib.scanning;
+      this.#btnLauncherViewAll.hidden = lib.titles.length <= 8;
+      if (lib.titles.length > 8) {
+        this.#btnLauncherViewAll.textContent = `View All (${lib.titles.length})`;
+      }
+
+      if (lib.scanning && lib.scanDetail) {
+        this.#launcherVgcScanningEl.hidden = false;
+        this.#launcherVgcScanningEl.textContent = lib.scanDetail;
+      } else {
+        this.#launcherVgcScanningEl.hidden = true;
+      }
+
+      const shelfFrag = document.createDocumentFragment();
+      const shelfSlice = lib.titles.slice(0, 8);
+      for (const title of shelfSlice) {
+        shelfFrag.appendChild(this.#buildLauncherVgcCard(title, bootActive));
+      }
+      this.#launcherVgcGridEl.replaceChildren(shelfFrag);
+    }
+
+    // Storage tab Virtual Game Cards section
+    if (lib.mountedFolderName) {
+      this.#storageFolderMetaEl.textContent =
+        lib.mountedFolderName === 'Game Folder'
+          ? 'Folder mounted'
+          : `Folder: ${lib.mountedFolderName}`;
+    } else if (lib.savedFolderName) {
+      this.#storageFolderMetaEl.textContent = `Saved: ${lib.savedFolderName}`;
+    } else {
+      this.#storageFolderMetaEl.textContent = 'No folder selected';
+    }
+
+    this.#btnStorageSelectFolder.disabled = lib.scanning;
+    this.#btnStorageRemountFolder.hidden = !canRemount;
+    this.#btnStorageRemountFolder.disabled = lib.scanning;
+    this.#btnStorageRescanFolder.disabled = !isMounted || lib.scanning;
+    this.#btnStorageClearLibrary.disabled =
+      lib.scanning || (lib.titles.length === 0 && !lib.hasSavedFolderHandle && !lib.mountedFolderName);
+
+    if (lib.scanning && lib.scanDetail) {
+      this.#storageVgcScanningEl.hidden = false;
+      this.#storageVgcScanningEl.textContent = lib.scanDetail;
+    } else {
+      this.#storageVgcScanningEl.hidden = true;
+    }
+
+    if (lib.titles.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = lib.mountedFolderName
+        ? `No Switch NSP titles found in "${lib.mountedFolderName}". Choose a folder containing Base NSP files.`
+        : 'No Virtual Game Cards cached yet. Select a Game Folder containing NSP files or load a game to populate your library.';
+      this.#storageVgcListEl.replaceChildren(empty);
+      return;
+    }
+
+    const listFrag = document.createDocumentFragment();
+    for (const title of lib.titles) {
+      listFrag.appendChild(this.#buildStorageVgcItem(title, bootActive));
+    }
+    this.#storageVgcListEl.replaceChildren(listFrag);
+  }
+
+  #buildLauncherVgcCard(record: VgcTitleRecord, bootActive: boolean): HTMLButtonElement {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'vgc-card';
+    card.dataset.status = record.status;
+    card.disabled = bootActive;
+    card.title =
+      record.status === 'inserted'
+        ? `Launch ${record.name}`
+        : `${record.name} is not inserted. Mount your Game Folder to launch.`;
+
+    const art = document.createElement('div');
+    art.className = 'vgc-art';
+    if (record.iconBase64) {
+      const img = document.createElement('img');
+      img.className = 'vgc-cover';
+      img.src = `data:image/jpeg;base64,${record.iconBase64}`;
+      img.alt = '';
+      img.loading = 'lazy';
+      art.appendChild(img);
+    } else {
+      const mono = document.createElement('div');
+      mono.className = 'vgc-monogram';
+      const letters = document.createElement('span');
+      letters.className = 'vgc-monogram-letters';
+      letters.textContent = getTitleMonogram(record.name, record.titleId);
+      const tid = document.createElement('span');
+      tid.className = 'vgc-monogram-tid';
+      tid.textContent = record.titleId.slice(-6);
+      mono.append(letters, tid);
+      art.appendChild(mono);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'vgc-card-body';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'vgc-name';
+    nameEl.textContent = record.name;
+
+    const pill = document.createElement('span');
+    pill.className = `vgc-pill ${record.status === 'inserted' ? 'is-inserted' : 'is-ejected'}`;
+    pill.textContent = record.status === 'inserted' ? 'Inserted' : 'Not Inserted';
+
+    body.append(nameEl, pill);
+    card.append(art, body);
+    card.addEventListener('click', () => {
+      void this.#host.bootVgcTitle(record.titleId);
+    });
+    return card;
+  }
+
+  #buildStorageVgcItem(record: VgcTitleRecord, bootActive: boolean): HTMLElement {
+    const item = document.createElement('article');
+    item.className = 'vgc-list-item';
+
+    const thumb = document.createElement('div');
+    thumb.className = 'vgc-thumb';
+    if (record.iconBase64) {
+      const img = document.createElement('img');
+      img.className = 'vgc-cover';
+      img.src = `data:image/jpeg;base64,${record.iconBase64}`;
+      img.alt = '';
+      img.loading = 'lazy';
+      thumb.appendChild(img);
+    } else {
+      const letters = document.createElement('span');
+      letters.className = 'vgc-thumb-letters';
+      letters.textContent = getTitleMonogram(record.name, record.titleId);
+      thumb.appendChild(letters);
+    }
+
+    const info = document.createElement('div');
+    info.className = 'vgc-item-info';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'vgc-item-title';
+    titleEl.textContent = record.name;
+    titleEl.title = record.name;
+
+    const metaParts = [record.titleId];
+    if (record.displayVersion) metaParts.push(record.displayVersion);
+    if (record.updateFileName) metaParts.push('+ Update');
+    const metaEl = document.createElement('div');
+    metaEl.className = 'vgc-item-meta';
+    metaEl.textContent = metaParts.join(' · ');
+
+    const badges = document.createElement('div');
+    badges.className = 'vgc-item-badges';
+
+    const pill = document.createElement('span');
+    pill.className = `vgc-pill ${record.status === 'inserted' ? 'is-inserted' : 'is-ejected'}`;
+    pill.textContent = record.status === 'inserted' ? 'Inserted' : 'Not Inserted';
+    badges.appendChild(pill);
+
+    if (record.cnmtBase64 || record.nacpBase64 || record.iconBase64) {
+      const cachedTag = document.createElement('span');
+      cachedTag.className = 'vgc-item-tag';
+      cachedTag.textContent = 'Cached';
+      badges.appendChild(cachedTag);
+    }
+
+    info.append(titleEl, metaEl, badges);
+
+    const launchBtn = document.createElement('button');
+    launchBtn.type = 'button';
+    launchBtn.className = 'btn-inline vgc-item-launch';
+    launchBtn.textContent = 'Launch';
+    launchBtn.disabled = record.status !== 'inserted' || bootActive;
+    launchBtn.setAttribute(
+      'aria-label',
+      record.status === 'inserted'
+        ? `Launch ${record.name}`
+        : `${record.name} is not inserted`,
+    );
+    launchBtn.addEventListener('click', () => {
+      void this.#host.bootVgcTitle(record.titleId);
+    });
+
+    item.append(thumb, info, launchBtn);
+    return item;
   }
 
   #renderControlsTable(): void {

@@ -1,0 +1,374 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  TitleLibrary,
+  base64ToBytes,
+  bytesToBase64,
+  parseNspFileNameHint,
+  parsePfs0Header,
+} from '../src/runtime/title_library.ts';
+
+function buildSyntheticPfs0(entries, omitPayload = false) {
+  const encoder = new TextEncoder();
+  const encodedNames = entries.map((e) => encoder.encode(e.name));
+  let stringTableSize = 0;
+  for (const n of encodedNames) {
+    stringTableSize += n.byteLength + 1;
+  }
+  const entryTableOffset = 16;
+  const stringTableOffset = entryTableOffset + entries.length * 24;
+  const dataOffset = stringTableOffset + stringTableSize;
+
+  let payloadSize = 0;
+  for (const e of entries) {
+    payloadSize += e.declaredSize ?? e.data.byteLength;
+  }
+
+  const totalBytes = omitPayload ? dataOffset : dataOffset + payloadSize;
+  const buf = new Uint8Array(totalBytes);
+  const view = new DataView(buf.buffer);
+
+  // "PFS0" magic
+  view.setUint32(0, 0x30534650, true);
+  view.setUint32(4, entries.length, true);
+  view.setUint32(8, stringTableSize, true);
+  view.setUint32(12, 0, true);
+
+  let strCursor = 0;
+  let relOffset = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    const nameBytes = encodedNames[i];
+    const size = e.declaredSize ?? e.data.byteLength;
+    const base = entryTableOffset + i * 24;
+    view.setBigUint64(base, BigInt(relOffset), true);
+    view.setBigUint64(base + 8, BigInt(size), true);
+    view.setUint32(base + 16, strCursor, true);
+    view.setUint32(base + 20, 0, true);
+
+    buf.set(nameBytes, stringTableOffset + strCursor);
+    buf[stringTableOffset + strCursor + nameBytes.byteLength] = 0;
+    strCursor += nameBytes.byteLength + 1;
+
+    if (!omitPayload && e.data.byteLength > 0) {
+      buf.set(e.data, dataOffset + relOffset);
+    }
+    relOffset += size;
+  }
+
+  return { bytes: buf, dataOffset, stringTableSize };
+}
+
+function makeRawCnmt(titleIdHex, version, metaType = 0x80) {
+  const bytes = new Uint8Array(0x40);
+  const view = new DataView(bytes.buffer);
+  view.setBigUint64(0x00, BigInt(`0x${titleIdHex}`), true);
+  view.setUint32(0x08, version >>> 0, true);
+  bytes[0x0c] = metaType;
+  return bytes;
+}
+
+function makeFakeFile(name, bytes, relativePath = '') {
+  const file = new File([bytes], name, { type: 'application/octet-stream' });
+  if (relativePath) {
+    Object.defineProperty(file, 'webkitRelativePath', {
+      value: relativePath,
+      configurable: true,
+    });
+  }
+  return file;
+}
+
+function makeMockDirectoryHandle(name, files, permissionState = 'granted') {
+  return {
+    kind: 'directory',
+    name,
+    async queryPermission() {
+      return permissionState;
+    },
+    async requestPermission() {
+      permissionState = 'granted';
+      return 'granted';
+    },
+    async *values() {
+      for (const file of files) {
+        yield {
+          kind: 'file',
+          name: file.name,
+          async getFile() {
+            return file;
+          },
+        };
+      }
+    },
+  };
+}
+
+test('parsePfs0Header parses synthetic PFS0 entry tables without reading large payloads', () => {
+  const tikBytes = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+  const cnmtBytes = makeRawCnmt('01009AA000FAA000', 0);
+  const hugeProgramSize = 250 * 1024 * 1024; // 250 MiB declared payload
+
+  // Build header-only buffer simulating a 64 KiB header read of a 250 MiB NSP
+  const { bytes, dataOffset, stringTableSize } = buildSyntheticPfs0(
+    [
+      { name: '01009aa000faa0000000000000000000.tik', data: tikBytes, declaredSize: 0x2c0 },
+      { name: 'app.cnmt', data: cnmtBytes, declaredSize: cnmtBytes.byteLength },
+      { name: 'program.nca', data: new Uint8Array(0), declaredSize: hugeProgramSize },
+    ],
+    true,
+  );
+
+  const parsed = parsePfs0Header(bytes);
+  assert.ok(parsed);
+  assert.equal(parsed.fileCount, 3);
+  assert.equal(parsed.stringTableSize, stringTableSize);
+  assert.equal(parsed.dataOffset, dataOffset);
+  assert.equal(parsed.entries.length, 3);
+
+  assert.equal(parsed.entries[0].name, '01009aa000faa0000000000000000000.tik');
+  assert.equal(parsed.entries[0].relativeOffset, 0);
+  assert.equal(parsed.entries[0].offset, dataOffset);
+  assert.equal(parsed.entries[0].size, 0x2c0);
+
+  assert.equal(parsed.entries[1].name, 'app.cnmt');
+  assert.equal(parsed.entries[1].relativeOffset, 0x2c0);
+  assert.equal(parsed.entries[1].offset, dataOffset + 0x2c0);
+  assert.equal(parsed.entries[1].size, cnmtBytes.byteLength);
+
+  assert.equal(parsed.entries[2].name, 'program.nca');
+  assert.equal(parsed.entries[2].size, hugeProgramSize);
+
+  // Reject invalid magic and truncated buffers
+  const badMagic = bytes.slice();
+  badMagic[0] = 0x00;
+  assert.equal(parsePfs0Header(badMagic), null);
+  assert.equal(parsePfs0Header(bytes.subarray(0, 12)), null);
+  assert.equal(parsePfs0Header(bytes.subarray(0, dataOffset - 4)), null);
+});
+
+test('parseNspFileNameHint separates Base, Update, and DLC with 64-bit Title IDs', () => {
+  const base = parseNspFileNameHint('Mario Kart 8 Deluxe [0100152000022000][v0][Base].nsp');
+  assert.equal(base.rawTitleId, '0100152000022000');
+  assert.equal(base.baseTitleId, '0100152000022000');
+  assert.equal(base.isUpdate, false);
+  assert.equal(base.isDlc, false);
+  assert.equal(base.version, 0);
+  assert.equal(base.name, 'Mario Kart 8 Deluxe');
+
+  const update = parseNspFileNameHint('Mario Kart 8 Deluxe [0100152000022800][v196608][UPD].nsp');
+  assert.equal(update.rawTitleId, '0100152000022800');
+  assert.equal(update.baseTitleId, '0100152000022000');
+  assert.equal(update.isUpdate, true);
+  assert.equal(update.isDlc, false);
+  assert.equal(update.version, 196608);
+  assert.equal(update.name, 'Mario Kart 8 Deluxe');
+
+  // Verify 64-bit BigInt bitmasking preserves upper 32 bits cleanly
+  const highBitUpd = parseNspFileNameHint('Sample Title [01009AA000FAA800][v65536].nsp');
+  assert.equal(highBitUpd.baseTitleId, '01009AA000FAA000');
+  assert.equal(highBitUpd.isUpdate, true);
+  assert.equal(highBitUpd.isDlc, false);
+
+  const dlc = parseNspFileNameHint('Sample Title [01009AA000FAB001][v0][DLC].nsp');
+  assert.equal(dlc.isDlc, true);
+  assert.equal(dlc.isUpdate, false);
+
+  const underscoreName = parseNspFileNameHint('Hollow_Knight_(0100633007D48000)_v0.nsp');
+  assert.equal(underscoreName.baseTitleId, '0100633007D48000');
+  assert.equal(underscoreName.isUpdate, false);
+  assert.equal(underscoreName.name, 'Hollow Knight');
+});
+
+test('TitleLibrary transitions VGCs between inserted and ejected while preserving cached .cnmt, nacp, and icon', async () => {
+  const lib = new TitleLibrary();
+  await lib.init();
+
+  const tidA = '01009AA000FAA000';
+  const tidAUpd = '01009AA000FAA800';
+  const tidB = '0100633007D48000';
+
+  const cnmtA = makeRawCnmt(tidA, 0, 0x80);
+  const cnmtAUpd = makeRawCnmt(tidAUpd, 131072, 0x81);
+  const cnmtB = makeRawCnmt(tidB, 0, 0x80);
+
+  const nacpA = new Uint8Array(0x4000).fill(0x41);
+  const iconA = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb, 0xff, 0xd9]);
+  const nacpB = new Uint8Array(0x4000).fill(0x42);
+  const iconB = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0xcc, 0xdd, 0xff, 0xd9]);
+
+  const fileABase = makeFakeFile(
+    `Alpha Quest [${tidA}][v0][Base].nsp`,
+    buildSyntheticPfs0([{ name: 'base.cnmt', data: cnmtA }]).bytes,
+    `SwitchGames/Alpha Quest [${tidA}][v0][Base].nsp`,
+  );
+  const fileAUpd = makeFakeFile(
+    `Alpha Quest [${tidAUpd}][v131072][UPD].nsp`,
+    buildSyntheticPfs0([{ name: 'upd.cnmt', data: cnmtAUpd }]).bytes,
+    `SwitchGames/Alpha Quest [${tidAUpd}][v131072][UPD].nsp`,
+  );
+  const fileBBase = makeFakeFile(
+    `Beta Runner [${tidB}][v0][Base].nsp`,
+    buildSyntheticPfs0([{ name: 'beta.cnmt', data: cnmtB }]).bytes,
+    `SwitchGames/Beta Runner [${tidB}][v0][Base].nsp`,
+  );
+
+  let extractCalls = 0;
+  const mockExtractor = async (_bytes, fileName) => {
+    extractCalls += 1;
+    if (fileName.includes(tidAUpd)) {
+      return {
+        titleId: tidAUpd,
+        version: 131072,
+        name: 'Alpha Quest DX',
+        author: 'Studio Alpha',
+        displayVersion: '1.2.0',
+        cnmtBytes: cnmtAUpd,
+        nacpBytes: nacpA,
+        iconBytes: iconA,
+      };
+    }
+    if (fileName.includes(tidA)) {
+      return {
+        titleId: tidA,
+        version: 0,
+        name: 'Alpha Quest',
+        author: 'Studio Alpha',
+        displayVersion: '1.0.0',
+        cnmtBytes: cnmtA,
+        nacpBytes: nacpA,
+        iconBytes: iconA,
+      };
+    }
+    if (fileName.includes(tidB)) {
+      return {
+        titleId: tidB,
+        version: 0,
+        name: 'Beta Runner',
+        author: 'Studio Beta',
+        displayVersion: '1.0.4',
+        cnmtBytes: cnmtB,
+        nacpBytes: nacpB,
+        iconBytes: iconB,
+      };
+    }
+    return null;
+  };
+
+  // Step 1: Mount folder with both games (Game A Base+Update, Game B Base)
+  const mount1 = await lib.mountFileList([fileABase, fileAUpd, fileBBase], undefined, mockExtractor);
+  assert.equal(mount1.mounted, true);
+  assert.equal(mount1.folderName, 'SwitchGames');
+  assert.equal(mount1.insertedCount, 2);
+  assert.equal(mount1.ejectedCount, 0);
+  assert.equal(lib.getMountedFolderName(), 'SwitchGames');
+
+  const recA1 = lib.getTitle(tidA);
+  const recB1 = lib.getTitle(tidB);
+  assert.ok(recA1 && recB1);
+  assert.equal(recA1.status, 'inserted');
+  assert.equal(recA1.name, 'Alpha Quest DX');
+  assert.equal(recA1.author, 'Studio Alpha');
+  assert.equal(recA1.displayVersion, '1.2.0');
+  assert.equal(recA1.version, 131072);
+  assert.equal(recA1.fileName, fileABase.name);
+  assert.equal(recA1.updateFileName, fileAUpd.name);
+  assert.equal(recA1.cnmtBase64, bytesToBase64(cnmtAUpd));
+  assert.equal(recA1.nacpBase64, bytesToBase64(nacpA));
+  assert.equal(recA1.iconBase64, bytesToBase64(iconA));
+
+  assert.equal(recB1.status, 'inserted');
+  assert.equal(recB1.name, 'Beta Runner');
+  assert.equal(recB1.updateFileName, null);
+  assert.deepEqual(base64ToBytes(recB1.iconBase64), iconB);
+
+  const pairA = await lib.readMountedNspPair(tidA);
+  assert.ok(pairA);
+  assert.equal(pairA.baseFile.name, fileABase.name);
+  assert.equal(pairA.updateFile?.name, fileAUpd.name);
+
+  // Step 2: Remove Game B from folder -> Game B becomes 'ejected' while preserving cached .cnmt/nacp/icon!
+  const mount2 = await lib.mountFileList([fileABase, fileAUpd], 'SwitchGames', mockExtractor);
+  assert.equal(mount2.insertedCount, 1);
+  assert.equal(mount2.ejectedCount, 1);
+
+  const recA2 = lib.getTitle(tidA);
+  const recB2 = lib.getTitle(tidB);
+  assert.equal(recA2?.status, 'inserted');
+  assert.equal(recB2?.status, 'ejected');
+  assert.equal(recB2?.name, 'Beta Runner');
+  assert.equal(recB2?.author, 'Studio Beta');
+  assert.equal(recB2?.displayVersion, '1.0.4');
+  assert.equal(recB2?.cnmtBase64, bytesToBase64(cnmtB));
+  assert.equal(recB2?.nacpBase64, bytesToBase64(nacpB));
+  assert.equal(recB2?.iconBase64, bytesToBase64(iconB));
+  assert.equal(await lib.readMountedNspPair(tidB), null);
+
+  // Step 3: Unmount folder -> ALL titles become 'ejected' while preserving cached metadata
+  await lib.unmountFolder();
+  assert.equal(lib.getMountedFolderName(), null);
+  assert.equal(lib.getTitle(tidA)?.status, 'ejected');
+  assert.equal(lib.getTitle(tidB)?.status, 'ejected');
+  assert.equal(lib.getTitle(tidA)?.nacpBase64, bytesToBase64(nacpA));
+  assert.equal(lib.getTitle(tidB)?.iconBase64, bytesToBase64(iconB));
+  assert.equal(await lib.readMountedNspPair(tidA), null);
+
+  // Step 4: Re-mount via directory handle with both games -> both return to 'inserted' without re-extracting!
+  const callsBeforeRemount = extractCalls;
+  const mockHandle = makeMockDirectoryHandle('SwitchGames', [fileABase, fileAUpd, fileBBase]);
+  const mount3 = await lib.mountDirectoryHandle(mockHandle, mockExtractor);
+  assert.equal(mount3.insertedCount, 2);
+  assert.equal(mount3.ejectedCount, 0);
+  assert.equal(lib.getTitle(tidA)?.status, 'inserted');
+  assert.equal(lib.getTitle(tidB)?.status, 'inserted');
+  assert.equal(extractCalls, callsBeforeRemount); // Cache hit skipped re-extraction!
+
+  const pairB = await lib.readMountedNspPair(tidB);
+  assert.ok(pairB);
+  assert.equal(pairB.baseFile.name, fileBBase.name);
+  assert.equal(pairB.updateFile, null);
+
+  // Step 5: Register an individual loaded NSP -> inserted alongside folder titles
+  const tidC = '01002B30028F6000';
+  const fileC = makeFakeFile(
+    `Celeste [${tidC}][v0].nsp`,
+    buildSyntheticPfs0([{ name: `${tidC.toLowerCase()}0000000000000000.tik`, data: new Uint8Array(16) }]).bytes,
+  );
+  const regC = await lib.registerSingleLoadedNsp(fileC);
+  assert.ok(regC);
+  assert.equal(regC.titleId, tidC);
+  assert.equal(regC.status, 'inserted');
+  assert.equal(lib.getTitles().length, 3);
+  assert.equal((await lib.readMountedNspPair(tidC))?.baseFile.name, fileC.name);
+
+  // Step 6: Clear library resets all titles and folder metadata
+  await lib.clear();
+  assert.equal(lib.getTitles().length, 0);
+  assert.equal(lib.getMountedFolderName(), null);
+  assert.equal(lib.hasSavedFolderHandle(), false);
+});
+
+test('TitleLibrary discovers Title ID from PFS0 .tik / .cnmt entries when filename has no ID', async () => {
+  const lib = new TitleLibrary();
+  await lib.init();
+
+  const tid = '0100ABC001234000';
+  const cnmt = makeRawCnmt(tid, 65536, 0x80);
+  const unnamedFile = makeFakeFile(
+    'mystery_game.nsp',
+    buildSyntheticPfs0([
+      { name: `${tid.toLowerCase()}0000000000000000.tik`, data: new Uint8Array(8) },
+      { name: 'meta.cnmt', data: cnmt },
+    ]).bytes,
+  );
+
+  const res = await lib.mountFileList([unnamedFile], 'LocalNSPs');
+  assert.equal(res.insertedCount, 1);
+  const rec = lib.getTitle(tid);
+  assert.ok(rec);
+  assert.equal(rec.titleId, tid);
+  assert.equal(rec.version, 65536);
+  assert.equal(rec.status, 'inserted');
+  assert.equal(rec.cnmtBase64, bytesToBase64(cnmt));
+});

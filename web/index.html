@@ -50,13 +50,6 @@
         />
         <input
           type="file"
-          id="input-vault"
-          accept=".keys,.txt,.zip"
-          multiple
-          hidden
-        />
-        <input
-          type="file"
           id="input-keys"
           accept=".keys,.txt"
           multiple
@@ -66,6 +59,14 @@
           type="file"
           id="input-firmware"
           accept=".zip"
+          hidden
+        />
+        <input
+          type="file"
+          id="input-folder"
+          webkitdirectory
+          multiple
+          accept=".nsp"
           hidden
         />
       </header>
@@ -99,25 +100,54 @@
                 <div class="viewport-overlay" id="empty-overlay">
                   <div class="launcher-card">
                     <div class="launcher-head">
-                      <h1 class="launcher-title">Drop a Switch game or open files</h1>
+                      <h1 class="launcher-title">Drop a Switch game or launch Home Menu</h1>
                       <p class="launcher-copy">
-                        Drop Base and Update NSP packages, NSO binaries, prod.keys, and Firmware ZIP archives together, or add them one at a time. Title keys are derived automatically from NSP tickets. Everything stays local on your device.
+                        Select a Game Folder for Virtual Game Cards, boot Base and Update NSP packages or NSO binaries, or launch the Switch Home Menu with saved prod.keys and Firmware. Everything stays local on your device.
                       </p>
                     </div>
 
                     <div class="launcher-actions">
                       <button type="button" class="btn btn-primary" id="btn-launcher-open">
-                        Open Game / Files
+                        Load Game
                       </button>
-                      <button type="button" class="btn" id="btn-launcher-vault">
-                        Add Keys / Firmware
+                      <button type="button" class="btn btn-home" id="btn-launcher-home" disabled>
+                        Launch Home Menu
+                      </button>
+                      <button type="button" class="btn" id="btn-launcher-folder">
+                        Select Game Folder
                       </button>
                       <button type="button" class="btn btn-quiet" id="btn-launcher-selftest">
                         WebGPU Self-Test
                       </button>
                     </div>
 
-                    <div class="vault-strip" aria-label="Local Vault status">
+                    <p class="launcher-hint" id="launcher-home-hint">
+                      Add prod.keys and a Firmware ZIP to enable Home Menu and System Applets.
+                    </p>
+
+                    <section class="vgc-shelf" id="launcher-vgc-section" aria-label="Virtual Game Cards" hidden>
+                      <div class="vgc-shelf-head">
+                        <div class="vgc-shelf-title-group">
+                          <h2 class="vgc-shelf-title">Virtual Game Cards</h2>
+                          <span class="vgc-shelf-meta" id="launcher-vgc-meta"></span>
+                        </div>
+                        <div class="vgc-shelf-actions">
+                          <button type="button" class="btn-inline" id="btn-launcher-remount" hidden>
+                            Remount Folder
+                          </button>
+                          <button type="button" class="btn-inline" id="btn-launcher-rescan" hidden>
+                            Rescan
+                          </button>
+                          <button type="button" class="btn-inline" id="btn-launcher-view-all" hidden>
+                            View All
+                          </button>
+                        </div>
+                      </div>
+                      <div class="vgc-scan-banner" id="launcher-vgc-scanning" role="status" aria-live="polite" hidden></div>
+                      <div class="vgc-shelf-grid" id="launcher-vgc-grid"></div>
+                    </section>
+
+                    <div class="vault-strip" aria-label="Saved local assets">
                       <div class="vault-row">
                         <div class="vault-row-info">
                           <span class="vault-row-label">Keys</span>
@@ -336,8 +366,42 @@
             <div class="storage-scroll">
               <div class="storage-section">
                 <div class="section-head">
+                  <h3 class="section-title">Virtual Game Cards</h3>
+                  <span class="section-meta" id="storage-folder-meta">No folder selected</span>
+                </div>
+
+                <div class="vault-card">
+                  <div class="vgc-toolbar">
+                    <button type="button" class="btn-inline" id="btn-storage-select-folder">
+                      Select Folder
+                    </button>
+                    <button type="button" class="btn-inline" id="btn-storage-remount-folder" hidden>
+                      Remount Folder
+                    </button>
+                    <button type="button" class="btn-inline" id="btn-storage-rescan-folder" disabled>
+                      Rescan
+                    </button>
+                    <button type="button" class="btn-inline" id="btn-storage-clear-library" disabled>
+                      Clear
+                    </button>
+                  </div>
+                  <div class="vgc-scan-banner" id="storage-vgc-scanning" role="status" aria-live="polite" hidden></div>
+                  <div class="vgc-list" id="storage-vgc-list"></div>
+                </div>
+              </div>
+
+              <div class="storage-section">
+                <div class="section-head">
+                  <h3 class="section-title">System Applets</h3>
+                  <span class="section-meta" id="storage-applets-meta">Needs Keys and Firmware</span>
+                </div>
+                <div class="applet-grid" id="storage-applet-grid"></div>
+              </div>
+
+              <div class="storage-section">
+                <div class="section-head">
                   <h3 class="section-title">Local Storage</h3>
-                  <span class="section-meta" id="storage-vault-backend">On this device</span>
+                  <span class="section-meta" id="storage-vault-backend">Saved locally</span>
                 </div>
 
                 <div class="vault-card">
