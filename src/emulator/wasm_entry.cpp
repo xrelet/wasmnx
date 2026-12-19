@@ -129,8 +129,11 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_trace(int enabled) {
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_build_trampolines() {
     if (!g_emu) return 0;
     g_trampolines = g_emu->BuildInterposeTrampolines();
+    const wasmnx::u32 present_hook_id = g_emu->Gpu().GetHookId("nvnQueuePresentTexture");
     g_trampolines_json = "{\"next_free_slot\":";
     g_trampolines_json += std::to_string(g_trampolines.next_free_slot);
+    g_trampolines_json += ",\"present_hook_id\":";
+    g_trampolines_json += std::to_string(present_hook_id);
     g_trampolines_json += ",\"entries\":[";
     for (size_t i = 0; i < g_trampolines.entries.size(); ++i) {
         if (i > 0) g_trampolines_json.push_back(',');
@@ -260,6 +263,19 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_write_hid(uint32_t offset, const uint8_t* d
     if (auto shmem = g_emu->Services().HidSharedMemory()) {
         shmem->WriteHost(offset, data, size);
     }
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_pad_input(uint64_t buttons, int32_t lx, int32_t ly,
+                                                   int32_t rx, int32_t ry) {
+    if (!g_emu) return;
+    wasmnx::runtime::HidPadInput pad{};
+    pad.buttons = buttons;
+    pad.lstick_x = lx;
+    pad.lstick_y = ly;
+    pad.rstick_x = rx;
+    pad.rstick_y = ry;
+    g_emu->Services().SetPadInput(0, pad);  // Player 1 Pro Controller
+    g_emu->Services().SetPadInput(8, pad);  // Handheld
 }
 
 // ============================================================================

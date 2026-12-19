@@ -85,23 +85,29 @@ export async function buildWasm() {
   }
 
   const jobs = String(process.env.BUILD_JOBS || '4');
+  const emCache = process.env.EM_CACHE || join(process.env.HOME || '/tmp', '.cache', 'emscripten');
   const script = [
     'set -euo pipefail',
     `source "${EMSDK_ENV_SCRIPT}"`,
+    `export EM_CACHE="${emCache}"`,
     `emcmake cmake -S "${ROOT_DIR}" -B "${BUILD_WASM_DIR}" -DCMAKE_BUILD_TYPE=Release`,
-    `cmake --build "${BUILD_WASM_DIR}" --parallel ${jobs}`,
+    `cmake --build "${BUILD_WASM_DIR}" --target wasmnx_emulator wasmnx_recomp_wasm --parallel ${jobs}`,
   ].join('\n');
 
   await runProcess('bash', ['-lc', script]);
 
   await mkdir(WEB_WASM_PUBLIC_DIR, { recursive: true });
-  const artifacts = await collectArtifacts(BUILD_WASM_DIR, ['.wasm', '.mjs']);
-  for (const srcPath of artifacts) {
-    const fileName = srcPath.split('/').pop();
-    if (!fileName) {
-      continue;
+  const browserArtifacts = [
+    'wasmnx_emulator.mjs',
+    'wasmnx_emulator.wasm',
+    'wasmnx_recomp_wasm.mjs',
+    'wasmnx_recomp_wasm.wasm',
+  ];
+  for (const fileName of browserArtifacts) {
+    const srcPath = join(BUILD_WASM_DIR, fileName);
+    if (await exists(srcPath)) {
+      await cp(srcPath, join(WEB_WASM_PUBLIC_DIR, fileName), { force: true });
     }
-    await cp(srcPath, join(WEB_WASM_PUBLIC_DIR, fileName), { force: true });
   }
 }
 

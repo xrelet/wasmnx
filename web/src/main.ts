@@ -105,17 +105,17 @@ class WasmNxShell {
     this.#btnLoadKeys.addEventListener('click', () => this.#inputKeysEl.click());
 
     this.#inputProgramEl.addEventListener('change', () => {
-      const file = this.#inputProgramEl.files?.[0];
-      if (file) {
-        void this.#host.loadProgramFile(file);
+      const files = this.#inputProgramEl.files;
+      if (files && files.length > 0) {
+        void this.#host.loadFiles(Array.from(files));
         this.#inputProgramEl.value = '';
       }
     });
 
     this.#inputKeysEl.addEventListener('change', () => {
-      const file = this.#inputKeysEl.files?.[0];
-      if (file) {
-        void this.#host.loadProdKeys(file);
+      const files = this.#inputKeysEl.files;
+      if (files && files.length > 0) {
+        void this.#host.loadFiles(Array.from(files));
         this.#inputKeysEl.value = '';
       }
     });
@@ -185,15 +185,11 @@ class WasmNxShell {
     this.#dropZoneEl.addEventListener('drop', (event) => {
       event.preventDefault();
       this.#dropZoneEl.classList.remove('is-dragover');
-      const file = event.dataTransfer?.files?.[0];
-      if (!file) {
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) {
         return;
       }
-      if (file.name.toLowerCase().endsWith('.keys')) {
-        void this.#host.loadProdKeys(file);
-      } else {
-        void this.#host.loadProgramFile(file);
-      }
+      void this.#host.loadFiles(Array.from(files));
     });
 
     window.addEventListener('keydown', (event) => {

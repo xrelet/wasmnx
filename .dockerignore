@@ -1,0 +1,15 @@
+.git
+build
+build-*
+node_modules
+web/node_modules
+web/dist
+src
+third_party
+tests
+tools
+docs
+*.keys
+*.nsp
+*.xci
+*.nca

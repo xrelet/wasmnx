@@ -19,7 +19,7 @@
             Load NSO / NSP
           </button>
           <button type="button" class="btn" id="btn-load-keys">
-            Load prod.keys
+            Load Keys
           </button>
           <button type="button" class="btn" id="btn-selftest">
             WebGPU Self-Test
@@ -44,13 +44,15 @@
         <input
           type="file"
           id="input-program"
-          accept=".nso,.nsp,.wasm"
+          accept=".nso,.nsp,.wasm,.zip"
+          multiple
           hidden
         />
         <input
           type="file"
           id="input-keys"
           accept=".keys,.txt"
+          multiple
           hidden
         />
       </header>

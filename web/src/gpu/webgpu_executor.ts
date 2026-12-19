@@ -282,6 +282,7 @@ export class WebGpuExecutor {
   #blitUniformBuffer: GPUBuffer | null = null;
   #blitSampler: GPUSampler | null = null;
   #blitParamsScratch = new Float32Array(4);
+  #uploadScratch = new Uint8Array(0);
   #textDecoder = new TextDecoder('utf-8');
 
   #rtState: RenderTargetState = {
@@ -545,14 +546,10 @@ export class WebGpuExecutor {
         });
 
         if (rawSize > 0 && guestRamOffset + rawSize <= guestRam.byteLength) {
-          const uploadBytes = Math.min(rawSize, alignedSize);
-          device.queue.writeBuffer(
-            buffer,
-            0,
-            guestRam.buffer,
-            guestRam.byteOffset + guestRamOffset,
-            uploadBytes,
-          );
+          const uploadBytes = Math.min(rawSize, alignedSize) & ~3;
+          if (uploadBytes > 0) {
+            this.#writeBufferFromGuestRam(device, buffer, 0, guestRam, guestRamOffset, uploadBytes);
+          }
         }
 
         this.#pools.set(poolId, {
@@ -589,13 +586,7 @@ export class WebGpuExecutor {
         }
         const copyLen = Math.min(size, pool.size - poolOffset) & ~3;
         if (copyLen > 0) {
-          device.queue.writeBuffer(
-            pool.buffer,
-            poolOffset,
-            guestRam.buffer,
-            guestRam.byteOffset + ramOffset,
-            copyLen,
-          );
+          this.#writeBufferFromGuestRam(device, pool.buffer, poolOffset, guestRam, ramOffset, copyLen);
         }
         return;
       }
@@ -1768,6 +1759,31 @@ export class WebGpuExecutor {
     const stream = builder.finish();
     this.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
     return this.getStats();
+  }
+
+  #writeBufferFromGuestRam(
+    device: GPUDevice,
+    dstBuffer: GPUBuffer,
+    dstOffset: number,
+    guestRam: Uint8Array,
+    srcOffset: number,
+    byteLength: number,
+  ): void {
+    if (typeof SharedArrayBuffer !== 'undefined' && guestRam.buffer instanceof SharedArrayBuffer) {
+      if (this.#uploadScratch.byteLength < byteLength) {
+        this.#uploadScratch = new Uint8Array(Math.max(byteLength, 65536));
+      }
+      this.#uploadScratch.set(guestRam.subarray(srcOffset, srcOffset + byteLength), 0);
+      device.queue.writeBuffer(dstBuffer, dstOffset, this.#uploadScratch, 0, byteLength);
+    } else {
+      device.queue.writeBuffer(
+        dstBuffer,
+        dstOffset,
+        guestRam.buffer,
+        guestRam.byteOffset + srcOffset,
+        byteLength,
+      );
+    }
   }
 
   destroy(): void {

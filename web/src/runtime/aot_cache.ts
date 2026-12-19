@@ -1,4 +1,4 @@
-export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v1';
+export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v2';
 
 export interface AotCacheEntryMeta {
   cacheKey: string;
@@ -7,6 +7,7 @@ export interface AotCacheEntryMeta {
   recompilerVersion: string;
   byteLength: number;
   savedAtIso: string;
+  metadataJson?: string;
 }
 
 export interface AotCacheLookup {
@@ -16,7 +17,7 @@ export interface AotCacheLookup {
 
 export type AotStorageBackend = 'opfs' | 'indexeddb' | 'memory';
 
-const OPFS_DIR_NAME = 'wasmnx-aot-v1';
+const OPFS_DIR_NAME = 'wasmnx-aot-v2';
 const IDB_NAME = 'wasmnx-aot-cache';
 const IDB_STORE = 'modules';
 
@@ -143,6 +144,7 @@ export class AotCache {
     wasmBytes: Uint8Array,
     moduleName: string,
     recompilerVersion = RECOMPILER_CACHE_VERSION,
+    metadataJson?: string,
   ): Promise<AotCacheEntryMeta> {
     await this.init();
     const cacheKey = makeAotCacheKey(buildIdHex, recompilerVersion);
@@ -153,6 +155,7 @@ export class AotCache {
       recompilerVersion,
       byteLength: wasmBytes.byteLength,
       savedAtIso: new Date().toISOString(),
+      ...(metadataJson ? { metadataJson } : {}),
     };
 
     if (this.#backend === 'opfs' && this.#opfsDir) {

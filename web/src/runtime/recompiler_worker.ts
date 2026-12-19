@@ -6,6 +6,8 @@ export interface RecompileNsoRequest {
   id: number;
   fileName: string;
   nsoBytes: ArrayBuffer;
+  baseVaddr?: string;
+  interposeLibc?: boolean;
   recompilerVersion?: string;
 }
 
@@ -20,21 +22,30 @@ export interface RecompileNsoResponse {
   storageBackend: string;
   header: ParsedNsoHeader | null;
   wasmBytes?: ArrayBuffer;
+  metadataJson?: string;
   error?: string;
 }
 
+interface EmbindRecompileResult {
+  ok: boolean;
+  error: string;
+  metadataJson: string;
+  wasm: Uint8Array;
+  image: Uint8Array;
+}
+
 interface EmscriptenRecompilerModule {
-  recompileNso?: (bytes: Uint8Array) => Uint8Array;
-  _malloc?: (size: number) => number;
-  _free?: (ptr: number) => void;
-  _wasmnx_recompile_nso?: (
-    inPtr: number,
-    inSize: number,
-    outPtrPtr: number,
-    outSizePtr: number,
-  ) => number;
-  HEAPU8?: Uint8Array;
-  HEAPU32?: Uint32Array;
+  recompile_nso?: (
+    bytes: Uint8Array,
+    opts?: {
+      baseVaddr?: string;
+      memoryMode?: string;
+      interposeNvn?: boolean;
+      interposeLibc?: boolean;
+      runOptimizations?: boolean;
+      extraEntryOffsets?: number[];
+    },
+  ) => EmbindRecompileResult;
 }
 
 type RecompilerFactory = () => Promise<EmscriptenRecompilerModule>;
@@ -69,47 +80,35 @@ async function loadWasmRecompiler(): Promise<EmscriptenRecompilerModule> {
   return cachedRecompilerModule;
 }
 
-function invokeRecompiler(mod: EmscriptenRecompilerModule, nsoBytes: Uint8Array): Uint8Array {
-  if (typeof mod.recompileNso === 'function') {
-    return mod.recompileNso(nsoBytes);
-  }
-
-  if (
-    typeof mod._malloc === 'function' &&
-    typeof mod._free === 'function' &&
-    typeof mod._wasmnx_recompile_nso === 'function' &&
-    mod.HEAPU8 &&
-    mod.HEAPU32
-  ) {
-    const inPtr = mod._malloc(nsoBytes.byteLength);
-    const outPtrPtr = mod._malloc(8);
-    const outSizePtr = mod._malloc(8);
-    try {
-      mod.HEAPU8.set(nsoBytes, inPtr);
-      const rc = mod._wasmnx_recompile_nso(inPtr, nsoBytes.byteLength, outPtrPtr, outSizePtr);
-      if (rc !== 0) {
-        throw new Error(`Recompiler returned non-zero status (${rc}).`);
-      }
-      const outPtr = mod.HEAPU32[outPtrPtr >> 2]!;
-      const outSize = mod.HEAPU32[outSizePtr >> 2]!;
-      const result = new Uint8Array(outSize);
-      result.set(mod.HEAPU8.subarray(outPtr, outPtr + outSize));
-      mod._free(outPtr);
-      return result;
-    } finally {
-      mod._free(inPtr);
-      mod._free(outPtrPtr);
-      mod._free(outSizePtr);
+function invokeRecompiler(
+  mod: EmscriptenRecompilerModule,
+  nsoBytes: Uint8Array,
+  baseVaddr: string,
+  interposeLibc: boolean,
+): { wasm: Uint8Array; metadataJson: string } {
+  if (typeof mod.recompile_nso === 'function') {
+    const res = mod.recompile_nso(nsoBytes, {
+      baseVaddr,
+      memoryMode: 'pagetable',
+      interposeNvn: true,
+      interposeLibc,
+      runOptimizations: true,
+      extraEntryOffsets: [0],
+    });
+    if (!res.ok) {
+      throw new Error(res.error || 'WASM64 NSO recompilation failed.');
     }
+    return { wasm: res.wasm, metadataJson: res.metadataJson };
   }
 
-  throw new Error('WASM64 recompiler module is missing recompileNso / _wasmnx_recompile_nso export.');
+  throw new Error('WASM64 recompiler module is missing recompile_nso export.');
 }
 
 async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const start = performance.now();
   const bytes = new Uint8Array(req.nsoBytes);
   const header = parseNsoHeader(bytes);
+  const baseVaddr = req.baseVaddr ?? '0x8000000';
   const version = req.recompilerVersion ?? RECOMPILER_CACHE_VERSION;
 
   if (!header) {
@@ -129,9 +128,10 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
     return;
   }
 
+  const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}`;
   const backend = await cache.init();
-  const cached = await cache.get(header.buildIdHex, version);
-  if (cached) {
+  const cached = await cache.get(cacheKeyHex, version);
+  if (cached && cached.meta.metadataJson) {
     const copy = new ArrayBuffer(cached.wasmBytes.byteLength);
     new Uint8Array(copy).set(cached.wasmBytes);
     const resp: RecompileNsoResponse = {
@@ -145,6 +145,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       storageBackend: backend,
       header,
       wasmBytes: copy,
+      metadataJson: cached.meta.metadataJson,
     };
     self.postMessage(resp, { transfer: [copy] });
     return;
@@ -152,8 +153,13 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
 
   try {
     const recompMod = await loadWasmRecompiler();
-    const emitted = invokeRecompiler(recompMod, bytes);
-    await cache.put(header.buildIdHex, emitted, req.fileName, version);
+    const { wasm: emitted, metadataJson } = invokeRecompiler(
+      recompMod,
+      bytes,
+      baseVaddr,
+      Boolean(req.interposeLibc),
+    );
+    await cache.put(cacheKeyHex, emitted, req.fileName, version, metadataJson);
 
     const copy = new ArrayBuffer(emitted.byteLength);
     new Uint8Array(copy).set(emitted);
@@ -168,6 +174,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       storageBackend: backend,
       header,
       wasmBytes: copy,
+      metadataJson,
     };
     self.postMessage(resp, { transfer: [copy] });
   } catch (err) {
