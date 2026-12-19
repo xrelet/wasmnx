@@ -38,9 +38,11 @@ if(EMSCRIPTEN)
         -sEXPORT_ES6=1
         -sEXPORT_NAME=createWasmNxRecompiler
         -sALLOW_MEMORY_GROWTH=1
-        -sINITIAL_MEMORY=67108864
-        -sMAXIMUM_MEMORY=2147483648
+        -sINITIAL_MEMORY=134217728
+        -sMAXIMUM_MEMORY=4294967296
+        -sSTACK_SIZE=4194304
         -sENVIRONMENT=web,worker,node
+        "-sEXPORTED_RUNTIME_METHODS=['getExceptionMessage']"
     )
 else()
     add_executable(wasmnx_recomp

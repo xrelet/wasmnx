@@ -962,6 +962,21 @@ void TestKeyStoreDerivation() {
                 CHECK(ks_min.GetKeyAreaKey(kidx, key_gen_raw) == ks_full.GetKeyAreaKey(kidx, key_gen_raw));
             }
         }
+
+        // 5. Lockpick_RCM / LibHac title.keys entries decrypt via derived titlekek_XX
+        fs::Key128 rid{};
+        rid[0] = 0x01;
+        rid[15] = 0xAA;
+        fs::Key128 enc_tk{};
+        for (std::size_t i = 0; i < 16; ++i) enc_tk[i] = static_cast<u8>(0xC0 + i);
+        CHECK(ks_min.LoadTitleKeysText("010000000000000000000000000000aa = c0c1c2c3c4c5c6c7c8c9cacbcccdcecf\n"));
+        auto dec = ks_min.GetTitleKey(rid, 1);
+        CHECK(dec.has_value());
+        auto tkek0 = ks_min.GetTitleKek(1);
+        CHECK(tkek0.has_value());
+        fs::Key128 expected_dec{};
+        fs::Aes128EcbDecrypt(*tkek0, enc_tk.data(), expected_dec.data(), 16);
+        CHECK(*dec == expected_dec);
     }
 
     std::printf("  PASS\n");
@@ -1044,7 +1059,14 @@ void TestRetailNsp() {
             CHECK(minimal_keys.GetHeaderKey() == keys.GetHeaderKey());
             CHECK(minimal_keys.GetTitleKek(0) == keys.GetTitleKek(0));
             CHECK(minimal_keys.GetKeyAreaKey(0, 0) == keys.GetKeyAreaKey(0, 0));
-            std::printf("  Verified 9-root minimal key chain derivation from master_key_%02x -> all older generations.\n",
+            // Verify Base + Update NSP decrypt cleanly with ONLY those 9 roots and NO title.keys
+            // (title keys are derived directly from embedded .tik tickets + derived titlekek_XX).
+            fs::NspPackage minimal_nsp;
+            CHECK(minimal_nsp.OpenFile(base_nsp_path, minimal_keys));
+            if (std::filesystem::exists(upd_nsp_path)) {
+                CHECK(minimal_nsp.ApplyUpdateFile(upd_nsp_path, minimal_keys));
+            }
+            std::printf("  Verified 9-root minimal key chain + .tik title key derivation (no title.keys needed) from master_key_%02x.\n",
                         highest_mk_gen);
         }
     }

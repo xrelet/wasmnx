@@ -46,6 +46,7 @@ interface EmbindRecompileResult {
 }
 
 interface EmscriptenRecompilerModule {
+  getExceptionMessage?: (ex: unknown) => [string, string];
   recompile_nso?: (
     bytes: Uint8Array,
     opts?: {
@@ -57,6 +58,28 @@ interface EmscriptenRecompilerModule {
       extraEntryOffsets?: number[];
     },
   ) => EmbindRecompileResult;
+}
+
+function formatWorkerError(err: unknown, mod: EmscriptenRecompilerModule | null): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  const wasmExceptionCtor =
+    typeof WebAssembly !== 'undefined'
+      ? (WebAssembly as unknown as { Exception?: new (...args: never[]) => object }).Exception
+      : undefined;
+  if (wasmExceptionCtor && err instanceof wasmExceptionCtor) {
+    if (mod && typeof mod.getExceptionMessage === 'function') {
+      try {
+        const [type, message] = mod.getExceptionMessage(err);
+        return `WASM C++ exception (${type || 'unknown'}): ${message || 'no message'}`;
+      } catch {
+        // Fall through to generic message
+      }
+    }
+    return 'Unhandled WebAssembly.Exception inside AOT recompiler (likely out-of-memory or invalid NSO).';
+  }
+  return String(err);
 }
 
 type RecompilerFactory = () => Promise<EmscriptenRecompilerModule>;
@@ -217,7 +240,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       elapsedMs: performance.now() - start,
       storageBackend: backend,
       header,
-      error: err instanceof Error ? err.message : String(err),
+      error: formatWorkerError(err, cachedRecompilerModule),
     };
     self.postMessage(resp);
   }

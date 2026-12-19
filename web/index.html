@@ -84,6 +84,9 @@
                 <div class="error-toast" id="error-banner" role="alert" hidden>
                   <span class="error-toast-label">Error</span>
                   <span class="error-toast-text" id="error-text"></span>
+                  <button type="button" class="btn-inline" id="btn-error-logs">
+                    Logs
+                  </button>
                   <button type="button" class="btn-inline" id="btn-dismiss-error">
                     Dismiss
                   </button>
@@ -98,7 +101,7 @@
                     <div class="launcher-head">
                       <h1 class="launcher-title">Drop a Switch game or open files</h1>
                       <p class="launcher-copy">
-                        Drop Base and Update NSP packages, NSO binaries, prod.keys, title.keys, and Firmware ZIP archives together, or add them one at a time. Everything stays local in browser memory and OPFS.
+                        Drop Base and Update NSP packages, NSO binaries, prod.keys, and Firmware ZIP archives together, or add them one at a time. Title keys are derived automatically from NSP tickets. Everything stays local in browser memory and OPFS.
                       </p>
                     </div>
 
@@ -299,8 +302,26 @@
                 <button type="button" class="filter-btn" data-filter="GPU">GPU</button>
                 <button type="button" class="filter-btn" data-filter="AOT">AOT</button>
                 <button type="button" class="filter-btn" data-filter="SYS">SYS</button>
+                <button type="button" class="filter-btn" data-filter="DEV">DEV</button>
               </div>
-              <button type="button" class="btn-inline" id="btn-clear-logs">Clear</button>
+              <div class="panel-actions">
+                <button type="button" class="btn-inline" id="btn-dev-mode" aria-pressed="false">
+                  Dev Mode
+                </button>
+                <button type="button" class="btn-inline" id="btn-copy-diag">
+                  Copy JSON
+                </button>
+                <button type="button" class="btn-inline" id="btn-clear-logs">Clear</button>
+              </div>
+            </div>
+            <div class="dev-telemetry-bar" id="dev-telemetry-bar" hidden>
+              <dl class="dev-telemetry-grid">
+                <div class="dev-stat"><dt>SVCs</dt><dd id="dev-stat-svcs">0</dd></div>
+                <div class="dev-stat"><dt>NVN</dt><dd id="dev-stat-nvn">0</dd></div>
+                <div class="dev-stat"><dt>Heap</dt><dd id="dev-stat-heap">0 MiB</dd></div>
+                <div class="dev-stat"><dt>VideoQ</dt><dd id="dev-stat-video">0</dd></div>
+              </dl>
+              <div class="dev-timings" id="dev-stat-timings">Timings: idle</div>
             </div>
             <div class="log-stream" id="log-stream" aria-live="polite"></div>
           </section>

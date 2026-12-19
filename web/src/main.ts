@@ -83,6 +83,7 @@ class WasmNxShell {
   #btnMute = requireEl<HTMLButtonElement>('btn-mute');
   #btnFullscreen = requireEl<HTMLButtonElement>('btn-fullscreen');
   #btnToggleDrawer = requireEl<HTMLButtonElement>('btn-toggle-drawer');
+  #btnErrorLogs = requireEl<HTMLButtonElement>('btn-error-logs');
   #btnDismissError = requireEl<HTMLButtonElement>('btn-dismiss-error');
 
   #btnLauncherOpen = requireEl<HTMLButtonElement>('btn-launcher-open');
@@ -116,7 +117,15 @@ class WasmNxShell {
   #metricThreads = requireEl<HTMLElement>('metric-threads');
   #metricGamepad = requireEl<HTMLElement>('metric-gamepad');
 
+  #btnDevMode = requireEl<HTMLButtonElement>('btn-dev-mode');
+  #btnCopyDiag = requireEl<HTMLButtonElement>('btn-copy-diag');
   #btnClearLogs = requireEl<HTMLButtonElement>('btn-clear-logs');
+  #devTelemetryBarEl = requireEl<HTMLDivElement>('dev-telemetry-bar');
+  #devStatSvcsEl = requireEl<HTMLElement>('dev-stat-svcs');
+  #devStatNvnEl = requireEl<HTMLElement>('dev-stat-nvn');
+  #devStatHeapEl = requireEl<HTMLElement>('dev-stat-heap');
+  #devStatVideoEl = requireEl<HTMLElement>('dev-stat-video');
+  #devStatTimingsEl = requireEl<HTMLDivElement>('dev-stat-timings');
   #logStreamEl = requireEl<HTMLDivElement>('log-stream');
 
   #storageVaultBackendEl = requireEl<HTMLSpanElement>('storage-vault-backend');
@@ -233,9 +242,17 @@ class WasmNxShell {
       void this.#toggleFullscreen();
     });
     this.#btnToggleDrawer.addEventListener('click', () => this.#setDrawerOpen(!this.#drawerOpen));
+    this.#btnErrorLogs.addEventListener('click', () => {
+      this.#setDrawerOpen(true);
+      this.#setActiveTab('console');
+    });
     this.#btnDismissError.addEventListener('click', () => this.#host.clearError());
     this.#btnBootCancel.addEventListener('click', () => this.#host.abortBoot());
 
+    this.#btnDevMode.addEventListener('click', () => this.#host.toggleDevMode());
+    this.#btnCopyDiag.addEventListener('click', () => {
+      void this.#copyDiagnostics();
+    });
     this.#btnClearLogs.addEventListener('click', () => this.#host.clearLogs());
     this.#btnGpuStep.addEventListener('click', () => this.#host.runGpuSelfTest(false));
     this.#btnGpuLoop.addEventListener('click', () => this.#host.runGpuSelfTest(true));
@@ -534,8 +551,8 @@ class WasmNxShell {
 
     this.#storageTitleKeysSummaryEl.textContent =
       vault.titleKeyCount > 0
-        ? `Title keys: ${vault.titleKeyCount} persisted (${vault.titleKeysFileName ?? 'title.keys'})`
-        : 'Title keys: 0 persisted';
+        ? `Optional title.keys override: ${vault.titleKeyCount} persisted (${vault.titleKeysFileName ?? 'title.keys'})`
+        : 'Title keys: derived automatically from NSP .tik tickets';
 
     if (vault.firmwarePersisted && vault.firmwareFileName) {
       this.#storageFwSummaryEl.textContent = `${vault.firmwareFileName} (${formatSize(
@@ -625,6 +642,22 @@ class WasmNxShell {
       this.#errorBannerEl.hidden = true;
     }
 
+    // Dev Mode telemetry bar
+    this.#btnDevMode.setAttribute('aria-pressed', String(snap.dev.enabled));
+    this.#btnDevMode.textContent = snap.dev.enabled ? 'Dev Mode: On' : 'Dev Mode';
+    this.#devTelemetryBarEl.hidden = !snap.dev.enabled;
+    if (snap.dev.enabled) {
+      this.#devStatSvcsEl.textContent = String(snap.dev.svcCount);
+      this.#devStatNvnEl.textContent = String(snap.dev.interposeCount);
+      this.#devStatHeapEl.textContent = `${(snap.dev.wasmHeapBytes / (1024 * 1024)).toFixed(0)} MiB`;
+      this.#devStatVideoEl.textContent = String(snap.dev.videoPending);
+      const timingEntries = Object.entries(snap.dev.phaseTimingsMs);
+      this.#devStatTimingsEl.textContent =
+        timingEntries.length > 0
+          ? `Timings: ${timingEntries.map(([k, v]) => `${k}=${v}ms`).join(' · ')}`
+          : 'Timings: waiting for boot';
+    }
+
     // Status strip metrics
     this.#metricFps.textContent = String(snap.fps);
     this.#metricDraws.textContent = String(snap.gpu.drawsLastFrame);
@@ -659,6 +692,23 @@ class WasmNxShell {
     } | L=(${snap.hid.stickLX}, ${snap.hid.stickLY})`;
 
     void this.#activeTab;
+  }
+
+  async #copyDiagnostics(): Promise<void> {
+    const json = this.#host.exportDiagnosticsJson();
+    try {
+      await navigator.clipboard.writeText(json);
+      this.#btnCopyDiag.textContent = 'Copied';
+      setTimeout(() => {
+        this.#btnCopyDiag.textContent = 'Copy JSON';
+      }, 1500);
+    } catch {
+      console.info('[WasmNX Diagnostics]\n', json);
+      this.#btnCopyDiag.textContent = 'Logged';
+      setTimeout(() => {
+        this.#btnCopyDiag.textContent = 'Copy JSON';
+      }, 1500);
+    }
   }
 
   #renderLogs(): void {

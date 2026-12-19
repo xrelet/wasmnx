@@ -42,9 +42,19 @@ export interface PlatformCapabilities {
 export interface LogEntry {
   id: number;
   timestamp: string;
-  source: 'SYS' | 'SVC' | 'GPU' | 'AOT' | 'HID';
+  source: 'SYS' | 'SVC' | 'GPU' | 'AOT' | 'HID' | 'DEV';
   level: 'info' | 'warn' | 'error';
   message: string;
+}
+
+export interface DevTelemetrySnapshot {
+  enabled: boolean;
+  svcCount: number;
+  interposeCount: number;
+  wasmHeapBytes: number;
+  videoPending: number;
+  phaseTimingsMs: Readonly<Record<string, number>>;
+  lastErrorDetail: string | null;
 }
 
 export interface LoadedModuleInfo {
@@ -109,6 +119,7 @@ export interface TelemetrySnapshot {
   hid: HidInputSnapshot;
   bootProgress: BootProgressState;
   vault: VaultSummary;
+  dev: DevTelemetrySnapshot;
   loadingMessage: string | null;
   errorMessage: string | null;
 }
@@ -150,6 +161,7 @@ interface WasmNxEmulatorModule {
   UTF8ToString(ptr: number): string;
   stringToUTF8(str: string, outPtr: number, maxBytes: number): void;
   lengthBytesUTF8(str: string): number;
+  getExceptionMessage?: (ex: unknown) => [string, string];
 
   _wasmnx_emu_create(ramBytes: bigint, serviceProfile: number): number;
   _wasmnx_emu_destroy(): void;
@@ -300,6 +312,11 @@ export class EmulatorHost {
   #runMode: RunMode = 'idle';
   #paused = false;
   #muted = false;
+  #devMode = false;
+  #phaseTimingsMs: Record<string, number> = {};
+  #lastErrorDetail: string | null = null;
+  #bootStartedAtMs = 0;
+  #firstPresentLogged = false;
   #rafId = 0;
   #selfTestPhase = 0;
   #fps = 0;
@@ -334,6 +351,64 @@ export class EmulatorHost {
     this.#videoBridge = new NvdecWebCodecsBridge((level, msg) => {
       this.#appendLog('GPU', level, `[nvdec] ${msg}`);
     });
+    this.#devMode = this.#loadInitialDevMode();
+  }
+
+  #loadInitialDevMode(): boolean {
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('dev') === '1' || params.get('debug') === '1') {
+          return true;
+        }
+        return window.localStorage.getItem('wasmnx.devMode') === '1';
+      }
+    } catch {
+      // Ignore storage restrictions.
+    }
+    return false;
+  }
+
+  #formatError(err: unknown): string {
+    let msg: string;
+    const wasmExceptionCtor =
+      typeof WebAssembly !== 'undefined'
+        ? (WebAssembly as unknown as { Exception?: new (...args: never[]) => object }).Exception
+        : undefined;
+    if (err instanceof Error) {
+      msg = err.message;
+      this.#lastErrorDetail = err.stack ?? err.message;
+    } else if (wasmExceptionCtor && err instanceof wasmExceptionCtor) {
+      let decoded: string | null = null;
+      const emu = this.#emu;
+      if (emu && typeof emu.getExceptionMessage === 'function') {
+        try {
+          const [type, message] = emu.getExceptionMessage(err);
+          decoded = `WASM C++ exception (${type || 'unknown'}): ${message || 'no message'}`;
+        } catch {
+          decoded = null;
+        }
+      }
+      if (!decoded && emu) {
+        try {
+          const lastErr = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error()));
+          if (lastErr && lastErr !== 'not initialized') {
+            decoded = `WASM C++ exception: ${lastErr}`;
+          }
+        } catch {
+          // Ignore error lookup failures.
+        }
+      }
+      msg = decoded ?? 'Unhandled WebAssembly.Exception in WASM runtime.';
+      this.#lastErrorDetail = msg;
+    } else {
+      msg = String(err);
+      this.#lastErrorDetail = msg;
+    }
+    if (this.#devMode && typeof console !== 'undefined') {
+      console.error('[WasmNX DEV] Error:', msg, err);
+    }
+    return msg;
   }
 
   async initialize(): Promise<TelemetrySnapshot> {
@@ -462,9 +537,75 @@ export class EmulatorHost {
         modules: this.#bootProgress.modules.map((m) => ({ ...m })),
       },
       vault,
+      dev: {
+        enabled: this.#devMode,
+        svcCount: this.#emu ? Number(this.#emu._wasmnx_emu_svc_count()) : 0,
+        interposeCount: this.#emu ? Number(this.#emu._wasmnx_emu_interpose_count()) : 0,
+        wasmHeapBytes: this.#emu ? this.#emu.wasmMemory.buffer.byteLength : 0,
+        videoPending: this.#emu ? this.#emu._wasmnx_emu_video_pending_count() : 0,
+        phaseTimingsMs: { ...this.#phaseTimingsMs },
+        lastErrorDetail: this.#lastErrorDetail,
+      },
       loadingMessage: this.#loadingMessage,
       errorMessage: this.#errorMessage,
     };
+  }
+
+  setDevMode(enabled: boolean): void {
+    if (this.#devMode === enabled) {
+      return;
+    }
+    this.#devMode = enabled;
+    try {
+      window.localStorage.setItem('wasmnx.devMode', enabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors.
+    }
+    if (this.#emu) {
+      this.#emu._wasmnx_emu_set_trace(enabled ? 1 : 0);
+    }
+    this.#appendLog(
+      'DEV',
+      'info',
+      enabled
+        ? 'Dev telemetry enabled: tracing SVCs, NVN calls, timings, and mirroring to browser console.'
+        : 'Dev telemetry disabled.',
+    );
+    this.#emitTelemetry();
+  }
+
+  toggleDevMode(): void {
+    this.setDevMode(!this.#devMode);
+  }
+
+  exportDiagnosticsJson(): string {
+    const snap = this.getTelemetry();
+    const safeReport = {
+      capturedAtIso: new Date().toISOString(),
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+      runMode: snap.runMode,
+      paused: snap.paused,
+      fps: snap.fps,
+      activeThreads: snap.activeThreads,
+      capabilities: snap.capabilities,
+      vault: {
+        keysPersisted: snap.vault.keysPersisted,
+        rootKeyCount: snap.vault.rootKeyCount,
+        rootKeyNames: snap.vault.rootKeyNames,
+        highestMasterKeyGen: snap.vault.highestMasterKeyGen,
+        titleKeyCount: snap.vault.titleKeyCount,
+        firmwarePersisted: snap.vault.firmwarePersisted,
+        firmwareFileName: snap.vault.firmwareFileName,
+        firmwareByteLength: snap.vault.firmwareByteLength,
+      },
+      gpu: snap.gpu,
+      audio: snap.audio,
+      dev: snap.dev,
+      errorMessage: snap.errorMessage,
+      modules: this.#loadedModules,
+      logs: this.#logs.slice(-250),
+    };
+    return JSON.stringify(safeReport, null, 2);
   }
 
   clearError(): void {
@@ -726,7 +867,7 @@ export class EmulatorHost {
 
       if (pfs0Entries) {
         if (!this.#prodKeysText) {
-          this.#errorMessage = 'Add prod.keys (and title.keys if needed) before booting an NSP package.';
+          this.#errorMessage = 'Add prod.keys before booting an NSP package.';
           this.#appendLog('SYS', 'warn', this.#errorMessage);
           return;
         }
@@ -747,7 +888,7 @@ export class EmulatorHost {
       this.#appendLog('SYS', 'error', this.#errorMessage);
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
-        this.#errorMessage = err instanceof Error ? err.message : String(err);
+        this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Failed to load ${file.name}: ${this.#errorMessage}`);
       }
     } finally {
@@ -761,7 +902,7 @@ export class EmulatorHost {
 
   async #loadNspFiles(nspFiles: readonly File[]): Promise<void> {
     if (!this.#prodKeysText) {
-      this.#errorMessage = 'Add prod.keys (and title.keys if needed) before booting an NSP package.';
+      this.#errorMessage = 'Add prod.keys before booting an NSP package.';
       this.#appendLog('SYS', 'warn', this.#errorMessage);
       this.#emitTelemetry();
       return;
@@ -842,7 +983,7 @@ export class EmulatorHost {
       );
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
-        this.#errorMessage = err instanceof Error ? err.message : String(err);
+        this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Failed to boot ${title}: ${this.#errorMessage}`);
         this.#upsertModule({
           fileName: baseFile.name,
@@ -877,6 +1018,11 @@ export class EmulatorHost {
       return 0;
     }
     const ptr = emu._malloc(bytes.byteLength);
+    if (!ptr) {
+      throw new Error(
+        `WASM heap allocation failed for ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB buffer.`,
+      );
+    }
     new Uint8Array(emu.wasmMemory.buffer, ptr, bytes.byteLength).set(bytes);
     return ptr;
   }
@@ -1076,9 +1222,19 @@ export class EmulatorHost {
     emu._ptView = ptView;
 
     const ramSize = target.kind === 'nsp' ? GUEST_RAM_BYTES_NSP : GUEST_RAM_BYTES_NSO;
+    this.#phaseTimingsMs = {};
+    this.#lastErrorDetail = null;
+    this.#bootStartedAtMs = performance.now();
+    this.#firstPresentLogged = false;
+    const tCreate = performance.now();
     if (emu._wasmnx_emu_create(ramSize, 0) !== 1) {
-      throw new Error('wasmnx_emu_create failed to allocate guest memory.');
+      const reason = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error()));
+      throw new Error(`wasmnx_emu_create failed: ${reason}`);
     }
+    if (this.#devMode) {
+      emu._wasmnx_emu_set_trace(1);
+    }
+    this.#recordPhaseTiming('emu_create', performance.now() - tCreate);
 
     this.#emu = emu;
     this.#emuPtMem = ptMem;
@@ -1145,6 +1301,7 @@ export class EmulatorHost {
       const updPtr = this.#allocBytes(emu, target.updateNsp);
       const pkPtr = this.#allocCString(emu, this.#prodKeysText);
       const tkPtr = this.#allocCString(emu, this.#titleKeysText);
+      const tLoad = performance.now();
       const ok = emu._wasmnx_emu_load_nsp(
         BigInt(basePtr),
         BigInt(target.baseNsp.byteLength),
@@ -1157,6 +1314,7 @@ export class EmulatorHost {
       if (updPtr !== 0) emu._free(updPtr);
       emu._free(pkPtr);
       emu._free(tkPtr);
+      this.#recordPhaseTiming('load_nsp', performance.now() - tLoad);
       if (ok !== 1) {
         throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
       }
@@ -1353,7 +1511,11 @@ export class EmulatorHost {
       }
     };
 
+    const tCompileAll = performance.now();
     await Promise.all(workers.map((worker) => runWorkerLoop(worker)));
+    // Reclaim compiler worker WASM linear memory immediately before guest instantiation.
+    this.#terminateWorkerPool();
+    this.#recordPhaseTiming('compile_all', performance.now() - tCompileAll);
     if (this.#isBootCancelled(gen)) return;
     if (firstError) {
       throw firstError;
@@ -1569,7 +1731,7 @@ export class EmulatorHost {
           this.#emitTelemetry();
         })
         .catch((err) => {
-          this.#errorMessage = err instanceof Error ? err.message : String(err);
+          this.#errorMessage = this.#formatError(err);
           this.#appendLog('SYS', 'error', `Guest execution trap: ${this.#errorMessage}`);
           this.#emuStopRequested = true;
           this.#runMode = 'idle';
@@ -1590,7 +1752,7 @@ export class EmulatorHost {
         this.#drainGuestOutputs();
         this.#appendLog('SYS', 'info', `${target.name} finished synchronous execution.`);
       } catch (err) {
-        this.#errorMessage = err instanceof Error ? err.message : String(err);
+        this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Guest execution trap: ${this.#errorMessage}`);
       }
       this.#runMode = 'idle';
@@ -1883,8 +2045,23 @@ export class EmulatorHost {
     this.#rafId = requestAnimationFrame(tick);
   }
 
+  #recordPhaseTiming(phase: string, elapsedMs: number): void {
+    const rounded = Math.round(elapsedMs);
+    this.#phaseTimingsMs[phase] = rounded;
+    if (this.#devMode) {
+      const heapMb = this.#emu
+        ? (this.#emu.wasmMemory.buffer.byteLength / (1024 * 1024)).toFixed(1)
+        : '0.0';
+      this.#appendLog('DEV', 'info', `phase=${phase} elapsed=${rounded}ms heap=${heapMb}MiB`);
+    }
+  }
+
   #countPresentedFrame(): void {
     this.#fpsFrameAccum += 1;
+    if (!this.#firstPresentLogged && this.#runMode === 'guest' && this.#bootStartedAtMs > 0) {
+      this.#firstPresentLogged = true;
+      this.#recordPhaseTiming('first_present', performance.now() - this.#bootStartedAtMs);
+    }
   }
 
   #upsertModule(info: LoadedModuleInfo): void {
@@ -1913,6 +2090,16 @@ export class EmulatorHost {
     };
     this.#nextLogId += 1;
     this.#logs = [...this.#logs.slice(-(MAX_LOG_ENTRIES - 1)), entry];
+    if (this.#devMode && typeof console !== 'undefined') {
+      const line = `[WasmNX ${timestamp} ${source}] ${message}`;
+      if (level === 'error') {
+        console.error(line);
+      } else if (level === 'warn') {
+        console.warn(line);
+      } else {
+        console.info(line);
+      }
+    }
     for (const listener of this.#logListeners) {
       listener(this.#logs);
     }

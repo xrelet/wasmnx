@@ -850,6 +850,60 @@ body {
   color: var(--status-err);
 }
 
+.btn-inline[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: var(--bg-control-hover);
+}
+
+.dev-telemetry-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-ground);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.dev-telemetry-bar[hidden] {
+  display: none;
+}
+
+.dev-telemetry-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dev-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.dev-stat dt {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.dev-stat dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.dev-timings {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
 .empty-state {
   padding: 14px 10px;
   color: var(--text-secondary);

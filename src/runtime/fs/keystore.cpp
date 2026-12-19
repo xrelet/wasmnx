@@ -191,7 +191,11 @@ bool KeyStore::LoadTitleKeysText(std::string_view text) {
         std::string_view key_hex = Trim(line.substr(eq + 1));
         Key128 rid{}, key{};
         if (ParseHex(rid_hex, rid.data(), 16) && ParseHex(key_hex, key.data(), 16)) {
-            decrypted_title_keys_[rid] = key;
+            // Standard Switch title.keys entries (Lockpick_RCM / LibHac ExternalKeySet) store
+            // the titlekek-encrypted title key; decrypted on lookup using derived titlekek_XX.
+            if (encrypted_title_keys_.find(rid) == encrypted_title_keys_.end()) {
+                encrypted_title_keys_[rid] = EncryptedTicketKey{key, 0};
+            }
             loaded_any = true;
         }
     }
