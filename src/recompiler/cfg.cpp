@@ -613,10 +613,13 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
                 }
             }
 
-            // Run Dynarmic IR optimization passes
+            // Run Dynarmic IR optimization passes (matches upstream A64AddressSpace ordering:
+            // DCE right after A64GetSetElimination removes dead GetNZCVFromOp pseudo-ops
+            // before ConstantPropagation can turn their parent op into Identity).
             if (options.run_optimizations) {
                 Dynarmic::Optimization::PolyfillPass(*ir_block, polyfill_opts);
                 Dynarmic::Optimization::A64GetSetElimination(*ir_block);
+                Dynarmic::Optimization::DeadCodeElimination(*ir_block);
                 Dynarmic::Optimization::ConstantPropagation(*ir_block);
                 Dynarmic::Optimization::DeadCodeElimination(*ir_block);
                 Dynarmic::Optimization::IdentityRemovalPass(*ir_block);

@@ -38,6 +38,10 @@ IR::Value Value(bool is_32_bit, u64 value) {
 
 template<typename ImmFn>
 bool FoldCommutative(IR::Inst& inst, bool is_32_bit, ImmFn imm_fn) {
+    if (inst.HasAssociatedPseudoOperation()) {
+        return false;
+    }
+
     const auto lhs = inst.GetArg(0);
     const auto rhs = inst.GetArg(1);
 
@@ -273,6 +277,10 @@ void FoldMultiply(IR::Inst& inst, bool is_32_bit) {
 
 // Folds NOT operations if the contained value is an immediate.
 void FoldNOT(IR::Inst& inst, bool is_32_bit) {
+    if (inst.HasAssociatedPseudoOperation()) {
+        return;
+    }
+
     const auto operand = inst.GetArg(0);
 
     if (!operand.IsImmediate()) {
@@ -299,6 +307,10 @@ void FoldOR(IR::Inst& inst, bool is_32_bit) {
 }
 
 bool FoldShifts(IR::Inst& inst) {
+    if (inst.GetAssociatedPseudoOperation(Op::GetNZCVFromOp) ||
+        inst.GetAssociatedPseudoOperation(Op::GetNZFromOp)) {
+        return false;
+    }
     IR::Inst* carry_inst = inst.GetAssociatedPseudoOperation(Op::GetCarryFromOp);
 
     // The 32-bit variants can contain 3 arguments, while the
