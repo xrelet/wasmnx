@@ -512,6 +512,20 @@ export function App() {
     }
   };
 
+  const handleKeysInputChange = (input: HTMLInputElement | null): void => {
+    if (!input) return;
+    const files = input.files;
+    if (files && files.length > 0) {
+      const list = Array.from(files);
+      input.value = '';
+      void (async () => {
+        for (const f of list) {
+          await host.loadProdKeys(f);
+        }
+      })();
+    }
+  };
+
   const handleFolderInputChange = (input: HTMLInputElement | null): void => {
     if (!input) return;
     const files = input.files;
@@ -1044,7 +1058,7 @@ export function App() {
           id="input-keys"
           multiple
           hidden
-          onChange={(event) => handleFileInputChange(event.currentTarget)}
+          onChange={(event) => handleKeysInputChange(event.currentTarget)}
         />
         <input
           ref={inputFirmwareRef}
