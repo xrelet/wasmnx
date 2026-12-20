@@ -4381,18 +4381,44 @@ export class EmulatorHost {
           // qlaunch launches starter via IApplicationCreator/IApplicationAccessor, not ILibraryAppletCreator.
           // Sync updated OOBE settings (initialLaunchFlags + accounts), signal application exit, and
           // restore qlaunch to foreground so it transitions cleanly into the live HOME Menu.
+          const framesBefore = this.#gpu ? this.#gpu.getStats().frameCount : 0;
           this.#pushSettingsToAllSlots();
           caller.emu._wasmnx_emu_set_application_running?.(0n, 0);
           this.#foregroundSlotId = caller.id;
           this.#gpu?.setForegroundSlot(caller.id);
           this.#gpu?.compositeNow();
-          this.#resumeSlot(caller, [1]);
+          this.#resumeSlot(caller, [20, 1]);
           this.#appendLog(
             'SYS',
             'info',
             `${appletName} finished; transitioned to ${caller.name}.`,
           );
           this.#emitTelemetry();
+          // On FW 23.6.0, qlaunch booted in OOBE mode may not re-enter the Home grid in-place
+          // after starter exits; if 0 new frames present within 1500ms, cleanly relaunch qlaunch
+          // (from hot AOT cache) with the newly persisted initialLaunchFlags + accounts.
+          window.setTimeout(() => {
+            if (
+              this.#foregroundSlotId !== 'qlaunch' ||
+              this.#slots.get('qlaunch') !== caller ||
+              caller.stopRequested ||
+              caller.exited ||
+              this.#bootProgress.active
+            ) {
+              return;
+            }
+            const framesNow = this.#gpu ? this.#gpu.getStats().frameCount : framesBefore;
+            if (framesNow === framesBefore) {
+              this.#appendLog(
+                'SYS',
+                'info',
+                'Home Menu stayed idle after Initial Setup; relaunching Home Menu into normal mode.',
+              );
+              void this.bootFirmwareApplet(HOME_MENU_PROGRAM_ID, 'Home Menu', {
+                keepExistingSlots: true,
+              });
+            }
+          }, 1500);
           return;
         }
         caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();

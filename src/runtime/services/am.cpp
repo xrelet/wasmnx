@@ -1292,6 +1292,9 @@ public:
             }
             case 10: {  // CreateSystemApplication(u64 title_id) -> IApplicationAccessor
                 u64 tid = ctx.req.ReadArgOr<u64>(0, 0);
+                if (tid != 0) {
+                    services_.MarkApplicationAttached(tid);
+                }
                 return ctx.PushInterface(std::make_shared<ApplicationAccessorService>(services_, tid));
             }
             case 100: {  // PopFloatingApplicationForDevelopment -> IApplicationAccessor
