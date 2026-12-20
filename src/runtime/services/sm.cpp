@@ -833,7 +833,7 @@ void HorizonServices::PushOvlnMessage(u32 tag, std::span<const u8> payload, u64 
         std::memcpy(msg.raw.data() + 8, payload.data(), data_sz);
     }
     msg.flags = flags;
-    msg.tick = kernel_.SystemTick();
+    msg.tick = GetCntpct();
 
     std::vector<std::shared_ptr<KWritableEvent>> live;
     {
