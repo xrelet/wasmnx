@@ -2358,20 +2358,41 @@ void NvnRuntime::QueueFinalize(const GuestMemCallbacks& mem, VAddr queue) {
     }
 }
 
+u8* NvnRuntime::AllocUploadStaging(size_t size) {
+    if (!upload_staging_enabled_ || size == 0) {
+        return nullptr;
+    }
+    const size_t aligned = (size + 15u) & ~size_t{15u};
+    // Fast path: fits in primary pre-allocated staging buffer without wrapping/clobbering earlier packets.
+    if (upload_staging_cursor_ + aligned <= upload_staging_.size()) {
+        u8* dst = upload_staging_.data() + upload_staging_cursor_;
+        upload_staging_cursor_ += aligned;
+        return dst;
+    }
+    // Overflow path: allocate non-wrapping slabs that stay alive until the next DrainCommands().
+    if (!overflow_staging_pending_.empty() &&
+        overflow_slab_cursor_ + aligned <= overflow_staging_pending_.back().size()) {
+        u8* dst = overflow_staging_pending_.back().data() + overflow_slab_cursor_;
+        overflow_slab_cursor_ += aligned;
+        return dst;
+    }
+    constexpr size_t kMinOverflowSlab = 16ULL * 1024 * 1024;
+    const size_t slab_bytes = std::max(aligned, kMinOverflowSlab);
+    overflow_staging_pending_.emplace_back(slab_bytes);
+    overflow_slab_cursor_ = aligned;
+    return overflow_staging_pending_.back().data();
+}
+
 PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size,
                                            PAddr fallback_ram_offset, bool force_snapshot) {
     if (cpu_va == 0 || size == 0) {
         return fallback_ram_offset;
     }
-    if (force_snapshot && !upload_staging_.empty() && size <= upload_staging_.size() && size <= (4ULL << 20)) {
-        const size_t aligned = static_cast<size_t>((size + 15ULL) & ~15ULL);
-        if (upload_staging_cursor_ + aligned > upload_staging_.size()) {
-            upload_staging_cursor_ = 0;
+    if (force_snapshot && upload_staging_enabled_ && size <= (4ULL << 20)) {
+        if (u8* dst = AllocUploadStaging(static_cast<size_t>(size))) {
+            mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
+            return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
         }
-        u8* dst = upload_staging_.data() + upload_staging_cursor_;
-        upload_staging_cursor_ += aligned;
-        mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
-        return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
     }
     // Check if [cpu_va, cpu_va + size) is physically contiguous in ram_ at its CURRENT PTEs
     const PAddr first_pa = mem.Translate(cpu_va);
@@ -2391,16 +2412,13 @@ PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr c
             return first_pa;
         }
     }
-    // Scattered/demand-paged guest pages: gather into our fixed contiguous upload ring inside WASM linear memory
-    if (!upload_staging_.empty() && size <= upload_staging_.size()) {
-        const size_t aligned = static_cast<size_t>((size + 15ULL) & ~15ULL);
-        if (upload_staging_cursor_ + aligned > upload_staging_.size()) {
-            upload_staging_cursor_ = 0;
+    // Scattered/demand-paged guest pages: gather into non-wrapping contiguous staging inside WASM memory
+    // (supports arbitrarily large >32 MiB textures without ever clobbering earlier undrained uploads).
+    if (upload_staging_enabled_) {
+        if (u8* dst = AllocUploadStaging(static_cast<size_t>(size))) {
+            mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
+            return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
         }
-        u8* dst = upload_staging_.data() + upload_staging_cursor_;
-        upload_staging_cursor_ += aligned;
-        mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
-        return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
     }
     return first_pa != 0 ? first_pa : fallback_ram_offset;
 }
@@ -2621,6 +2639,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
             }
             case RecordedOp::BindBlendState: {
                 const u64 v = cmd.a0;
+                const u32 target = static_cast<u32>(v & 7u);
+                if (target != 0u) break;
                 st.blend_src_rgb = NvnBlendFactorToGpu(static_cast<u32>((v >> 8) & 0xFFu));
                 st.blend_dst_rgb = NvnBlendFactorToGpu(static_cast<u32>((v >> 16) & 0xFFu));
                 st.blend_src_a = NvnBlendFactorToGpu(static_cast<u32>((v >> 24) & 0xFFu));

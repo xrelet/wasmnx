@@ -75,6 +75,12 @@ recompiler::RecompileOptions ParseJsOptions(const val& js_opts) {
     if (js_opts.hasOwnProperty("compactMetadata")) {
         opts.compact_metadata = js_opts["compactMetadata"].as<bool>();
     }
+    if (js_opts.hasOwnProperty("shardIndex")) {
+        opts.shard_index = js_opts["shardIndex"].as<u32>();
+    }
+    if (js_opts.hasOwnProperty("shardCount")) {
+        opts.shard_count = js_opts["shardCount"].as<u32>();
+    }
     if (js_opts.hasOwnProperty("runOptimizations")) {
         opts.run_optimizations = js_opts["runOptimizations"].as<bool>();
     }

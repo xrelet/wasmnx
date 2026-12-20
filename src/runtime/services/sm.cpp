@@ -253,6 +253,18 @@ HorizonServices::HorizonServices(HorizonKernel& kernel, ServiceProfile profile)
         const i64 init_steady_s = CurrentSteadySeconds();
         settings_.device_timezone_updated_time = init_steady_s;
         settings_.user_clock_updated_time = init_steady_s;
+        settings_.initial_launch_timestamp = init_steady_s;
+
+        AccountProfileRecord default_user{};
+        default_user.uid = default_uid_;
+        default_user.nickname = "WasmNX";
+        default_user.last_edit_timestamp = 0;
+        default_user.icon_id = 1;
+        default_user.bg_color_id = 1;
+        default_user.is_pending = false;
+        accounts_.push_back(std::move(default_user));
+        active_uid_ = default_uid_;
+        last_opened_uid_ = default_uid_;
     }
     InitDefaultSystemVersion();
     RegisterAll();
@@ -371,6 +383,7 @@ void HorizonServices::ClearTitles() {
 void HorizonServices::ClearLibraryAppletInData() {
     std::lock_guard lock(applet_mutex_);
     lib_applet_in_data_.clear();
+    lib_applet_in_data_ever_seeded_ = false;
     if (lib_applet_in_data_event_.writable) {
         lib_applet_in_data_event_.writable->Clear();
     }
@@ -384,6 +397,7 @@ void HorizonServices::ClearLibraryAppletOutData() {
 void HorizonServices::PushLibraryAppletInData(std::vector<u8> data) {
     std::lock_guard lock(applet_mutex_);
     lib_applet_in_data_.push_back(std::move(data));
+    lib_applet_in_data_ever_seeded_ = true;
     if (lib_applet_in_data_event_.writable) {
         lib_applet_in_data_event_.writable->Signal();
     }
@@ -392,6 +406,7 @@ void HorizonServices::PushLibraryAppletInData(std::vector<u8> data) {
 void HorizonServices::UnpopLibraryAppletInData(std::vector<u8> data) {
     std::lock_guard lock(applet_mutex_);
     lib_applet_in_data_.push_front(std::move(data));
+    lib_applet_in_data_ever_seeded_ = true;
     if (lib_applet_in_data_event_.writable) {
         lib_applet_in_data_event_.writable->Signal();
     }
@@ -411,6 +426,185 @@ std::optional<std::vector<u8>> HorizonServices::PopLibraryAppletInData() {
         lib_applet_in_data_event_.writable->Clear();
     }
     return data;
+}
+
+std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
+    u64 program_id, u32 theme_color, const std::array<u8, 16>& active_uid) {
+    std::vector<std::vector<u8>> out;
+    auto push_common_args = [&](u32 version, u32 library_version) {
+        std::vector<u8> common_args(0x20, 0);
+        const u32 size = 0x20;
+        const u8 play_startup_sound = 1;
+        const u64 system_tick = 0;
+        std::memcpy(common_args.data() + 0x00, &version, sizeof(version));
+        std::memcpy(common_args.data() + 0x04, &size, sizeof(size));
+        std::memcpy(common_args.data() + 0x08, &library_version, sizeof(library_version));
+        std::memcpy(common_args.data() + 0x0C, &theme_color, sizeof(theme_color));
+        common_args[0x10] = play_startup_sound;
+        std::memcpy(common_args.data() + 0x18, &system_tick, sizeof(system_tick));
+        out.push_back(std::move(common_args));
+    };
+
+    switch (program_id) {
+        case 0x0100000000001000ULL:  // qlaunch (Home Menu)
+            push_common_args(3u, 0u);
+            break;
+        case 0x0100000000001003ULL: {  // controller
+            push_common_args(1u, 7u);
+            // ControllerSupportArgPrivate (0x14B)
+            std::vector<u8> priv(0x14, 0);
+            const u32 priv_sz = 0x14u;
+            const u32 arg_sz = 0x430u;
+            const u32 style_set = 0x3Fu;
+            const u32 joy_hold_type = 0u;
+            std::memcpy(priv.data() + 0x00, &priv_sz, sizeof(priv_sz));
+            std::memcpy(priv.data() + 0x04, &arg_sz, sizeof(arg_sz));
+            priv[0x08] = 0u;  // is_home_menu = false (standard ControllerSupport)
+            priv[0x09] = 0u;  // flag_1
+            priv[0x0A] = 0u;  // mode = ShowControllerSupport
+            priv[0x0B] = 0u;  // caller = Application
+            std::memcpy(priv.data() + 0x0C, &style_set, sizeof(style_set));
+            std::memcpy(priv.data() + 0x10, &joy_hold_type, sizeof(joy_hold_type));
+            out.push_back(std::move(priv));
+
+            // ControllerSupportArgNew (0x430B)
+            std::vector<u8> arg(0x430, 0);
+            arg[0x00] = 1u;  // player_count_min
+            arg[0x01] = 4u;  // player_count_max
+            arg[0x02] = 1u;  // enable_take_over_connection
+            arg[0x03] = 0u;  // enable_left_justify
+            arg[0x04] = 1u;  // enable_permit_joy_dual
+            arg[0x05] = 1u;  // enable_single_mode
+            out.push_back(std::move(arg));
+            break;
+        }
+        case 0x0100000000001007ULL: {  // playerSelect
+            // ProfileSelectAppletVersion::Version3 (0x20000) -> UiSettings (0xA0B)
+            push_common_args(1u, 0x20000u);
+            std::vector<u8> ui_settings(0xA0, 0);
+            // mode @ 0x00 = 0 (UserSelector)
+            // UiSettingsDisplayOptions @ 0x90:
+            ui_settings[0x90] = 0u;  // is_network_service_account_required
+            ui_settings[0x91] = 0u;  // is_skip_enabled
+            ui_settings[0x92] = 0u;  // is_system_or_launcher
+            ui_settings[0x93] = 1u;  // is_registration_permitted
+            ui_settings[0x94] = 0u;  // show_skip_button
+            ui_settings[0x95] = 0u;  // additional_select
+            ui_settings[0x96] = 1u;  // show_user_selector
+            ui_settings[0x97] = 0u;  // is_unqualified_user_selectable
+            out.push_back(std::move(ui_settings));
+            break;
+        }
+        case 0x0100000000001008ULL: {  // swkbd
+            push_common_args(1u, 0x0006000Bu);
+            std::vector<u8> swkbd_cfg(0x4D0, 0);
+            const u16 ok_utf16[3] = {u'O', u'K', 0};
+            std::memcpy(swkbd_cfg.data() + 0x04, ok_utf16, sizeof(ok_utf16));
+            const u32 max_len = 32;
+            std::memcpy(swkbd_cfg.data() + 0x3AC, &max_len, sizeof(max_len));
+            swkbd_cfg[0x3BD] = 1u;  // use_utf8
+            swkbd_cfg[0x3BE] = 0u;  // use_blur_background
+            out.push_back(std::move(swkbd_cfg));
+            out.push_back(std::vector<u8>(0x1000, 0));  // work_buffer
+            break;
+        }
+        case 0x0100000000001009ULL: {  // miiEdit
+            push_common_args(1u, 0x1u);
+            std::vector<u8> mii_arg(0x100, 0);
+            const u32 mii_ver = 3u;
+            const u32 mii_mode = 0u;  // ShowMiiEdit
+            std::memcpy(mii_arg.data() + 0x00, &mii_ver, sizeof(mii_ver));
+            std::memcpy(mii_arg.data() + 0x04, &mii_mode, sizeof(mii_mode));
+            out.push_back(std::move(mii_arg));
+            break;
+        }
+        case 0x010000000000100AULL:    // web
+        case 0x010000000000100FULL:    // offlineWeb
+        case 0x0100000000001011ULL:    // webAuth / wifiWebAuth
+        case 0x0100000000001042ULL:    // systemWeb
+        case 0x0100000000001043ULL: {  // openWeb
+            push_common_args(1u, 0x80000u);
+            std::vector<u8> web_arg(0x2000, 0);
+            u32 shim_kind = 5u;  // Web
+            if (program_id == 0x010000000000100FULL) {
+                shim_kind = 3u;  // Offline
+            } else if (program_id == 0x0100000000001011ULL) {
+                shim_kind = 6u;  // Wifi
+            }
+            u16 tlv_count = 0;
+            std::size_t off = 8;
+            auto append_tlv = [&](u16 tlv_type, const void* data, u16 sz) {
+                if (off + 8 + sz > web_arg.size()) return;
+                // WebArgInputTLV is 8 bytes: u16 type, u16 size, u32 pad
+                std::memcpy(web_arg.data() + off + 0, &tlv_type, sizeof(tlv_type));
+                std::memcpy(web_arg.data() + off + 2, &sz, sizeof(sz));
+                if (sz > 0 && data) {
+                    std::memcpy(web_arg.data() + off + 8, data, sz);
+                }
+                off += 8 + sz;
+                ++tlv_count;
+            };
+            if (shim_kind != 3u) {
+                constexpr char kInitialUrl[] = "about:blank";
+                append_tlv(0x0001u, kInitialUrl, static_cast<u16>(sizeof(kInitialUrl)));
+            }
+            std::memcpy(web_arg.data() + 0, &tlv_count, sizeof(tlv_count));
+            std::memcpy(web_arg.data() + 4, &shim_kind, sizeof(shim_kind));
+            out.push_back(std::move(web_arg));
+            break;
+        }
+        case 0x010000000000100CULL:  // overlayDisp (OverlayApplet, no InData)
+            break;
+        case 0x010000000000100DULL: {  // photoViewer
+            push_common_args(1u, 0x1u);
+            out.push_back(std::vector<u8>(0x20, 0));
+            break;
+        }
+        case 0x0100000000001013ULL: {  // myPage
+            push_common_args(1u, 0x1u);
+            std::vector<u8> mypage_arg(0x10A8, 0);
+            std::memcpy(mypage_arg.data() + 0x08, active_uid.data(), active_uid.size());
+            out.push_back(std::move(mypage_arg));
+            break;
+        }
+        case 0x0100000000001048ULL:  // splay (GameShare)
+        case 0x0100000000001054ULL: {
+            push_common_args(1u, 0x1u);
+            std::vector<u8> splay_arg(0x100, 0);
+            out.push_back(std::move(splay_arg));
+            break;
+        }
+        default:
+            push_common_args(1u, 0x1u);
+            break;
+    }
+    return out;
+}
+
+bool HorizonServices::SeedDefaultStandaloneInDataIfNeeded(u64 program_id) {
+    {
+        std::lock_guard lock(applet_mutex_);
+        if (lib_applet_in_data_ever_seeded_ || !lib_applet_in_data_.empty()) {
+            return false;
+        }
+    }
+    const u32 theme_color = ColorSetId() ? 3u : 0u;
+    auto uid = ActiveUserId();
+    if (IsZeroUid(uid)) uid = DefaultUserId();
+    auto bufs = BuildStandaloneAppletInData(program_id, theme_color, uid);
+
+    std::lock_guard lock(applet_mutex_);
+    if (lib_applet_in_data_ever_seeded_ || !lib_applet_in_data_.empty()) {
+        return false;
+    }
+    lib_applet_in_data_ever_seeded_ = true;
+    for (auto& b : bufs) {
+        lib_applet_in_data_.push_back(std::move(b));
+    }
+    if (!lib_applet_in_data_.empty() && lib_applet_in_data_event_.writable) {
+        lib_applet_in_data_event_.writable->Signal();
+    }
+    return !lib_applet_in_data_.empty();
 }
 
 void HorizonServices::PushLibraryAppletOutData(std::vector<u8> data) {
@@ -539,6 +733,8 @@ void HorizonServices::PushAppletMessage(u32 msg) {
         current_focus_state_.store(1, std::memory_order_release);
     } else if (msg == 0x02u) {
         current_focus_state_.store(2, std::memory_order_release);
+    } else if (msg == 20u) {
+        PulseHomeButton();
     }
     std::vector<std::function<bool(u32)>> sinks;
     {
@@ -615,6 +811,78 @@ HostWindowEvent HorizonServices::PopHostWindowEvent() {
     return ev;
 }
 
+void HorizonServices::RegisterOvlnReceiveEvent(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    bool has_pending = false;
+    {
+        std::lock_guard lock(applet_mutex_);
+        ovln_receive_events_.push_back(ev);
+        has_pending = !ovln_messages_.empty();
+    }
+    if (has_pending) {
+        ev->Signal();
+    }
+}
+
+void HorizonServices::PushOvlnMessage(u32 tag, std::span<const u8> payload, u64 flags) {
+    OvlnQueuedMessage msg{};
+    const u32 data_sz = static_cast<u32>(std::min<std::size_t>(payload.size(), 120u));
+    std::memcpy(msg.raw.data() + 0, &tag, sizeof(tag));
+    std::memcpy(msg.raw.data() + 4, &data_sz, sizeof(data_sz));
+    if (data_sz > 0) {
+        std::memcpy(msg.raw.data() + 8, payload.data(), data_sz);
+    }
+    msg.flags = flags;
+    msg.tick = kernel_.SystemTick();
+
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    {
+        std::lock_guard lock(applet_mutex_);
+        if (ovln_messages_.size() >= 16) {
+            ovln_messages_.pop_front();
+        }
+        ovln_messages_.push_back(msg);
+        for (auto it = ovln_receive_events_.begin(); it != ovln_receive_events_.end();) {
+            if (auto ev = it->lock()) {
+                live.push_back(std::move(ev));
+                ++it;
+            } else {
+                it = ovln_receive_events_.erase(it);
+            }
+        }
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
+}
+
+bool HorizonServices::PopOvlnMessage(OvlnQueuedMessage& out_msg) {
+    std::vector<std::shared_ptr<KWritableEvent>> to_clear;
+    bool got = false;
+    {
+        std::lock_guard lock(applet_mutex_);
+        if (!ovln_messages_.empty()) {
+            out_msg = ovln_messages_.front();
+            ovln_messages_.pop_front();
+            got = true;
+        }
+        if (ovln_messages_.empty()) {
+            for (auto it = ovln_receive_events_.begin(); it != ovln_receive_events_.end();) {
+                if (auto ev = it->lock()) {
+                    to_clear.push_back(std::move(ev));
+                    ++it;
+                } else {
+                    it = ovln_receive_events_.erase(it);
+                }
+            }
+        }
+    }
+    for (auto& ev : to_clear) {
+        ev->Clear();
+    }
+    return got;
+}
+
 u32 HorizonServices::EffectiveSystemAppletKind() const {
     if (system_applet_kind_ != 0) return system_applet_kind_;
     switch (kernel_.Process().ProgramId()) {
@@ -638,18 +906,455 @@ u32 HorizonServices::EffectiveSystemAppletKind() const {
         case 0x0100000000001011ULL: return 0x19u;  // webAuth
         case 0x0100000000001012ULL: return 0x04u;  // starter
         case 0x0100000000001013ULL: return 0x1Au;  // myPage
+        case 0x0100000000001015ULL: return 0x05u;  // maintenanceMenu
+        case 0x0100000000001042ULL: return 0x32u;  // systemWeb
+        case 0x0100000000001043ULL: return 0x33u;  // openWeb
+        case 0x0100000000001048ULL: return 0x66u;  // splay (GameShare)
+        case 0x0100000000001054ULL: return 0x66u;  // splay variant
         default: return 0x03u;
     }
 }
 
+void HorizonServices::SetOperationMode(u8 mode) {
+    operation_mode_ = mode ? 1u : 0u;
+    SyncHidConnectionForOperationMode();
+}
+
+bool HorizonServices::IsZeroUid(const std::array<u8, 16>& uid) {
+    for (u8 b : uid) {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
+std::string HorizonServices::FormatUidHex(const std::array<u8, 16>& uid) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.resize(32);
+    for (std::size_t i = 0; i < 16; ++i) {
+        out[i * 2 + 0] = kHex[(uid[i] >> 4) & 0xFu];
+        out[i * 2 + 1] = kHex[uid[i] & 0xFu];
+    }
+    return out;
+}
+
+bool HorizonServices::ParseUidHex(std::string_view hex, std::array<u8, 16>& out) {
+    std::string cleaned;
+    cleaned.reserve(32);
+    if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
+        hex.remove_prefix(2);
+    }
+    for (char c : hex) {
+        if (c == '-' || c == ' ' || c == '\t') continue;
+        cleaned.push_back(c);
+    }
+    if (cleaned.size() != 32) return false;
+    auto nibble = [](char c, u8& v) -> bool {
+        if (c >= '0' && c <= '9') { v = static_cast<u8>(c - '0'); return true; }
+        if (c >= 'a' && c <= 'f') { v = static_cast<u8>(c - 'a' + 10); return true; }
+        if (c >= 'A' && c <= 'F') { v = static_cast<u8>(c - 'A' + 10); return true; }
+        return false;
+    };
+    std::array<u8, 16> parsed{};
+    for (std::size_t i = 0; i < 16; ++i) {
+        u8 hi = 0, lo = 0;
+        if (!nibble(cleaned[i * 2], hi) || !nibble(cleaned[i * 2 + 1], lo)) return false;
+        parsed[i] = static_cast<u8>((hi << 4) | lo);
+    }
+    if (IsZeroUid(parsed)) return false;
+    out = parsed;
+    return true;
+}
+
+std::array<u8, 16> HorizonServices::ActiveUserId() const {
+    std::lock_guard lock(settings_mutex_);
+    if (!IsZeroUid(active_uid_)) {
+        for (const auto& a : accounts_) {
+            if (!a.is_pending && a.uid == active_uid_) return active_uid_;
+        }
+    }
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) return a.uid;
+    }
+    return {};
+}
+
+std::array<u8, 16> HorizonServices::LastOpenedUserId() const {
+    std::lock_guard lock(settings_mutex_);
+    if (!IsZeroUid(last_opened_uid_)) {
+        for (const auto& a : accounts_) {
+            if (!a.is_pending && a.uid == last_opened_uid_) return last_opened_uid_;
+        }
+    }
+    if (!IsZeroUid(active_uid_)) {
+        for (const auto& a : accounts_) {
+            if (!a.is_pending && a.uid == active_uid_) return active_uid_;
+        }
+    }
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) return a.uid;
+    }
+    return {};
+}
+
+void HorizonServices::SetLastOpenedUserId(const std::array<u8, 16>& uid) {
+    if (IsZeroUid(uid)) return;
+    std::lock_guard lock(settings_mutex_);
+    for (const auto& a : accounts_) {
+        if (!a.is_pending && a.uid == uid) {
+            last_opened_uid_ = uid;
+            active_uid_ = uid;
+            return;
+        }
+    }
+}
+
 std::string HorizonServices::AccountNickname() const {
-    std::lock_guard lock(applet_mutex_);
-    return account_nickname_;
+    std::lock_guard lock(settings_mutex_);
+    for (const auto& a : accounts_) {
+        if (!a.is_pending && a.uid == active_uid_) return a.nickname;
+    }
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) return a.nickname;
+    }
+    return "WasmNX";
 }
 
 void HorizonServices::SetAccountNickname(std::string nickname) {
-    std::lock_guard lock(applet_mutex_);
-    account_nickname_ = std::move(nickname);
+    if (nickname.size() > 31) nickname.resize(31);
+    bool changed = false;
+    {
+        std::lock_guard lock(settings_mutex_);
+        for (auto& a : accounts_) {
+            if (!a.is_pending && a.uid == active_uid_) {
+                a.nickname = std::move(nickname);
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            for (auto& a : accounts_) {
+                if (!a.is_pending) {
+                    a.nickname = std::move(nickname);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (changed) {
+        MarkSettingsDirty();
+        SignalAccountNotifiers(false, false, true);
+    }
+}
+
+std::size_t HorizonServices::CommittedUserCount() const {
+    std::lock_guard lock(settings_mutex_);
+    std::size_t count = 0;
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) ++count;
+    }
+    return count;
+}
+
+bool HorizonServices::HasCommittedUser(const std::array<u8, 16>& uid) const {
+    if (IsZeroUid(uid)) return false;
+    std::lock_guard lock(settings_mutex_);
+    for (const auto& a : accounts_) {
+        if (!a.is_pending && a.uid == uid) return true;
+    }
+    return false;
+}
+
+bool HorizonServices::HasAnyUser(const std::array<u8, 16>& uid) const {
+    if (IsZeroUid(uid)) return false;
+    std::lock_guard lock(settings_mutex_);
+    for (const auto& a : accounts_) {
+        if (a.uid == uid) return true;
+    }
+    return false;
+}
+
+std::vector<std::array<u8, 16>> HorizonServices::ListCommittedUserIds() const {
+    std::lock_guard lock(settings_mutex_);
+    std::vector<std::array<u8, 16>> out;
+    out.reserve(kMaxAccounts);
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) {
+            out.push_back(a.uid);
+            if (out.size() >= kMaxAccounts) break;
+        }
+    }
+    return out;
+}
+
+std::optional<AccountProfileRecord> HorizonServices::GetUserProfile(const std::array<u8, 16>& uid) const {
+    if (IsZeroUid(uid)) return std::nullopt;
+    std::lock_guard lock(settings_mutex_);
+    for (const auto& a : accounts_) {
+        if (a.uid == uid) return a;
+    }
+    return std::nullopt;
+}
+
+Result HorizonServices::BeginUserRegistration(std::array<u8, 16>& out_uid) {
+    auto splitmix64 = [](u64 x) -> u64 {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    };
+
+    std::lock_guard lock(settings_mutex_);
+    std::size_t committed = 0;
+    for (const auto& a : accounts_) {
+        if (!a.is_pending) ++committed;
+    }
+    if (committed >= kMaxAccounts) {
+        return acc_result::kUserListFull;
+    }
+
+    std::array<u8, 16> fresh{};
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const u64 seq = next_uid_counter_++;
+        const u64 seed = static_cast<u64>(steady_boot_ns_) ^ static_cast<u64>(CurrentUptimeNs()) ^ (seq * 0xD6E8FEB86659FD93ULL);
+        u64 lo = splitmix64(seed);
+        u64 hi = splitmix64(lo ^ 0x5741534D4E584143ULL);
+        if (lo == 0) lo = 1;
+        if (hi == 0) hi = 1;
+        std::memcpy(fresh.data() + 0, &lo, 8);
+        std::memcpy(fresh.data() + 8, &hi, 8);
+        fresh[0] |= 0x01u;
+        fresh[8] |= 0x01u;
+
+        bool collision = false;
+        for (const auto& a : accounts_) {
+            if (a.uid == fresh) {
+                collision = true;
+                break;
+            }
+        }
+        if (!collision) break;
+    }
+
+    AccountProfileRecord rec{};
+    rec.uid = fresh;
+    rec.nickname = "User " + std::to_string(committed + 1);
+    const i64 now_posix = static_cast<i64>(std::time(nullptr)) + settings_.rtc_offset_seconds;
+    rec.last_edit_timestamp = static_cast<u64>(std::max<i64>(0, now_posix));
+    rec.icon_id = 1;
+    rec.bg_color_id = static_cast<u8>((committed + 1) % 8);
+    rec.is_pending = true;
+    accounts_.push_back(std::move(rec));
+    out_uid = fresh;
+    return svc_result::kSuccess;
+}
+
+Result HorizonServices::CompleteUserRegistration(const std::array<u8, 16>& uid, bool /*forcible*/) {
+    if (IsZeroUid(uid)) return acc_result::kUserNotFound;
+    bool newly_committed = false;
+    {
+        std::lock_guard lock(settings_mutex_);
+        std::size_t committed = 0;
+        AccountProfileRecord* target = nullptr;
+        for (auto& a : accounts_) {
+            if (!a.is_pending) ++committed;
+            if (a.uid == uid) target = &a;
+        }
+        if (!target) {
+            return acc_result::kUserNotFound;
+        }
+        if (target->is_pending) {
+            if (committed >= kMaxAccounts) {
+                return acc_result::kUserListFull;
+            }
+            target->is_pending = false;
+            if (target->last_edit_timestamp == 0) {
+                const i64 now_posix = static_cast<i64>(std::time(nullptr)) + settings_.rtc_offset_seconds;
+                target->last_edit_timestamp = static_cast<u64>(std::max<i64>(0, now_posix));
+            }
+            newly_committed = true;
+        }
+        bool active_valid = false;
+        if (!IsZeroUid(active_uid_)) {
+            for (const auto& a : accounts_) {
+                if (!a.is_pending && a.uid == active_uid_) {
+                    active_valid = true;
+                    break;
+                }
+            }
+        }
+        if (!active_valid) {
+            active_uid_ = uid;
+            last_opened_uid_ = uid;
+        }
+    }
+    if (newly_committed) {
+        MarkSettingsDirty();
+        SignalAccountNotifiers(true, true, true);
+    }
+    return svc_result::kSuccess;
+}
+
+Result HorizonServices::CancelUserRegistration(const std::array<u8, 16>& uid) {
+    if (IsZeroUid(uid)) return svc_result::kSuccess;
+    std::lock_guard lock(settings_mutex_);
+    accounts_.erase(
+        std::remove_if(accounts_.begin(), accounts_.end(),
+                       [&](const AccountProfileRecord& a) { return a.is_pending && a.uid == uid; }),
+        accounts_.end());
+    return svc_result::kSuccess;
+}
+
+Result HorizonServices::DeleteUser(const std::array<u8, 16>& uid) {
+    if (IsZeroUid(uid)) return acc_result::kUserNotFound;
+    bool erased_committed = false;
+    {
+        std::lock_guard lock(settings_mutex_);
+        auto it = std::find_if(accounts_.begin(), accounts_.end(),
+                               [&](const AccountProfileRecord& a) { return a.uid == uid; });
+        if (it == accounts_.end()) {
+            return acc_result::kUserNotFound;
+        }
+        erased_committed = !it->is_pending;
+        accounts_.erase(it);
+
+        std::array<u8, 16> first_committed{};
+        for (const auto& a : accounts_) {
+            if (!a.is_pending) {
+                first_committed = a.uid;
+                break;
+            }
+        }
+        if (active_uid_ == uid) {
+            active_uid_ = first_committed;
+        }
+        if (last_opened_uid_ == uid) {
+            last_opened_uid_ = first_committed;
+        }
+    }
+    if (erased_committed) {
+        MarkSettingsDirty();
+        SignalAccountNotifiers(true, true, true);
+    }
+    return svc_result::kSuccess;
+}
+
+Result HorizonServices::SetUserPosition(u32 pos, const std::array<u8, 16>& uid) {
+    if (IsZeroUid(uid)) return acc_result::kUserNotFound;
+    {
+        std::lock_guard lock(settings_mutex_);
+        std::vector<AccountProfileRecord> committed;
+        std::vector<AccountProfileRecord> pending;
+        std::optional<AccountProfileRecord> moving;
+        for (auto& a : accounts_) {
+            if (a.is_pending) {
+                pending.push_back(std::move(a));
+            } else if (a.uid == uid) {
+                moving = std::move(a);
+            } else {
+                committed.push_back(std::move(a));
+            }
+        }
+        if (!moving.has_value()) {
+            // Restore unchanged accounts_
+            accounts_.clear();
+            for (auto& a : committed) accounts_.push_back(std::move(a));
+            for (auto& a : pending) accounts_.push_back(std::move(a));
+            return acc_result::kUserNotFound;
+        }
+        const std::size_t insert_at = std::min<std::size_t>(pos, committed.size());
+        committed.insert(committed.begin() + static_cast<std::ptrdiff_t>(insert_at), std::move(*moving));
+        accounts_.clear();
+        for (auto& a : committed) accounts_.push_back(std::move(a));
+        for (auto& a : pending) accounts_.push_back(std::move(a));
+    }
+    MarkSettingsDirty();
+    SignalAccountNotifiers(false, true, false);
+    return svc_result::kSuccess;
+}
+
+Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
+                                         std::string_view nickname,
+                                         u64 last_edit_timestamp,
+                                         u32 icon_id,
+                                         u8 bg_color_id,
+                                         const std::array<u8, 16>& mii_id,
+                                         const std::vector<u8>* avatar_jpeg) {
+    if (IsZeroUid(uid)) return acc_result::kUserNotFound;
+    {
+        std::lock_guard lock(settings_mutex_);
+        AccountProfileRecord* target = nullptr;
+        for (auto& a : accounts_) {
+            if (a.uid == uid) {
+                target = &a;
+                break;
+            }
+        }
+        if (!target) {
+            return acc_result::kUserNotFound;
+        }
+        if (!nickname.empty()) {
+            std::string clean(nickname);
+            if (clean.size() > 31) clean.resize(31);
+            target->nickname = std::move(clean);
+        }
+        const i64 now_posix = static_cast<i64>(std::time(nullptr)) + settings_.rtc_offset_seconds;
+        target->last_edit_timestamp =
+            last_edit_timestamp ? last_edit_timestamp
+                                : static_cast<u64>(std::max<i64>(0, now_posix));
+        target->icon_id = icon_id;
+        target->bg_color_id = bg_color_id;
+        target->mii_id = mii_id;
+        if (avatar_jpeg && !avatar_jpeg->empty()) {
+            target->avatar_jpeg = *avatar_jpeg;
+        }
+    }
+    MarkSettingsDirty();
+    SignalAccountNotifiers(false, true, true);
+    return svc_result::kSuccess;
+}
+
+void HorizonServices::RegisterAccountRegistrationNotifier(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(settings_mutex_);
+    registration_notifiers_.push_back(std::move(ev));
+}
+
+void HorizonServices::RegisterAccountStateChangeNotifier(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(settings_mutex_);
+    state_change_notifiers_.push_back(std::move(ev));
+}
+
+void HorizonServices::RegisterAccountProfileUpdateNotifier(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(settings_mutex_);
+    profile_update_notifiers_.push_back(std::move(ev));
+}
+
+void HorizonServices::SignalAccountNotifiers(bool registration, bool state_change, bool profile_update) {
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    auto collect = [&](std::vector<std::weak_ptr<KWritableEvent>>& list) {
+        auto it = list.begin();
+        while (it != list.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = list.erase(it);
+            }
+        }
+    };
+    {
+        std::lock_guard lock(settings_mutex_);
+        if (registration) collect(registration_notifiers_);
+        if (state_change) collect(state_change_notifiers_);
+        if (profile_update) collect(profile_update_notifiers_);
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
 }
 
 // ============================================================================
@@ -699,6 +1404,61 @@ static_assert(offsetof(TimeSharedMemoryLayout, network_system_clock_contexts) ==
 static_assert(offsetof(TimeSharedMemoryLayout, automatic_corrections) == 0xC8);
 static_assert(offsetof(TimeSharedMemoryLayout, continuous_adjustment_time_points) == 0xD0);
 static_assert(sizeof(TimeSharedMemoryLayout) == 0x1000);
+
+std::string Base64EncodeBytes(std::span<const u8> data) {
+    static constexpr char kTab[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    std::size_t i = 0;
+    while (i + 2 < data.size()) {
+        const u32 n = (static_cast<u32>(data[i]) << 16) |
+                      (static_cast<u32>(data[i + 1]) << 8) |
+                      static_cast<u32>(data[i + 2]);
+        out.push_back(kTab[(n >> 18) & 63]);
+        out.push_back(kTab[(n >> 12) & 63]);
+        out.push_back(kTab[(n >> 6) & 63]);
+        out.push_back(kTab[n & 63]);
+        i += 3;
+    }
+    if (i < data.size()) {
+        const u32 b0 = data[i];
+        const u32 b1 = (i + 1 < data.size()) ? data[i + 1] : 0u;
+        const u32 n = (b0 << 16) | (b1 << 8);
+        out.push_back(kTab[(n >> 18) & 63]);
+        out.push_back(kTab[(n >> 12) & 63]);
+        out.push_back((i + 1 < data.size()) ? kTab[(n >> 6) & 63] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::vector<u8> Base64DecodeBytes(std::string_view s) {
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::vector<u8> out;
+    out.reserve((s.size() * 3) / 4);
+    u32 acc = 0;
+    int bits = 0;
+    for (unsigned char c : s) {
+        if (c == '=') break;
+        const int v = val(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | static_cast<u32>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<u8>((acc >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
 
 std::string EscapeJsonString(std::string_view s) {
     std::string out;
@@ -1221,6 +1981,12 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
 
     SystemSettingsState updated = SnapshotSystemSettings();
     bool clock_changed = false;
+    bool has_accounts = false;
+    std::vector<AccountProfileRecord> parsed_accounts;
+    std::vector<bool> parsed_avatar_present;
+    bool has_active_uid = false;
+    std::array<u8, 16> parsed_active_uid{};
+    std::optional<u8> parsed_op_mode;
 
     if (!parser.Consume('}')) {
         while (true) {
@@ -1306,15 +2072,104 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                 } else {
                     updated.account_settings_flags &= ~1u;
                 }
+            } else if (key == "initialLaunchFlags") {
+                i64 val = 0x00010101;
+                if (!parser.ParseInt64(val)) return false;
+                updated.initial_launch_flags = static_cast<u32>(val);
+            } else if (key == "activeUserUid" || (key == "activeAccountUid" && !has_active_uid)) {
+                std::string val;
+                if (!parser.ParseString(val)) return false;
+                has_active_uid = true;
+                parsed_active_uid.fill(0);
+                if (!val.empty()) {
+                    std::array<u8, 16> tmp{};
+                    if (ParseUidHex(val, tmp)) {
+                        parsed_active_uid = tmp;
+                    }
+                }
+            } else if (key == "accounts") {
+                if (!parser.Consume('[')) return false;
+                has_accounts = true;
+                parsed_accounts.clear();
+                parsed_avatar_present.clear();
+                if (!parser.Consume(']')) {
+                    while (true) {
+                        if (!parser.Consume('{')) return false;
+                        AccountProfileRecord rec{};
+                        rec.icon_id = 1;
+                        rec.bg_color_id = 1;
+                        rec.is_pending = false;
+                        bool uid_ok = false;
+                        bool has_avatar_field = false;
+                        if (!parser.Consume('}')) {
+                            while (true) {
+                                std::string akey;
+                                if (!parser.ParseString(akey)) return false;
+                                if (!parser.Consume(':')) return false;
+                                if (akey == "uid") {
+                                    std::string uval;
+                                    if (!parser.ParseString(uval)) return false;
+                                    uid_ok = ParseUidHex(uval, rec.uid);
+                                } else if (akey == "nickname") {
+                                    std::string nval;
+                                    if (!parser.ParseString(nval)) return false;
+                                    if (nval.size() > 31) nval.resize(31);
+                                    rec.nickname = std::move(nval);
+                                } else if (akey == "iconId") {
+                                    i64 ival = 1;
+                                    if (!parser.ParseInt64(ival)) return false;
+                                    rec.icon_id = static_cast<u32>(std::max<i64>(0, ival));
+                                } else if (akey == "bgColorId") {
+                                    i64 bval = 1;
+                                    if (!parser.ParseInt64(bval)) return false;
+                                    rec.bg_color_id = static_cast<u8>(bval & 0xFF);
+                                } else if (akey == "lastEditTimestamp") {
+                                    i64 tval = 0;
+                                    if (!parser.ParseInt64(tval)) return false;
+                                    rec.last_edit_timestamp = static_cast<u64>(std::max<i64>(0, tval));
+                                } else if (akey == "avatarJpegBase64") {
+                                    std::string b64;
+                                    if (!parser.ParseString(b64)) return false;
+                                    has_avatar_field = true;
+                                    if (!b64.empty() && b64.size() <= 512 * 1024) {
+                                        auto decoded = Base64DecodeBytes(b64);
+                                        if (decoded.size() <= 0x20000u) {
+                                            rec.avatar_jpeg = std::move(decoded);
+                                        }
+                                    } else {
+                                        rec.avatar_jpeg.clear();
+                                    }
+                                } else {
+                                    if (!parser.SkipValue()) return false;
+                                }
+                                if (parser.Consume('}')) break;
+                                if (!parser.Consume(',')) return false;
+                            }
+                        }
+                        if (uid_ok && parsed_accounts.size() < kMaxAccounts) {
+                            bool dup = false;
+                            for (const auto& existing : parsed_accounts) {
+                                if (existing.uid == rec.uid) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                if (rec.nickname.empty()) {
+                                    rec.nickname = "User " + std::to_string(parsed_accounts.size() + 1);
+                                }
+                                parsed_avatar_present.push_back(has_avatar_field);
+                                parsed_accounts.push_back(std::move(rec));
+                            }
+                        }
+                        if (parser.Consume(']')) break;
+                        if (!parser.Consume(',')) return false;
+                    }
+                }
             } else if (key == "operationMode") {
                 i64 val = 1;
                 if (!parser.ParseInt64(val)) return false;
-                const u8 mode = val ? 1u : 0u;
-                if (operation_mode_ != mode) {
-                    operation_mode_ = mode;
-                    PushAppletMessage(30u);  // OperationModeChanged
-                    PushAppletMessage(31u);  // PerformanceModeChanged
-                }
+                parsed_op_mode = val ? 1u : 0u;
             } else {
                 if (!parser.SkipValue()) return false;
             }
@@ -1326,22 +2181,91 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
 
     if (!parser.AtEnd()) return false;
 
+    bool accounts_mutated = false;
     {
         std::lock_guard lock(settings_mutex_);
         settings_ = std::move(updated);
+        if (has_accounts) {
+            // Preserve in-memory avatar_jpeg only when omitted from JSON, and preserve mii_id for surviving UIDs
+            for (std::size_t idx = 0; idx < parsed_accounts.size(); ++idx) {
+                auto& rec = parsed_accounts[idx];
+                const bool explicit_avatar =
+                    idx < parsed_avatar_present.size() && parsed_avatar_present[idx];
+                for (const auto& prev : accounts_) {
+                    if (prev.uid == rec.uid) {
+                        if (!explicit_avatar && rec.avatar_jpeg.empty()) {
+                            rec.avatar_jpeg = prev.avatar_jpeg;
+                        }
+                        rec.mii_id = prev.mii_id;
+                        break;
+                    }
+                }
+            }
+            accounts_ = std::move(parsed_accounts);
+            accounts_mutated = true;
+        }
+        if (has_active_uid) {
+            active_uid_ = parsed_active_uid;
+            last_opened_uid_ = parsed_active_uid;
+        }
+        // Keep active_uid_ pointing to first committed user if non-empty and current active is missing
+        std::array<u8, 16> first_committed{};
+        bool active_found = false;
+        for (const auto& a : accounts_) {
+            if (!a.is_pending) {
+                if (IsZeroUid(first_committed)) first_committed = a.uid;
+                if (!IsZeroUid(active_uid_) && a.uid == active_uid_) active_found = true;
+            }
+        }
+        if (!active_found) {
+            active_uid_ = first_committed;
+            last_opened_uid_ = first_committed;
+        }
+    }
+
+    if (parsed_op_mode.has_value() && operation_mode_ != *parsed_op_mode) {
+        SetOperationMode(*parsed_op_mode);
+        PushAppletMessage(30u);  // OperationModeChanged
+        PushAppletMessage(31u);  // PerformanceModeChanged
     }
 
     SyncTimeSharedMemory();
     if (clock_changed) {
         SignalTimeOperationEvents();
     }
+    if (accounts_mutated) {
+        SignalAccountNotifiers(true, true, true);
+    }
     return true;
 }
 
 std::string HorizonServices::ExportSystemSettingsJson() const {
-    const SystemSettingsState s = SnapshotSystemSettings();
+    SystemSettingsState s;
+    std::vector<AccountProfileRecord> committed_accounts;
+    std::array<u8, 16> active{};
+    {
+        std::lock_guard lock(settings_mutex_);
+        s = settings_;
+        for (const auto& a : accounts_) {
+            if (!a.is_pending) {
+                committed_accounts.push_back(a);
+                if (committed_accounts.size() >= kMaxAccounts) break;
+            }
+        }
+        if (!IsZeroUid(active_uid_)) {
+            for (const auto& a : committed_accounts) {
+                if (a.uid == active_uid_) {
+                    active = active_uid_;
+                    break;
+                }
+            }
+        }
+        if (IsZeroUid(active) && !committed_accounts.empty()) {
+            active = committed_accounts.front().uid;
+        }
+    }
     std::string out;
-    out.reserve(256);
+    out.reserve(512);
     out += "{\"language\":\"";
     out += EscapeJsonString(s.language_code);
     out += "\",\"colorSetId\":";
@@ -1372,7 +2296,34 @@ std::string HorizonServices::ExportSystemSettingsJson() const {
     out += ((s.account_settings_flags & 1u) != 0) ? "true" : "false";
     out += ",\"operationMode\":";
     out += operation_mode_ ? "1" : "0";
-    out += "}";
+    out += ",\"initialLaunchFlags\":";
+    out += std::to_string(s.initial_launch_flags);
+    out += ",\"activeUserUid\":\"";
+    if (!IsZeroUid(active)) {
+        out += FormatUidHex(active);
+    }
+    out += "\",\"accounts\":[";
+    for (std::size_t i = 0; i < committed_accounts.size(); ++i) {
+        const auto& a = committed_accounts[i];
+        if (i > 0) out.push_back(',');
+        out += "{\"uid\":\"";
+        out += FormatUidHex(a.uid);
+        out += "\",\"nickname\":\"";
+        out += EscapeJsonString(a.nickname);
+        out += "\",\"iconId\":";
+        out += std::to_string(a.icon_id);
+        out += ",\"bgColorId\":";
+        out += std::to_string(static_cast<u32>(a.bg_color_id));
+        out += ",\"lastEditTimestamp\":";
+        out += std::to_string(a.last_edit_timestamp);
+        if (!a.avatar_jpeg.empty() && a.avatar_jpeg.size() <= 256 * 1024) {
+            out += ",\"avatarJpegBase64\":\"";
+            out += Base64EncodeBytes(a.avatar_jpeg);
+            out.push_back('"');
+        }
+        out.push_back('}');
+    }
+    out += "]}";
     return out;
 }
 
@@ -1432,6 +2383,7 @@ void HorizonServices::AddVsyncHook(std::function<void()> hook) {
 }
 
 void HorizonServices::SignalVsync() {
+    TickHomeButtonRelease();
     if (vsync_event_.writable) {
         vsync_event_.writable->Signal();
     }
@@ -1497,7 +2449,7 @@ public:
                         static constexpr std::string_view kPrivilegedServices[] = {
                             "vi:m", "vi:s", "pctl:s", "pctl:a", "pctl:r",
                             "appletAE", "set:sys", "time:s", "time:a", "time:r",
-                            "acc:su", "nvdrv:a", "nvdrv:s", "nvdrv:t",
+                            "acc:su", "acc:aa", "nvdrv:a", "nvdrv:s", "nvdrv:t",
                             "friend:a", "friend:m", "friend:s", "prepo:a", "prepo:m", "prepo:s",
                             "nifm:a", "nifm:s", "bsd:a", "bsd:s", "bsdcfg", "hid:dbg", "hid:sys",
                             "caps:a", "caps:c", "caps:sc", "caps:ss", "pl:s",
@@ -1509,6 +2461,8 @@ public:
                             "nfc:sys", "nfp:sys", "audctl", "ntc",
                             "htc", "htc:tenv", "htcs:sys", "capmtp", "mig:usr",
                             "eupld:r", "banana", "stpl:sys",
+                            "wlan:lcl", "wlan:lg", "wlan:lga", "wlan:sg",
+                            "wlan:soc", "wlan:dtc", "wlan:p", "wlan:nd", "btdrv",
                         };
                         for (std::string_view priv : kPrivilegedServices) {
                             if (svc_name == priv) {

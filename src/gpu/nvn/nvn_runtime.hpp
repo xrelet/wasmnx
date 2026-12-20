@@ -244,6 +244,9 @@ public:
     GpuCmdWriter& CmdWriter() { return cmd_writer_; }
     const GpuCmdWriter& CmdWriter() const { return cmd_writer_; }
     std::vector<u8> DrainCommands() {
+        overflow_staging_drained_.clear();
+        overflow_staging_drained_.swap(overflow_staging_pending_);
+        overflow_slab_cursor_ = 0;
         upload_staging_cursor_ = 0;
         return cmd_writer_.Drain();
     }
@@ -270,6 +273,10 @@ public:
     void EnableUploadStaging(size_t bytes) {
         upload_staging_.assign(bytes, 0);
         upload_staging_cursor_ = 0;
+        upload_staging_enabled_ = (bytes > 0);
+        overflow_staging_pending_.clear();
+        overflow_staging_drained_.clear();
+        overflow_slab_cursor_ = 0;
     }
     void DeviceSetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device, i32 mode);
     i32  DeviceGetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device);
@@ -596,11 +603,16 @@ private:
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset,
                                    bool force_snapshot = false);
+    u8* AllocUploadStaging(size_t size);
     void FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo);
 
     GpuCmdWriter cmd_writer_;
+    bool upload_staging_enabled_ = false;
     std::vector<u8> upload_staging_;
     size_t upload_staging_cursor_ = 0;
+    std::vector<std::vector<u8>> overflow_staging_pending_;
+    std::vector<std::vector<u8>> overflow_staging_drained_;
+    size_t overflow_slab_cursor_ = 0;
     std::array<i32, 105> device_info_ = kNvnDeviceInfoValues;
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero

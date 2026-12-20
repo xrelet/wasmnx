@@ -129,6 +129,8 @@ enum class HostWindowEvent : u32 {
     TerminateApplication = 3,
     TerminateLibraryApplet = 4,
     AppletExited = 5,
+    StartupLogoDisappeared = 6,
+    ApplicationNotifyRunning = 7,
 };
 
 struct TvSettingsState {
@@ -159,6 +161,18 @@ struct NotificationSettingsState {
     u32 tail_minute = 0;
 };
 static_assert(sizeof(NotificationSettingsState) == 0x18);
+
+// Per-user Nintendo Switch account profile record (max 8 committed users)
+struct AccountProfileRecord {
+    std::array<u8, 16> uid{};
+    std::string nickname;
+    u64 last_edit_timestamp = 0;
+    u32 icon_id = 1;
+    u8 bg_color_id = 1;
+    std::array<u8, 16> mii_id{};
+    std::vector<u8> avatar_jpeg;  // defaults to kDefaultAvatarJpeg when empty
+    bool is_pending = false;      // true between BeginUserRegistration and CompleteUserRegistration
+};
 
 // Mutable Horizon System Settings & RTC/TimeZone state (persisted via browser JSON bridge)
 struct SystemSettingsState {
@@ -196,6 +210,9 @@ struct SystemSettingsState {
     i32 panel_crc_mode = 0;
     f32 vibration_master_volume = 1.0f;
     u32 account_settings_flags = 1u;  // bit 0 = SetSysUserSelectorFlag_SkipsIfSingleUser
+    u32 initial_launch_flags = 0x00010101u;  // bit 0=Completed, bit 8=UserAdded, bit 16=TimestampSet
+    i64 initial_launch_timestamp = 0;
+    std::vector<std::array<u8, 0x30>> eula_versions;  // stored via set:sys SetEulaVersions (cmd 22)
     std::array<u32, 5> audio_output_modes = {1, 1, 1, 1, 1};
     std::array<u8, 8> audio_volume_speaker = {0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0};
     std::array<u8, 8> audio_volume_headphone = {0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0};
@@ -244,6 +261,9 @@ public:
     void PushLibraryAppletInData(std::vector<u8> data);
     void UnpopLibraryAppletInData(std::vector<u8> data);
     std::optional<std::vector<u8>> PopLibraryAppletInData();
+    bool SeedDefaultStandaloneInDataIfNeeded(u64 program_id);
+    static std::vector<std::vector<u8>> BuildStandaloneAppletInData(u64 program_id, u32 theme_color,
+                                                                    const std::array<u8, 16>& active_uid);
 
     void PushLibraryAppletOutData(std::vector<u8> data);
     std::optional<std::vector<u8>> PopLibraryAppletOutData();
@@ -320,13 +340,114 @@ public:
     void SetOverlayHandlingTouch(bool handling) {
         overlay_handling_touch_.store(handling, std::memory_order_release);
     }
+    void SetOverlayRequiresGpu(bool requires_gpu) {
+        overlay_requires_gpu_.store(requires_gpu, std::memory_order_release);
+    }
     u32 OverlayStatusMask() const {
         u32 mask = 0;
         if (overlay_window_visible_.load(std::memory_order_acquire)) mask |= 1u;
         if (overlay_watching_short_home_.load(std::memory_order_acquire)) mask |= 2u;
         if (overlay_handling_touch_.load(std::memory_order_acquire)) mask |= 4u;
+        if (overlay_requires_gpu_.load(std::memory_order_acquire)) mask |= 8u;
         return mask;
     }
+
+    // Stock Nintendo Switch Boot Logo assets (NCA Section 2: NintendoLogo.png & StartupMovie.gif)
+    // served to overlayDisp via IOverlayFunctions cmds 2/40/41 and ns:am2 cmd 40.
+    void SetLogoAssets(u64 app_id, std::span<const u8> nintendo_png, std::span<const u8> startup_gif) {
+        std::lock_guard lock(applet_mutex_);
+        logo_app_id_ = app_id;
+        logo_nintendo_png_.assign(nintendo_png.begin(), nintendo_png.end());
+        logo_startup_gif_.assign(startup_gif.begin(), startup_gif.end());
+    }
+    u64 LogoApplicationId() const {
+        std::lock_guard lock(applet_mutex_);
+        return logo_app_id_;
+    }
+    std::vector<u8> CopyLogoNintendoPng() const {
+        std::lock_guard lock(applet_mutex_);
+        return logo_nintendo_png_;
+    }
+    std::vector<u8> CopyLogoStartupGif() const {
+        std::lock_guard lock(applet_mutex_);
+        return logo_startup_gif_;
+    }
+
+    // NACP per-application launch flags:
+    //   startup_user_account (0x3025): 0=None (defer user select), 1=Required, 2=RequiredWithNsa
+    //   logo_handling (0x30F1):        0=Auto (hide logo on proxy open), 1=Manual (wait for NotifyRunning)
+    void SetNacpLaunchFlags(u8 startup_user_account, u8 logo_handling) {
+        nacp_startup_user_account_.store(startup_user_account, std::memory_order_release);
+        nacp_logo_handling_.store(logo_handling, std::memory_order_release);
+    }
+    u8 NacpStartupUserAccount() const {
+        return nacp_startup_user_account_.load(std::memory_order_acquire);
+    }
+    u8 NacpLogoHandling() const {
+        return nacp_logo_handling_.load(std::memory_order_acquire);
+    }
+    void SetRequestedLaunchUserUid(const std::array<u8, 16>& uid) {
+        std::lock_guard lock(applet_mutex_);
+        requested_launch_user_uid_ = uid;
+        has_requested_launch_user_uid_ = !IsZeroUid(uid);
+    }
+    std::string ConsumeRequestedLaunchUserUidHex() {
+        std::lock_guard lock(applet_mutex_);
+        if (!has_requested_launch_user_uid_) return {};
+        has_requested_launch_user_uid_ = false;
+        auto uid = requested_launch_user_uid_;
+        requested_launch_user_uid_.fill(0);
+        return FormatUidHex(uid);
+    }
+    void SetExplicitPreselectedUser(bool has_preselected) {
+        has_explicit_preselected_user_.store(has_preselected, std::memory_order_release);
+    }
+    bool HasExplicitPreselectedUser() const {
+        return has_explicit_preselected_user_.load(std::memory_order_acquire);
+    }
+
+    // Home Button blocking (IApplicationFunctions 30..33, ICommonStateGetter 100,
+    // IHomeMenuFunctions::GetHomeButtonWriterLockAccessor, IAppletCommonFunctions 52).
+    void SetHomeButtonShortBlocked(bool blocked) {
+        home_button_short_blocked_.store(blocked, std::memory_order_release);
+    }
+    void SetHomeButtonLongBlocked(bool blocked) {
+        home_button_long_blocked_.store(blocked, std::memory_order_release);
+    }
+    void SetHomeButtonDoubleClickEnabled(bool enabled) {
+        home_button_double_click_.store(enabled, std::memory_order_release);
+    }
+    void SetHomeButtonWriterLocked(bool locked) {
+        home_button_writer_locked_.store(locked, std::memory_order_release);
+    }
+    bool IsHomeButtonDoubleClickEnabled() const {
+        return home_button_double_click_.load(std::memory_order_acquire);
+    }
+    bool IsHomeButtonShortBlocked() const {
+        return home_button_short_blocked_.load(std::memory_order_acquire) ||
+               home_button_writer_locked_.load(std::memory_order_acquire);
+    }
+    bool IsHomeButtonLongBlocked() const {
+        return home_button_long_blocked_.load(std::memory_order_acquire) ||
+               home_button_writer_locked_.load(std::memory_order_acquire);
+    }
+    u32 HomeButtonBlockMask() const {
+        u32 mask = 0;
+        if (IsHomeButtonShortBlocked()) mask |= 1u;
+        if (IsHomeButtonLongBlocked()) mask |= 2u;
+        if (home_button_writer_locked_.load(std::memory_order_acquire)) mask |= 4u;
+        return mask;
+    }
+
+    // ovln (Overlay Notification) queue for overlayDisp (e.g. tag 2000/2001 Home prohibited)
+    struct OvlnQueuedMessage {
+        std::array<u8, 0x80> raw{};
+        u64 flags = 0;
+        u64 tick = 0;
+    };
+    void RegisterOvlnReceiveEvent(std::shared_ptr<KWritableEvent> ev);
+    void PushOvlnMessage(u32 tag, std::span<const u8> payload = {}, u64 flags = 0);
+    bool PopOvlnMessage(OvlnQueuedMessage& out_msg);
 
     // Active system/library applet kind (e.g. 0x0F/0x03=qlaunch, 0x11=swkbd, 0x12=miiEdit, 0x10=playerSelect, 0x0C=controller, 0x0E=error)
     void SetSystemAppletKind(u32 applet_id) { system_applet_kind_ = applet_id; }
@@ -360,6 +481,22 @@ public:
     std::shared_ptr<KSharedMemory> HidSharedMemory() const { return hid_shmem_; }
     void SetPadInput(u32 controller_index, const HidPadInput& input);
     void SetTouchInput(bool active, u32 x, u32 y);
+    void SyncHidConnectionForOperationMode();
+    bool IsNpadConnected(u32 npad_index) const;
+    void DisconnectNpad(u32 npad_id);
+    void StartLrAssignmentMode();
+    void StopLrAssignmentMode();
+    void SetAssignSingleSlSr(bool enabled);
+    void SetNpadJoyAssignmentMode(u32 npad_id, u32 mode);
+    void MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2);
+    void SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2);
+    void RegisterHidStyleUpdateEvent(std::shared_ptr<KWritableEvent> ev);
+    void RegisterHidFooterUpdateEvent(std::shared_ptr<KWritableEvent> ev);
+    void RegisterHidHomeButtonEvent(std::shared_ptr<KWritableEvent> ev);
+    void PulseHomeButton();
+    void TickHomeButtonRelease();
+    void SignalHidStyleUpdateEvents();
+    void SignalHidFooterUpdateEvents();
 
     // Display / VI / Binder state
     KEventPair& VsyncEvent() { return vsync_event_; }
@@ -389,12 +526,42 @@ public:
 
     // Applet state
     u8 OperationMode() const { return operation_mode_; }
-    void SetOperationMode(u8 mode) { operation_mode_ = mode; }  // 0=Handheld, 1=Docked
+    void SetOperationMode(u8 mode);  // 0=Handheld, 1=Docked (syncs HID controller state)
 
-    // Default user UID (128-bit Switch account ID) & profile nickname
+    // Multi-Account Profile Store (up to 8 committed Switch user profiles)
+    static constexpr std::size_t kMaxAccounts = 8;
+    static bool IsZeroUid(const std::array<u8, 16>& uid);
+    static std::string FormatUidHex(const std::array<u8, 16>& uid);
+    static bool ParseUidHex(std::string_view hex, std::array<u8, 16>& out);
+
     std::array<u8, 16> DefaultUserId() const { return default_uid_; }
+    std::array<u8, 16> ActiveUserId() const;
+    std::array<u8, 16> LastOpenedUserId() const;
+    void SetLastOpenedUserId(const std::array<u8, 16>& uid);
     std::string AccountNickname() const;
     void SetAccountNickname(std::string nickname);
+
+    std::size_t CommittedUserCount() const;
+    bool HasCommittedUser(const std::array<u8, 16>& uid) const;
+    bool HasAnyUser(const std::array<u8, 16>& uid) const;
+    std::vector<std::array<u8, 16>> ListCommittedUserIds() const;
+    std::optional<AccountProfileRecord> GetUserProfile(const std::array<u8, 16>& uid) const;
+    Result BeginUserRegistration(std::array<u8, 16>& out_uid);
+    Result CompleteUserRegistration(const std::array<u8, 16>& uid, bool forcible = false);
+    Result CancelUserRegistration(const std::array<u8, 16>& uid);
+    Result DeleteUser(const std::array<u8, 16>& uid);
+    Result SetUserPosition(u32 pos, const std::array<u8, 16>& uid);
+    Result StoreUserProfile(const std::array<u8, 16>& uid,
+                            std::string_view nickname,
+                            u64 last_edit_timestamp,
+                            u32 icon_id,
+                            u8 bg_color_id,
+                            const std::array<u8, 16>& mii_id,
+                            const std::vector<u8>* avatar_jpeg = nullptr);
+    void RegisterAccountRegistrationNotifier(std::shared_ptr<KWritableEvent> ev);
+    void RegisterAccountStateChangeNotifier(std::shared_ptr<KWritableEvent> ev);
+    void RegisterAccountProfileUpdateNotifier(std::shared_ptr<KWritableEvent> ev);
+    void SignalAccountNotifiers(bool registration, bool state_change, bool profile_update);
 
     // Mutable System Settings & RTC/TimeZone persistence
     static u64 PackLanguageCode(std::string_view code);
@@ -470,7 +637,16 @@ private:
     bool hid_touch_panned_ = false;
     u64 hid_gesture_event_counter_ = 1;
     u64 hid_gesture_context_counter_ = 1;
-    std::mutex hid_mutex_;
+    u64 hid_home_button_counter_ = 1;
+    u32 hid_home_button_hold_frames_ = 0;
+    std::array<bool, 9> npad_connected_{false, false, false, false, false, false, false, false, true};
+    std::array<u32, 9> npad_joy_assignment_mode_{0, 0, 0, 0, 0, 0, 0, 0, 0};
+    bool lr_assignment_mode_ = false;
+    bool assign_single_sl_sr_ = false;
+    std::vector<std::weak_ptr<KWritableEvent>> hid_style_update_events_;
+    std::vector<std::weak_ptr<KWritableEvent>> hid_footer_update_events_;
+    std::vector<std::weak_ptr<KWritableEvent>> hid_home_button_events_;
+    mutable std::mutex hid_mutex_;
 
     KEventPair vsync_event_;
     KEventPair buffer_free_event_;
@@ -486,6 +662,7 @@ private:
     std::vector<InstalledTitleEntry> titles_;
     std::array<u8, 0x100> system_version_raw_{};
     std::deque<std::vector<u8>> lib_applet_in_data_;
+    bool lib_applet_in_data_ever_seeded_ = false;
     std::deque<std::vector<u8>> lib_applet_out_data_;
     std::deque<std::vector<u8>> lib_applet_interactive_in_;
     std::deque<std::vector<u8>> lib_applet_interactive_out_;
@@ -507,9 +684,24 @@ private:
     std::atomic<bool> running_application_active_{false};
     std::atomic<u64> attached_application_id_{0};
     std::atomic<u64> floating_application_id_{0};
-    std::atomic<bool> overlay_window_visible_{true};
+    std::atomic<bool> overlay_window_visible_{false};
     std::atomic<bool> overlay_watching_short_home_{false};
     std::atomic<bool> overlay_handling_touch_{false};
+    std::atomic<bool> overlay_requires_gpu_{false};
+    u64 logo_app_id_ = 0;
+    std::vector<u8> logo_nintendo_png_;
+    std::vector<u8> logo_startup_gif_;
+    std::atomic<u8> nacp_startup_user_account_{1};
+    std::atomic<u8> nacp_logo_handling_{0};
+    std::atomic<bool> has_explicit_preselected_user_{false};
+    std::array<u8, 16> requested_launch_user_uid_{};
+    bool has_requested_launch_user_uid_ = false;
+    std::atomic<bool> home_button_short_blocked_{false};
+    std::atomic<bool> home_button_long_blocked_{false};
+    std::atomic<bool> home_button_double_click_{false};
+    std::atomic<bool> home_button_writer_locked_{false};
+    std::deque<OvlnQueuedMessage> ovln_messages_;
+    std::vector<std::weak_ptr<KWritableEvent>> ovln_receive_events_;
     u32 system_applet_kind_ = 0;
     std::atomic<bool> lib_applet_exit_requested_{false};
 
@@ -521,7 +713,13 @@ private:
     std::shared_ptr<KSharedMemory> time_shmem_;
     u32 time_shmem_counter_ = 0;
     std::vector<std::weak_ptr<KWritableEvent>> time_op_events_;
-    std::string account_nickname_ = "WasmNX";
+    std::vector<AccountProfileRecord> accounts_;
+    std::array<u8, 16> active_uid_{};
+    std::array<u8, 16> last_opened_uid_{};
+    u64 next_uid_counter_ = 2;
+    std::vector<std::weak_ptr<KWritableEvent>> registration_notifiers_;
+    std::vector<std::weak_ptr<KWritableEvent>> state_change_notifiers_;
+    std::vector<std::weak_ptr<KWritableEvent>> profile_update_notifiers_;
     std::array<u8, 16> default_uid_{
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x57, 0x41, 0x53, 0x4D, 0x4E, 0x58, 0x00, 0x01

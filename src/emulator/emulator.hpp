@@ -196,7 +196,10 @@ public:
     bool ConsumeSettingsDirty();
 
     // GPU & Audio drains
-    std::vector<u8> DrainGpuCommands() { return gpu_.DrainCommandStream(); }
+    std::vector<u8> DrainGpuCommands() {
+        gles_.OnCommandsDrained();
+        return gpu_.DrainCommandStream();
+    }
     u32 DrainAudioFramesF32(f32* out_lr, u32 max_frames) {
         return services_.AudioRing().PopFramesF32(out_lr, max_frames);
     }
@@ -212,7 +215,12 @@ public:
     }
     const std::string& LastError() const { return last_error_; }
 
+    // Extracted NCA Section 2 boot logo assets (NintendoLogo.png & StartupMovie.gif)
+    const std::vector<u8>& LoadedLogoNintendoPng() const { return loaded_logo_png_; }
+    const std::vector<u8>& LoadedLogoStartupGif() const { return loaded_logo_gif_; }
+
 private:
+    bool ExtractLoadedNspLogos(bool allow_async_retry);
     bool LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,
                                const std::vector<std::vector<u8>>& raw_nsos,
                                u64 program_id, u64 stack_size);
@@ -240,6 +248,7 @@ private:
         LoadNsos,
         OpenRomFs,
         MountRomFs,
+        LoadLogo,
         Finalize,
         Done,
     };
@@ -278,6 +287,8 @@ private:
 
     u64 svc_count_ = 0;
     u64 interpose_count_ = 0;
+    std::vector<u8> loaded_logo_png_;
+    std::vector<u8> loaded_logo_gif_;
     bool gl_vk_scratch_mapped_ = false;
     bool trace_ = false;
     std::string last_error_;

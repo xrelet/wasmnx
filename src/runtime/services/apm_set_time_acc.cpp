@@ -943,6 +943,22 @@ public:
                 if (ctx.req.command_id == 3) {
                     fv[5] = 0;
                 }
+                // Atmosphere setsys_mitm-style custom display_version for qlaunch & maintenanceMenu
+                const u64 pid = ctx.kernel.Process().ProgramId();
+                if (pid == 0x0100000000001000ULL || pid == 0x0100000000001015ULL) {
+                    char base_ver[0x19]{};
+                    std::memcpy(base_ver, fv.data() + 0x68, 0x18);
+                    base_ver[0x18] = '\0';
+                    std::string ver(base_ver);
+                    if (ver.find("|WasmNX") == std::string::npos) {
+                        std::string formatted = ver + "|WasmNX 0.1";
+                        if (formatted.size() > 0x17) {
+                            formatted.resize(0x17);
+                        }
+                        std::memset(fv.data() + 0x68, 0, 0x18);
+                        std::memcpy(fv.data() + 0x68, formatted.data(), formatted.size());
+                    }
+                }
                 if (ctx.OutPointerSize(0) > 0) {
                     ctx.WriteOutPointer(fv.data(), fv.size(), 0);
                 } else {
@@ -1032,11 +1048,23 @@ public:
                 return svc_result::kSuccess;
             }
             case 21: {  // GetEulaVersions -> (i32 count, OutBuf EulaVersion[0x30])
+                const auto s = services_.SnapshotSystemSettings();
                 const u64 out_cap = ctx.OutAutoBufferSize(0);
                 const std::size_t max_entries = static_cast<std::size_t>(out_cap / sizeof(EulaVersionStruct));
+                if (!s.eula_versions.empty()) {
+                    const std::size_t count = std::min(max_entries, s.eula_versions.size());
+                    if (count > 0) {
+                        ctx.WriteOutAutoBuffer(s.eula_versions.data(), count * sizeof(EulaVersionStruct), 0);
+                    }
+                    ctx.resp.Push<i32>(static_cast<i32>(count));
+                    return svc_result::kSuccess;
+                }
+                if ((s.initial_launch_flags & 1u) == 0u) {
+                    ctx.resp.Push<i32>(0);
+                    return svc_result::kSuccess;
+                }
                 const std::size_t count = std::min<std::size_t>(max_entries, 5);
                 if (count > 0) {
-                    const auto s = services_.SnapshotSystemSettings();
                     std::vector<EulaVersionStruct> entries(count);
                     const i64 posix_now = services_.CurrentPosixSeconds();
                     const i64 steady_now = services_.CurrentSteadySeconds();
@@ -1053,8 +1081,19 @@ public:
                 ctx.resp.Push<i32>(static_cast<i32>(count));
                 return svc_result::kSuccess;
             }
-            case 22:  // SetEulaVersions
+            case 22: {  // SetEulaVersions(InBuf EulaVersion[0x30][])
+                const auto raw = ctx.ReadInAutoBuffer(0);
+                const std::size_t count = std::min<std::size_t>(raw.size() / sizeof(EulaVersionStruct), 32);
+                std::vector<std::array<u8, 0x30>> entries(count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    std::memcpy(entries[i].data(), raw.data() + i * sizeof(EulaVersionStruct),
+                                sizeof(EulaVersionStruct));
+                }
+                services_.MutateSystemSettings([&](SystemSettingsState& s) {
+                    s.eula_versions = std::move(entries);
+                }, /*mark_dirty=*/true);
                 return svc_result::kSuccess;
+            }
             case 23: {  // GetColorSetId -> u32 (0 = BasicWhite, 1 = BasicBlack)
                 ctx.resp.Push<u32>(static_cast<u32>(services_.ColorSetId()));
                 return svc_result::kSuccess;
@@ -1341,14 +1380,26 @@ public:
                 return svc_result::kSuccess;
             }
             case 75: {  // GetInitialLaunchSettings -> InitialLaunchSettings (0x20 bytes)
+                const auto s = services_.SnapshotSystemSettings();
                 InitialLaunchSettingsStruct init{};
-                init.timestamp.time_point = services_.CurrentSteadySeconds();
-                init.timestamp.clock_source_id = services_.SnapshotSystemSettings().clock_source_id;
+                init.flags = s.initial_launch_flags;
+                init.timestamp.time_point = s.initial_launch_timestamp
+                                                ? s.initial_launch_timestamp
+                                                : services_.CurrentSteadySeconds();
+                init.timestamp.clock_source_id = s.clock_source_id;
                 ctx.resp.Push(init);
                 return svc_result::kSuccess;
             }
-            case 76:  // SetInitialLaunchSettings
+            case 76: {  // SetInitialLaunchSettings(InitialLaunchSettings 0x20 bytes)
+                InitialLaunchSettingsStruct init{};
+                if (ctx.req.ReadArg(0, init)) {
+                    services_.MutateSystemSettings([init](SystemSettingsState& s) {
+                        s.initial_launch_flags = init.flags;
+                        s.initial_launch_timestamp = init.timestamp.time_point;
+                    }, /*mark_dirty=*/true);
+                }
                 return svc_result::kSuccess;
+            }
             case 77: {  // GetDeviceNickName -> OutBuf(0x80)
                 std::array<u8, 0x80> nick{};
                 const std::string cur = services_.DeviceNickname();
@@ -1388,7 +1439,8 @@ public:
                 return svc_result::kSuccess;
             }
             case 90: {  // GetMiiAuthorId -> Uuid (16 bytes)
-                auto uid = services_.DefaultUserId();
+                auto uid = services_.ActiveUserId();
+                if (HorizonServices::IsZeroUid(uid)) uid = services_.DefaultUserId();
                 ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uid.begin(), uid.end());
                 return svc_result::kSuccess;
             }
@@ -2108,7 +2160,7 @@ private:
 };
 
 // ============================================================================
-// acc:u0 / acc:u1 / acc:su
+// acc:u0 / acc:u1 / acc:su / acc:aa
 // ============================================================================
 struct AccountProfileBase {
     std::array<u8, 16> uid{};
@@ -2117,19 +2169,53 @@ struct AccountProfileBase {
 };
 static_assert(sizeof(AccountProfileBase) == 0x38);
 
-AccountProfileBase MakeAccountProfileBase(const HorizonServices& services, std::array<u8, 16> uid) {
+struct AccountUserData {
+    u32 reserved_00 = 0;
+    u32 icon_id = 1;
+    u8 bg_color_id = 1;
+    u8 reserved_09[7]{};
+    std::array<u8, 16> mii_id{};
+    u8 reserved_20[0x60]{};
+};
+static_assert(sizeof(AccountUserData) == 0x80);
+
+AccountProfileBase MakeAccountProfileBaseFromRecord(const AccountProfileRecord& rec) {
     AccountProfileBase base{};
-    base.uid = uid;
-    std::string nick = services.AccountNickname();
-    if (nick.empty()) nick = "WasmNX";
-    std::size_t n = std::min<std::size_t>(nick.size(), sizeof(base.nickname) - 1);
+    base.uid = rec.uid;
+    base.last_edit_timestamp = rec.last_edit_timestamp;
+    const std::string& nick = rec.nickname.empty() ? std::string("WasmNX") : rec.nickname;
+    const std::size_t n = std::min<std::size_t>(nick.size(), sizeof(base.nickname) - 1);
     std::memcpy(base.nickname, nick.data(), n);
     return base;
 }
 
+AccountUserData MakeAccountUserDataFromRecord(const AccountProfileRecord& rec) {
+    AccountUserData ud{};
+    ud.icon_id = rec.icon_id;
+    ud.bg_color_id = rec.bg_color_id;
+    ud.mii_id = rec.mii_id;
+    return ud;
+}
+
 class AccountNotifierService final : public IService {
 public:
-    AccountNotifierService() : event_(KEventPair::Create(false)) {}
+    enum class Kind { Registration, StateChange, ProfileUpdate };
+
+    AccountNotifierService(HorizonServices& services, Kind kind)
+        : event_(KEventPair::Create(false)) {
+        switch (kind) {
+            case Kind::Registration:
+                services.RegisterAccountRegistrationNotifier(event_.writable);
+                break;
+            case Kind::StateChange:
+                services.RegisterAccountStateChangeNotifier(event_.writable);
+                break;
+            case Kind::ProfileUpdate:
+                services.RegisterAccountProfileUpdateNotifier(event_.writable);
+                break;
+        }
+    }
+
     const char* Name() const override { return "acc::INotifier"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -2178,46 +2264,101 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // Get -> out ProfileBase + OutPointer(0x80 UserData)
-                AccountProfileBase base = MakeAccountProfileBase(services_, uid_);
+                auto rec = services_.GetUserProfile(uid_);
+                if (!rec) return acc_result::kUserNotFound;
+                AccountProfileBase base = MakeAccountProfileBaseFromRecord(*rec);
                 ctx.resp.Push(base);
-                std::array<u8, 0x80> user_data{};
+                AccountUserData ud = MakeAccountUserDataFromRecord(*rec);
                 if (ctx.OutPointerSize(0) > 0) {
-                    ctx.WriteOutPointer(user_data.data(), user_data.size(), 0);
+                    ctx.WriteOutPointer(&ud, sizeof(ud), 0);
                 } else {
-                    ctx.WriteOutAutoBuffer(user_data.data(), user_data.size(), 0);
+                    ctx.WriteOutAutoBuffer(&ud, sizeof(ud), 0);
                 }
                 return svc_result::kSuccess;
             }
             case 1: {  // GetBase -> out ProfileBase
-                AccountProfileBase base = MakeAccountProfileBase(services_, uid_);
+                auto rec = services_.GetUserProfile(uid_);
+                if (!rec) return acc_result::kUserNotFound;
+                AccountProfileBase base = MakeAccountProfileBaseFromRecord(*rec);
                 ctx.resp.Push(base);
                 return svc_result::kSuccess;
             }
             case 10: {  // GetImageSize -> u32
-                ctx.resp.Push<u32>(static_cast<u32>(kDefaultAvatarJpeg.size()));
+                auto rec = services_.GetUserProfile(uid_);
+                if (!rec) return acc_result::kUserNotFound;
+                const std::size_t sz = rec->avatar_jpeg.empty()
+                                           ? kDefaultAvatarJpeg.size()
+                                           : rec->avatar_jpeg.size();
+                ctx.resp.Push<u32>(static_cast<u32>(sz));
                 return svc_result::kSuccess;
             }
             case 11: {  // LoadImage -> u32
+                auto rec = services_.GetUserProfile(uid_);
+                if (!rec) return acc_result::kUserNotFound;
+                const u8* img_ptr = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.data() : rec->avatar_jpeg.data();
+                const std::size_t img_sz = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.size() : rec->avatar_jpeg.size();
                 const u64 cap = ctx.OutAutoBufferSize(0);
-                const std::size_t n = std::min<std::size_t>(kDefaultAvatarJpeg.size(), static_cast<std::size_t>(cap));
+                const std::size_t n = std::min<std::size_t>(img_sz, static_cast<std::size_t>(cap));
                 if (n > 0) {
-                    ctx.WriteOutAutoBuffer(kDefaultAvatarJpeg.data(), n, 0);
+                    ctx.WriteOutAutoBuffer(img_ptr, n, 0);
                 }
                 ctx.resp.Push<u32>(static_cast<u32>(n));
                 return svc_result::kSuccess;
             }
             case 100:    // IProfileEditor::Store(ProfileBase, InPointer UserData)
-            case 101: {  // IProfileEditor::StoreWithImage(ProfileBase, InPointer UserData, InBuf Image)
-                if (editor_) {
-                    AccountProfileBase base{};
-                    if (ctx.req.ReadArg(0, base)) {
-                        base.nickname[sizeof(base.nickname) - 1] = '\0';
-                        if (base.nickname[0] != '\0') {
-                            services_.SetAccountNickname(base.nickname);
-                        }
+            case 101: {  // IProfileEditor::StoreWithImage(ProfileBase, InPointer UserData, InAutoBuffer Image)
+                if (!editor_) return svc_result::kSuccess;
+                auto existing = services_.GetUserProfile(uid_);
+                if (!existing) return acc_result::kUserNotFound;
+
+                AccountProfileBase base{};
+                std::string nick = existing->nickname;
+                u64 ts = existing->last_edit_timestamp;
+                if (ctx.req.ReadArg(0, base)) {
+                    base.nickname[sizeof(base.nickname) - 1] = '\0';
+                    if (base.nickname[0] != '\0') {
+                        nick = base.nickname;
+                    }
+                    if (base.last_edit_timestamp != 0) {
+                        ts = base.last_edit_timestamp;
                     }
                 }
-                return svc_result::kSuccess;
+
+                std::vector<u8> ud_bytes;
+                std::vector<u8> img_bytes;
+                if (ctx.req.command_id == 100) {
+                    ud_bytes = ctx.ReadInPointer(0);
+                    if (ud_bytes.empty()) ud_bytes = ctx.ReadInBuffer(0);
+                } else {
+                    if (!ctx.req.send_statics.empty()) {
+                        ud_bytes = ctx.ReadInPointer(0);
+                        if (!ctx.req.send_buffers.empty()) {
+                            img_bytes = ctx.ReadInBuffer(0);
+                        } else if (ctx.req.send_statics.size() > 1) {
+                            img_bytes = ctx.ReadInPointer(1);
+                        }
+                    } else if (ctx.req.send_buffers.size() >= 2) {
+                        ud_bytes = ctx.ReadInBuffer(0);
+                        img_bytes = ctx.ReadInBuffer(1);
+                    } else {
+                        img_bytes = ctx.ReadInAutoBuffer(0);
+                    }
+                }
+
+                u32 icon_id = existing->icon_id;
+                u8 bg_color_id = existing->bg_color_id;
+                std::array<u8, 16> mii_id = existing->mii_id;
+                if (ud_bytes.size() >= 0x20) {
+                    AccountUserData ud{};
+                    std::memcpy(&ud, ud_bytes.data(), std::min(ud_bytes.size(), sizeof(ud)));
+                    icon_id = ud.icon_id;
+                    bg_color_id = ud.bg_color_id;
+                    mii_id = ud.mii_id;
+                }
+
+                return services_.StoreUserProfile(
+                    uid_, nick, ts, icon_id, bg_color_id, mii_id,
+                    (ctx.req.command_id == 101 && !img_bytes.empty()) ? &img_bytes : nullptr);
             }
             default:
                 return svc_result::kSuccess;
@@ -2239,6 +2380,7 @@ public:
         switch (ctx.req.command_id) {
             case 0:    // CheckAvailability
             case 160:  // StoreOpenContext
+            case 203:  // DeleteRegistrationInfoLocally
                 return svc_result::kSuccess;
             case 1:    // GetAccountId -> u64
             case 120:  // GetNintendoAccountId -> u64
@@ -2246,6 +2388,8 @@ public:
                 return svc_result::kSuccess;
             case 2:    // EnsureIdTokenCacheAsync -> IAsyncContext
             case 140:  // SyncAccountInfoAsync -> IAsyncContext
+            case 201:  // RegisterAsync -> IAsyncContext
+            case 202:  // UnregisterAsync -> IAsyncContext
                 return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
             case 3: {  // LoadIdTokenCache -> u32 size
                 ctx.resp.Push<u32>(0);
@@ -2257,7 +2401,8 @@ public:
                 ctx.WriteOutPointer(cache.data(), cache.size(), 0);
                 return svc_result::kSuccess;
             }
-            case 200: {  // IsLinkedWithNintendoAccount -> bool
+            case 200:    // IAdministrator::IsRegistered / IManager::IsLinkedWithNintendoAccount -> bool(false)
+            case 250: {  // IAdministrator::IsLinkedWithNintendoAccount -> bool(false)
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             }
@@ -2270,6 +2415,30 @@ private:
     const char* name_;
 };
 
+class BaasAccessTokenAccessorService final : public IService {
+public:
+    const char* Name() const override { return "acc:aa"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:   // EnsureCacheAsync(Uid) -> IAsyncContext
+            case 50:  // RegisterNotificationTokenAsync -> IAsyncContext
+            case 51:  // UnregisterNotificationTokenAsync -> IAsyncContext
+                return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
+            case 1: {  // LoadCache(Uid) -> u32 size
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 2: {  // GetDeviceAccountId(Uid) -> u64
+                ctx.resp.Push<u64>(0x0000000100000001ULL);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
 class AccountService final : public IService {
 public:
     AccountService(HorizonServices& services, const char* name, bool is_system_service)
@@ -2277,30 +2446,35 @@ public:
     const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
-        auto uid = services_.DefaultUserId();
-        auto write_single_uid = [&]() {
-            u64 cap = ctx.OutPointerSize(0);
-            if (cap == 0) cap = ctx.OutAutoBufferSize(0);
-            if (cap >= 16) {
-                std::vector<u8> buf(static_cast<std::size_t>(cap), 0);
-                std::memcpy(buf.data(), uid.data(), 16);
-                if (ctx.OutPointerSize(0) > 0) {
-                    ctx.WriteOutPointer(buf.data(), buf.size(), 0);
-                } else {
-                    ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
-                }
+        auto write_committed_uids = [&]() {
+            const bool use_ptr = (ctx.OutPointerSize(0) > 0);
+            const u64 cap = use_ptr ? ctx.OutPointerSize(0) : ctx.OutAutoBufferSize(0);
+            if (cap == 0) return;
+            const std::size_t buf_sz = static_cast<std::size_t>(std::min<u64>(cap, 65536ULL));
+            std::vector<u8> buf(buf_sz, 0);
+            const auto uids = services_.ListCommittedUserIds();
+            const std::size_t max_uids = std::min<std::size_t>(
+                std::min<std::size_t>(uids.size(), HorizonServices::kMaxAccounts),
+                buf_sz / 16u);
+            for (std::size_t i = 0; i < max_uids; ++i) {
+                std::memcpy(buf.data() + i * 16u, uids[i].data(), 16u);
+            }
+            if (use_ptr) {
+                ctx.WriteOutPointer(buf.data(), buf.size(), 0);
+            } else {
+                ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
             }
         };
 
         switch (ctx.req.command_id) {
-            case 0: {  // GetUserCount -> i32
-                ctx.resp.Push<i32>(1);
+            case 0: {  // GetUserCount -> i32 (0..8 committed users)
+                ctx.resp.Push<i32>(static_cast<i32>(services_.CommittedUserCount()));
                 return svc_result::kSuccess;
             }
             case 1: {  // GetUserExistence(Uid) -> bool
                 std::array<u8, 16> q{};
                 ctx.req.ReadArg(0, q);
-                ctx.resp.Push<u8>(q == uid ? 1 : 0);
+                ctx.resp.Push<u8>(services_.HasCommittedUser(q) ? 1u : 0u);
                 return svc_result::kSuccess;
             }
             case 2:    // ListAllUsers
@@ -2308,51 +2482,76 @@ public:
             case 60:   // ListOpenContextStoredUsers (acc:u1/su)
             case 131:  // ListOpenContextStoredUsers
             case 141: {  // ListQualifiedUsers (acc:u0)
-                write_single_uid();
+                write_committed_uids();
                 return svc_result::kSuccess;
             }
-            case 4: {   // GetLastOpenedUser -> Uid (16 bytes)
+            case 4: {   // GetLastOpenedUser -> Uid (16 bytes; all-zero if 0 users)
+                const auto uid = services_.LastOpenedUserId();
                 ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uid.begin(), uid.end());
+                return svc_result::kSuccess;
+            }
+            case 5: {  // GetProfile(Uid) -> IProfile
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                if (!services_.HasAnyUser(q)) {
+                    return acc_result::kUserNotFound;
+                }
+                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, q, false));
+            }
+            case 6: {  // GetProfileDigest(Uid) -> 16 bytes
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                if (!services_.HasAnyUser(q)) {
+                    return acc_result::kUserNotFound;
+                }
+                ctx.resp.PushZero(16);
+                return svc_result::kSuccess;
+            }
+            case 50: {  // IsUserRegistrationRequestPermitted -> bool
+                const bool permitted =
+                    is_system_service_ && (services_.CommittedUserCount() < HorizonServices::kMaxAccounts);
+                ctx.resp.Push<u8>(permitted ? 1u : 0u);
                 return svc_result::kSuccess;
             }
             case 51:    // TrySelectUserWithoutInteractionDeprecated -> Uid (16 bytes)
             case 52: {  // TrySelectUserWithoutInteraction (19.0.0+) -> Uid (16 bytes)
-                if ((services_.SnapshotSystemSettings().account_settings_flags & 1u) != 0u) {
-                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uid.begin(), uid.end());
+                const auto uids = services_.ListCommittedUserIds();
+                const bool skip = (services_.SnapshotSystemSettings().account_settings_flags & 1u) != 0u;
+                if (uids.size() == 1 && skip) {
+                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uids[0].begin(), uids[0].end());
                 } else {
                     ctx.resp.PushZero(16);
                 }
                 return svc_result::kSuccess;
             }
-            case 5: {  // GetProfile(Uid) -> IProfile
-                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, uid, false));
-            }
-            case 6: {  // GetProfileDigest(Uid) -> 16 bytes
-                ctx.resp.PushZero(16);
-                return svc_result::kSuccess;
-            }
-            case 50: {  // IsUserRegistrationRequestPermitted -> bool
-                ctx.resp.Push<u8>(1);
-                return svc_result::kSuccess;
-            }
             case 100: {  // acc:u0 InitializeApplicationInfo; acc:u1/su GetUserRegistrationNotifier
                 if (is_system_service_) {
-                    return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+                    return ctx.PushInterface(std::make_shared<AccountNotifierService>(
+                        services_, AccountNotifierService::Kind::Registration));
                 }
                 return svc_result::kSuccess;
             }
-            case 101: {  // acc:u0 GetBaasAccountManagerForApplication; acc:u1/su GetUserStateChangeNotifier
+            case 101: {  // acc:u0 GetBaasAccountManagerForApplication(Uid); acc:u1/su GetUserStateChangeNotifier
                 if (is_system_service_) {
-                    return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+                    return ctx.PushInterface(std::make_shared<AccountNotifierService>(
+                        services_, AccountNotifierService::Kind::StateChange));
+                }
+                std::array<u8, 16> q{};
+                if (ctx.req.ReadArg(0, q) && services_.HasCommittedUser(q)) {
+                    services_.SetLastOpenedUserId(q);
                 }
                 return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForApplication"));
             }
             case 102: {  // GetBaasAccountManagerForSystemService(Uid) -> IManagerForSystemService
                 return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForSystemService"));
             }
-            case 103:    // GetBaasUserAvailabilityChangeNotifier -> INotifier
+            case 103: {  // GetBaasUserAvailabilityChangeNotifier -> INotifier
+                return ctx.PushInterface(std::make_shared<AccountNotifierService>(
+                    services_, AccountNotifierService::Kind::StateChange));
+            }
             case 104: {  // GetProfileUpdateNotifier(Uid) -> INotifier
-                return ctx.PushInterface(std::make_shared<AccountNotifierService>());
+                return ctx.PushInterface(std::make_shared<AccountNotifierService>(
+                    services_, AccountNotifierService::Kind::ProfileUpdate));
             }
             case 105: {  // CheckNetworkServiceAvailabilityAsync -> IAsyncContext
                 return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
@@ -2361,12 +2560,6 @@ public:
             case 111:  // ClearSaveDataThumbnail
             case 112:  // LoadSaveDataThumbnail
             case 160:  // InitializeApplicationInfoV2
-            case 200:  // BeginUserRegistration
-            case 201:  // CompleteUserRegistration
-            case 202:  // CancelUserRegistration
-            case 203:  // DeleteUser
-            case 204:  // SetUserPosition
-            case 206:  // CompleteUserRegistrationForcibly
             case 299:  // SuspendBackgroundDaemon
                 return svc_result::kSuccess;
             case 113: {  // GetSaveDataThumbnailExistence -> bool
@@ -2377,7 +2570,7 @@ public:
                 return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForApplication"));
             case 140: {  // acc:u0 InitializeApplicationInfoRestricted; acc:u1/su ListQualifiedUsers
                 if (is_system_service_) {
-                    write_single_uid();
+                    write_committed_uids();
                 }
                 return svc_result::kSuccess;
             }
@@ -2391,8 +2584,50 @@ public:
                 ctx.resp.Push<u64>(0);
                 return svc_result::kSuccess;
             }
+            case 200: {  // BeginUserRegistration -> Uid (16 bytes)
+                std::array<u8, 16> new_uid{};
+                Result r = services_.BeginUserRegistration(new_uid);
+                if (r.IsFailure()) return r;
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), new_uid.begin(), new_uid.end());
+                return svc_result::kSuccess;
+            }
+            case 201: {  // CompleteUserRegistration(Uid)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                return services_.CompleteUserRegistration(q, false);
+            }
+            case 202: {  // CancelUserRegistration(Uid)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                return services_.CancelUserRegistration(q);
+            }
+            case 203: {  // DeleteUser(Uid)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                return services_.DeleteUser(q);
+            }
+            case 204: {  // SetUserPosition(u32 pos, pad u32, Uid)
+                const u32 pos = ctx.req.ReadArgOr<u32>(0, 0);
+                std::array<u8, 16> q{};
+                if (ctx.req.raw_data.size() >= 24) {
+                    ctx.req.ReadArg(8, q);
+                } else {
+                    ctx.req.ReadArg(4, q);
+                }
+                return services_.SetUserPosition(pos, q);
+            }
             case 205: {  // GetProfileEditor(Uid) -> IProfileEditor
-                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, uid, true));
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                if (!services_.HasAnyUser(q)) {
+                    return acc_result::kUserNotFound;
+                }
+                return ctx.PushInterface(std::make_shared<AccountProfileService>(services_, q, true));
+            }
+            case 206: {  // CompleteUserRegistrationForcibly(Uid)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                return services_.CompleteUserRegistration(q, true);
             }
             case 250: {  // GetBaasAccountAdministrator(Uid) -> IAdministrator
                 return ctx.PushInterface(std::make_shared<AccountManagerService>("IAdministrator"));
@@ -2429,6 +2664,9 @@ void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& servi
         kernel.RegisterService("time:r", [&services]() { return std::make_shared<TimeStaticService>(services, "time:r"); });
         kernel.RegisterService("acc:su", [&services]() {
             return std::make_shared<AccountService>(services, "acc:su", true);
+        });
+        kernel.RegisterService("acc:aa", []() {
+            return std::make_shared<BaasAccessTokenAccessorService>();
         });
     }
 }

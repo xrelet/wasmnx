@@ -628,7 +628,8 @@ public:
                 info.save_id_unknown = 1;
                 info.space = 1;  // User
                 info.type = 1;   // Account
-                info.user_id = services.DefaultUserId();
+                auto active_uid = services.ActiveUserId();
+                info.user_id = HorizonServices::IsZeroUid(active_uid) ? services.DefaultUserId() : active_uid;
                 info.save_id = 0;
                 info.title_id = active_program_id;
                 info.save_image_size = std::max<u64>(total_bytes, 0x4000ULL);

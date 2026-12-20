@@ -120,7 +120,15 @@ u64 ActiveMainApplicationId(HorizonServices& services, HorizonKernel& kernel) {
 
 class LockAccessorService final : public IService {
 public:
-    LockAccessorService() : event_(KEventPair::Create(true)) {}
+    explicit LockAccessorService(HorizonServices* services = nullptr, bool is_home_writer_lock = false)
+        : services_(services),
+          is_home_writer_lock_(is_home_writer_lock),
+          event_(KEventPair::Create(true)) {}
+    ~LockAccessorService() override {
+        if (is_home_writer_lock_ && services_ && locked_) {
+            services_->SetHomeButtonWriterLocked(false);
+        }
+    }
     const char* Name() const override { return "ILockAccessor"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -128,6 +136,9 @@ public:
             case 1: {  // TryLock(bool return_handle) -> (bool is_locked, CopyHandle event)
                 bool return_handle = ctx.req.ReadArgOr<u8>(0, 0) != 0;
                 locked_ = true;
+                if (is_home_writer_lock_ && services_) {
+                    services_->SetHomeButtonWriterLocked(true);
+                }
                 if (event_.writable) event_.writable->Signal();
                 ctx.resp.Push<u8>(1);
                 if (return_handle) {
@@ -137,6 +148,9 @@ public:
             }
             case 2: {  // Unlock
                 locked_ = false;
+                if (is_home_writer_lock_ && services_) {
+                    services_->SetHomeButtonWriterLocked(false);
+                }
                 if (event_.writable) event_.writable->Signal();
                 return svc_result::kSuccess;
             }
@@ -152,6 +166,8 @@ public:
     }
 
 private:
+    HorizonServices* services_ = nullptr;
+    bool is_home_writer_lock_ = false;
     KEventPair event_;
     bool locked_ = false;
 };
@@ -400,7 +416,12 @@ public:
             case 30:  // GetHomeButtonReaderLockAccessor -> ILockAccessor
             case 31:  // GetReaderLockAccessorEx -> ILockAccessor
             case 32:  // GetWriterLockAccessorEx -> ILockAccessor
-                return ctx.PushInterface(std::make_shared<LockAccessorService>());
+                return ctx.PushInterface(std::make_shared<LockAccessorService>(&services_, false));
+            case 100: {  // SetHandlingHomeButtonShortPressedEnabled(bool enabled)
+                // Controls whether this applet handles DetectShortPressingHomeButton itself;
+                // it does NOT block the HOME button (blocking uses IApplicationFunctions cmds 30..33).
+                return svc_result::kSuccess;
+            }
             case 50:  // IsVrModeEnabled -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -1001,9 +1022,11 @@ public:
             case 21: {  // GetPopFromGeneralChannelEvent -> CopyHandle
                 return ctx.PushCopyHandle(state_->general_channel_event.readable);
             }
-            case 30:    // GetHomeButtonWriterLockAccessor
+            case 30: {  // GetHomeButtonWriterLockAccessor
+                return ctx.PushInterface(std::make_shared<LockAccessorService>(&services_, true));
+            }
             case 31: {  // GetWriterLockAccessorEx
-                return ctx.PushInterface(std::make_shared<LockAccessorService>());
+                return ctx.PushInterface(std::make_shared<LockAccessorService>(&services_, false));
             }
             case 40: {  // IsSleepEnabled -> bool (false)
                 ctx.resp.Push<u8>(0);
@@ -1157,13 +1180,39 @@ public:
                 return svc_result::kSuccess;
             case 30:   // GetResult
             case 110:  // TerminateAllLibraryApplets
-            case 121:  // PushLaunchParameter
-            case 130:  // SetUsers
             case 150:  // ReportApplicationExitTimeout
             case 160:  // SetApplicationAttribute
             case 180:  // PushApplicationParameter
             case 190:  // UnregisterApplication
                 return svc_result::kSuccess;
+            case 121: {  // PushLaunchParameter(u32 kind, IStorage)
+                const u32 kind = ctx.req.ReadArgOr<u32>(0, 0);
+                if (kind == 2) {  // LaunchParameterKind::PreselectedUser
+                    if (auto bytes = ExtractStorageBytes(ctx, 0); bytes && bytes->size() >= 24) {
+                        u32 magic = 0;
+                        u32 selected = 0;
+                        std::memcpy(&magic, bytes->data() + 0, 4);
+                        std::memcpy(&selected, bytes->data() + 4, 4);
+                        if (magic == 0xC79497CAu && selected != 0) {
+                            std::array<u8, 16> uid{};
+                            std::memcpy(uid.data(), bytes->data() + 8, 16);
+                            services_.SetRequestedLaunchUserUid(uid);
+                        }
+                    }
+                }
+                return svc_result::kSuccess;
+            }
+            case 130: {  // SetUsers(bool, InArray<Uid>)
+                const auto raw = ctx.ReadInAutoBuffer(0);
+                if (raw.size() >= 16) {
+                    std::array<u8, 16> uid{};
+                    std::memcpy(uid.data(), raw.data(), 16);
+                    if (!HorizonServices::IsZeroUid(uid)) {
+                        services_.SetRequestedLaunchUserUid(uid);
+                    }
+                }
+                return svc_result::kSuccess;
+            }
             case 111:  // AreAnyLibraryAppletsLeft -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -1196,9 +1245,13 @@ public:
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             case 140: {  // GetDesirableUids -> (u32 count, OutAutoBuffer Uid[])
-                auto uid = services_.DefaultUserId();
-                ctx.WriteOutAutoBuffer(uid.data(), uid.size(), 0);
-                ctx.resp.Push<u32>(1);
+                const auto uids = services_.ListCommittedUserIds();
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(uids.size(), static_cast<std::size_t>(cap / 16u));
+                if (n > 0) {
+                    ctx.WriteOutAutoBuffer(uids.data(), n * 16u, 0);
+                }
+                ctx.resp.Push<u32>(static_cast<u32>(n));
                 return svc_result::kSuccess;
             }
             default:
@@ -1264,7 +1317,11 @@ public:
             case 11:  // WriteThemeStorage
             case 20:  // PushToAppletBoundChannel
             case 42:  // SetDisplayMagnification
-            case 50:  // SetHomeButtonDoubleClickEnabled
+            case 50: {  // SetHomeButtonDoubleClickEnabled(bool enabled)
+                const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetHomeButtonDoubleClickEnabled(enabled);
+                return svc_result::kSuccess;
+            }
             case 70:  // SetCpuBoostRequestPriority
             case 80:  // SetHandlingCaptureButtonShortPressedMessageEnabledForApplet
             case 81:  // SetHandlingCaptureButtonLongPressedMessageEnabledForApplet
@@ -1286,16 +1343,24 @@ public:
                 ctx.resp.Push<i32>(720);
                 return svc_result::kSuccess;
             }
-            case 51:  // GetHomeButtonDoubleClickEnabled -> bool
-            case 52:  // IsHomeButtonShortPressedBlocked -> bool
+            case 51: {  // GetHomeButtonDoubleClickEnabled -> bool
+                ctx.resp.Push<u8>(services_.IsHomeButtonDoubleClickEnabled() ? 1u : 0u);
+                return svc_result::kSuccess;
+            }
+            case 52: {  // IsHomeButtonShortPressedBlocked -> bool
+                ctx.resp.Push<u8>(services_.IsHomeButtonShortBlocked() ? 1u : 0u);
+                return svc_result::kSuccess;
+            }
             case 60:  // IsVrModeCurtainRequired -> bool
             case 61:  // IsSleepRequiredByHighTemperature -> bool
             case 62:  // IsSleepRequiredByLowBattery -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             case 300: {  // GetCurrentApplicationId -> u64
-                const u64 running = services_.RunningApplicationId();
-                ctx.resp.Push<u64>(running != 0 ? running : services_.RequestedLaunchTitleId());
+                u64 app_id = services_.LogoApplicationId();
+                if (app_id == 0) app_id = services_.RunningApplicationId();
+                if (app_id == 0) app_id = services_.RequestedLaunchTitleId();
+                ctx.resp.Push<u64>(app_id);
                 return svc_result::kSuccess;
             }
             case 310: {  // IsSystemAppletHomeMenu (FW 19.0+) -> bool
@@ -1323,6 +1388,9 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // PopInData -> IStorage
+                if (services_.CallerAppletId() == 0) {
+                    services_.SeedDefaultStandaloneInDataIfNeeded(ctx.kernel.Process().ProgramId());
+                }
                 auto data = services_.PopLibraryAppletInData();
                 if (!data) return am_result::kNoDataInChannel;
                 return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
@@ -1451,11 +1519,15 @@ public:
                 return svc_result::kSuccess;
             }
             case 110: {  // GetMainAppletAvailableUsers -> (u8 is_valid, i32 count, OutAutoBuffer Uid[])
-                auto uid = services_.DefaultUserId();
-                ctx.WriteOutAutoBuffer(uid.data(), uid.size(), 0);
-                ctx.resp.Push<u8>(1);
+                const auto uids = services_.ListCommittedUserIds();
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(uids.size(), static_cast<std::size_t>(cap / 16u));
+                if (n > 0) {
+                    ctx.WriteOutAutoBuffer(uids.data(), n * 16u, 0);
+                }
+                ctx.resp.Push<u8>(uids.empty() ? 0u : 1u);
                 ctx.resp.PushZero(3);
-                ctx.resp.Push<i32>(1);
+                ctx.resp.Push<i32>(static_cast<i32>(n));
                 return svc_result::kSuccess;
             }
             default:
@@ -1483,11 +1555,24 @@ public:
             case 1: {  // PopLaunchParameter(u32 kind) -> IStorage
                 u32 kind = ctx.req.ReadArgOr<u32>(0, 0);
                 if (kind == 2) {  // LaunchParameterKind::PreselectedUser
+                    // Respect NACP StartupUserAccount (0x3025): 0 = None (game selects user later),
+                    // 1/2 = Required (preselect active user), unless explicitly pushed by qlaunch.
+                    if (services_.NacpStartupUserAccount() == 0u &&
+                        !services_.HasExplicitPreselectedUser()) {
+                        return am_result::kNoDataInChannel;
+                    }
+                    if (preselected_user_popped_) {
+                        return am_result::kNoDataInChannel;
+                    }
+                    auto uid = services_.ActiveUserId();
+                    if (HorizonServices::IsZeroUid(uid)) {
+                        return am_result::kNoDataInChannel;
+                    }
+                    preselected_user_popped_ = true;
                     // AccountPreselectedUser (0x88 bytes)
                     std::vector<u8> buf(0x88, 0);
                     u32 magic = 0xC79497CAu;
                     u32 is_selected = 1u;
-                    auto uid = services_.DefaultUserId();
                     std::memcpy(buf.data() + 0, &magic, 4);
                     std::memcpy(buf.data() + 4, &is_selected, 4);
                     std::memcpy(buf.data() + 8, uid.data(), 16);
@@ -1504,14 +1589,26 @@ public:
                 return svc_result::kSuccess;
             }
             case 22:  // SetTerminateResult
-            case 30:  // BeginBlockingHomeButtonShortAndLongPressed
-            case 31:  // EndBlockingHomeButtonShortAndLongPressed
-            case 32:  // BeginBlockingHomeButton
-            case 33:  // EndBlockingHomeButton
             case 60:  // SetMediaPlaybackStateForApplication
             case 66:  // InitializeGamePlayRecording
             case 67:  // SetGamePlayRecordingState
             case 90:  // EnableApplicationCrashReport
+                return svc_result::kSuccess;
+            case 30:  // BeginBlockingHomeButtonShortAndLongPressed(s64)
+                services_.SetHomeButtonShortBlocked(true);
+                services_.SetHomeButtonLongBlocked(true);
+                return svc_result::kSuccess;
+            case 31:  // EndBlockingHomeButtonShortAndLongPressed()
+                services_.SetHomeButtonShortBlocked(false);
+                services_.SetHomeButtonLongBlocked(false);
+                return svc_result::kSuccess;
+            case 32:  // BeginBlockingHomeButton(s64 timeout_ns): blocks short press, keeps long press
+                services_.SetHomeButtonShortBlocked(true);
+                services_.SetHomeButtonDoubleClickEnabled(true);
+                return svc_result::kSuccess;
+            case 33:  // EndBlockingHomeButton()
+                services_.SetHomeButtonShortBlocked(false);
+                services_.SetHomeButtonDoubleClickEnabled(false);
                 return svc_result::kSuccess;
             case 23: {  // GetDisplayVersion -> char[16]
                 char ver[16] = "1.0.0";
@@ -1527,8 +1624,16 @@ public:
                 ctx.resp.Push<i64>(4LL * 1024 * 1024);
                 return svc_result::kSuccess;
             }
-            case 40: {  // NotifyRunning -> bool become_foreground = true
-                ctx.resp.Push<u8>(1);
+            case 40: {  // NotifyRunning -> bool became_running
+                const bool first_notify = !notify_running_called_;
+                notify_running_called_ = true;
+                if (first_notify) {
+                    services_.PushHostWindowEvent(HostWindowEvent::ApplicationNotifyRunning);
+                }
+                // Match stock Horizon am+0x6c920: returns true when LogoHandling == Manual (1)
+                // on the first NotifyRunning call (and also return 1 on first call when auto if expected).
+                const bool became = first_notify && (services_.NacpLogoHandling() != 0u);
+                ctx.resp.Push<u8>(became ? 1u : (first_notify ? 1u : 0u));
                 return svc_result::kSuccess;
             }
             case 50: {  // GetPseudoDeviceId -> 16 bytes
@@ -1538,6 +1643,10 @@ public:
             }
             case 65: {  // IsGamePlayRecordingSupported -> bool
                 ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            case 70: {  // GetCurrentApplicationId -> u64
+                ctx.resp.Push<u64>(ctx.kernel.Process().ProgramId());
                 return svc_result::kSuccess;
             }
             case 130:  // GetGpuErrorDetectedSystemEvent
@@ -1559,6 +1668,8 @@ private:
     KEventPair friend_inv_event_;
     KEventPair notif_event_;
     KEventPair health_warning_event_;
+    bool preselected_user_popped_ = false;
+    bool notify_running_called_ = false;
 };
 
 class DebugFunctionsService final : public IService {
@@ -1581,7 +1692,54 @@ public:
                 services_.SetOverlayWatchingShortHome(false);
                 return svc_result::kSuccess;
             case 2: {  // GetApplicationIdForLogo -> u64
-                ctx.resp.Push<u64>(ActiveMainApplicationId(services_, ctx.kernel));
+                const u64 logo_id = services_.LogoApplicationId();
+                ctx.resp.Push<u64>(logo_id != 0 ? logo_id : ActiveMainApplicationId(services_, ctx.kernel));
+                return svc_result::kSuccess;
+            }
+            case 40: {  // GetApplicationNintendoLogo -> (s64 out_size, OutBuffer data)
+                const auto png = services_.CopyLogoNintendoPng();
+                if (png.empty()) {
+                    return Result{128, 52};  // 0x6880: no active logo
+                }
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(png.size(), static_cast<std::size_t>(cap));
+                if (n > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(png.data(), n, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(png.data(), n, 0);
+                    }
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(n));
+                return svc_result::kSuccess;
+            }
+            case 41: {  // GetApplicationStartupMovie -> (s64 out_size, OutBuffer data)
+                const auto gif = services_.CopyLogoStartupGif();
+                if (gif.empty()) {
+                    return Result{128, 52};  // 0x6880: no active logo
+                }
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(gif.size(), static_cast<std::size_t>(cap));
+                if (n > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(gif.data(), n, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(gif.data(), n, 0);
+                    }
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(n));
+                return svc_result::kSuccess;
+            }
+            case 71: {  // NotifyStartupLogoDisappeared (FW 21.0+)
+                services_.PushHostWindowEvent(HostWindowEvent::StartupLogoDisappeared);
+                return svc_result::kSuccess;
+            }
+            case 75: {  // GetApplicationLogoDisplayDuration (FW 20.0+) -> Result(128, 6) for default duration
+                return Result{128, 6};  // 0xc80: use overlayDisp built-in default duration
+            }
+            case 90: {  // SetRequiresGpuResourceUse(bool)
+                const bool req = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetOverlayRequiresGpu(req);
                 return svc_result::kSuccess;
             }
             case 4:   // SetAutoSleepTimeAndDimmingTimeEnabled
@@ -1592,8 +1750,7 @@ public:
             case 30:  // SetHealthWarningShowingState
             case 50:  // SetGpuTimeSliceBoostForApplication
             case 60:  // Unknown60
-            case 70:  // Unknown70
-            case 90:  // SetRequiresGpuResourceUse
+            case 70:  // EnableStartupLogoDisappearedNotification
                 return svc_result::kSuccess;
             case 20: {  // SetHandlingHomeButtonShortPressedEnabled(bool enabled)
                 const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
@@ -1644,6 +1801,7 @@ public:
             case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
             case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
+            case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<ApplicationFunctionsService>(services_));
             case 1000: return ctx.PushInterface(std::make_shared<DebugFunctionsService>());

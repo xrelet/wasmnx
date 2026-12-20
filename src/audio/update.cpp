@@ -341,7 +341,7 @@ Result AudioRendererDsp::Initialize(std::span<const u8> parameters, GuestMemory 
     if (parameters.size() != sizeof(config) || !memory.read || !memory.write) return InvalidUpdate;
     std::memcpy(&config, parameters.data(), sizeof(config));
     if ((config.revision & 0x00ffffff) != (Revision(0) & 0x00ffffff) ||
-        config.revision < Revision(1) || config.revision > Revision(15)) return NotSupported;
+        config.revision < Revision(1) || config.revision > Revision(20)) return NotSupported;
     if (!ValidConfig(config)) return InvalidUpdate;
     auto state = std::make_unique<State>();
     state->config = config;

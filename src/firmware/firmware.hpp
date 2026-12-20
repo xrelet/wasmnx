@@ -104,6 +104,7 @@ public:
     static constexpr u64 kFontChineseSimplifiedId  = 0x0100000000000814ULL;
     static constexpr u64 kFontBfcpxId              = 0x0100000000000815ULL;
     static constexpr u64 kSystemUpdateId           = 0x0100000000000816ULL;
+    static constexpr u64 kBrowserCoreDllId         = 0x010000000000085DULL;
     static constexpr u64 kSystemAppletIdMin        = 0x0100000000001000ULL;
     static constexpr u64 kSystemAppletIdMax        = 0x0100000000001FFFULL;
 
@@ -160,6 +161,8 @@ private:
 
     ZipReader zip_reader_{};
     std::vector<FirmwareAppletInfo> applets_;
+    std::string browser_core_dll_entry_;
+    u64 browser_core_dll_nca_size_ = 0;
     struct SystemDataEntryInfo {
         std::string nca_entry;
         u64 nca_size = 0;

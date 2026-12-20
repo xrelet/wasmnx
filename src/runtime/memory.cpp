@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <new>
 
 namespace wasmnx::runtime {
 
@@ -19,9 +21,13 @@ GuestMemory::GuestMemory(u64 ram_bytes) {
     // Ensure at least 2 MiB so reserved metadata + guest pages fit
     ram_size_ = std::max<u64>(ram_bytes, abi::kGuestPhysAllocBase + abi::kPageSize * 256);
     ram_size_ = (ram_size_ + abi::kPageMask) & ~abi::kPageMask;
-    // Guarantee 4 KiB page alignment of ram_ so PTE base bias stays page-aligned in WASM64 linear memory
-    owned_ram_.resize(static_cast<std::size_t>(ram_size_ + abi::kPageSize), 0);
-    const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(owned_ram_.data());
+    // Use calloc so freshly grown OS/WASM64 linear memory stays lazily zero-paged with minimal RSS.
+    const std::size_t alloc_bytes = static_cast<std::size_t>(ram_size_ + abi::kPageSize);
+    owned_ram_raw_ = static_cast<u8*>(std::calloc(1, alloc_bytes));
+    if (!owned_ram_raw_) {
+        throw std::bad_alloc();
+    }
+    const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(owned_ram_raw_);
     const std::uintptr_t aligned_addr = (raw_addr + abi::kPageMask) & ~static_cast<std::uintptr_t>(abi::kPageMask);
     ram_ = reinterpret_cast<u8*>(aligned_addr);
 
@@ -40,7 +46,12 @@ GuestMemory::GuestMemory(u8* external_ram, u64 ram_bytes, u64* external_pt, u64 
     InitAllocator();
 }
 
-GuestMemory::~GuestMemory() = default;
+GuestMemory::~GuestMemory() {
+    if (owned_ram_raw_) {
+        std::free(owned_ram_raw_);
+        owned_ram_raw_ = nullptr;
+    }
+}
 
 void GuestMemory::InitAllocator() {
     if (ram_size_ <= abi::kGuestPhysAllocBase) {

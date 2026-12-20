@@ -368,6 +368,30 @@ GlesRuntime::GlesRuntime(GpuCmdWriter& external_writer, u32 resource_id_base)
 void GlesRuntime::EnableUploadStaging(size_t bytes) {
     upload_staging_.assign(bytes, 0);
     upload_staging_cursor_ = 0;
+    overflow_staging_pending_.clear();
+    overflow_staging_drained_.clear();
+    overflow_slab_cursor_ = 0;
+}
+
+u8* GlesRuntime::AllocUploadStaging(size_t size) {
+    if (size == 0) return nullptr;
+    const size_t aligned = (size + 15u) & ~size_t{15u};
+    if (upload_staging_cursor_ + aligned <= upload_staging_.size()) {
+        u8* dst = upload_staging_.data() + upload_staging_cursor_;
+        upload_staging_cursor_ += aligned;
+        return dst;
+    }
+    if (!overflow_staging_pending_.empty() &&
+        overflow_slab_cursor_ + aligned <= overflow_staging_pending_.back().size()) {
+        u8* dst = overflow_staging_pending_.back().data() + overflow_slab_cursor_;
+        overflow_slab_cursor_ += aligned;
+        return dst;
+    }
+    constexpr size_t kMinOverflowSlab = 4ULL * 1024 * 1024;
+    const size_t slab_bytes = std::max(aligned, kMinOverflowSlab);
+    overflow_staging_pending_.emplace_back(slab_bytes);
+    overflow_slab_cursor_ = aligned;
+    return overflow_staging_pending_.back().data();
 }
 
 void GlesRuntime::SetGuestScratchArena(VAddr base_va, size_t size) {
@@ -452,13 +476,7 @@ PAddr GlesRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr 
         }
         if (contiguous) return first_pa;
     }
-    if (!upload_staging_.empty() && size <= upload_staging_.size()) {
-        const size_t aligned = static_cast<size_t>((size + 15ULL) & ~15ULL);
-        if (upload_staging_cursor_ + aligned > upload_staging_.size()) {
-            upload_staging_cursor_ = 0;
-        }
-        u8* dst = upload_staging_.data() + upload_staging_cursor_;
-        upload_staging_cursor_ += aligned;
+    if (u8* dst = AllocUploadStaging(static_cast<size_t>(size))) {
         mem.ReadBytes(cpu_va, dst, static_cast<size_t>(size));
         return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
     }
@@ -474,18 +492,11 @@ PAddr GlesRuntime::StageHostBytes(const GuestMemCallbacks& mem, const void* data
             return mem.Translate(va);
         }
     }
-    if (size > upload_staging_.size()) {
-        upload_staging_.resize((size + 65535u) & ~65535u, 0);
-        upload_staging_cursor_ = 0;
+    if (u8* dst = AllocUploadStaging(size)) {
+        std::memcpy(dst, data, size);
+        return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
     }
-    const size_t aligned = (size + 15u) & ~15u;
-    if (upload_staging_cursor_ + aligned > upload_staging_.size()) {
-        upload_staging_cursor_ = 0;
-    }
-    u8* dst = upload_staging_.data() + upload_staging_cursor_;
-    upload_staging_cursor_ += aligned;
-    std::memcpy(dst, data, size);
-    return static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
+    return 0;
 }
 
 VAddr GlesRuntime::AllocGuestScratch(size_t size, size_t align) {

@@ -362,7 +362,16 @@ public:
 
     GpuCmdWriter& CmdWriter() { return *writer_; }
     const GpuCmdWriter& CmdWriter() const { return *writer_; }
-    std::vector<u8> DrainCommands() { return writer_->Drain(); }
+    std::vector<u8> DrainCommands() {
+        OnCommandsDrained();
+        return writer_->Drain();
+    }
+    void OnCommandsDrained() {
+        overflow_staging_drained_.clear();
+        overflow_staging_drained_.swap(overflow_staging_pending_);
+        overflow_slab_cursor_ = 0;
+        upload_staging_cursor_ = 0;
+    }
 
     // Configure an upload staging ring buffer in host linear memory (WASM64 compatible)
     void EnableUploadStaging(size_t bytes);
@@ -799,9 +808,14 @@ private:
     GpuCmdWriter owned_writer_;
     GpuCmdWriter* writer_ = nullptr;
 
+    u8* AllocUploadStaging(size_t size);
+
     // Staging & scratch arenas
     std::vector<u8> upload_staging_;
     size_t upload_staging_cursor_ = 0;
+    std::vector<std::vector<u8>> overflow_staging_pending_;
+    std::vector<std::vector<u8>> overflow_staging_drained_;
+    size_t overflow_slab_cursor_ = 0;
     VAddr guest_scratch_base_ = 0;
     size_t guest_scratch_size_ = 0;
     size_t guest_scratch_cursor_ = 0;

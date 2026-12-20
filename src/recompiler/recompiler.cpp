@@ -71,8 +71,10 @@ void AppendHexU64(std::string& out, u64 v) {
 std::string BuildMetadataJsonFromLifted(const loader::LoadedModule& mod,
                                         const RecompileOptions& opts,
                                         const LiftedModule& lifted,
-                                        const EmitStats& stats) {
-    const size_t fn_count = lifted.functions.size();
+                                        const EmitStats& stats,
+                                        u32 shard_begin,
+                                        u32 shard_end) {
+    const size_t fn_count = shard_end - shard_begin;
     std::string out;
     out.reserve(fn_count * (opts.compact_metadata ? 46 : 112) + 512);
     out += "{\"version\":1,\"calling_convention\":\"multivalue_x0_x3_sp\",\"module\":\"";
@@ -81,6 +83,12 @@ std::string BuildMetadataJsonFromLifted(const loader::LoadedModule& mod,
     AppendHexU64(out, opts.base_vaddr);
     out += "\",\"memory_mode\":";
     AppendU64Dec(out, static_cast<u32>(opts.memory_mode));
+    if (opts.shard_count > 1) {
+        out += ",\"shard_index\":";
+        AppendU64Dec(out, opts.shard_index);
+        out += ",\"shard_count\":";
+        AppendU64Dec(out, opts.shard_count);
+    }
     out += ",\"image_size\":";
     AppendU64Dec(out, mod.virtual_size ? mod.virtual_size : mod.image.size());
     out += ",\"text_offset\":";
@@ -128,9 +136,9 @@ std::string BuildMetadataJsonFromLifted(const loader::LoadedModule& mod,
     AppendU64Dec(out, stats.vec_helper_calls);
     out += "},\"functions\":[";
 
-    for (size_t i = 0; i < fn_count; ++i) {
-        const auto& fn = lifted.functions[i];
-        if (i > 0) out.push_back(',');
+    for (u32 idx = shard_begin; idx < shard_end; ++idx) {
+        const auto& fn = lifted.functions[idx];
+        if (idx > shard_begin) out.push_back(',');
         if (opts.compact_metadata) {
             out += "{\"vaddr\":\"";
             AppendHexU64(out, fn.vaddr);
@@ -141,7 +149,7 @@ std::string BuildMetadataJsonFromLifted(const loader::LoadedModule& mod,
             out += "{\"idx\":";
             AppendU64Dec(out, fn.func_index);
             out += ",\"wasm_idx\":";
-            AppendU64Dec(out, static_cast<u32>(abi::HostImport::Count) + fn.func_index);
+            AppendU64Dec(out, static_cast<u32>(abi::HostImport::Count) + (idx - shard_begin));
             out += ",\"offset\":";
             AppendU64Dec(out, fn.offset);
             out += ",\"vaddr\":\"";
@@ -253,6 +261,14 @@ RecompileResult RecompileLoadedModuleImpl(loader::LoadedModule& mod,
     emit_opts.dispatch_base_slot = opts.dispatch_base_slot;
     emit_opts.export_symbol_names = opts.export_symbol_names;
     emit_opts.emit_thin_entry_wrappers = opts.emit_thin_entry_wrappers;
+    emit_opts.shard_index = opts.shard_index;
+    emit_opts.shard_count = opts.shard_count;
+
+    u32 shard_begin = 0;
+    u32 shard_end = static_cast<u32>(lifted.functions.size());
+    ComputeShardFuncRange(static_cast<u32>(lifted.functions.size()),
+                          emit_opts.shard_index, emit_opts.shard_count,
+                          shard_begin, shard_end);
 
     wasm::ModuleWriter writer = EmitWasmModuleWriterStreaming(
         lifted, emit_opts,
@@ -267,14 +283,16 @@ RecompileResult RecompileLoadedModuleImpl(loader::LoadedModule& mod,
         mod.symbols.shrink_to_fit();
     }
 
-    res.metadata_json = BuildMetadataJsonFromLifted(mod, opts, lifted, res.stats);
+    res.metadata_json =
+        BuildMetadataJsonFromLifted(mod, opts, lifted, res.stats, shard_begin, shard_end);
 
     if (!opts.compact_metadata) {
-        res.functions.reserve(lifted.functions.size());
-        for (auto& fn : lifted.functions) {
+        res.functions.reserve(shard_end - shard_begin);
+        for (u32 idx = shard_begin; idx < shard_end; ++idx) {
+            auto& fn = lifted.functions[idx];
             RecompiledFunctionMeta m;
             m.func_index      = fn.func_index;
-            m.wasm_func_index = static_cast<u32>(abi::HostImport::Count) + fn.func_index;
+            m.wasm_func_index = static_cast<u32>(abi::HostImport::Count) + (idx - shard_begin);
             m.offset          = fn.offset;
             m.vaddr           = fn.vaddr;
             m.export_name     = std::move(fn.export_name);

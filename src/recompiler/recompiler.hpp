@@ -25,6 +25,8 @@ struct RecompileOptions {
     bool run_optimizations = true;
     bool embed_metadata_section = true;
     bool compact_metadata = false;
+    u32 shard_index = 0;
+    u32 shard_count = 1;
 };
 
 struct RecompiledFunctionMeta {

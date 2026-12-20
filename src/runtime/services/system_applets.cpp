@@ -591,7 +591,8 @@ public:
                 if (ctx.OutAutoBufferSize(0) >= sizeof(NsApplicationRightsOnClient)) {
                     NsApplicationRightsOnClient rights{};
                     rights.application_id = app_id;
-                    rights.uid = services_.DefaultUserId();
+                    auto active_uid = services_.ActiveUserId();
+                    rights.uid = HorizonServices::IsZeroUid(active_uid) ? services_.DefaultUserId() : active_uid;
                     ctx.WriteOutAutoBuffer(&rights, sizeof(rights), 0);
                     ctx.resp.Push<u32>(1);
                 } else {
@@ -599,8 +600,52 @@ public:
                 }
                 return svc_result::kSuccess;
             }
-            case 40: {  // GetApplicationLogoData -> u64(0)
-                ctx.resp.Push<u64>(0);
+            case 3104: {  // GetApplicationNintendoLogo(u64 app_id) -> (s64 size, OutBuffer data)
+                const auto data = services_.CopyLogoNintendoPng();
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(data.size(), static_cast<std::size_t>(cap));
+                if (n > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(data.data(), n, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(data.data(), n, 0);
+                    }
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(n));
+                return svc_result::kSuccess;
+            }
+            case 3105: {  // GetApplicationStartupMovie(u64 app_id) -> (s64 size, OutBuffer data)
+                const auto data = services_.CopyLogoStartupGif();
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(data.size(), static_cast<std::size_t>(cap));
+                if (n > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(data.data(), n, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(data.data(), n, 0);
+                    }
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(n));
+                return svc_result::kSuccess;
+            }
+            case 40: {  // GetApplicationLogoData(u64 app_id, InBuffer path) -> (s64 size, OutBuffer data)
+                const auto path_bytes = ctx.ReadInBuffer(0);
+                std::string path(reinterpret_cast<const char*>(path_bytes.data()), path_bytes.size());
+                while (!path.empty() && path.back() == '\0') path.pop_back();
+                const bool want_gif = path.find("StartupMovie") != std::string::npos ||
+                                      path.find(".gif") != std::string::npos;
+                const auto data = want_gif ? services_.CopyLogoStartupGif()
+                                           : services_.CopyLogoNintendoPng();
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(data.size(), static_cast<std::size_t>(cap));
+                if (n > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(data.data(), n, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(data.data(), n, 0);
+                    }
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(n));
                 return svc_result::kSuccess;
             }
             case 41:     // IsAnyApplicationEntityInstalled (alias)
@@ -1224,30 +1269,33 @@ public:
 // ============================================================================
 class HidSystemServerService final : public IService {
 public:
-    HidSystemServerService()
-        : home_btn_event_(KEventPair::Create(false)),
+    explicit HidSystemServerService(HorizonServices& services)
+        : services_(services),
+          home_btn_event_(KEventPair::Create(false)),
           sleep_btn_event_(KEventPair::Create(false)),
           capture_btn_event_(KEventPair::Create(false)),
           play_report_event_(KEventPair::Create(false)),
           reg_dev_event_(KEventPair::Create(false)),
+          conn_trigger_timeout_event_(KEventPair::Create(false)),
+          dev_reg_ctrl_support_event_(KEventPair::Create(false)),
           unique_pad_conn_event_(KEventPair::Create(false)),
           joy_detach_event_(KEventPair::Create(false)),
-          footer_event_(KEventPair::Create(false)) {}
+          footer_event_(KEventPair::Create(false)) {
+        services_.RegisterHidFooterUpdateEvent(footer_event_.writable);
+        services_.RegisterHidHomeButtonEvent(home_btn_event_.writable);
+    }
 
     const char* Name() const override { return "hid:sys"; }
 
     Result HandleCommand(IpcContext& ctx) override {
-        auto write_unique_pad = [&]() {
-            u64 pad_id = 1;
-            if (ctx.OutPointerSize(0) >= sizeof(u64)) {
-                ctx.WriteOutPointer(&pad_id, sizeof(pad_id), 0);
-                ctx.resp.Push<i64>(1);
-            } else if (ctx.OutAutoBufferSize(0) >= sizeof(u64)) {
-                ctx.WriteOutAutoBuffer(&pad_id, sizeof(pad_id), 0);
-                ctx.resp.Push<i64>(1);
-            } else {
-                ctx.resp.Push<i64>(0);
+        auto footer_ui_for_npad = [&](u32 npad_id) -> u8 {
+            if (npad_id == 0x20u) {
+                return services_.IsNpadConnected(8u) ? 4u : 0u;  // Handheld
             }
+            if (npad_id < 8u) {
+                return services_.IsNpadConnected(npad_id) ? 12u : 0u;  // FullKey Pro
+            }
+            return 0u;
         };
 
         switch (ctx.req.command_id) {
@@ -1257,12 +1305,12 @@ public:
             case 151:  // ActivateCaptureButton
             case 301:  // ActivateNpadSystem
             case 303:  // ApplyNpadSystemCommonPolicy
-            case 304:  // EnableAssigningSingleOnSlSrPress
-            case 305:  // DisableAssigningSingleOnSlSrPress
             case 308:  // ApplyNpadSystemCommonPolicyFull
             case 311:  // SetNpadPlayerLedBlinkingDevice
             case 312:  // SetSupportedNpadStyleSetAll
             case 322:  // SetNpadSystemExtStateEnabled
+            case 333:  // FW20+ Splay / HID system cmd
+            case 334:  // FW20+ Splay / HID system cmd
             case 500:  // SetAppletResourceUserId
             case 501:  // RegisterAppletResourceUserId
             case 502:  // UnregisterAppletResourceUserId
@@ -1276,7 +1324,11 @@ public:
             case 520:  // EnableHandheldHids
             case 521:  // DisableHandheldHids
             case 700:  // ActivateUniquePad
+            case 711:  // FW20+ Splay / HID system cmd
+            case 712:  // FW20+ Splay / HID system cmd
             case 851:  // EnableUsbFullKeyController
+            case 1158: // FW20+ Splay / HID system cmd
+            case 1159: // FW20+ Splay / HID system cmd
                 return svc_result::kSuccess;
 
             case 101:  // AcquireHomeButtonEventHandle
@@ -1288,9 +1340,20 @@ public:
             case 210:  // GetPlatformConfig -> u64
                 ctx.resp.Push<u64>(0);
                 return svc_result::kSuccess;
-            case 306:  // GetLastActiveNpad -> u32 (Player1 = 0)
-                ctx.resp.Push<u32>(0);
+            case 304:  // EnableAssigningSingleOnSlSrPress
+                services_.SetAssignSingleSlSr(true);
                 return svc_result::kSuccess;
+            case 305:  // DisableAssigningSingleOnSlSrPress
+                services_.SetAssignSingleSlSr(false);
+                return svc_result::kSuccess;
+            case 306: {  // GetLastActiveNpad -> u32
+                u32 active = 0u;
+                if (!services_.IsNpadConnected(0u) && services_.IsNpadConnected(8u)) {
+                    active = 0x20u;
+                }
+                ctx.resp.Push<u32>(active);
+                return svc_result::kSuccess;
+            }
             case 307:  // GetNpadSystemExtStyle -> u64
                 ctx.resp.Push<u64>(0x3Fu);
                 return svc_result::kSuccess;
@@ -1304,16 +1367,42 @@ public:
             case 313:  // GetNpadCaptureButtonAssignment -> u32
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
-            case 314:  // GetAppletFooterUiType -> u8
-                ctx.resp.Push<u8>(0);
+            case 314: {  // GetAppletFooterUiType(u32 npad_id) -> u8
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                ctx.resp.Push<u8>(footer_ui_for_npad(npad_id));
                 return svc_result::kSuccess;
-            case 315:  // GetAppletDetailedUiType -> u64
+            }
+            case 315: {  // GetAppletDetailedUiType(u32 npad_id) -> {u32 ui_variant=0, u8 footer} (8B)
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                ctx.resp.Push<u32>(0u);
+                ctx.resp.Push<u8>(footer_ui_for_npad(npad_id));
+                ctx.resp.PushZero(3);
+                return svc_result::kSuccess;
+            }
+            case 316: {  // GetNpadInterfaceType(u32 npad_id) -> u8 (1=Bluetooth, 3=Rail)
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                const u8 iface = (npad_id == 0x20u) ? 3u : (npad_id < 8u ? 1u : 0u);
+                ctx.resp.Push<u8>(iface);
+                return svc_result::kSuccess;
+            }
+            case 317: {  // GetNpadLeftRightInterfaceType(u32 npad_id) -> {u8 left, u8 right}
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                const u8 iface = (npad_id == 0x20u) ? 3u : 1u;
+                ctx.resp.Push<u8>(iface);
+                ctx.resp.Push<u8>(iface);
+                return svc_result::kSuccess;
+            }
+            case 318:  // HasBattery -> bool(1)
+                ctx.resp.Push<u8>(1u);
+                return svc_result::kSuccess;
+            case 319:  // HasLeftRightBattery -> {u8(1), u8(1)}
+                ctx.resp.Push<u8>(1u);
+                ctx.resp.Push<u8>(1u);
+                return svc_result::kSuccess;
+            case 321:  // GetUniquePadsFromNpad -> u64(0)
+            case 703:  // GetUniquePadIds -> u64(0)
+            case 1004: // GetUniquePads -> u64(0)
                 ctx.resp.Push<u64>(0);
-                return svc_result::kSuccess;
-            case 321:  // GetUniquePadsFromNpad
-            case 703:  // GetUniquePadIds
-            case 1004: // GetUniquePads
-                write_unique_pad();
                 return svc_result::kSuccess;
             case 323:  // GetXcdHandleForNpadWithIrSensor -> u64
                 ctx.resp.Push<u64>(0);
@@ -1324,10 +1413,25 @@ public:
             case 511:  // GetVibrationMasterVolume -> f32
                 ctx.resp.Push<f32>(vib_vol_);
                 return svc_result::kSuccess;
+            case 523:  // IsJoyConRailEnabled -> bool(1)
+            case 524:  // IsHandheldHidsEnabled -> bool(1)
+                ctx.resp.Push<u8>(1u);
+                return svc_result::kSuccess;
+            case 525:  // IsJoyConAttachedOnAllRail -> bool(OperationMode == 0)
+                ctx.resp.Push<u8>(services_.OperationMode() == 0 ? 1u : 0u);
+                return svc_result::kSuccess;
             case 540:  // AcquirePlayReportControllerUsageUpdateEvent
                 return ctx.PushCopyHandle(play_report_event_.readable);
             case 542:  // AcquirePlayReportRegisteredDeviceUpdateEvent
                 return ctx.PushCopyHandle(reg_dev_event_.readable);
+            case 544:  // AcquireConnectionTriggerTimeoutEvent
+                return ctx.PushCopyHandle(conn_trigger_timeout_event_.readable);
+            case 546:  // AcquireDeviceRegisteredEventForControllerSupport
+                return ctx.PushCopyHandle(dev_reg_ctrl_support_event_.readable);
+            case 548:  // GetRegisteredDevicesOld -> u64(0)
+            case 551:  // GetRegisteredDevices -> u64(0)
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
             case 702:  // AcquireUniquePadConnectionEventHandle
                 return ctx.PushCopyHandle(unique_pad_conn_event_.readable);
             case 751:  // AcquireJoyDetachOnBluetoothOffEventHandle
@@ -1341,6 +1445,9 @@ public:
             case 850:  // IsUsbFullKeyControllerEnabled -> bool
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
+            case 870:  // IsHandheldButtonPressedOnConsoleMode -> u8(0)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
             case 1150: // AcquireNpadAppletFooterUiTypeUpdateEventHandle
                 return ctx.PushCopyHandle(footer_event_.readable);
             default:
@@ -1349,11 +1456,14 @@ public:
     }
 
 private:
+    HorizonServices& services_;
     KEventPair home_btn_event_;
     KEventPair sleep_btn_event_;
     KEventPair capture_btn_event_;
     KEventPair play_report_event_;
     KEventPair reg_dev_event_;
+    KEventPair conn_trigger_timeout_event_;
+    KEventPair dev_reg_ctrl_support_event_;
     KEventPair unique_pad_conn_event_;
     KEventPair joy_detach_event_;
     KEventPair footer_event_;
@@ -1780,18 +1890,55 @@ private:
     const char* name_;
 };
 
-class OvlnSenderService final : public IService {
+class OvlnSenderSubService final : public IService {
 public:
-    const char* Name() const override { return "ovln:snd"; }
+    explicit OvlnSenderSubService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "ovln::ISender"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:  // OpenSender -> ISender
-                return ctx.PushInterface(std::make_shared<StubSubService>("ovln::ISender"));
+            case 0: {  // Send(RawMessage 0x80, SendOption 0x08)
+                if (ctx.req.raw_data.size() >= 8) {
+                    u32 tag = 0;
+                    u32 data_sz = 0;
+                    std::memcpy(&tag, ctx.req.raw_data.data() + 0, 4);
+                    std::memcpy(&data_sz, ctx.req.raw_data.data() + 4, 4);
+                    const std::size_t avail =
+                        ctx.req.raw_data.size() > 8 ? ctx.req.raw_data.size() - 8 : 0;
+                    const std::size_t n = std::min<std::size_t>({data_sz, avail, 120u});
+                    services_.PushOvlnMessage(
+                        tag, std::span<const u8>(ctx.req.raw_data.data() + 8, n));
+                }
+                return svc_result::kSuccess;
+            }
+            case 1:  // GetUnreceivedMessageCount -> u64
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    HorizonServices& services_;
+};
+
+class OvlnSenderService final : public IService {
+public:
+    explicit OvlnSenderService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "ovln:snd"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // OpenSender(SourceName 0x10, QueueAttribute 0x08) -> ISender
+                return ctx.PushInterface(std::make_shared<OvlnSenderSubService>(services_));
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
 };
 
 class NpnsSystemService final : public IService {
@@ -1960,6 +2107,7 @@ private:
 
 class LdnMonitorService final : public IService {
 public:
+    LdnMonitorService() : state_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IMonitorService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -1967,10 +2115,121 @@ public:
             case 0:  // GetState -> u32 (0 = None)
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
+            case 1: {  // GetNetworkInfo -> OutPointer(0x480)
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x480)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 2:  // GetIpv4Address -> (u32 ip, u32 mask)
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 3:  // GetDisconnectReason -> u32
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 4:  // GetSecurityParameter -> 0x20B
+            case 5:  // GetNetworkConfig -> 0x20B
+                ctx.resp.PushZero(0x20);
+                return svc_result::kSuccess;
+            case 100:  // InitializeMonitor
+            case 101:  // FinalizeMonitor
+                return svc_result::kSuccess;
+            case 102:  // AttachStateChangeEvent
+                return ctx.PushCopyHandle(state_event_.readable);
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    KEventPair state_event_;
+};
+
+class LdnLocalCommunicationService final : public IService {
+public:
+    explicit LdnLocalCommunicationService(const char* name)
+        : name_(name), state_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetState -> u32
+                ctx.resp.Push<u32>(state_);
+                return svc_result::kSuccess;
+            case 1:    // GetNetworkInfo -> OutPointer(0x480)
+            case 101: {  // GetNetworkInfoLatestUpdate
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x480)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                if (u64 cap1 = ctx.OutAutoBufferSize(1); cap1 > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap1, 0x100)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 1);
+                }
+                return svc_result::kSuccess;
+            }
+            case 2:  // GetIpv4Address -> (u32 ip, u32 mask)
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 3:  // GetDisconnectReason -> u32
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 4:  // GetSecurityParameter -> 0x20B
+            case 5:  // GetNetworkConfig -> 0x20B
+                ctx.resp.PushZero(0x20);
+                return svc_result::kSuccess;
+            case 100:  // AttachStateChangeEvent -> CopyHandle
+                return ctx.PushCopyHandle(state_event_.readable);
+            case 102:  // Scan -> i16 count = 0 (0 networks)
+            case 103:  // ScanPrivate -> i16 count = 0
+                ctx.resp.Push<i16>(0);
+                ctx.resp.PushZero(2);
+                return svc_result::kSuccess;
+            case 200:  // OpenAccessPoint
+                state_ = 2u;
+                return svc_result::kSuccess;
+            case 201:  // CloseAccessPoint
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 202:  // CreateNetwork
+            case 203:  // CreateNetworkPrivate
+                state_ = 3u;
+                return svc_result::kSuccess;
+            case 204:  // DestroyNetwork
+                state_ = 2u;
+                return svc_result::kSuccess;
+            case 300:  // OpenStation
+                state_ = 4u;
+                return svc_result::kSuccess;
+            case 301:  // CloseStation
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 304:  // Disconnect
+                state_ = 4u;
+                return svc_result::kSuccess;
+            case 400:  // Initialize
+            case 402:  // InitializeSystem2
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 401:  // Finalize
+                state_ = 0u;
+                return svc_result::kSuccess;
+            case 403:  // SetProtocol (FW 18+/20+ splay)
+                protocol_ = ctx.req.ReadArgOr<u32>(0, 0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+    KEventPair state_event_;
+    u32 state_ = 0;
+    u32 protocol_ = 0;
 };
 
 class LdnCreatorService final : public IService {
@@ -1980,8 +2239,16 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:  // CreateMonitorService / CreateSystemLocalCommunicationService
+            case 0: {  // CreateMonitorService / CreateUserLocalCommunicationService / CreateSystemLocalCommunicationService
+                const std::string_view sv(name_);
+                if (sv == "ldn:u") {
+                    return ctx.PushInterface(std::make_shared<LdnLocalCommunicationService>("IUserLocalCommunicationService"));
+                }
+                if (sv == "ldn:s") {
+                    return ctx.PushInterface(std::make_shared<LdnLocalCommunicationService>("ISystemLocalCommunicationService"));
+                }
                 return ctx.PushInterface(std::make_shared<LdnMonitorService>());
+            }
             case 1:  // CreateClientProcessMonitor (18.0.0+)
                 return ctx.PushInterface(std::make_shared<StubSubService>("IClientProcessMonitor"));
             default:
@@ -1991,6 +2258,210 @@ public:
 
 private:
     const char* name_;
+};
+
+// ============================================================================
+// spl: (Security Platform / Hardware Config)
+// ============================================================================
+class SplGeneralService final : public IService {
+public:
+    const char* Name() const override { return "spl:"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // GetConfig(u32 config_item) -> u64
+                const u32 item = ctx.req.ReadArgOr<u32>(0, 0);
+                u64 val = 0;
+                switch (item) {
+                    case 4:  val = 0ULL; break;  // HardwareType = 0 (Icosa)
+                    case 5:  val = 1ULL; break;  // HardwareState = 1 (Production)
+                    case 6:  val = 0ULL; break;  // MemoryArrange = 0
+                    case 7:  val = 0ULL; break;  // IsRecoveryBoot = 0
+                    case 10: val = 0ULL; break;  // IsDevelopmentFunctionEnabled = 0
+                    case 11: val = 0ULL; break;  // RetailInteractiveDisplayState = 0
+                    default: val = 0ULL; break;
+                }
+                ctx.resp.Push<u64>(val);
+                return svc_result::kSuccess;
+            }
+            case 7: {  // GenerateRandomBytes -> OutAutoBuffer
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    const std::size_t n = static_cast<std::size_t>(std::min<u64>(cap, 0x10000ULL));
+                    std::vector<u8> buf(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        prng_state_ += 0x9E3779B97F4A7C15ULL;
+                        u64 z = prng_state_;
+                        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                        buf[i] = static_cast<u8>((z ^ (z >> 31)) & 0xFFu);
+                    }
+                    if (std::all_of(buf.begin(), buf.end(), [](u8 b) { return b == 0; })) {
+                        buf[0] = 0x5Au;
+                    }
+                    ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 11:  // IsDevelopment -> bool(false)
+            case 24:  // IsDevelopment -> bool(false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    u64 prng_state_ = 0x53504C5741534D4EULL;
+};
+
+// ============================================================================
+// stpl:sys & stpl:u (FW 20+ StreamPlay / GameShare)
+// ============================================================================
+class StplScopedObjectService final : public IService {
+public:
+    explicit StplScopedObjectService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 106:
+            case 107:
+            case 108:
+            case 207:
+            case 208:
+            case 209:
+            case 210:
+            case 211:
+            case 212: {
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x1000ULL)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kNotSupported;
+        }
+    }
+
+private:
+    const char* name_;
+};
+
+class StplService final : public IService {
+public:
+    StplService(const char* name, bool is_system) : name_(name), is_system_(is_system) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // OpenScopedObject -> ISystemShimScopedObject / IUserShimScopedObject
+                return ctx.PushInterface(std::make_shared<StplScopedObjectService>(
+                    is_system_ ? "ISystemShimScopedObject" : "IUserShimScopedObject"));
+            default:
+                return svc_result::kNotSupported;
+        }
+    }
+
+private:
+    const char* name_;
+    bool is_system_ = false;
+};
+
+// ============================================================================
+// wlan:* & btdrv (Clean stubs for starter / netConnect / GameShare)
+// ============================================================================
+class WlanStubService final : public IService {
+public:
+    explicit WlanStubService(const char* name)
+        : name_(name), state_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        const std::string_view sv(name_);
+        if (sv == "wlan:lcl") {
+            switch (ctx.req.command_id) {
+                case 2: {  // GetMacAddress -> 6 bytes
+                    static constexpr u8 kMac[6] = {0x02, 0x57, 0x4E, 0x58, 0x00, 0x01};
+                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), kMac, kMac + 6);
+                    return svc_result::kSuccess;
+                }
+                case 8:   // GetScanResult -> u32(0)
+                case 10:  // GetState -> u32(0)
+                case 12:  // GetLocalMode -> u32(0)
+                    ctx.resp.Push<u32>(0);
+                    return svc_result::kSuccess;
+                case 9:   // GetRssi -> i32(-50)
+                    ctx.resp.Push<i32>(-50);
+                    return svc_result::kSuccess;
+                case 11:  // GetStateEvent -> CopyHandle
+                    return ctx.PushCopyHandle(state_event_.readable);
+                default:
+                    break;
+            }
+        } else if (sv == "wlan:dtc") {
+            if (ctx.req.command_id == 4) {  // GetScanResult -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+        }
+        if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+            std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x1000ULL)), 0);
+            ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+        }
+        return svc_result::kSuccess;
+    }
+
+private:
+    const char* name_;
+    KEventPair state_event_;
+};
+
+class BtdrvStubService final : public IService {
+public:
+    BtdrvStubService()
+        : bt_event_(KEventPair::Create(false)),
+          ble_event_(KEventPair::Create(false)),
+          hid_event_(KEventPair::Create(false)),
+          hid_report_event_(KEventPair::Create(false)),
+          audio_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "btdrv"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 1:   // InitializeBluetooth -> CopyHandle
+                return ctx.PushCopyHandle(bt_event_.readable);
+            case 16:  // InitializeBle -> CopyHandle
+                return ctx.PushCopyHandle(ble_event_.readable);
+            case 27:  // InitializeHid -> CopyHandle
+                return ctx.PushCopyHandle(hid_event_.readable);
+            case 36:  // RegisterHidReportEvent -> CopyHandle
+                return ctx.PushCopyHandle(hid_report_event_.readable);
+            case 46:  // InitializeAudio -> CopyHandle
+                return ctx.PushCopyHandle(audio_event_.readable);
+            case 20:  // GetEventInfo -> u32(0)
+            case 35:  // GetHidEventInfo -> u32(0)
+            case 37:  // GetHidReportEventInfo -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            default:
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x1000ULL)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair bt_event_;
+    KEventPair ble_event_;
+    KEventPair hid_event_;
+    KEventPair hid_report_event_;
+    KEventPair audio_event_;
 };
 
 class NfcNfpSystemSubService final : public IService {
@@ -2265,40 +2736,58 @@ public:
 
 class OvlnReceiverSubService final : public IService {
 public:
-    OvlnReceiverSubService() : receive_event_(KEventPair::Create(false)) {}
+    explicit OvlnReceiverSubService(HorizonServices& services)
+        : services_(services), receive_event_(KEventPair::Create(false)) {
+        services_.RegisterOvlnReceiveEvent(receive_event_.writable);
+    }
     const char* Name() const override { return "ovln::IReceiver"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:  // AddSource
-            case 1:  // RemoveSource
+            case 0:  // AddSource(SourceName)
+            case 1:  // RemoveSource(SourceName)
                 return svc_result::kSuccess;
             case 2:  // GetReceiveEventHandle -> CopyHandle
                 return ctx.PushCopyHandle(receive_event_.readable);
-            case 3:  // Receive -> NoMessages
-            case 4:  // ReceiveWithTick -> NoMessages
-                return Result{136, 200};
+            case 3:    // Receive -> (OverlayNotification 0x80, MessageFlags 0x08)
+            case 4: {  // ReceiveWithTick -> (OverlayNotification 0x80, MessageFlags 0x08, u64 tick)
+                HorizonServices::OvlnQueuedMessage msg{};
+                if (!services_.PopOvlnMessage(msg)) {
+                    return Result{136, 200};  // Ovln::NoMessages
+                }
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), msg.raw.begin(), msg.raw.end());
+                ctx.resp.Push<u64>(msg.flags);
+                if (ctx.req.command_id == 4) {
+                    ctx.resp.Push<u64>(msg.tick);
+                }
+                return svc_result::kSuccess;
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
+    HorizonServices& services_;
     KEventPair receive_event_;
 };
 
 class OvlnReceiverService final : public IService {
 public:
+    explicit OvlnReceiverService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "ovln:rcv"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // OpenReceiver -> IReceiver
-                return ctx.PushInterface(std::make_shared<OvlnReceiverSubService>());
+                return ctx.PushInterface(std::make_shared<OvlnReceiverSubService>(services_));
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    HorizonServices& services_;
 };
 
 class SfdnsresService final : public IService {
@@ -2307,23 +2796,50 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 8:  // GetCancelHandleRequest -> u32
-                ctx.resp.Push<u32>(1);
-                return svc_result::kSuccess;
-            case 14: // ResolverSetOptionRequest -> i32
-                ctx.resp.Push<i32>(0);
-                return svc_result::kSuccess;
-            case 2:  // GetHostByNameRequest -> (i32 h_errno, i32 errno, u32 size)
-            case 3:  // GetHostByAddrRequest
-            case 6:  // GetAddrInfoRequest
-                ctx.resp.Push<i32>(1);  // HOST_NOT_FOUND / EAI_AGAIN
+            case 2:   // GetHostByNameRequest -> (i32 h_errno, i32 errno, u32 size)
+            case 3:   // GetHostByAddrRequest
+            case 10:  // GetHostByNameRequestWithOptions
+            case 11:  // GetHostByAddrRequestWithOptions
+                ctx.resp.Push<i32>(1);  // HOST_NOT_FOUND
                 ctx.resp.Push<i32>(0);
                 ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 5: {  // GetGaiStringErrorRequest(i32 err) -> OutAutoBuffer string
+                static constexpr char kMsg[] = "Host not found";
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    const std::size_t n = std::min<std::size_t>(sizeof(kMsg), static_cast<std::size_t>(cap));
+                    ctx.WriteOutAutoBuffer(kMsg, n, 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 6:   // GetAddrInfoRequest -> (i32 errno, i32 gai_err, u32 size)
+            case 12:  // GetAddrInfoRequestWithOptions -> (i32 errno, i32 gai_err, u32 size)
+                ctx.resp.Push<i32>(1);  // non-zero error
+                ctx.resp.Push<i32>(8);  // EAI_NONAME
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 7:   // GetNameInfoRequest
+            case 13:  // GetNameInfoRequestWithOptions
+                ctx.resp.Push<i32>(8);  // EAI_NONAME
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 8:  // GetCancelHandleRequest -> u32
+                ctx.resp.Push<u32>(next_cancel_handle_++);
+                return svc_result::kSuccess;
+            case 9:  // CancelRequest(u32 cancel_handle)
+                return svc_result::kSuccess;
+            case 14: // ResolverSetOptionRequest -> i32
+            case 15: // ResolverGetOptionRequest -> i32
+                ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    u32 next_cancel_handle_ = 1;
 };
 
 }  // namespace
@@ -2332,13 +2848,14 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     // Retail Application SAC user-tier services (safe for all profiles; prevents 0x1015 SM::NotAllowed in Unity/indie games)
     kernel.RegisterService("psm",      []() { return std::make_shared<PsmServerService>(); });
     kernel.RegisterService("sfdnsres", []() { return std::make_shared<SfdnsresService>(); });
+    kernel.RegisterService("spl:",     []() { return std::make_shared<SplGeneralService>(); });
     kernel.RegisterService("irs",      [&kernel]() { return std::make_shared<IrSensorServerService>(kernel); });
     kernel.RegisterService("fatal:u",  []() { return std::make_shared<FatalUserService>(); });
     kernel.RegisterService("ngc:u",    []() { return std::make_shared<NgcService>(); });
     kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
     kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
     kernel.RegisterService("nsd:u",    [&services]() { return std::make_shared<NsdManagerService>(services); });
-    kernel.RegisterService("stpl:u",   []() { return std::make_shared<StubSubService>("stpl:u"); });
+    kernel.RegisterService("stpl:u",   []() { return std::make_shared<StplService>("stpl:u", false); });
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
     kernel.RegisterService("ldn:u",    []() { return std::make_shared<LdnCreatorService>("ldn:u"); });
@@ -2356,11 +2873,12 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
     kernel.RegisterService("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
     kernel.RegisterService("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
-    kernel.RegisterService("hid:sys", []() { return std::make_shared<HidSystemServerService>(); });
+    kernel.RegisterService("hid:sys", [&services]() { return std::make_shared<HidSystemServerService>(services); });
     kernel.RegisterService("lbl",     []() { return std::make_shared<LblControllerService>(); });
 
-    // Remaining qlaunch / swkbd / miiEdit SAC services
+    // Remaining qlaunch / swkbd / miiEdit / starter / splay SAC services
     kernel.RegisterService("pdm:qry",  []() { return std::make_shared<PdmQueryService>(); });
+    kernel.RegisterService("pdm:ntfy", []() { return std::make_shared<StubSubService>("pdm:ntfy"); });
     kernel.RegisterService("news:m",   []() { return std::make_shared<NewsServiceCreator>("news:m"); });
     kernel.RegisterService("news:p",   []() { return std::make_shared<NewsServiceCreator>("news:p"); });
     kernel.RegisterService("news:c",   []() { return std::make_shared<NewsServiceCreator>("news:c"); });
@@ -2371,8 +2889,8 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("bcat:m",   []() { return std::make_shared<BcatServiceCreator>(); });
     kernel.RegisterService("nim:shp",  []() { return std::make_shared<NimShopService>(); });
     kernel.RegisterService("olsc:s",   []() { return std::make_shared<OlscSystemService>(); });
-    kernel.RegisterService("ovln:snd", []() { return std::make_shared<OvlnSenderService>(); });
-    kernel.RegisterService("ovln:rcv", []() { return std::make_shared<OvlnReceiverService>(); });
+    kernel.RegisterService("ovln:snd", [&services]() { return std::make_shared<OvlnSenderService>(services); });
+    kernel.RegisterService("ovln:rcv", [&services]() { return std::make_shared<OvlnReceiverService>(services); });
     kernel.RegisterService("npns:s",   []() { return std::make_shared<NpnsSystemService>(); });
     kernel.RegisterService("npns:u",   []() { return std::make_shared<NpnsSystemService>(); });
     kernel.RegisterService("btm:sys",  []() { return std::make_shared<BtmSystemService>(); });
@@ -2393,7 +2911,16 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("mig:usr",  []() { return std::make_shared<StubSubService>("mig:usr"); });
     kernel.RegisterService("eupld:r",  []() { return std::make_shared<StubSubService>("eupld:r"); });
     kernel.RegisterService("banana",   []() { return std::make_shared<StubSubService>("banana"); });
-    kernel.RegisterService("stpl:sys", []() { return std::make_shared<StubSubService>("stpl:sys"); });
+    kernel.RegisterService("stpl:sys", []() { return std::make_shared<StplService>("stpl:sys", true); });
+    kernel.RegisterService("wlan:lcl", []() { return std::make_shared<WlanStubService>("wlan:lcl"); });
+    kernel.RegisterService("wlan:lg",  []() { return std::make_shared<WlanStubService>("wlan:lg"); });
+    kernel.RegisterService("wlan:lga", []() { return std::make_shared<WlanStubService>("wlan:lga"); });
+    kernel.RegisterService("wlan:sg",  []() { return std::make_shared<WlanStubService>("wlan:sg"); });
+    kernel.RegisterService("wlan:soc", []() { return std::make_shared<WlanStubService>("wlan:soc"); });
+    kernel.RegisterService("wlan:dtc", []() { return std::make_shared<WlanStubService>("wlan:dtc"); });
+    kernel.RegisterService("wlan:p",   []() { return std::make_shared<WlanStubService>("wlan:p"); });
+    kernel.RegisterService("wlan:nd",  []() { return std::make_shared<WlanStubService>("wlan:nd"); });
+    kernel.RegisterService("btdrv",    []() { return std::make_shared<BtdrvStubService>(); });
 }
 
 }  // namespace wasmnx::runtime

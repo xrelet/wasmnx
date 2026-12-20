@@ -1,6 +1,8 @@
 #include "runtime/services/services.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <unordered_map>
 
@@ -635,17 +637,76 @@ private:
     KEventPair event2_;
 };
 
+class NifmScanRequestService final : public IService {
+public:
+    NifmScanRequestService() : done_event_(KEventPair::Create(true)) {}
+    const char* Name() const override { return "nifm::IScanRequest"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // Submit
+                if (done_event_.writable) done_event_.writable->Signal();
+                return svc_result::kSuccess;
+            case 1:  // IsProcessing -> bool(false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            case 2:  // GetResult
+            case 4:  // SetChannels
+                return svc_result::kSuccess;
+            case 3:  // GetSystemEventReadableHandle -> CopyHandle (signaled)
+                return ctx.PushCopyHandle(done_event_.readable);
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair done_event_;
+};
+
 class NifmGeneralService final : public IService {
 public:
     const char* Name() const override { return "nifm::IGeneralService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 1:  // GetClientId -> u64 (non-zero client id)
-                ctx.resp.Push<u64>(1);
+            case 1: {  // GetClientId -> writes u32(1) to OutPointer(0) (OutAutoBuffer fallback)
+                const u32 client_id = 1u;
+                if (ctx.OutPointerSize(0) >= sizeof(u32)) {
+                    ctx.WriteOutPointer(&client_id, sizeof(client_id), 0);
+                } else if (ctx.OutAutoBufferSize(0) >= sizeof(u32)) {
+                    ctx.WriteOutAutoBuffer(&client_id, sizeof(client_id), 0);
+                } else {
+                    ctx.resp.Push<u32>(client_id);
+                }
                 return svc_result::kSuccess;
-            case 4:  // CreateRequest
+            }
+            case 2:  // CreateScanRequest -> IScanRequest
+                return ctx.PushInterface(std::make_shared<NifmScanRequestService>());
+            case 4:  // CreateRequest -> IRequest
                 return ctx.PushInterface(std::make_shared<NifmRequestService>());
+            case 6: {  // EnumerateNetworkInterfaces -> (i32 count = 1, OutBuf NetworkInterface[0x3F0])
+                constexpr std::size_t kEntrySz = 0x3F0;
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    std::vector<u8> entry(kEntrySz, 0);
+                    const u32 iface_type = 1u;  // Wi-Fi
+                    const u32 iface_flags = 1u;
+                    std::memcpy(entry.data() + 0x00, &iface_type, sizeof(iface_type));
+                    std::memcpy(entry.data() + 0x04, &iface_flags, sizeof(iface_flags));
+                    static constexpr char kName[] = "wlan0";
+                    std::memcpy(entry.data() + 0x2E0, kName, sizeof(kName));
+                    ctx.WriteOutAutoBuffer(entry.data(),
+                                           std::min<std::size_t>(entry.size(), static_cast<std::size_t>(cap)), 0);
+                }
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 7:   // EnumerateNetworkProfiles -> i32(0)
+            case 11:  // GetScanData -> i32(0)
+            case 38:  // GetScanData2 -> i32(0)
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
             case 12: // GetCurrentIpAddress -> 127.0.0.1
                 ctx.resp.Push<u32>(0x0100007Fu);
                 return svc_result::kSuccess;
@@ -655,9 +716,9 @@ public:
             case 17: // IsWirelessCommunicationEnabled -> bool (true = Airplane Mode OFF!)
                 ctx.resp.Push<u8>(wireless_enabled_ ? 1u : 0u);
                 return svc_result::kSuccess;
-            case 18: { // GetInternetConnectionStatus -> {u8 type=1 Wi-Fi, u8 bars=0, u8 state=1}
+            case 18: { // GetInternetConnectionStatus -> offline state so starter offers "Set Up Later"
                 struct ConnStatus { u8 type; u8 bars; u8 state; u8 pad; };
-                ctx.resp.Push(ConnStatus{1u, 0u, 1u, 0u});
+                ctx.resp.Push(ConnStatus{0u, 0u, 0u, 0u});
                 return svc_result::kSuccess;
             }
             case 20: // IsEthernetCommunicationEnabled -> false
@@ -675,7 +736,8 @@ private:
 
 class NifmStaticService final : public IService {
 public:
-    const char* Name() const override { return "nifm:u"; }
+    explicit NifmStaticService(const char* name = "nifm:u") : name_(name) {}
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
@@ -686,6 +748,9 @@ public:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    const char* name_;
 };
 
 class SharedFontService final : public IService {
@@ -720,13 +785,32 @@ public:
             }
             case 5: {  // GetSharedFontInOrderOfPriority(language_code)
                 const auto& entries = services_.SharedFontEntries();
-                // Application priority order: NintendoExtension (5) first, then Standard (0), then CJK fallbacks.
-                static constexpr u32 kOrder[6] = {5, 0, 2, 1, 3, 4};
+                u64 lang_raw = ctx.req.ReadArgOr<u64>(0, 0);
+                char lang_buf[9]{};
+                std::memcpy(lang_buf, &lang_raw, 8);
+                std::string_view lang(lang_buf);
+
+                std::array<u32, 6> order{};
+                if (lang == "zh-Hans" || lang == "zh-CN") {
+                    order = {5, 2, 1, 3, 0, 4};
+                } else if (lang == "zh-Hant" || lang == "zh-TW") {
+                    order = {5, 3, 0, 2, 1, 4};
+                } else if (lang == "ko") {
+                    order = {5, 4, 0, 2, 1, 3};
+                } else {
+                    order = {5, 0, 2, 1, 3, 4};
+                }
+                const u32 max_slots = static_cast<u32>(std::min<u64>(
+                    {6ULL,
+                     ctx.OutAutoBufferSize(0) / sizeof(u32),
+                     ctx.OutAutoBufferSize(1) / sizeof(u32),
+                     ctx.OutAutoBufferSize(2) / sizeof(u32)}));
                 u32 types[6]{};
                 u32 offsets[6]{};
                 u32 sizes[6]{};
                 u32 count = 0;
-                for (u32 idx : kOrder) {
+                for (u32 idx : order) {
+                    if (count >= max_slots) break;
                     if (entries[idx].loaded && entries[idx].size > 0) {
                         types[count] = idx;
                         offsets[count] = entries[idx].offset;
@@ -751,21 +835,28 @@ public:
                 std::memcpy(lang_buf, &lang_raw, 8);
                 std::string_view lang(lang_buf);
 
-                // System applets (qlaunch FW 19+/23.6.0) use SharedFontTypeForSystem::NintendoExtension2 (6)
-                // for Switch controller glyphs ((A), (+), HOME, Joy-Con icons); fall back to 5 on older FW.
+                const u32 max_slots = static_cast<u32>(std::min<u64>(
+                    {7ULL,
+                     ctx.OutAutoBufferSize(0) / sizeof(u32),
+                     ctx.OutAutoBufferSize(1) / sizeof(u32),
+                     ctx.OutAutoBufferSize(2) / sizeof(u32)}));
+
+                // System applets (qlaunch / starter FW 19+/23.6.0) use NintendoExtension2 (6) for
+                // Switch controller glyphs, plus ALL CJK/Korean fallback fonts so multi-language UI
+                // (e.g. starter's language picker) renders 简体中文 and 한국어 cleanly without tofu boxes.
                 const u32 ext_slot = (entries[6].loaded && entries[6].size > 0) ? 6u : 5u;
                 std::vector<u32> order;
                 if (lang == "zh-Hans" || lang == "zh-CN") {
-                    order = {ext_slot, 2, 1, 0};
+                    order = {ext_slot, 2, 1, 3, 0, 4};
                 } else if (lang == "zh-Hant" || lang == "zh-TW") {
-                    order = {ext_slot, 3, 0};
+                    order = {ext_slot, 3, 0, 2, 1, 4};
                 } else if (lang == "ko") {
-                    order = {ext_slot, 4, 0};
+                    order = {ext_slot, 4, 0, 2, 1, 3};
                 } else {
-                    order = {ext_slot, 0};
+                    order = {ext_slot, 0, 2, 1, 3, 4};
                 }
-                // Include NintendoExtension (5) after NintendoExtension2 (6) if both exist and fit.
-                if (ext_slot == 6u && entries[5].loaded && entries[5].size > 0) {
+                // Include NintendoExtension (5) right after NintendoExtension2 (6) when caller fits 7 fonts.
+                if (max_slots >= 7u && ext_slot == 6u && entries[5].loaded && entries[5].size > 0) {
                     order.insert(order.begin() + 1, 5u);
                 }
                 u32 types[7]{};
@@ -773,6 +864,7 @@ public:
                 u32 sizes[7]{};
                 u32 count = 0;
                 for (u32 idx : order) {
+                    if (count >= max_slots) break;
                     if (idx < 7 && entries[idx].loaded && entries[idx].size > 0) {
                         types[count] = idx;
                         offsets[count] = entries[idx].offset;
@@ -918,17 +1010,245 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 2:   // DoHandshake -> offline network failure
+            case 0: {  // SetSocketDescriptor(i32 fd) -> i32 out_fd
+                socket_fd_ = ctx.req.ReadArgOr<i32>(0, -1);
+                ctx.resp.Push<i32>(socket_fd_);
+                return svc_result::kSuccess;
+            }
+            case 1: {  // SetHostName(InBuffer hostname)
+                auto in = ctx.ReadInAutoBuffer(0);
+                std::size_t len = 0;
+                while (len < in.size() && in[len] != 0) ++len;
+                host_name_.assign(reinterpret_cast<const char*>(in.data()), len);
+                return svc_result::kSuccess;
+            }
+            case 2: {  // SetVerifyOption(u32 option)
+                verify_option_ = ctx.req.ReadArgOr<u32>(0, 0);
+                return svc_result::kSuccess;
+            }
+            case 3: {  // SetIoMode(u32 io_mode)
+                io_mode_ = ctx.req.ReadArgOr<u32>(0, 1);
+                return svc_result::kSuccess;
+            }
+            case 4: {  // GetSocketDescriptor -> i32
+                ctx.resp.Push<i32>(socket_fd_);
+                return svc_result::kSuccess;
+            }
+            case 5: {  // GetHostName -> (u32 len, OutAutoBuffer)
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                const std::size_t n = std::min<std::size_t>(host_name_.size(), static_cast<std::size_t>(cap));
+                if (n > 0) ctx.WriteOutAutoBuffer(host_name_.data(), n, 0);
+                ctx.resp.Push<u32>(static_cast<u32>(n));
+                return svc_result::kSuccess;
+            }
+            case 6: {  // GetVerifyOption -> u32
+                ctx.resp.Push<u32>(verify_option_);
+                return svc_result::kSuccess;
+            }
+            case 7: {  // GetIoMode -> u32
+                ctx.resp.Push<u32>(io_mode_);
+                return svc_result::kSuccess;
+            }
+            case 8:   // DoHandshake -> clean offline SSL error
+            case 9:   // DoHandshakeGetServerCert -> clean offline SSL error
             case 10:  // Read
             case 11:  // Write
-                return Result{0x0000047bu};  // SSL::WouldBlock / offline
-            case 12:  // Pending -> s32(0)
+            case 13:  // Peek
+                return Result{123, 205};  // SSL::ErrorSocketClosed / offline
+            case 12:  // Pending -> i32(0)
                 ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 14:  // Poll -> u32(0)
+            case 16:  // GetNeededServerCertBufferSize -> u32(0)
+            case 18:  // GetSessionCacheMode -> u32(0)
+            case 21:  // GetRenegotiationMode -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 15:  // GetVerifyCertError -> kSuccess
+            case 17:  // SetSessionCacheMode
+            case 19:  // FlushSessionCache
+            case 20:  // SetRenegotiationMode
+            case 22:  // SetOption
+            case 26:  // SetNextAlpnProto
+                return svc_result::kSuccess;
+            case 23:  // GetOption -> bool(false)
+                ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    i32 socket_fd_ = -1;
+    u32 verify_option_ = 0;
+    u32 io_mode_ = 1;
+    std::string host_name_;
+};
+
+// ============================================================================
+// bsd:u / bsd:a / bsd:s (BSD Sockets + EventFd for WebKit/Applets)
+// ============================================================================
+class BsdSocketService final : public IService {
+public:
+    explicit BsdSocketService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        constexpr i32 kEBadf = 9;
+        constexpr i32 kEAgain = 35;
+        constexpr i32 kENetUnreach = 51;
+
+        auto push_pair = [&](i32 ret, i32 err) {
+            ctx.resp.Push<i32>(ret);
+            ctx.resp.Push<i32>(err);
+            return svc_result::kSuccess;
+        };
+
+        switch (ctx.req.command_id) {
+            case 0: {  // RegisterClient -> u32 bsd_errno = 0
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 1: {  // StartMonitoring
+                return svc_result::kSuccess;
+            }
+            case 2:    // Socket -> (-1, ENETUNREACH)
+            case 3:    // SocketExempt -> (-1, ENETUNREACH)
+            case 4: {  // Open -> (-1, ENETUNREACH)
+                return push_pair(-1, kENetUnreach);
+            }
+            case 5: {  // Select -> (0, 0)
+                return push_pair(0, 0);
+            }
+            case 6: {  // Poll(i32 nfds, i32 timeout, InAutoBuffer pollfd[]) -> (i32 ready, i32 errno)
+                auto fds = ctx.ReadInAutoBuffer(0);
+                i32 ready = 0;
+                // struct pollfd { i32 fd; i16 events; i16 revents; } = 8 bytes
+                for (std::size_t off = 0; off + 8 <= fds.size(); off += 8) {
+                    i32 fd = -1;
+                    i16 events = 0;
+                    i16 revents = 0;
+                    std::memcpy(&fd, fds.data() + off + 0, 4);
+                    std::memcpy(&events, fds.data() + off + 4, 2);
+                    if (auto it = event_fds_.find(fd); it != event_fds_.end()) {
+                        if ((events & 0x0001) != 0 && it->second != 0) {
+                            revents |= 0x0001;  // POLLIN
+                            ++ready;
+                        }
+                    }
+                    std::memcpy(fds.data() + off + 6, &revents, 2);
+                }
+                if (!fds.empty() && ctx.OutAutoBufferSize(0) > 0) {
+                    const std::size_t n = std::min<std::size_t>(
+                        fds.size(), static_cast<std::size_t>(ctx.OutAutoBufferSize(0)));
+                    ctx.WriteOutAutoBuffer(fds.data(), n, 0);
+                }
+                return push_pair(ready, 0);
+            }
+            case 20: {  // Fcntl(i32 fd, i32 cmd, i32 arg)
+                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+                if (event_fds_.count(fd)) {
+                    return push_pair(0, 0);
+                }
+                return push_pair(-1, kEBadf);
+            }
+            case 24: {  // Write(i32 fd, InAutoBuffer data)
+                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+                if (auto it = event_fds_.find(fd); it != event_fds_.end()) {
+                    auto in = ctx.ReadInAutoBuffer(0);
+                    u64 inc = 1;
+                    if (in.size() >= sizeof(u64)) {
+                        std::memcpy(&inc, in.data(), sizeof(u64));
+                    }
+                    it->second += inc;
+                    return push_pair(static_cast<i32>(in.size()), 0);
+                }
+                return push_pair(-1, kEBadf);
+            }
+            case 25: {  // Read(i32 fd, OutAutoBuffer data)
+                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+                if (auto it = event_fds_.find(fd); it != event_fds_.end()) {
+                    if (it->second == 0) {
+                        return push_pair(-1, kEAgain);
+                    }
+                    const u64 val = it->second;
+                    it->second = 0;
+                    if (ctx.OutAutoBufferSize(0) >= sizeof(u64)) {
+                        ctx.WriteOutAutoBuffer(&val, sizeof(val), 0);
+                        return push_pair(static_cast<i32>(sizeof(u64)), 0);
+                    }
+                    return push_pair(0, 0);
+                }
+                return push_pair(-1, kEBadf);
+            }
+            case 26: {  // Close(i32 fd) -> (0, 0)
+                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+                event_fds_.erase(fd);
+                return push_pair(0, 0);
+            }
+            case 31: {  // EventFd(u64 initval, i32 flags) -> (i32 fd, i32 errno = 0)
+                const u64 initval = ctx.req.ReadArgOr<u64>(0, 0);
+                const i32 fd = next_event_fd_++;
+                event_fds_[fd] = initval;
+                return push_pair(fd, 0);
+            }
+            default:
+                return push_pair(-1, kENetUnreach);
+        }
+    }
+
+private:
+    const char* name_;
+    i32 next_event_fd_ = 100;
+    std::unordered_map<i32, u64> event_fds_;
+};
+
+// ============================================================================
+// csrng (Cryptographic PRNG for WebKit / SSL / Applets)
+// ============================================================================
+class CsrngService final : public IService {
+public:
+    CsrngService() {
+        const u64 seed = static_cast<u64>(std::time(nullptr)) ^
+                         static_cast<u64>(HorizonServices::CurrentUptimeNs()) ^
+                         0x9E3779B97F4A7C15ULL;
+        state_ = seed ? seed : 0x5741534D4E58524EULL;
+    }
+    const char* Name() const override { return "csrng"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // GetRandomBytes(OutAutoBuffer)
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap > 0) {
+                    const std::size_t n = static_cast<std::size_t>(std::min<u64>(cap, 1024ULL * 1024ULL));
+                    std::vector<u8> buf(n);
+                    std::size_t i = 0;
+                    while (i < n) {
+                        state_ += 0x9E3779B97F4A7C15ULL;
+                        u64 z = state_;
+                        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                        z ^= (z >> 31);
+                        const std::size_t chunk = std::min<std::size_t>(sizeof(z), n - i);
+                        std::memcpy(buf.data() + i, &z, chunk);
+                        i += chunk;
+                    }
+                    if (std::all_of(buf.begin(), buf.end(), [](u8 b) { return b == 0; })) {
+                        buf[0] = 0xA5u;
+                    }
+                    ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    u64 state_ = 0x5741534D4E58524EULL;
 };
 
 class SslContextService final : public IService {
@@ -1007,13 +1327,13 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("pctl",     []() { return std::make_shared<PctlFactoryService>(); });
     kernel.RegisterService("friend:u", []() { return std::make_shared<FriendFactoryService>(); });
     kernel.RegisterService("prepo:u",  []() { return std::make_shared<GenericStubService>("prepo:u"); });
-    kernel.RegisterService("nifm:u",   []() { return std::make_shared<NifmStaticService>(); });
+    kernel.RegisterService("nifm:u",   []() { return std::make_shared<NifmStaticService>("nifm:u"); });
     kernel.RegisterService("ssl",      []() { return std::make_shared<SslService>("ssl"); });
-    kernel.RegisterService("bsd:u",    []() { return std::make_shared<GenericStubService>("bsd:u"); });
+    kernel.RegisterService("bsd:u",    []() { return std::make_shared<BsdSocketService>("bsd:u"); });
     kernel.RegisterService("pl:u",     [&services]() { return std::make_shared<SharedFontService>(services); });
     kernel.RegisterService("bcat:u",   []() { return std::make_shared<BcatUserCreatorService>(); });
     kernel.RegisterService("caps:su",  []() { return std::make_shared<GenericStubService>("caps:su"); });
-    kernel.RegisterService("csrng",    []() { return std::make_shared<GenericStubService>("csrng"); });
+    kernel.RegisterService("csrng",    []() { return std::make_shared<CsrngService>(); });
     kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
     kernel.RegisterService("ectx:aw",  []() { return std::make_shared<EctxWriterService>("ectx:aw"); });
     kernel.RegisterService("mm:u",     []() { return std::make_shared<MmNvService>(); });
@@ -1035,10 +1355,12 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
         kernel.RegisterService("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
         kernel.RegisterService("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
         kernel.RegisterService("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });
-        kernel.RegisterService("nifm:s",   []() { return std::make_shared<NifmStaticService>(); });
+        kernel.RegisterService("nifm:a",   []() { return std::make_shared<NifmStaticService>("nifm:a"); });
+        kernel.RegisterService("nifm:s",   []() { return std::make_shared<NifmStaticService>("nifm:s"); });
+        kernel.RegisterService("pl:s",     [&services]() { return std::make_shared<SharedFontService>(services); });
         kernel.RegisterService("ssl:s",    []() { return std::make_shared<SslService>("ssl:s"); });
-        kernel.RegisterService("bsd:a",    []() { return std::make_shared<GenericStubService>("bsd:a"); });
-        kernel.RegisterService("bsd:s",    []() { return std::make_shared<GenericStubService>("bsd:s"); });
+        kernel.RegisterService("bsd:a",    []() { return std::make_shared<BsdSocketService>("bsd:a"); });
+        kernel.RegisterService("bsd:s",    []() { return std::make_shared<BsdSocketService>("bsd:s"); });
         kernel.RegisterService("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
         kernel.RegisterService("caps:ss",  []() { return std::make_shared<GenericStubService>("caps:ss"); });
         kernel.RegisterService("caps:sc",  []() { return std::make_shared<GenericStubService>("caps:sc"); });

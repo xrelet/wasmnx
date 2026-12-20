@@ -44,7 +44,22 @@ struct EmitOptions {
     // Browser AOT runtime only calls run/call_fn and mv_<hex>, so disabling this halves
     // total WASM functions and exports (big RAM + instantiation speedup on huge NSOs).
     bool emit_thin_entry_wrappers = true;
+    // Optional function-range sharding so huge AAA NSOs stay well under V8's 1 GiB single-module
+    // WebAssembly.instantiate() limit while cross-shard calls resolve via shared env.dispatch.
+    u32 shard_index = 0;
+    u32 shard_count = 1;
 };
+
+inline void ComputeShardFuncRange(u32 total_funcs,
+                                  u32 shard_index,
+                                  u32 shard_count,
+                                  u32& out_begin,
+                                  u32& out_end) {
+    const u32 count = shard_count == 0 ? 1u : shard_count;
+    const u32 idx = shard_index >= count ? (count - 1u) : shard_index;
+    out_begin = static_cast<u32>((static_cast<u64>(total_funcs) * idx) / count);
+    out_end = static_cast<u32>((static_cast<u64>(total_funcs) * (idx + 1u)) / count);
+}
 
 struct EmitStats {
     u64 total_functions = 0;

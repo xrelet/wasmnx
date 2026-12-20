@@ -173,6 +173,8 @@ void FirmwarePackage::Reset() {
     shared_fonts_.Reset();
     zip_reader_ = ZipReader{};
     applets_.clear();
+    browser_core_dll_entry_.clear();
+    browser_core_dll_nca_size_ = 0;
     system_data_entries_.clear();
     scanned_nca_count_ = 0;
     decrypted_nca_count_ = 0;
@@ -288,6 +290,14 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
             const auto peek_type = peek_nca.ContentType();
             const u64 peek_pid = peek_nca.ProgramId();
 
+            if (peek_type == runtime::fs::NcaContentType::Program && peek_pid == kBrowserCoreDllId) {
+                if (entry.uncompressed_size > browser_core_dll_nca_size_) {
+                    browser_core_dll_entry_ = entry.name;
+                    browser_core_dll_nca_size_ = entry.uncompressed_size;
+                }
+                continue;
+            }
+
             if (peek_type == runtime::fs::NcaContentType::Program && IsSystemAppletProgramId(peek_pid)) {
                 const bool has_romfs = peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
                 const bool can_decrypt_exefs = nca_has_decryptable_exefs(peek_nca);
@@ -340,6 +350,13 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
 
         const u64 pid = nca.ProgramId();
         if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
+            if (pid == kBrowserCoreDllId) {
+                if (entry.uncompressed_size > browser_core_dll_nca_size_) {
+                    browser_core_dll_entry_ = entry.name;
+                    browser_core_dll_nca_size_ = entry.uncompressed_size;
+                }
+                continue;
+            }
             if (IsSystemAppletProgramId(pid)) {
                 const bool has_romfs = nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
                 const bool can_decrypt_exefs = nca_has_decryptable_exefs(nca);
@@ -476,17 +493,40 @@ bool FirmwarePackage::LoadApplet(u64 program_id,
         out.npdm_bytes = npdm_st->ReadAll();
     }
 
-    static constexpr const char* kLoadOrder[] = {
-        "rtld", "main",
-        "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
-        "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
-        "sdk"
-    };
+    // Check AcidFlag_LoadBrowserCoreDll (1 << 7) in main.npdm ACID.
+    bool load_browser_core_dll = false;
+    if (out.npdm_bytes.size() >= 0x80 && std::memcmp(out.npdm_bytes.data(), "META", 4) == 0) {
+        u32 acid_offset = 0;
+        u32 acid_size = 0;
+        std::memcpy(&acid_offset, out.npdm_bytes.data() + 0x78, 4);
+        std::memcpy(&acid_size, out.npdm_bytes.data() + 0x7C, 4);
+        if (acid_size >= 0x210 &&
+            static_cast<u64>(acid_offset) + 0x210ULL <= out.npdm_bytes.size() &&
+            std::memcmp(out.npdm_bytes.data() + acid_offset + 0x200, "ACID", 4) == 0) {
+            u32 acid_flags = 0;
+            std::memcpy(&acid_flags, out.npdm_bytes.data() + acid_offset + 0x20C, 4);
+            load_browser_core_dll = (acid_flags & (1u << 7)) != 0;
+        }
+    }
 
-    for (const char* nso_name : kLoadOrder) {
-        const runtime::fs::Pfs0Entry* e = exefs.FindEntry(nso_name);
-        if (!e) continue;
-        auto st = exefs.OpenFile(*e);
+    // Open SystemProgramId::BrowserCoreDll (0x010000000000085D) ExeFS if ACID requests it.
+    runtime::fs::Pfs0 bdll_exefs;
+    bool has_bdll_exefs = false;
+    if (load_browser_core_dll && !browser_core_dll_entry_.empty()) {
+        if (const ZipEntry* bze = zip_reader_.FindEntry(browser_core_dll_entry_)) {
+            if (auto bst = zip_reader_.OpenEntryStorage(*bze)) {
+                runtime::fs::Nca bnca;
+                if (bnca.Open(std::move(bst), keys) && bnca.OpenExeFs(bdll_exefs)) {
+                    has_bdll_exefs = true;
+                }
+            }
+        }
+    }
+
+    auto append_nso_from_pfs0 = [&](const runtime::fs::Pfs0& src_fs, const char* nso_name) -> bool {
+        const runtime::fs::Pfs0Entry* e = src_fs.FindEntry(nso_name);
+        if (!e) return true;
+        auto st = src_fs.OpenFile(*e);
         if (!st) {
             out = FirmwareAppletPackage{};
             last_error_ = "Failed to read NSO module '" + std::string(nso_name) +
@@ -503,6 +543,28 @@ bool FirmwarePackage::LoadApplet(u64 program_id,
         }
         out.nsos.push_back(std::move(parsed));
         out.raw_nsos.emplace_back(std::string(nso_name), std::move(raw));
+        return true;
+    };
+
+    // Canonical Atmosphere NsoPaths load order: rtld, main, wkc0..wkc9 (from BrowserCoreDll), subsdk0..9, sdk.
+    if (!append_nso_from_pfs0(exefs, "rtld")) return false;
+    if (!append_nso_from_pfs0(exefs, "main")) return false;
+    if (has_bdll_exefs) {
+        static constexpr const char* kWkcOrder[] = {
+            "wkc0", "wkc1", "wkc2", "wkc3", "wkc4",
+            "wkc5", "wkc6", "wkc7", "wkc8", "wkc9"
+        };
+        for (const char* wkc_name : kWkcOrder) {
+            if (!append_nso_from_pfs0(bdll_exefs, wkc_name)) return false;
+        }
+    }
+    static constexpr const char* kTailOrder[] = {
+        "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+        "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
+        "sdk"
+    };
+    for (const char* nso_name : kTailOrder) {
+        if (!append_nso_from_pfs0(exefs, nso_name)) return false;
     }
 
     if (out.nsos.empty()) {

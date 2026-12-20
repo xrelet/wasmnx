@@ -69,6 +69,8 @@ struct ModuleHelpers {
     u32 fn_pt_st32 = 0;
     u32 fn_pt_st64 = 0;
     u32 fn_pt_st128 = 0;
+    u32 shard_begin = 0;
+    u32 shard_end = 0;
 };
 
 // Compact pure-WASM64 PageTable load helper (used on cold paths and unaligned / cross-page fallback)
@@ -4819,11 +4821,14 @@ private:
                     const VAddr target = Dynarmic::A64::LocationDescriptor{t.next}.PC();
 
                     if (lb.has_push_rsb) {
-                        // BL target -> direct multi-value WASM call + post-call return check
+                        // BL target -> direct multi-value WASM call within shard, else env.dispatch
                         auto fn_it = mod_.vaddr_to_func.find(target);
-                        if (fn_it != mod_.vaddr_to_func.end()) {
+                        if (fn_it != mod_.vaddr_to_func.end() &&
+                            fn_it->second >= helpers_.shard_begin &&
+                            fn_it->second < helpers_.shard_end) {
                             EmitPushCallArgs();
-                            fb_.Call(static_cast<u32>(HostImport::Count) + fn_it->second);
+                            fb_.Call(static_cast<u32>(HostImport::Count) +
+                                     (fn_it->second - helpers_.shard_begin));
                         } else {
                             EmitPushCallArgs();
                             fb_.I64ConstU(target);
@@ -4842,9 +4847,12 @@ private:
                                 EmitCooperativeYieldCheck();
                             }
                             auto fn_it = mod_.vaddr_to_func.find(target);
-                            if (fn_it != mod_.vaddr_to_func.end()) {
+                            if (fn_it != mod_.vaddr_to_func.end() &&
+                                fn_it->second >= helpers_.shard_begin &&
+                                fn_it->second < helpers_.shard_end) {
                                 EmitPushCallArgs();
-                                fb_.ReturnCall(static_cast<u32>(HostImport::Count) + fn_it->second);
+                                fb_.ReturnCall(static_cast<u32>(HostImport::Count) +
+                                               (fn_it->second - helpers_.shard_begin));
                             } else {
                                 fb_.LocalGet(kParamCtx);
                                 fb_.I64ConstU(target);
@@ -5271,8 +5279,13 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.ImportMemory64(abi::kImportModule, abi::kImportPt,  1, true, 2048,   true);
     mod.ImportTable(abi::kImportModule, abi::kImportTable, ValType::FuncRef, 0, false, 0);
 
-    // Precompute internal helper function indices (placed right after all guest multi-value functions)
-    const u32 num_guest_funcs = static_cast<u32>(lifted.functions.size());
+    // Precompute internal helper function indices (placed right after this shard's guest functions)
+    const u32 total_funcs = static_cast<u32>(lifted.functions.size());
+    u32 shard_begin = 0;
+    u32 shard_end = total_funcs;
+    ComputeShardFuncRange(total_funcs, options.shard_index, options.shard_count,
+                          shard_begin, shard_end);
+    const u32 num_guest_funcs = shard_end - shard_begin;
     const u32 helper_base = static_cast<u32>(HostImport::Count) + num_guest_funcs;
     ModuleHelpers helpers;
     helpers.ty_guest_func = ty_mv_guest;
@@ -5290,8 +5303,10 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     helpers.fn_pt_st32    = helper_base + 11;
     helpers.fn_pt_st64    = helper_base + 12;
     helpers.fn_pt_st128   = helper_base + 13;
+    helpers.shard_begin   = shard_begin;
+    helpers.shard_end     = shard_end;
 
-    // 4. Emit every guest multi-value function (WASM func index = HostImport::Count + i)
+    // 4. Emit every guest multi-value function in [shard_begin, shard_end)
     // Oversized functions (> kSplitBlockThreshold blocks, > kSplitIrThreshold IR insts, or > 4 MiB WASM)
     // are split into tail-called chunk functions placed immediately after the 14 internal helpers so
     // every single WASM function stays well under V8's 7,654,321-byte limit without shifting indices.
@@ -5310,7 +5325,8 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     std::vector<u32> guest_mv_wasm_indices;
     guest_mv_wasm_indices.reserve(num_guest_funcs);
 
-    for (auto& fn : lifted.functions) {
+    for (u32 fn_idx = shard_begin; fn_idx < shard_end; ++fn_idx) {
+        auto& fn = lifted.functions[fn_idx];
         if (stats) stats->total_functions++;
         std::vector<u8> body;
         if (fn.is_interposed) {
@@ -5326,7 +5342,8 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
             }
             const bool inline_pt =
                 options.memory_mode == abi::MemoryMode::PageTable &&
-                (num_guest_funcs <= 20000 || (fn.blocks.size() <= 16 && total_ir_insts <= 200));
+                (total_funcs <= 20000 ||
+                 (total_funcs <= 60000 && fn.blocks.size() <= 16 && total_ir_insts <= 200));
             const bool eager_split = (fn.blocks.size() > kSplitBlockThreshold ||
                                       total_ir_insts > kSplitIrThreshold) &&
                                      fn.blocks.size() > 1;
@@ -5389,8 +5406,8 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
 
     // 7. Optional thin (ctx: i64) -> () entry wrappers for each guest function ("f_<hex>" + symbol name)
     if (options.emit_thin_entry_wrappers) {
-        for (size_t i = 0; i < lifted.functions.size(); ++i) {
-            const auto& fn = lifted.functions[i];
+        for (u32 i = 0; i < num_guest_funcs; ++i) {
+            const auto& fn = lifted.functions[shard_begin + i];
             const u32 mv_idx = guest_mv_wasm_indices[i];
             const u32 wrap_idx = mod.AddFunction(ty_ctx_void, BuildThinDirectEntryWrapper(mv_idx));
             if (used_export_names.insert(fn.export_name).second) {

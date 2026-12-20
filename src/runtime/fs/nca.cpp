@@ -657,6 +657,16 @@ bool Nca::OpenExeFs(Pfs0& out_exefs) const {
     return out_exefs.Open(st);
 }
 
+bool Nca::OpenLogoPfs0(Pfs0& out_logo) const {
+    // Program NCA Section 2 is the plaintext Logo PartitionFs (NintendoLogo.png & StartupMovie.gif).
+    if (!open_ || !sections_[2].present || sections_[2].fs_type != NcaFsType::PartitionFs) {
+        return false;
+    }
+    auto st = OpenFsSection(2);
+    if (!st) return false;
+    return out_logo.Open(st);
+}
+
 std::shared_ptr<IStorage> Nca::OpenRomFsStorage(const Nca* base_nca) const {
     int idx = FindSectionByType(NcaFsType::RomFs);
     if (idx < 0) return nullptr;

@@ -742,8 +742,72 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_overlay_status() {
     return g_emu ? g_emu->Services().OverlayStatusMask() : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_home_button_block_mask() {
+    return g_emu ? g_emu->Services().HomeButtonBlockMask() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_ovln_message(uint32_t tag) {
+    if (g_emu) g_emu->Services().PushOvlnMessage(tag);
+}
+
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_requested_launch_title_id() {
     return g_emu ? g_emu->Services().RequestedLaunchTitleId() : 0;
+}
+
+static std::string g_requested_launch_user_uid;
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_consume_requested_launch_user_uid() {
+    g_requested_launch_user_uid.clear();
+    if (g_emu) {
+        g_requested_launch_user_uid = g_emu->Services().ConsumeRequestedLaunchUserUidHex();
+    }
+    return g_requested_launch_user_uid.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_nacp_launch_flags(uint32_t startup_user_account,
+                                                           uint32_t logo_handling,
+                                                           int has_explicit_preselected_user) {
+    if (!g_emu) return;
+    g_emu->Services().SetNacpLaunchFlags(static_cast<wasmnx::u8>(startup_user_account),
+                                         static_cast<wasmnx::u8>(logo_handling));
+    g_emu->Services().SetExplicitPreselectedUser(has_explicit_preselected_user != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_loaded_logo_png_ptr() {
+    if (!g_emu || g_emu->LoadedLogoNintendoPng().empty()) return nullptr;
+    return g_emu->LoadedLogoNintendoPng().data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_loaded_logo_png_size() {
+    return g_emu ? static_cast<uint32_t>(g_emu->LoadedLogoNintendoPng().size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_loaded_logo_gif_ptr() {
+    if (!g_emu || g_emu->LoadedLogoStartupGif().empty()) return nullptr;
+    return g_emu->LoadedLogoStartupGif().data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_loaded_logo_gif_size() {
+    return g_emu ? static_cast<uint32_t>(g_emu->LoadedLogoStartupGif().size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_logo_assets(uint64_t app_id,
+                                                     uint64_t png_ptr,
+                                                     uint32_t png_size,
+                                                     uint64_t gif_ptr,
+                                                     uint32_t gif_size) {
+    if (!g_emu) return;
+    std::span<const wasmnx::u8> png_span;
+    std::span<const wasmnx::u8> gif_span;
+    if (png_ptr != 0 && png_size > 0) {
+        png_span = std::span<const wasmnx::u8>(
+            reinterpret_cast<const wasmnx::u8*>(static_cast<uintptr_t>(png_ptr)), png_size);
+    }
+    if (gif_ptr != 0 && gif_size > 0) {
+        gif_span = std::span<const wasmnx::u8>(
+            reinterpret_cast<const wasmnx::u8*>(static_cast<uintptr_t>(gif_ptr)), gif_size);
+    }
+    g_emu->Services().SetLogoAssets(app_id, png_span, gif_span);
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_module_count() {

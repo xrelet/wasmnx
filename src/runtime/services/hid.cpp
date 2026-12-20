@@ -185,10 +185,23 @@ struct HidGestureRingLifo {
 };
 static_assert(sizeof(HidGestureRingLifo) == 0x708);
 
+struct HidHomeButtonState {
+    u64 sampling_number = 0;
+    u64 buttons = 0;  // bit 0 = HOME
+};
+static_assert(sizeof(HidHomeButtonState) == 0x10);
+
+struct HidAtomicHomeButtonState {
+    u64 sampling_number = 0;
+    HidHomeButtonState state{};
+};
+static_assert(sizeof(HidAtomicHomeButtonState) == 0x18);
+
 constexpr u64 kHidDebugPadOffset      = 0x00000;
 constexpr u64 kHidTouchScreenOffset   = 0x00400;
 constexpr u64 kHidMouseOffset         = 0x03400;
 constexpr u64 kHidKeyboardOffset      = 0x03800;
+constexpr u64 kHidHomeButtonOffset    = 0x04C00;
 constexpr u64 kHidNpadsOffset         = 0x09A00;
 constexpr u64 kHidNpadStride          = 0x05000;
 constexpr u64 kHidGestureOffset       = 0x3BA00;
@@ -215,6 +228,15 @@ constexpr u32 kDeviceTypeFullKey       = 1u << 0;
 constexpr u32 kDeviceTypeHandheldLeft  = 1u << 2;
 constexpr u32 kDeviceTypeHandheldRight = 1u << 3;
 
+constexpr u32 kNpadAttrConnectedWired = 0x03u;  // IsConnected | IsWired
+constexpr u32 kNpadAttrHandheldRails  = 0x3Fu;  // IsConnected | IsWired | IsLeftConnected | IsLeftWired | IsRightConnected | IsRightWired
+
+constexpr u64 kNpadSysPropHandheldRail =
+    (1ULL << 1) |   // IsChargingJoyLeft
+    (1ULL << 2) |   // IsChargingJoyRight
+    (1ULL << 4) |   // IsPoweredJoyLeft
+    (1ULL << 5);    // IsPoweredJoyRight
+
 constexpr u64 kNpadSysPropStandard =
     (1ULL << 11) |  // IsAbxyButtonOriented
     (1ULL << 13) |  // IsPlusAvailable
@@ -234,7 +256,112 @@ constexpr u32 kGestureTypeTap      = 5;
 constexpr u32 kGestureTypePan      = 6;
 constexpr u32 kGestureAttrNewTouch = 1u << 4;
 
-void InitHidSharedMemory(KSharedMemory& shmem) {
+std::optional<u32> NpadIdToIndex(u32 npad_id) {
+    if (npad_id <= 7u) return npad_id;
+    if (npad_id == 0x20u) return 8u;
+    return std::nullopt;
+}
+
+void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
+                                 u32 idx,
+                                 bool connected,
+                                 u32 joy_assignment_mode,
+                                 std::array<u64, 10>& sample_counters,
+                                 bool write_ring_sample) {
+    if (idx >= 10u) return;
+    const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
+
+    HidNpadColorHeader ch{};
+    HidNpadTailMeta meta{};
+    if (connected) {
+        if (idx == 8u) {
+            ch.style_set = 1u << 1;  // NpadStyleHandheld
+            ch.joy_assignment_mode = 0u;
+            meta.device_type = kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight;
+            meta.system_properties = kNpadSysPropStandard | kNpadSysPropHandheldRail;
+            meta.battery_level_joy_dual = 4;
+            meta.battery_level_joy_left = 4;
+            meta.battery_level_joy_right = 4;
+            meta.applet_footer_ui_type = kAppletFooterHandheldDual;
+        } else {
+            ch.style_set = 1u << 0;  // NpadStyleFullKey (Pro Controller)
+            ch.joy_assignment_mode = joy_assignment_mode;
+            meta.device_type = kDeviceTypeFullKey;
+            meta.system_properties = kNpadSysPropStandard;
+            meta.battery_level_joy_dual = 4;
+            meta.battery_level_joy_left = 4;
+            meta.battery_level_joy_right = 4;
+            meta.applet_footer_ui_type = kAppletFooterProController;
+        }
+    }
+    shmem.WriteHost(base, &ch, sizeof(ch));
+    shmem.WriteHost(base + kNpadTailMetaOff, &meta, sizeof(meta));
+
+    // Update SixAxisSensor connected attribute
+    {
+        HidRingLifoHeader sa_hdr{};
+        sa_hdr.buffer_count = 17;
+        sa_hdr.tail = 0;
+        sa_hdr.count = 1;
+        for (std::size_t s = 0; s < 6; ++s) {
+            const u64 off = base + kNpadSixAxisBaseOff + static_cast<u64>(s) * sizeof(HidSixAxisRingLifo);
+            HidAtomicSixAxisState sa{};
+            sa.sampling_number = 2;
+            sa.state.sampling_number = 1;
+            if (connected && ((idx < 8u && s == 0) || (idx == 8u && (s == 1 || s == 2 || s == 3)))) {
+                sa.state.attributes = 1u;  // IsConnected
+            }
+            shmem.WriteHost(off + sizeof(HidRingLifoHeader), &sa, sizeof(sa));
+            shmem.WriteHost(off, &sa_hdr, sizeof(sa_hdr));
+        }
+    }
+
+    if (!write_ring_sample) return;
+
+    const u64 sample = ++sample_counters[idx];
+    const u64 tail = (sample - 1) % 17;
+    const u64 count = std::min<u64>(sample, 16);
+
+    HidRingLifoHeader hdr{};
+    hdr.buffer_count = 17;
+    hdr.tail = tail;
+    hdr.count = count;
+
+    HidAtomicNpadState entry{};
+    entry.sampling_number = sample * 2;
+    entry.state.sampling_number = sample;
+    entry.state.attributes = connected
+        ? (idx == 8u ? kNpadAttrHandheldRails : kNpadAttrConnectedWired)
+        : 0u;
+
+    HidAtomicNpadState disconn{};
+    disconn.sampling_number = sample * 2;
+    disconn.state.sampling_number = sample;
+    disconn.state.attributes = 0u;
+
+    auto write_ring = [&](u64 ring_off, const HidAtomicNpadState& e) {
+        shmem.WriteHost(base + ring_off + sizeof(HidRingLifoHeader) + tail * sizeof(HidAtomicNpadState),
+                        &e, sizeof(e));
+        shmem.WriteHost(base + ring_off, &hdr, sizeof(hdr));
+    };
+
+    if (idx == 8u) {
+        write_ring(kNpadHandheldRingOff, entry);
+        write_ring(kNpadSystemExtRingOff, entry);
+    } else {
+        write_ring(kNpadFullKeyRingOff, entry);
+        write_ring(kNpadSystemExtRingOff, entry);
+        HidAtomicNpadState joy_dual = entry;
+        joy_dual.state.attributes = connected ? 0x17u : 0u;
+        write_ring(kNpadJoyDualRingOff, joy_dual);
+        if (!connected) {
+            write_ring(kNpadJoyLeftRingOff, disconn);
+            write_ring(kNpadJoyRightRingOff, disconn);
+        }
+    }
+}
+
+void InitHidSharedMemory(KSharedMemory& shmem, const std::array<bool, 9>& npad_connected) {
     HidRingLifoHeader hdr{};
     hdr.buffer_count = 17;
     hdr.tail = 0;
@@ -243,6 +370,16 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
     shmem.WriteHost(kHidDebugPadOffset, &hdr, sizeof(hdr));
     shmem.WriteHost(kHidMouseOffset, &hdr, sizeof(hdr));
     shmem.WriteHost(kHidKeyboardOffset, &hdr, sizeof(hdr));
+
+    // HomeButton initial idle sample at 0x4C00
+    {
+        HidAtomicHomeButtonState init_home{};
+        init_home.sampling_number = 2;
+        init_home.state.sampling_number = 1;
+        init_home.state.buttons = 0;
+        shmem.WriteHost(kHidHomeButtonOffset, &hdr, sizeof(hdr));
+        shmem.WriteHost(kHidHomeButtonOffset + sizeof(HidRingLifoHeader), &init_home, sizeof(init_home));
+    }
 
     // TouchScreen initial sample (outer seqlock = 2 (even), inner sampling_number = 1, 0 active touches)
     {
@@ -271,28 +408,30 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
         shmem.WriteHost(kHidNpadConditionOffset, &cond, sizeof(cond));
     }
 
-    // Initialize Player 1 (index 0, FullKey/ProController) and Handheld (index 8) as connected,
-    // and initialize all 7 NpadCommonState rings + 6 SixAxisSensor rings + GcTrigger for every slot.
+    // Initialize all 10 Npad slots (0..7 players, 8 handheld, 9 other) based on OperationMode connected flags.
     for (u32 idx = 0; idx < 10; ++idx) {
+        const bool connected = (idx < 9u) ? npad_connected[idx] : false;
         const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
         HidNpadColorHeader ch{};
         HidNpadTailMeta meta{};
-        if (idx == 0) {
-            ch.style_set = 1u << 0;  // NpadStyleFullKey (Pro Controller)
-            meta.device_type = kDeviceTypeFullKey;
-            meta.system_properties = kNpadSysPropStandard;
-            meta.battery_level_joy_dual = 4;
-            meta.battery_level_joy_left = 4;
-            meta.battery_level_joy_right = 4;
-            meta.applet_footer_ui_type = kAppletFooterProController;
-        } else if (idx == 8) {
-            ch.style_set = 1u << 1;  // NpadStyleHandheld
-            meta.device_type = kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight;
-            meta.system_properties = kNpadSysPropStandard;
-            meta.battery_level_joy_dual = 4;
-            meta.battery_level_joy_left = 4;
-            meta.battery_level_joy_right = 4;
-            meta.applet_footer_ui_type = kAppletFooterHandheldDual;
+        if (connected) {
+            if (idx == 8u) {
+                ch.style_set = 1u << 1;  // NpadStyleHandheld
+                meta.device_type = kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight;
+                meta.system_properties = kNpadSysPropStandard | kNpadSysPropHandheldRail;
+                meta.battery_level_joy_dual = 4;
+                meta.battery_level_joy_left = 4;
+                meta.battery_level_joy_right = 4;
+                meta.applet_footer_ui_type = kAppletFooterHandheldDual;
+            } else {
+                ch.style_set = 1u << 0;  // NpadStyleFullKey (Pro Controller)
+                meta.device_type = kDeviceTypeFullKey;
+                meta.system_properties = kNpadSysPropStandard;
+                meta.battery_level_joy_dual = 4;
+                meta.battery_level_joy_left = 4;
+                meta.battery_level_joy_right = 4;
+                meta.applet_footer_ui_type = kAppletFooterProController;
+            }
         }
         shmem.WriteHost(base, &ch, sizeof(ch));
 
@@ -302,7 +441,8 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
         HidAtomicNpadState connected_entry{};
         connected_entry.sampling_number = 2;
         connected_entry.state.sampling_number = 1;
-        connected_entry.state.attributes = 0x3u;  // IsConnected | IsWired
+        connected_entry.state.attributes =
+            (idx == 8u) ? kNpadAttrHandheldRails : kNpadAttrConnectedWired;
 
         HidAtomicNpadState disconnected_entry{};
         disconnected_entry.sampling_number = 2;
@@ -321,10 +461,12 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
         for (std::size_t r = 0; r < kNpadRingOffsets.size(); ++r) {
             const u64 off = base + kNpadRingOffsets[r];
             bool active_ring = false;
-            if (idx == 0) {
-                active_ring = (r == 0 || r == 2 || r == 6);  // FullKey, JoyDual, SystemExt
-            } else if (idx == 8) {
-                active_ring = (r == 1 || r == 6);  // Handheld, SystemExt
+            if (connected) {
+                if (idx == 8u) {
+                    active_ring = (r == 1 || r == 6);  // Handheld, SystemExt
+                } else {
+                    active_ring = (r == 0 || r == 2 || r == 6);  // FullKey, JoyDual, SystemExt
+                }
             }
             const auto& entry = active_ring ? connected_entry : disconnected_entry;
             shmem.WriteHost(off, &hdr, sizeof(hdr));
@@ -337,7 +479,7 @@ void InitHidSharedMemory(KSharedMemory& shmem) {
             HidAtomicSixAxisState sa{};
             sa.sampling_number = 2;
             sa.state.sampling_number = 1;
-            if ((idx == 0 && s == 0) || (idx == 8 && s == 1)) {
+            if (connected && ((idx < 8u && s == 0) || (idx == 8u && (s == 1 || s == 2 || s == 3)))) {
                 sa.state.attributes = 1u;  // IsConnected
             }
             shmem.WriteHost(off, &hdr, sizeof(hdr));
@@ -381,7 +523,9 @@ class HidServerService final : public IService {
 public:
     explicit HidServerService(HorizonServices& services)
         : services_(services),
-          style_update_event_(KEventPair::Create(false)) {}
+          style_update_event_(KEventPair::Create(false)) {
+        services_.RegisterHidStyleUpdateEvent(style_update_event_.writable);
+    }
 
     const char* Name() const override { return "hid"; }
 
@@ -414,17 +558,9 @@ public:
             case 102: // SetSupportedNpadIdType
             case 103: // ActivateNpad
             case 104: // DeactivateNpad
-            case 107: // DisconnectNpad
             case 109: // ActivateNpadWithRevision
             case 120: // SetNpadJoyHoldType
-            case 122: // SetNpadJoyAssignmentModeSingleByDefault
-            case 123: // SetNpadJoyAssignmentModeSingle
-            case 124: // SetNpadJoyAssignmentModeDual
-            case 125: // MergeSingleJoyAsDualJoy
-            case 126: // StartLrAssignmentMode
-            case 127: // StopLrAssignmentMode
             case 128: // SetNpadHandheldActivationMode
-            case 130: // SwapNpadAssignment
             case 132: // EnableUnintendedHomeButtonInputProtection
             case 134: // SetNpadAnalogStickUseCenterClamp
             case 201: // SendVibrationValue
@@ -452,6 +588,11 @@ public:
                 if (style_update_event_.writable) style_update_event_.writable->Signal();
                 return ctx.PushCopyHandle(style_update_event_.readable);
             }
+            case 107: {  // DisconnectNpad(u32 npad_id, u64 aruid)
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                services_.DisconnectNpad(npad_id);
+                return svc_result::kSuccess;
+            }
             case 108: {  // GetPlayerLedPattern
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
@@ -460,8 +601,33 @@ public:
                 ctx.resp.Push<u64>(joy_hold_type_);
                 return svc_result::kSuccess;
             }
+            case 122:    // SetNpadJoyAssignmentModeSingleByDefault(u32 npad_id, u64 aruid)
+            case 123: {  // SetNpadJoyAssignmentModeSingle(u32 npad_id, u64 aruid, i64 joy_type)
+                services_.SetNpadJoyAssignmentMode(ctx.req.ReadArgOr<u32>(0, 0), 1u);
+                return svc_result::kSuccess;
+            }
+            case 124: {  // SetNpadJoyAssignmentModeDual(u32 npad_id, u64 aruid)
+                services_.SetNpadJoyAssignmentMode(ctx.req.ReadArgOr<u32>(0, 0), 0u);
+                return svc_result::kSuccess;
+            }
+            case 125: {  // MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2, u64 aruid)
+                services_.MergeSingleJoyAsDualJoy(ctx.req.ReadArgOr<u32>(0, 0), ctx.req.ReadArgOr<u32>(4, 1));
+                return svc_result::kSuccess;
+            }
+            case 126: {  // StartLrAssignmentMode(u64 aruid)
+                services_.StartLrAssignmentMode();
+                return svc_result::kSuccess;
+            }
+            case 127: {  // StopLrAssignmentMode(u64 aruid)
+                services_.StopLrAssignmentMode();
+                return svc_result::kSuccess;
+            }
             case 129: {  // GetNpadHandheldActivationMode
                 ctx.resp.Push<i64>(0);
+                return svc_result::kSuccess;
+            }
+            case 130: {  // SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2, u64 aruid)
+                services_.SwapNpadAssignment(ctx.req.ReadArgOr<u32>(0, 0), ctx.req.ReadArgOr<u32>(4, 1));
                 return svc_result::kSuccess;
             }
             case 133: {  // SetNpadJoyAssignmentModeSingleWithDestination
@@ -513,45 +679,362 @@ private:
 
 }  // namespace
 
+void HorizonServices::SyncHidConnectionForOperationMode() {
+    bool changed = false;
+    {
+        std::lock_guard lock(hid_mutex_);
+        const bool docked = (operation_mode_ != 0);
+        const bool want_p1 = docked;
+        const bool want_hh = !docked;
+        if (npad_connected_[0] != want_p1) {
+            npad_connected_[0] = want_p1;
+            changed = true;
+        }
+        if (npad_connected_[8] != want_hh) {
+            npad_connected_[8] = want_hh;
+            changed = true;
+        }
+        for (u32 i = 1; i < 8; ++i) {
+            if (npad_connected_[i]) {
+                npad_connected_[i] = false;
+                changed = true;
+            }
+        }
+        if (hid_shmem_) {
+            WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, npad_connected_[0], npad_joy_assignment_mode_[0],
+                                        hid_sample_counters_, true);
+            WriteNpadSlotMetadataLocked(*hid_shmem_, 8u, npad_connected_[8], npad_joy_assignment_mode_[8],
+                                        hid_sample_counters_, true);
+        }
+    }
+    if (changed) {
+        SignalHidStyleUpdateEvents();
+        SignalHidFooterUpdateEvents();
+    }
+}
+
+bool HorizonServices::IsNpadConnected(u32 npad_index) const {
+    if (npad_index >= 9u) return false;
+    std::lock_guard lock(hid_mutex_);
+    return npad_connected_[npad_index];
+}
+
+void HorizonServices::DisconnectNpad(u32 npad_id) {
+    auto idx_opt = NpadIdToIndex(npad_id);
+    if (!idx_opt) return;
+    const u32 idx = *idx_opt;
+    {
+        std::lock_guard lock(hid_mutex_);
+        npad_connected_[idx] = false;
+        if (hid_shmem_) {
+            WriteNpadSlotMetadataLocked(*hid_shmem_, idx, false, 0u, hid_sample_counters_, true);
+        }
+    }
+    SignalHidStyleUpdateEvents();
+    SignalHidFooterUpdateEvents();
+}
+
+void HorizonServices::StartLrAssignmentMode() {
+    std::lock_guard lock(hid_mutex_);
+    lr_assignment_mode_ = true;
+}
+
+void HorizonServices::StopLrAssignmentMode() {
+    bool reconnected = false;
+    {
+        std::lock_guard lock(hid_mutex_);
+        lr_assignment_mode_ = false;
+        bool any_connected = false;
+        for (bool c : npad_connected_) {
+            if (c) {
+                any_connected = true;
+                break;
+            }
+        }
+        if (!any_connected) {
+            const u32 default_idx = (operation_mode_ != 0) ? 0u : 8u;
+            npad_connected_[default_idx] = true;
+            if (hid_shmem_) {
+                WriteNpadSlotMetadataLocked(*hid_shmem_, default_idx, true,
+                                            npad_joy_assignment_mode_[default_idx],
+                                            hid_sample_counters_, true);
+            }
+            reconnected = true;
+        }
+    }
+    if (reconnected) {
+        SignalHidStyleUpdateEvents();
+        SignalHidFooterUpdateEvents();
+    }
+}
+
+void HorizonServices::SetAssignSingleSlSr(bool enabled) {
+    std::lock_guard lock(hid_mutex_);
+    assign_single_sl_sr_ = enabled;
+}
+
+void HorizonServices::SetNpadJoyAssignmentMode(u32 npad_id, u32 mode) {
+    auto idx_opt = NpadIdToIndex(npad_id);
+    if (!idx_opt) return;
+    const u32 idx = *idx_opt;
+    {
+        std::lock_guard lock(hid_mutex_);
+        npad_joy_assignment_mode_[idx] = mode;
+        if (hid_shmem_ && npad_connected_[idx]) {
+            WriteNpadSlotMetadataLocked(*hid_shmem_, idx, true, mode, hid_sample_counters_, false);
+        }
+    }
+    SignalHidStyleUpdateEvents();
+}
+
+void HorizonServices::MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2) {
+    auto idx1 = NpadIdToIndex(npad_id_1);
+    auto idx2 = NpadIdToIndex(npad_id_2);
+    {
+        std::lock_guard lock(hid_mutex_);
+        if (idx1) {
+            npad_joy_assignment_mode_[*idx1] = 0u;
+            if (hid_shmem_ && npad_connected_[*idx1]) {
+                WriteNpadSlotMetadataLocked(*hid_shmem_, *idx1, true, 0u, hid_sample_counters_, false);
+            }
+        }
+        if (idx2 && (!idx1 || *idx2 != *idx1)) {
+            npad_connected_[*idx2] = false;
+            npad_joy_assignment_mode_[*idx2] = 0u;
+            if (hid_shmem_) {
+                WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, false, 0u, hid_sample_counters_, true);
+            }
+        }
+    }
+    SignalHidStyleUpdateEvents();
+    SignalHidFooterUpdateEvents();
+}
+
+void HorizonServices::SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2) {
+    auto idx1 = NpadIdToIndex(npad_id_1);
+    auto idx2 = NpadIdToIndex(npad_id_2);
+    if (!idx1 || !idx2 || *idx1 == *idx2) return;
+    {
+        std::lock_guard lock(hid_mutex_);
+        std::swap(npad_connected_[*idx1], npad_connected_[*idx2]);
+        std::swap(npad_joy_assignment_mode_[*idx1], npad_joy_assignment_mode_[*idx2]);
+        if (hid_shmem_) {
+            WriteNpadSlotMetadataLocked(*hid_shmem_, *idx1, npad_connected_[*idx1],
+                                        npad_joy_assignment_mode_[*idx1], hid_sample_counters_, true);
+            WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, npad_connected_[*idx2],
+                                        npad_joy_assignment_mode_[*idx2], hid_sample_counters_, true);
+        }
+    }
+    SignalHidStyleUpdateEvents();
+    SignalHidFooterUpdateEvents();
+}
+
+void HorizonServices::RegisterHidStyleUpdateEvent(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(hid_mutex_);
+    hid_style_update_events_.push_back(std::move(ev));
+}
+
+void HorizonServices::RegisterHidFooterUpdateEvent(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(hid_mutex_);
+    hid_footer_update_events_.push_back(std::move(ev));
+}
+
+void HorizonServices::RegisterHidHomeButtonEvent(std::shared_ptr<KWritableEvent> ev) {
+    if (!ev) return;
+    std::lock_guard lock(hid_mutex_);
+    hid_home_button_events_.push_back(std::move(ev));
+}
+
+void HorizonServices::PulseHomeButton() {
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    {
+        std::lock_guard lock(hid_mutex_);
+        if (hid_shmem_) {
+            const u64 sample = ++hid_home_button_counter_;
+            const u64 tail = (sample - 1) % 17;
+            const u64 count = std::min<u64>(sample, 16);
+
+            HidAtomicHomeButtonState entry{};
+            entry.sampling_number = sample * 2;
+            entry.state.sampling_number = sample;
+            entry.state.buttons = 1ULL;  // HOME pressed
+
+            HidRingLifoHeader hdr{};
+            hdr.buffer_count = 17;
+            hdr.tail = tail;
+            hdr.count = count;
+
+            hid_shmem_->WriteHost(kHidHomeButtonOffset + sizeof(HidRingLifoHeader) +
+                                      tail * sizeof(HidAtomicHomeButtonState),
+                                  &entry, sizeof(entry));
+            hid_shmem_->WriteHost(kHidHomeButtonOffset, &hdr, sizeof(hdr));
+            hid_home_button_hold_frames_ = 3u;
+        }
+        auto it = hid_home_button_events_.begin();
+        while (it != hid_home_button_events_.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = hid_home_button_events_.erase(it);
+            }
+        }
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
+}
+
+void HorizonServices::TickHomeButtonRelease() {
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    {
+        std::lock_guard lock(hid_mutex_);
+        if (hid_home_button_hold_frames_ == 0u) return;
+        --hid_home_button_hold_frames_;
+        if (hid_home_button_hold_frames_ != 0u || !hid_shmem_) return;
+
+        const u64 sample = ++hid_home_button_counter_;
+        const u64 tail = (sample - 1) % 17;
+        const u64 count = std::min<u64>(sample, 16);
+
+        HidAtomicHomeButtonState entry{};
+        entry.sampling_number = sample * 2;
+        entry.state.sampling_number = sample;
+        entry.state.buttons = 0ULL;  // HOME released
+
+        HidRingLifoHeader hdr{};
+        hdr.buffer_count = 17;
+        hdr.tail = tail;
+        hdr.count = count;
+
+        hid_shmem_->WriteHost(kHidHomeButtonOffset + sizeof(HidRingLifoHeader) +
+                                  tail * sizeof(HidAtomicHomeButtonState),
+                              &entry, sizeof(entry));
+        hid_shmem_->WriteHost(kHidHomeButtonOffset, &hdr, sizeof(hdr));
+
+        auto it = hid_home_button_events_.begin();
+        while (it != hid_home_button_events_.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = hid_home_button_events_.erase(it);
+            }
+        }
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
+}
+
+void HorizonServices::SignalHidStyleUpdateEvents() {
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    {
+        std::lock_guard lock(hid_mutex_);
+        auto it = hid_style_update_events_.begin();
+        while (it != hid_style_update_events_.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = hid_style_update_events_.erase(it);
+            }
+        }
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
+}
+
+void HorizonServices::SignalHidFooterUpdateEvents() {
+    std::vector<std::shared_ptr<KWritableEvent>> live;
+    {
+        std::lock_guard lock(hid_mutex_);
+        auto it = hid_footer_update_events_.begin();
+        while (it != hid_footer_update_events_.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = hid_footer_update_events_.erase(it);
+            }
+        }
+    }
+    for (auto& ev : live) {
+        ev->Signal();
+    }
+}
+
 void HorizonServices::SetPadInput(u32 controller_index, const HidPadInput& input) {
     if (!hid_shmem_ || controller_index >= 10) return;
-    std::lock_guard lock(hid_mutex_);
+    bool lr_reconnected = false;
+    {
+        std::lock_guard lock(hid_mutex_);
 
-    const u64 sample = ++hid_sample_counters_[controller_index];
-    const u64 tail = (sample - 1) % 17;
-    const u64 count = std::min<u64>(sample, 16);
+        // While controller applet LR assignment mode is active, reconnect Player 1 Pro Controller on L+R
+        // (or SL+SR when assign_single_sl_sr_ is enabled) and wake the applet via style_update_event_.
+        if (lr_assignment_mode_ && !npad_connected_[0]) {
+            constexpr u64 kBtnLR = (1ULL << 6) | (1ULL << 7);
+            constexpr u64 kBtnLeftSlSr = (1ULL << 24) | (1ULL << 25);
+            constexpr u64 kBtnRightSlSr = (1ULL << 26) | (1ULL << 27);
+            const bool lr_pressed = (input.buttons & kBtnLR) == kBtnLR;
+            const bool slsr_pressed = assign_single_sl_sr_ &&
+                (((input.buttons & kBtnLeftSlSr) == kBtnLeftSlSr) ||
+                 ((input.buttons & kBtnRightSlSr) == kBtnRightSlSr));
+            if (lr_pressed || slsr_pressed) {
+                npad_connected_[0] = true;
+                WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, true, npad_joy_assignment_mode_[0],
+                                            hid_sample_counters_, false);
+                lr_reconnected = true;
+            }
+        }
 
-    HidAtomicNpadState entry{};
-    entry.sampling_number = sample * 2;  // Even seqlock value (bit 0 = 0 = committed)
-    entry.state.sampling_number = sample;
-    entry.state.buttons = input.buttons;
-    entry.state.lstick_x = input.lstick_x;
-    entry.state.lstick_y = input.lstick_y;
-    entry.state.rstick_x = input.rstick_x;
-    entry.state.rstick_y = input.rstick_y;
-    entry.state.attributes = 0x3u;  // IsConnected | IsWired
+        const bool connected = (controller_index < 9u) ? npad_connected_[controller_index] : false;
 
-    HidRingLifoHeader hdr{};
-    hdr.buffer_count = 17;
-    hdr.tail = tail;
-    hdr.count = count;
+        const u64 sample = ++hid_sample_counters_[controller_index];
+        const u64 tail = (sample - 1) % 17;
+        const u64 count = std::min<u64>(sample, 16);
 
-    const u64 npad_base = kHidNpadsOffset + static_cast<u64>(controller_index) * kHidNpadStride;
-    auto write_ring = [&](u64 ring_off, const HidAtomicNpadState& e) {
-        hid_shmem_->WriteHost(npad_base + ring_off + sizeof(HidRingLifoHeader) + tail * sizeof(HidAtomicNpadState),
-                              &e, sizeof(e));
-        hid_shmem_->WriteHost(npad_base + ring_off, &hdr, sizeof(hdr));
-    };
+        HidAtomicNpadState entry{};
+        entry.sampling_number = sample * 2;  // Even seqlock value (bit 0 = 0 = committed)
+        entry.state.sampling_number = sample;
+        entry.state.buttons = input.buttons;
+        entry.state.lstick_x = input.lstick_x;
+        entry.state.lstick_y = input.lstick_y;
+        entry.state.rstick_x = input.rstick_x;
+        entry.state.rstick_y = input.rstick_y;
+        entry.state.attributes = connected
+            ? (controller_index == 8u ? kNpadAttrHandheldRails : kNpadAttrConnectedWired)
+            : 0u;
 
-    if (controller_index == 8) {
-        write_ring(kNpadHandheldRingOff, entry);
-        write_ring(kNpadSystemExtRingOff, entry);
-    } else {
-        write_ring(kNpadFullKeyRingOff, entry);
-        write_ring(kNpadSystemExtRingOff, entry);
-        HidAtomicNpadState joy_dual_entry = entry;
-        joy_dual_entry.state.attributes = 0x17u;  // IsConnected | IsWired | IsLeftConnected | IsRightConnected
-        write_ring(kNpadJoyDualRingOff, joy_dual_entry);
+        HidRingLifoHeader hdr{};
+        hdr.buffer_count = 17;
+        hdr.tail = tail;
+        hdr.count = count;
+
+        const u64 npad_base = kHidNpadsOffset + static_cast<u64>(controller_index) * kHidNpadStride;
+        auto write_ring = [&](u64 ring_off, const HidAtomicNpadState& e) {
+            hid_shmem_->WriteHost(npad_base + ring_off + sizeof(HidRingLifoHeader) + tail * sizeof(HidAtomicNpadState),
+                                  &e, sizeof(e));
+            hid_shmem_->WriteHost(npad_base + ring_off, &hdr, sizeof(hdr));
+        };
+
+        if (controller_index == 8) {
+            write_ring(kNpadHandheldRingOff, entry);
+            write_ring(kNpadSystemExtRingOff, entry);
+        } else {
+            write_ring(kNpadFullKeyRingOff, entry);
+            write_ring(kNpadSystemExtRingOff, entry);
+            HidAtomicNpadState joy_dual_entry = entry;
+            joy_dual_entry.state.attributes = connected ? 0x17u : 0u;
+            write_ring(kNpadJoyDualRingOff, joy_dual_entry);
+        }
+    }
+    if (lr_reconnected) {
+        SignalHidStyleUpdateEvents();
+        SignalHidFooterUpdateEvents();
     }
 }
 
@@ -679,8 +1162,15 @@ void HorizonServices::SetTouchInput(bool active, u32 x, u32 y) {
 
 void RegisterHidService(HorizonKernel& kernel, HorizonServices& services) {
     if (services.HidSharedMemory()) {
-        InitHidSharedMemory(*services.HidSharedMemory());
+        std::array<bool, 9> init_conn{};
+        if (services.OperationMode() != 0) {
+            init_conn[0] = true;
+        } else {
+            init_conn[8] = true;
+        }
+        InitHidSharedMemory(*services.HidSharedMemory(), init_conn);
     }
+    services.SyncHidConnectionForOperationMode();
     kernel.RegisterService("hid", [&services]() {
         return std::make_shared<HidServerService>(services);
     });

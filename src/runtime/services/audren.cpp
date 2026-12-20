@@ -382,9 +382,16 @@ private:
                 return svc_result::kSuccess;
             } else if (!dsp_update_err_logged_) {
                 dsp_update_err_logged_ = true;
-                char msg[128];
-                std::snprintf(msg, sizeof(msg), "[audren] DSP update failed rev=0x%08x err=0x%x in=%zu",
-                              cfg_.revision, upd_r.raw, input.size());
+                UpdateDataHeaderRaw dbg_hdr{};
+                std::memcpy(&dbg_hdr, input.data(), sizeof(dbg_hdr));
+                char msg[224];
+                std::snprintf(msg, sizeof(msg),
+                              "[audren] DSP update failed rev=0x%08x err=0x%x in=%zu hdr(tot=%u beh=%u mp=%u vr=%u v=%u eff=%u mix=%u sink=%u perf=%u spl=%u)",
+                              cfg_.revision, upd_r.raw, input.size(), dbg_hdr.total_size,
+                              dbg_hdr.behaviour_size, dbg_hdr.memory_pools_size,
+                              dbg_hdr.voice_resources_size, dbg_hdr.voices_size,
+                              dbg_hdr.effects_size, dbg_hdr.mixes_size, dbg_hdr.sinks_size,
+                              dbg_hdr.perf_buffer_size, dbg_hdr.splitter_size);
                 ctx.kernel.AppendLog(msg);
             }
         }
@@ -529,13 +536,16 @@ private:
             ConsumeFrameAndPaceEvent(frames);
         }
 
-        // Build output buffer: UpdateDataHeader + MemoryPoolsOut + VoicesOut + EffectsOut + SinksOut + BehaviourError + RenderInfo
+        // Build output buffer: UpdateDataHeader + MemoryPoolsOut + VoicesOut + EffectsOut + SinksOut + PerformanceOut + BehaviourError + RenderInfo
+        const u32 rev_num = (cfg_.revision >= 0x30564552u) ? ((cfg_.revision - 0x30564552u) >> 24) : 1u;
         const u32 out_mempool_bytes = static_cast<u32>(pool_out.size() * sizeof(MemoryPoolOutStatus));
-        const u32 out_voice_bytes = static_cast<u32>(voice_out.size() * sizeof(VoiceOutStatusRaw));
-        const u32 out_effect_bytes = effect_bytes.empty() ? 0u : 0x10u * cfg_.effect_count;
-        const u32 out_sink_bytes = sink_bytes.empty() ? 0u : 0x20u * cfg_.sink_count;
+        const u32 out_voice_bytes = static_cast<u32>(cfg_.voice_count * sizeof(VoiceOutStatusRaw));
+        const u32 out_effect_stride = rev_num >= 9u ? 0x90u : 0x10u;
+        const u32 out_effect_bytes = cfg_.effect_count * out_effect_stride;
+        const u32 out_sink_bytes = cfg_.sink_count * 0x20u;
+        const u32 out_perf_bytes = 0x10u;
         const u32 out_behav_bytes = 0xB0u;  // BehaviourErrorInfoOutStatus
-        const u32 out_render_info_bytes = 0x10u;
+        const u32 out_render_info_bytes = rev_num >= 5u ? 0x10u : 0u;
 
         UpdateDataHeaderRaw out_hdr{};
         out_hdr.revision = in_hdr.revision;
@@ -544,9 +554,11 @@ private:
         out_hdr.voices_size = out_voice_bytes;
         out_hdr.effects_size = out_effect_bytes;
         out_hdr.sinks_size = out_sink_bytes;
+        out_hdr.perf_buffer_size = out_perf_bytes;
         out_hdr.render_info_size = out_render_info_bytes;
         out_hdr.total_size = sizeof(UpdateDataHeaderRaw) + out_mempool_bytes + out_voice_bytes +
-                             out_effect_bytes + out_sink_bytes + out_behav_bytes + out_render_info_bytes;
+                             out_effect_bytes + out_sink_bytes + out_perf_bytes +
+                             out_behav_bytes + out_render_info_bytes;
 
         std::vector<u8> output(out_hdr.total_size, 0);
         std::size_t pos = 0;
@@ -556,14 +568,17 @@ private:
             std::memcpy(output.data() + pos, pool_out.data(), out_mempool_bytes);
             pos += out_mempool_bytes;
         }
-        if (out_voice_bytes > 0) {
-            std::memcpy(output.data() + pos, voice_out.data(), out_voice_bytes);
-            pos += out_voice_bytes;
+        const u32 copy_voice_bytes = static_cast<u32>(
+            std::min<std::size_t>(out_voice_bytes, voice_out.size() * sizeof(VoiceOutStatusRaw)));
+        if (copy_voice_bytes > 0) {
+            std::memcpy(output.data() + pos, voice_out.data(), copy_voice_bytes);
         }
+        pos += out_voice_bytes;
         pos += out_effect_bytes;
         pos += out_sink_bytes;
+        pos += out_perf_bytes;
         pos += out_behav_bytes;
-        if (pos + sizeof(u64) <= output.size()) {
+        if (out_render_info_bytes >= sizeof(u64) && pos + sizeof(u64) <= output.size()) {
             std::memcpy(output.data() + pos, &elapsed_frames_, sizeof(u64));
         }
 

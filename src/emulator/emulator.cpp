@@ -378,71 +378,24 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         case 0x0100000000001011ULL: applet_id = 0x19; break;  // webAuth
         case 0x0100000000001012ULL: applet_id = 0x04; break;  // starter
         case 0x0100000000001013ULL: applet_id = 0x1A; break;  // myPage
+        case 0x0100000000001015ULL: applet_id = 0x05; break;  // maintenanceMenu
+        case 0x0100000000001042ULL: applet_id = 0x32; break;  // systemWeb
+        case 0x0100000000001043ULL: applet_id = 0x33; break;  // openWeb
+        case 0x0100000000001048ULL: applet_id = 0x66; break;  // splay (GameShare)
+        case 0x0100000000001054ULL: applet_id = 0x66; break;  // splay variant
         default: break;
     }
     services_.SetSystemAppletKind(applet_id);
 
     // Push Horizon CommonArguments (0x20B) + applet-specific InData storages for system/library applets
-    auto push_common_args = [&](u32 version, u32 library_version, u32 theme_color) {
-        std::vector<u8> common_args(0x20, 0);
-        const u32 size = 0x20;
-        const u8 play_startup_sound = 1;
-        const u64 system_tick = 0;
-        std::memcpy(common_args.data() + 0x00, &version, sizeof(version));
-        std::memcpy(common_args.data() + 0x04, &size, sizeof(size));
-        std::memcpy(common_args.data() + 0x08, &library_version, sizeof(library_version));
-        std::memcpy(common_args.data() + 0x0C, &theme_color, sizeof(theme_color));
-        common_args[0x10] = play_startup_sound;
-        std::memcpy(common_args.data() + 0x18, &system_tick, sizeof(system_tick));
-        services_.PushLibraryAppletInData(std::move(common_args));
-    };
-
+    services_.ClearLibraryAppletInData();
     const u32 theme_color = services_.ColorSetId() ? 3u : 0u;
-    if (program_id == 0x0100000000001000ULL) {  // qlaunch (Home Menu)
-        push_common_args(3, 0, theme_color);
-    } else if (program_id == 0x0100000000001008ULL) {  // swkbd (Software Keyboard)
-        push_common_args(1, 0x0006000Bu, theme_color);
-        std::vector<u8> swkbd_cfg(0x4D0, 0);
-        // SwkbdConfigCommon: ok_text @ 0x04 (UTF-16 "OK"), string_length_max @ 0x3AC, use_utf8 @ 0x3BD
-        const u16 ok_utf16[3] = {u'O', u'K', 0};
-        std::memcpy(swkbd_cfg.data() + 0x04, ok_utf16, sizeof(ok_utf16));
-        const u32 max_len = 32;
-        std::memcpy(swkbd_cfg.data() + 0x3AC, &max_len, sizeof(max_len));
-        swkbd_cfg[0x3BD] = 1;  // use_utf8
-        swkbd_cfg[0x3BE] = 0;  // use_blur_background = false for standalone launch
-        services_.PushLibraryAppletInData(std::move(swkbd_cfg));
-        services_.PushLibraryAppletInData(std::vector<u8>(0x1000, 0));  // work_buffer storage
-    } else if (program_id == 0x0100000000001009ULL) {  // miiEdit (Mii Editor)
-        push_common_args(1, 0x1u, theme_color);
-        std::vector<u8> mii_arg(0x100, 0);
-        const u32 mii_ver = 3;
-        const u32 mii_mode = 0;  // ShowMiiEdit
-        std::memcpy(mii_arg.data() + 0x00, &mii_ver, sizeof(mii_ver));
-        std::memcpy(mii_arg.data() + 0x04, &mii_mode, sizeof(mii_mode));
-        services_.PushLibraryAppletInData(std::move(mii_arg));
-    } else if (program_id == 0x0100000000001013ULL) {  // myPage
-        push_common_args(1, 0x1u, theme_color);
-        std::vector<u8> mypage_arg(0x10A8, 0);
-        auto uid = services_.DefaultUserId();
-        std::memcpy(mypage_arg.data() + 0x08, uid.data(), uid.size());
-        services_.PushLibraryAppletInData(std::move(mypage_arg));
-    } else if (program_id == 0x0100000000001007ULL) {  // playerSelect
-        push_common_args(1, 0x1u, theme_color);
-        std::vector<u8> ps_arg(0xA0, 0);
-        services_.PushLibraryAppletInData(std::move(ps_arg));
-    } else if (program_id == 0x010000000000100DULL) {  // photoViewer
-        push_common_args(1, 0x1u, theme_color);
-        std::vector<u8> pv_arg(0x20, 0);
-        services_.PushLibraryAppletInData(std::move(pv_arg));
-    } else if (program_id == 0x0100000000001003ULL) {  // controller
-        push_common_args(1, 0x5u, theme_color);
-        std::vector<u8> ctrl_arg(0x88, 0);
-        ctrl_arg[0] = 1;  // player_count_min
-        ctrl_arg[1] = 4;  // player_count_max
-        services_.PushLibraryAppletInData(std::move(ctrl_arg));
-    } else if (program_id != 0x010000000000100CULL) {
-        // Generic library/system applet fallback CommonArguments (overlayDisp is OverlayApplet, no InData)
-        push_common_args(1, 0x1u, theme_color);
+    auto active_uid = services_.ActiveUserId();
+    if (runtime::HorizonServices::IsZeroUid(active_uid)) {
+        active_uid = services_.DefaultUserId();
+    }
+    for (auto& buf : runtime::HorizonServices::BuildStandaloneAppletInData(program_id, theme_color, active_uid)) {
+        services_.PushLibraryAppletInData(std::move(buf));
     }
 
     if (applet.romfs_storage) {
@@ -859,7 +812,44 @@ bool WasmNxEmulator::LoadNspFiles(const std::string& base_nsp_path,
     u64 stack_sz = ParseMainNpdmStackSize(nsp_);
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
+    ExtractLoadedNspLogos(/*allow_async_retry=*/false);
     return LoadLoadedNsosAndLink(loaded_nsos, raws, nsp_.ProgramId(), stack_sz);
+}
+
+bool WasmNxEmulator::ExtractLoadedNspLogos(bool allow_async_retry) {
+    loaded_logo_png_.clear();
+    loaded_logo_gif_.clear();
+    const runtime::fs::Nca* candidates[2] = {nsp_.ActiveProgramNca(), nsp_.BaseProgramNca()};
+    for (int c = 0; c < 2; ++c) {
+        const auto* nca = candidates[c];
+        if (!nca || (c == 1 && nca == candidates[0])) continue;
+        runtime::fs::Pfs0 logo_fs;
+        if (!nca->OpenLogoPfs0(logo_fs)) {
+            if (allow_async_retry && blob_coord_ && blob_coord_->HasPendingRead()) return false;
+            continue;
+        }
+        if (allow_async_retry && blob_coord_ && blob_coord_->HasPendingRead()) return false;
+        auto read_entry = [&](const char* name, std::vector<u8>& dst) -> bool {
+            if (auto f = logo_fs.OpenFile(name)) {
+                const u64 sz = f->GetSize();
+                if (sz > 0 && sz <= (4ULL << 20)) {
+                    std::vector<u8> tmp(static_cast<std::size_t>(sz));
+                    const std::size_t got = f->Read(0, tmp.data(), tmp.size());
+                    if (allow_async_retry && blob_coord_ && blob_coord_->HasPendingRead()) return false;
+                    if (got == tmp.size()) {
+                        dst = std::move(tmp);
+                    }
+                }
+            }
+            return true;
+        };
+        if (!read_entry("NintendoLogo.png", loaded_logo_png_)) return false;
+        if (!read_entry("StartupMovie.gif", loaded_logo_gif_)) return false;
+        if (!loaded_logo_png_.empty() || !loaded_logo_gif_.empty()) {
+            break;
+        }
+    }
+    return true;
 }
 
 bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
@@ -923,6 +913,7 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
     u64 stack_sz = ParseMainNpdmStackSize(nsp_);
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
+    ExtractLoadedNspLogos(/*allow_async_retry=*/false);
     return LoadLoadedNsosAndLink(loaded_nsos, raws, nsp_.ProgramId(), stack_sz);
 }
 
@@ -1146,12 +1137,19 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
                 streamed_romfs_storage_ = std::move(romfs_storage);
                 streamed_stage_ = streamed_romfs_storage_
                     ? StreamedLoadStage::MountRomFs
-                    : StreamedLoadStage::Finalize;
+                    : StreamedLoadStage::LoadLogo;
                 break;
             }
             case StreamedLoadStage::MountRomFs: {
                 services_.MountRomFs(streamed_romfs_storage_);
                 if (blob_coord_->HasPendingRead()) return 2;
+                streamed_stage_ = StreamedLoadStage::LoadLogo;
+                break;
+            }
+            case StreamedLoadStage::LoadLogo: {
+                if (!ExtractLoadedNspLogos(/*allow_async_retry=*/true)) {
+                    if (blob_coord_->HasPendingRead()) return 2;
+                }
                 streamed_stage_ = StreamedLoadStage::Finalize;
                 break;
             }

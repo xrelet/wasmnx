@@ -119,6 +119,7 @@ public:
     // Convenience: find and open ExeFS (PartitionFs) or RomFS section
     int FindSectionByType(NcaFsType type) const;
     bool OpenExeFs(Pfs0& out_exefs) const;
+    bool OpenLogoPfs0(Pfs0& out_logo) const;
     bool OpenRomFs(RomFs& out_romfs, const Nca* base_nca = nullptr) const;
     std::shared_ptr<IStorage> OpenRomFsStorage(const Nca* base_nca = nullptr) const;
 

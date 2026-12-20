@@ -1462,13 +1462,17 @@ void TestSystemAppletServices() {
         std::array<u8, 0x100> got_fw1{};
         CHECK(mem.ReadBytes(fw1_va, got_fw1.data(), got_fw1.size()));
         CHECK(got_fw1[0] == 23 && got_fw1[1] == 6 && got_fw1[4] == 2 && got_fw1[5] == 0);
-        CHECK(std::strcmp(reinterpret_cast<const char*>(got_fw1.data() + 0x68), "23.6.0-custom") == 0);
+        // Atmosphere setsys_mitm-style branding is appended for qlaunch (0x0100000000001000), clamped to 23 chars + NUL.
+        CHECK(std::strcmp(reinterpret_cast<const char*>(got_fw1.data() + 0x68), "23.6.0-custom|WasmNX 0.") == 0);
 
         CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(4).AddRecvStatic(fw2_va, 0x100), resp));
         CHECK(resp.result.IsSuccess());
         std::array<u8, 0x100> got_fw2{};
         CHECK(mem.ReadBytes(fw2_va, got_fw2.data(), got_fw2.size()));
-        CHECK(got_fw2 == custom_fw);
+        auto expected_fw2 = custom_fw;
+        std::memset(expected_fw2.data() + 0x68, 0, 0x18);
+        std::memcpy(expected_fw2.data() + 0x68, "23.6.0-custom|WasmNX 0.", 23);
+        CHECK(got_fw2 == expected_fw2);
 
         VAddr nick_va = abi::kHeapRegionBase + 0x23400;
         CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(77).AddRecvBuffer(nick_va, 0x80), resp));
@@ -1843,8 +1847,8 @@ void TestSystemAppletServices() {
         close_handle(kernel, ctx, resp.copy_handles[0]);
         VAddr pads_va = abi::kHeapRegionBase + 0x27000;
         CHECK(SendIpc(kernel, ctx, hidsys_h, IpcRequestBuilder().SetCommand(703).AddRecvStatic(pads_va, 64), resp));
-        i64 pad_cnt = 0;
-        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, pad_cnt) && pad_cnt == 1);
+        i64 pad_cnt = -1;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, pad_cnt) && pad_cnt == 0);
         close_handle(kernel, ctx, hidsys_h);
 
         // nvdrv:a -> Initialize (3)
@@ -2958,6 +2962,8 @@ void TestSaveDataPersistenceAndMultiProcessAm() {
         CHECK(SendIpc(kernel, ctx, ov_proxy, IpcRequestBuilder().SetCommand(2), resp));
         Handle ov_win = resp.move_handles[0];
 
+        CHECK(services.OverlayStatusMask() == 0u);  // visible=0 (default hidden until overlayDisp shows), watching=0
+        CHECK(SendIpc(kernel, ctx, ov_win, IpcRequestBuilder().SetCommand(20).Push<u8>(1), resp));  // visible=1
         CHECK(services.OverlayStatusMask() == 1u);  // visible=1, watching=0
         CHECK(SendIpc(kernel, ctx, ov_fn, IpcRequestBuilder().SetCommand(0), resp));  // BeginToWatch
         CHECK(services.OverlayStatusMask() == 3u);  // visible=1, watching=1

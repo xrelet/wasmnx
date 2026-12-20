@@ -251,7 +251,7 @@ private:
     const MappedRegion* FindRegionLocked(VAddr va) const;
 
     // Backing buffers
-    std::vector<u8> owned_ram_;
+    u8* owned_ram_raw_ = nullptr;
     std::vector<u64> owned_pt_;
     u8* ram_ = nullptr;
     u64 ram_size_ = 0;
