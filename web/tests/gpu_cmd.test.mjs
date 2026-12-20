@@ -1320,3 +1320,141 @@ test('HidDriver writes Switch SharedMemory LIFO ring buffers and wraps at 17 sam
     assert.equal(view.getUint32(entry + 0x28, true), HID_ATTR_IS_CONNECTED);
   }
 });
+
+test('WebGpuExecutor defers pool buffers, ignores multi-GiB virtual/physical pools, clamps huge textures, and frees VRAM on resetGuestResources', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdBuffers = [];
+  const destroyedBuffers = [];
+  const createdTextures = [];
+  const destroyedTextures = [];
+
+  const mockDevice = {
+    limits: {
+      maxVertexBuffers: 8,
+      maxVertexAttributes: 16,
+      maxVertexBufferArrayStride: 2048,
+      maxBufferSize: 256 * 1024 * 1024,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxTextureDimension1D: 8192,
+      maxTextureDimension2D: 8192,
+      maxTextureDimension3D: 2048,
+      maxTextureArrayLayers: 256,
+    },
+    features: new Set(),
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      const b = {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        destroy() {
+          destroyedBuffers.push(b.label);
+        },
+      };
+      createdBuffers.push(b);
+      return b;
+    },
+    createTexture(desc) {
+      const t = {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        createView() {
+          return {};
+        },
+        destroy() {
+          destroyedTextures.push(t.label);
+        },
+      };
+      createdTextures.push(t);
+      return t;
+    },
+    createSampler() {
+      return {};
+    },
+    createShaderModule() {
+      return {};
+    },
+    createRenderPipeline() {
+      return { getBindGroupLayout: () => ({}) };
+    },
+    createCommandEncoder() {
+      return {
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockCtx = { getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const exec = new WebGpuExecutor({}, undefined, undefined);
+  exec.initializeWithDevice(mockDevice, mockCtx, 'rgba8unorm', 'MockGPU');
+  const baselineBufs = createdBuffers.length;
+
+  const b = new GpuCmdStreamBuilder(2048, true);
+  // 2 GiB NVN virtual pool (0x200), 512 MiB physical pool (0x100), 64 MiB texture-only pool (unused as buffer)
+  b.createBufferPool(10, 0n, 2n * 1024n * 1024n * 1024n, 0x200)
+    .createBufferPool(11, 0n, 512n * 1024n * 1024n, 0x100)
+    .createBufferPool(12, 0n, 64n * 1024n * 1024n, 0x0)
+    .createTexture({
+      texId: 50,
+      poolId: 12,
+      poolOffset: 0n,
+      width: 32768,
+      height: 32768,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    });
+
+  const ram = new Uint8Array(65536);
+  const stream = b.finish();
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // Zero guest GPUBuffers should have been allocated for virtual/physical/texture-only pools!
+  assert.equal(createdBuffers.length, baselineBufs);
+
+  // Huge texture should be clamped cleanly to <= 8192 and <= 128 MiB uncompressed footprint
+  const tex50 = createdTextures.find((t) => t.label === 'tex-50');
+  assert.ok(tex50);
+  assert.ok(tex50.size.width <= 8192 && tex50.size.height <= 8192);
+  assert.ok(tex50.size.width * tex50.size.height * 4 <= 128 * 1024 * 1024);
+
+  // Now upload to a normal pool (triggers lazy allocation), then verify resetGuestResources destroys it + tex-50
+  const b2 = new GpuCmdStreamBuilder(512, true);
+  b2.uploadBufferData(12, 0n, 256n, 0n);
+  const s2 = b2.finish();
+  exec.executeStream(s2.buffer, ram, s2.byteOffset, s2.byteLength);
+  assert.equal(createdBuffers.length, baselineBufs + 1);
+  assert.equal(createdBuffers[baselineBufs].label, 'pool-12');
+
+  exec.resetGuestResources();
+  assert.ok(destroyedBuffers.includes('pool-12'));
+  assert.ok(destroyedTextures.includes('tex-50'));
+  assert.equal(exec.getStats().bufferPools, 0);
+  assert.equal(exec.getStats().textures, 0);
+  assert.equal(exec.isReady, true);
+});

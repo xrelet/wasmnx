@@ -1990,6 +1990,7 @@ export class EmulatorHost {
   ): Promise<void> {
     this.stopGuestThreads();
     this.#errorMessage = null;
+    await this.#gpu.ensureDeviceReady();
     try {
       await this.#audio.start();
       this.#audio.setVolume(this.#muted ? 0 : 0.8);
@@ -2963,6 +2964,7 @@ export class EmulatorHost {
     this.#inFlightBlobReads.clear();
     this.#wakeAllParked(1);
     this.#videoBridge.dispose();
+    this.#gpu.resetGuestResources();
     if (this.#emu) {
       try {
         this.#emu._wasmnx_emu_destroy();

@@ -515,10 +515,13 @@ export interface VideoCropRect {
 
 interface PoolEntry {
   id: number;
-  buffer: GPUBuffer;
+  buffer: GPUBuffer | null;
   guestRamOffset: number;
+  rawSize: number;
   size: number;
+  allocatedSize: number;
   flags: number;
+  needsInitialUpload: boolean;
 }
 
 interface TextureEntry {
@@ -828,6 +831,12 @@ function alignUp256(value: number): number {
 const DUMMY_UNIFORM_BYTES = 65536;
 const INITIAL_UNIFORM_STAGING_BYTES = 262144;
 const MAX_UNIFORM_BINDING_BYTES = 65536;
+const MAX_BUFFER_ALLOC_BYTES = 256 * 1024 * 1024;
+const MAX_STAGING_SLICE_BYTES = 16 * 1024 * 1024;
+const MAX_UNIFORM_STAGING_BYTES = 32 * 1024 * 1024;
+const MAX_SINGLE_TEXTURE_BYTES = 128 * 1024 * 1024;
+const NVN_POOL_FLAG_PHYSICAL = 0x100;
+const NVN_POOL_FLAG_VIRTUAL = 0x200;
 const NON_RENDERABLE_FORMATS = new Set<GPUTextureFormat>([
   'r8snorm',
   'rg8snorm',
@@ -866,6 +875,14 @@ export class WebGpuExecutor {
   #maxVertexBuffers = 8;
   #maxVertexAttributes = 16;
   #maxVertexBufferArrayStride = 2048;
+  #maxBufferSize = MAX_BUFFER_ALLOC_BYTES;
+  #maxStorageBufferBindingSize = 128 * 1024 * 1024;
+  #maxTextureDim1D = 8192;
+  #maxTextureDim2D = 8192;
+  #maxTextureDim3D = 2048;
+  #maxTextureArrayLayers = 256;
+  #deviceLost = false;
+  #currentGuestRam: Uint8Array | null = null;
   #lastError: string | null = null;
 
   #pools = new Map<number, PoolEntry>();
@@ -1040,6 +1057,10 @@ export class WebGpuExecutor {
   ): GpuExecutorStats {
     if (device.lost && typeof device.lost.then === 'function') {
       device.lost.then((info) => {
+        if (this.#device === device) {
+          this.#deviceLost = true;
+          this.#device = null;
+        }
         this.#reportError(`WebGPU device lost: ${info.message || info.reason}`);
       });
     }
@@ -1052,6 +1073,7 @@ export class WebGpuExecutor {
     }
 
     this.#device = device;
+    this.#deviceLost = false;
     this.#context = context;
     this.#canvasFormat = canvasFormat;
     this.#adapterDescription = adapterDescription;
@@ -1061,6 +1083,21 @@ export class WebGpuExecutor {
       256,
       device.limits?.maxVertexBufferArrayStride ?? 2048,
     );
+    this.#maxBufferSize = Math.max(
+      1024 * 1024,
+      Math.min(MAX_BUFFER_ALLOC_BYTES, device.limits?.maxBufferSize ?? MAX_BUFFER_ALLOC_BYTES),
+    );
+    this.#maxStorageBufferBindingSize = Math.max(
+      65536,
+      Math.min(
+        128 * 1024 * 1024,
+        device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
+      ),
+    );
+    this.#maxTextureDim1D = Math.max(256, device.limits?.maxTextureDimension1D ?? 8192);
+    this.#maxTextureDim2D = Math.max(256, device.limits?.maxTextureDimension2D ?? 8192);
+    this.#maxTextureDim3D = Math.max(64, device.limits?.maxTextureDimension3D ?? 2048);
+    this.#maxTextureArrayLayers = Math.max(16, device.limits?.maxTextureArrayLayers ?? 256);
     if (device.features && typeof device.features.has === 'function') {
       this.#supportsBc = this.#supportsBc || device.features.has('texture-compression-bc');
       this.#supportsAstc = this.#supportsAstc || device.features.has('texture-compression-astc');
@@ -1168,7 +1205,93 @@ export class WebGpuExecutor {
   }
 
   get isReady(): boolean {
-    return this.#device !== null && this.#context !== null;
+    return this.#device !== null && !this.#deviceLost && this.#context !== null;
+  }
+
+  async ensureDeviceReady(): Promise<boolean> {
+    if (this.isReady) {
+      return true;
+    }
+    if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
+      return false;
+    }
+    try {
+      this.destroy();
+      await this.initialize();
+      return this.isReady;
+    } catch {
+      return false;
+    }
+  }
+
+  resetGuestResources(): void {
+    this.#endActiveRenderPass();
+    for (const pool of this.#pools.values()) {
+      pool.buffer?.destroy();
+    }
+    for (const tex of this.#textures.values()) {
+      tex.texture.destroy();
+    }
+    this.#pools.clear();
+    this.#textures.clear();
+    this.#samplers.clear();
+    this.#shaders.clear();
+    this.#renderPipelines.clear();
+    this.#computePipelines.clear();
+    this.#bindGroupCache.clear();
+    this.#vertexAttribs = [];
+    this.#vertexStreams = [];
+    this.#vertexBuffers.clear();
+    this.#indexBuffer = null;
+    this.#uniformBuffers.clear();
+    this.#storageBuffers.clear();
+    this.#textureSamplers.clear();
+    this.#pendingColorClears.clear();
+    this.#pendingDepthClear = null;
+    this.#rtState = {
+      colorCount: 0,
+      colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+      depthTexId: 0,
+      width: 1280,
+      height: 720,
+    };
+    this.#scissor.active = false;
+    this.#boundPipelineKey = '';
+    this.#uniformStagingCursor = 0;
+    this.#selfTestInitialized = false;
+  }
+
+  #ensurePoolBuffer(device: GPUDevice, pool: PoolEntry, guestRam?: Uint8Array | null): GPUBuffer | null {
+    if (pool.buffer) {
+      return pool.buffer;
+    }
+    if ((pool.flags & (NVN_POOL_FLAG_VIRTUAL | NVN_POOL_FLAG_PHYSICAL)) !== 0) {
+      return null;
+    }
+    const allocSize = Math.max(256, Math.min(pool.size, this.#maxBufferSize)) & ~3;
+    const buffer = device.createBuffer({
+      label: `pool-${pool.id}`,
+      size: allocSize,
+      usage:
+        GPUBufferUsage.VERTEX |
+        GPUBufferUsage.INDEX |
+        GPUBufferUsage.UNIFORM |
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST,
+    });
+    pool.buffer = buffer;
+    pool.allocatedSize = allocSize;
+    const ram = guestRam ?? this.#currentGuestRam;
+    if (pool.needsInitialUpload && ram && pool.rawSize > 0 && pool.guestRamOffset < ram.byteLength) {
+      const availRam = ram.byteLength - pool.guestRamOffset;
+      const uploadBytes = Math.min(pool.rawSize, allocSize, availRam) & ~3;
+      if (uploadBytes > 0) {
+        this.#writeBufferFromGuestRam(device, buffer, 0, ram, pool.guestRamOffset, uploadBytes);
+      }
+    }
+    pool.needsInitialUpload = false;
+    return buffer;
   }
 
   getStats(): GpuExecutorStats {
@@ -1214,6 +1337,7 @@ export class WebGpuExecutor {
     this.#encoderHasCommands = false;
     this.#blitWrittenInEncoder = false;
     this.#uniformStagingCursor = 0;
+    this.#currentGuestRam = guestRam;
 
     try {
       while (reader.next(cursor)) {
@@ -1226,6 +1350,7 @@ export class WebGpuExecutor {
       this.#activePass = null;
       this.#activeEncoder = null;
       this.#encoderHasCommands = false;
+      this.#currentGuestRam = null;
     }
 
     this.#packetsLastStream = reader.packetCount;
@@ -1250,40 +1375,28 @@ export class WebGpuExecutor {
         const flags = view.getUint32(base + o.flags, true);
         const guestRamOffset = toSafeNumber(view.getBigUint64(base + o.guestRamOffset, true));
         const rawSize = toSafeNumber(view.getBigUint64(base + o.size, true));
-        const alignedSize = Math.max(256, Math.ceil(rawSize / 4) * 4);
+        const alignedSize = Math.max(256, Math.ceil(Math.max(0, rawSize) / 4) * 4);
 
         const existing = this.#pools.get(poolId);
         if (existing) {
-          existing.buffer.destroy();
+          existing.buffer?.destroy();
           this.#bindGroupCache.clear();
         }
 
-        const buffer = device.createBuffer({
-          label: `pool-${poolId}`,
-          size: alignedSize,
-          usage:
-            GPUBufferUsage.VERTEX |
-            GPUBufferUsage.INDEX |
-            GPUBufferUsage.UNIFORM |
-            GPUBufferUsage.STORAGE |
-            GPUBufferUsage.COPY_SRC |
-            GPUBufferUsage.COPY_DST,
-        });
+        const isVirtualOrPhysical =
+          (flags & (NVN_POOL_FLAG_VIRTUAL | NVN_POOL_FLAG_PHYSICAL)) !== 0;
 
-        const isVirtual = (flags & 0x200) !== 0;
-        if (!isVirtual && rawSize > 0 && guestRamOffset + rawSize <= guestRam.byteLength) {
-          const uploadBytes = Math.min(rawSize, alignedSize) & ~3;
-          if (uploadBytes > 0) {
-            this.#writeBufferFromGuestRam(device, buffer, 0, guestRam, guestRamOffset, uploadBytes);
-          }
-        }
-
+        // Defer GPUBuffer creation until actual buffer usage so large NVN virtual,
+        // physical, shader-code, and texture-only pools never consume GPUBuffer VRAM.
         this.#pools.set(poolId, {
           id: poolId,
-          buffer,
+          buffer: null,
           guestRamOffset,
+          rawSize,
           size: alignedSize,
+          allocatedSize: 0,
           flags,
+          needsInitialUpload: !isVirtualOrPhysical && rawSize > 0,
         });
         return;
       }
@@ -1292,7 +1405,7 @@ export class WebGpuExecutor {
         const poolId = view.getUint32(base + GPU_CMD_OFFSETS.DestroyBufferPool.poolId, true);
         const entry = this.#pools.get(poolId);
         if (entry) {
-          entry.buffer.destroy();
+          entry.buffer?.destroy();
           this.#pools.delete(poolId);
           this.#bindGroupCache.clear();
         }
@@ -1307,24 +1420,28 @@ export class WebGpuExecutor {
         const size = toSafeNumber(view.getBigUint64(base + o.size, true));
         const ramOffset = toSafeNumber(view.getBigUint64(base + o.guestRamOffset, true));
         const pool = this.#pools.get(poolId);
-        if (!pool || size <= 0 || poolOffset >= pool.size || ramOffset + size > guestRam.byteLength) {
+        if (!pool || size <= 0 || ramOffset + size > guestRam.byteLength) {
+          return;
+        }
+        const buffer = this.#ensurePoolBuffer(device, pool, guestRam);
+        if (!buffer || poolOffset >= pool.allocatedSize) {
           return;
         }
         const delta = poolOffset & 3;
         const alignedPoolOff = poolOffset - delta;
-        const maxPoolLen = pool.size - alignedPoolOff;
+        const maxPoolLen = pool.allocatedSize - alignedPoolOff;
         if (delta === 0) {
           const roundedLen = Math.min(alignUp4(size), maxPoolLen) & ~3;
           if (roundedLen <= 0) {
             return;
           }
           if (ramOffset + roundedLen <= guestRam.byteLength) {
-            this.#writeBufferFromGuestRam(device, pool.buffer, alignedPoolOff, guestRam, ramOffset, roundedLen);
+            this.#writeBufferFromGuestRam(device, buffer, alignedPoolOff, guestRam, ramOffset, roundedLen);
           } else {
             const padded = new Uint8Array(roundedLen);
             const copyBytes = Math.min(size, roundedLen);
             padded.set(guestRam.subarray(ramOffset, ramOffset + copyBytes), 0);
-            device.queue.writeBuffer(pool.buffer, alignedPoolOff, padded, 0, roundedLen);
+            device.queue.writeBuffer(buffer, alignedPoolOff, padded, 0, roundedLen);
           }
         } else if (ramOffset >= delta) {
           const alignedRamOff = ramOffset - delta;
@@ -1332,7 +1449,7 @@ export class WebGpuExecutor {
           if (roundedLen > 0 && alignedRamOff + roundedLen <= guestRam.byteLength) {
             this.#writeBufferFromGuestRam(
               device,
-              pool.buffer,
+              buffer,
               alignedPoolOff,
               guestRam,
               alignedRamOff,
@@ -1377,27 +1494,70 @@ export class WebGpuExecutor {
             : target === GpuTextureTarget.Tex3D
               ? '3d'
               : '2d';
-        const depthOrArrayLayers =
+        const rawDepthOrLayers =
           dimension === '1d'
             ? 1
             : target === GpuTextureTarget.Tex3D
-              ? depth
+              ? Math.min(depth, this.#maxTextureDim3D)
               : target === GpuTextureTarget.TexCube
-                ? Math.max(6, layers)
+                ? Math.max(6, Math.min(layers, this.#maxTextureArrayLayers))
                 : target === GpuTextureTarget.TexCubeArray
-                  ? Math.max(6, Math.ceil(layers / 6) * 6)
-                  : layers;
+                  ? Math.max(
+                      6,
+                      Math.min(
+                        Math.ceil(layers / 6) * 6,
+                        Math.floor(this.#maxTextureArrayLayers / 6) * 6,
+                      ),
+                    )
+                  : Math.min(layers, this.#maxTextureArrayLayers);
 
         const isCompressed = !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
-        const texWidth = isCompressed
-          ? Math.ceil(width / fmtInfo.blockWidth) * fmtInfo.blockWidth
-          : width;
-        const texHeight =
+        const maxDimX =
+          dimension === '1d'
+            ? this.#maxTextureDim1D
+            : dimension === '3d'
+              ? this.#maxTextureDim3D
+              : this.#maxTextureDim2D;
+        const maxDimY = dimension === '3d' ? this.#maxTextureDim3D : this.#maxTextureDim2D;
+        let texWidth = Math.min(
+          maxDimX,
+          isCompressed ? Math.ceil(width / fmtInfo.blockWidth) * fmtInfo.blockWidth : width,
+        );
+        let texHeight =
           dimension === '1d'
             ? 1
-            : isCompressed
-              ? Math.ceil(height / fmtInfo.blockHeight) * fmtInfo.blockHeight
-              : height;
+            : Math.min(
+                maxDimY,
+                isCompressed
+                  ? Math.ceil(height / fmtInfo.blockHeight) * fmtInfo.blockHeight
+                  : height,
+              );
+        let depthOrArrayLayers = Math.max(1, rawDepthOrLayers);
+        const estBytesPerTexel = isCompressed
+          ? fmtInfo.bytesPerBlock / (fmtInfo.blockWidth * fmtInfo.blockHeight)
+          : Math.max(4, fmtInfo.bytesPerBlock);
+        while (
+          texWidth * texHeight * depthOrArrayLayers * estBytesPerTexel > MAX_SINGLE_TEXTURE_BYTES &&
+          (texWidth > 64 || texHeight > 64 || depthOrArrayLayers > 1)
+        ) {
+          if (depthOrArrayLayers > 1 && target !== GpuTextureTarget.TexCube) {
+            depthOrArrayLayers = Math.max(1, depthOrArrayLayers >> 1);
+          } else {
+            texWidth = Math.max(fmtInfo.blockWidth, (texWidth >> 1) - ((texWidth >> 1) % fmtInfo.blockWidth));
+            if (dimension !== '1d') {
+              texHeight = Math.max(
+                fmtInfo.blockHeight,
+                (texHeight >> 1) - ((texHeight >> 1) % fmtInfo.blockHeight),
+              );
+            }
+          }
+        }
+        if (isCompressed) {
+          texWidth = Math.max(fmtInfo.blockWidth, Math.floor(texWidth / fmtInfo.blockWidth) * fmtInfo.blockWidth);
+          if (dimension !== '1d') {
+            texHeight = Math.max(fmtInfo.blockHeight, Math.floor(texHeight / fmtInfo.blockHeight) * fmtInfo.blockHeight);
+          }
+        }
         const maxMipLevels =
           dimension === '1d'
             ? 1
@@ -1963,8 +2123,17 @@ export class WebGpuExecutor {
         const dstOff = toSafeNumber(view.getBigUint64(base + o.dstOff, true));
         const size = toSafeNumber(view.getBigUint64(base + o.size, true)) & ~3;
         if (srcPool && dstPool && size > 0 && this.#activeEncoder) {
-          this.#activeEncoder.copyBufferToBuffer(srcPool.buffer, srcOff, dstPool.buffer, dstOff, size);
-          this.#encoderHasCommands = true;
+          const srcBuf = this.#ensurePoolBuffer(device, srcPool, guestRam);
+          const dstBuf = this.#ensurePoolBuffer(device, dstPool, guestRam);
+          if (
+            srcBuf &&
+            dstBuf &&
+            srcOff + size <= srcPool.allocatedSize &&
+            dstOff + size <= dstPool.allocatedSize
+          ) {
+            this.#activeEncoder.copyBufferToBuffer(srcBuf, srcOff, dstBuf, dstOff, size);
+            this.#encoderHasCommands = true;
+          }
         }
         return;
       }
@@ -1975,6 +2144,10 @@ export class WebGpuExecutor {
         const srcPool = this.#pools.get(view.getUint32(base + o.srcPool, true));
         const dstTex = this.#textures.get(view.getUint32(base + o.dstTex, true));
         if (!srcPool || !dstTex || !this.#activeEncoder) {
+          return;
+        }
+        const srcBuf = this.#ensurePoolBuffer(device, srcPool, guestRam);
+        if (!srcBuf) {
           return;
         }
         const srcOff = toSafeNumber(view.getBigUint64(base + o.srcOff, true));
@@ -1996,9 +2169,12 @@ export class WebGpuExecutor {
           pkt.byteSize >= 64 && view.getUint32(base + o.rowsPerImage, true) > 0
             ? view.getUint32(base + o.rowsPerImage, true)
             : Math.ceil(h / fmtInfo.blockHeight);
+        if (srcOff >= srcPool.allocatedSize) {
+          return;
+        }
 
         this.#activeEncoder.copyBufferToTexture(
-          { buffer: srcPool.buffer, offset: srcOff, bytesPerRow, rowsPerImage },
+          { buffer: srcBuf, offset: srcOff, bytesPerRow, rowsPerImage },
           { texture: dstTex.texture, mipLevel: mip, origin: { x, y, z: z + layer } },
           { width: w, height: h, depthOrArrayLayers: d },
         );
@@ -2660,12 +2836,18 @@ export class WebGpuExecutor {
     requiredBytes: number,
   ): number {
     this.#endActiveRenderPass();
-    const slotSize = alignUp256(Math.max(256, requiredBytes));
+    const slotSize = Math.min(
+      MAX_STAGING_SLICE_BYTES,
+      alignUp256(Math.max(256, requiredBytes)),
+    );
 
     if (!this.#uniformStagingBuffer || slotSize > this.#uniformStagingCapacity) {
       this.#flushEncoderBeforeQueueWrite(device);
       this.#uniformStagingBuffer?.destroy();
-      this.#uniformStagingCapacity = Math.max(INITIAL_UNIFORM_STAGING_BYTES, slotSize * 2);
+      this.#uniformStagingCapacity = Math.min(
+        MAX_UNIFORM_STAGING_BYTES,
+        Math.max(INITIAL_UNIFORM_STAGING_BYTES, slotSize * 2),
+      );
       this.#uniformStagingCursor = 0;
       this.#uniformStagingBuffer = device.createBuffer({
         label: 'wasmnx-uniform-staging',
@@ -2717,7 +2899,8 @@ export class WebGpuExecutor {
         const minBytes = alignUp16(Math.max(16, req.minBytes));
         const binding = this.#lookupBufferBinding(this.#uniformBuffers, req.stages, req.binding, true);
         const pool = binding ? this.#pools.get(binding.poolId) : undefined;
-        if (!binding || !pool || binding.offset >= pool.size) {
+        const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
+        if (!binding || !pool || !poolBuf || binding.offset >= pool.allocatedSize) {
           if (this.#dummyUniformBuffer) {
             const size = Math.min(DUMMY_UNIFORM_BYTES, minBytes);
             group0Entries.push({
@@ -2729,7 +2912,7 @@ export class WebGpuExecutor {
           continue;
         }
 
-        const avail = pool.size - binding.offset;
+        const avail = pool.allocatedSize - binding.offset;
         const rawSize = binding.size > 0 ? Math.min(binding.size, avail) : avail;
         const desiredSize = Math.min(
           MAX_UNIFORM_BINDING_BYTES,
@@ -2739,14 +2922,14 @@ export class WebGpuExecutor {
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           group0Entries.push({
             binding: req.binding,
-            resource: { buffer: pool.buffer, offset: binding.offset, size: desiredSize },
+            resource: { buffer: poolBuf, offset: binding.offset, size: desiredSize },
           });
           group0KeyParts.push(`u${req.binding}:${binding.poolId}:${binding.offset}:${desiredSize}`);
         } else {
           const stagedOff = this.#stageBufferSlice(
             device,
-            pool.buffer,
-            pool.size,
+            poolBuf,
+            pool.allocatedSize,
             binding.offset,
             rawSize,
             desiredSize,
@@ -2763,7 +2946,8 @@ export class WebGpuExecutor {
         const slot = req.binding >= 16 ? req.binding - 16 : req.binding;
         const binding = this.#lookupBufferBinding(this.#storageBuffers, req.stages, slot, false);
         const pool = binding ? this.#pools.get(binding.poolId) : undefined;
-        if (!binding || !pool || binding.offset >= pool.size) {
+        const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
+        if (!binding || !pool || !poolBuf || binding.offset >= pool.allocatedSize) {
           if (this.#dummyUniformBuffer) {
             const size = Math.min(DUMMY_UNIFORM_BYTES, minBytes);
             group0Entries.push({
@@ -2775,30 +2959,38 @@ export class WebGpuExecutor {
           continue;
         }
 
-        const avail = pool.size - binding.offset;
+        const avail = pool.allocatedSize - binding.offset;
         const rawSize = binding.size > 0 ? Math.min(binding.size, avail) : avail;
-        const desiredSize = Math.max(alignUp4(rawSize), minBytes);
+        const desiredSize = Math.min(
+          this.#maxStorageBufferBindingSize,
+          Math.max(alignUp4(rawSize), minBytes),
+        );
 
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           group0Entries.push({
             binding: req.binding,
-            resource: { buffer: pool.buffer, offset: binding.offset, size: desiredSize },
+            resource: { buffer: poolBuf, offset: binding.offset, size: desiredSize },
           });
           group0KeyParts.push(`s${req.binding}:${binding.poolId}:${binding.offset}:${desiredSize}`);
         } else {
+          const clampedStageSize = Math.min(desiredSize, MAX_STAGING_SLICE_BYTES);
           const stagedOff = this.#stageBufferSlice(
             device,
-            pool.buffer,
-            pool.size,
+            poolBuf,
+            pool.allocatedSize,
             binding.offset,
             rawSize,
-            desiredSize,
+            clampedStageSize,
           );
           group0Entries.push({
             binding: req.binding,
-            resource: { buffer: this.#uniformStagingBuffer!, offset: stagedOff, size: desiredSize },
+            resource: {
+              buffer: this.#uniformStagingBuffer!,
+              offset: stagedOff,
+              size: clampedStageSize,
+            },
           });
-          group0KeyParts.push(`ss${req.binding}:${stagedOff}:${desiredSize}`);
+          group0KeyParts.push(`ss${req.binding}:${stagedOff}:${clampedStageSize}`);
           group0AllowCache = false;
         }
       }
@@ -2908,15 +3100,16 @@ export class WebGpuExecutor {
     }
   }
 
-  #bindVertexBuffers(pass: GPURenderPassEncoder, rp: RenderPipelineEntry): void {
+  #bindVertexBuffers(device: GPUDevice, pass: GPURenderPassEncoder, rp: RenderPipelineEntry): void {
     for (const [guestStream, gpuSlot] of rp.streamToSlot) {
       const binding = this.#vertexBuffers.get(guestStream);
       const pool = binding ? this.#pools.get(binding.poolId) : undefined;
-      if (binding && pool && binding.offset < pool.size) {
+      const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
+      if (binding && pool && poolBuf && binding.offset < pool.allocatedSize) {
         const alignedOffset = binding.offset & ~3;
-        const avail = pool.size - alignedOffset;
+        const avail = pool.allocatedSize - alignedOffset;
         const size = binding.size > 0 ? Math.min(binding.size, avail) : avail;
-        pass.setVertexBuffer(gpuSlot, pool.buffer, alignedOffset, size);
+        pass.setVertexBuffer(gpuSlot, poolBuf, alignedOffset, size);
       } else if (this.#dummyUniformBuffer) {
         pass.setVertexBuffer(gpuSlot, this.#dummyUniformBuffer, 0, DUMMY_UNIFORM_BYTES);
       }
@@ -2964,7 +3157,7 @@ export class WebGpuExecutor {
       pass.setPipeline(rp.pipeline);
       this.#boundPipelineKey = rp.key;
     }
-    this.#bindVertexBuffers(pass, rp);
+    this.#bindVertexBuffers(device, pass, rp);
     this.#bindPreparedResources(device, pass, rp.pipeline, rp.key, prepared);
     pass.draw(count, instanceCount, first, baseInstance);
     this.#drawsCurrentFrame += 1;
@@ -2985,7 +3178,8 @@ export class WebGpuExecutor {
       return;
     }
     const pool = this.#pools.get(this.#indexBuffer.poolId);
-    if (!pool) {
+    const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
+    if (!pool || !poolBuf) {
       return;
     }
     const vs = this.#shaders.get(this.#pipelineState.vsId);
@@ -3001,7 +3195,7 @@ export class WebGpuExecutor {
     const indexAlign = effectiveType === 'uint32' ? 4 : 2;
     const rawTotalOffset = this.#indexBuffer.offset + indexOffset;
     const totalOffset = rawTotalOffset - (rawTotalOffset % indexAlign);
-    if (totalOffset < 0 || totalOffset >= pool.size) {
+    if (totalOffset < 0 || totalOffset >= pool.allocatedSize) {
       return;
     }
 
@@ -3019,10 +3213,10 @@ export class WebGpuExecutor {
       pass.setPipeline(rp.pipeline);
       this.#boundPipelineKey = rp.key;
     }
-    this.#bindVertexBuffers(pass, rp);
+    this.#bindVertexBuffers(device, pass, rp);
     this.#bindPreparedResources(device, pass, rp.pipeline, rp.key, prepared);
 
-    pass.setIndexBuffer(pool.buffer, effectiveType, totalOffset, pool.size - totalOffset);
+    pass.setIndexBuffer(poolBuf, effectiveType, totalOffset, pool.allocatedSize - totalOffset);
     pass.drawIndexed(
       count,
       instanceCount,
@@ -3348,7 +3542,7 @@ export class WebGpuExecutor {
 
   destroy(): void {
     for (const pool of this.#pools.values()) {
-      pool.buffer.destroy();
+      pool.buffer?.destroy();
     }
     for (const tex of this.#textures.values()) {
       tex.texture.destroy();
