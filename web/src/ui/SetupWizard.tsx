@@ -285,7 +285,7 @@ export function SetupWizard({
                           ref={avatarInputRef}
                           type="file"
                           accept="image/png,image/jpeg,image/webp,image/gif"
-                          class="sr-only"
+                          hidden
                           onChange={(event) => {
                             const input = event.currentTarget as HTMLInputElement;
                             void handleWizardAvatarPicked(input.files?.[0]);

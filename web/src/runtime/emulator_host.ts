@@ -4454,19 +4454,20 @@ export class EmulatorHost {
       if (app) {
         app.emu._wasmnx_emu_push_applet_message?.(20);
         this.#scheduleSlotPump(app);
-        // For non-starter library applets (or starter once OOBE has completed), fall back cleanly
+        // For non-starter library applets (or starter once OOBE sets initialLaunchFlags bit 0,
+        // which starter writes in response to this HOME press on SceneEndHome), fall back cleanly
         // to exiting the applet if it does not invoke ISelfController::Exit within 900ms.
-        const isStarterIncomplete =
-          app.programId === STARTER_PROGRAM_ID &&
-          (this.#settingsStore.getSnapshot().resolved.initialLaunchFlags & 1) === 0;
-        if (!isStarterIncomplete) {
-          const targetSlotId = app.id;
-          window.setTimeout(() => {
-            if (this.#slots.get(targetSlotId) === app && !app.exited) {
-              this.#completeLibraryAppletExit(app, 0);
-            }
-          }, 900);
-        }
+        const targetSlotId = app.id;
+        window.setTimeout(() => {
+          const live = this.#slots.get(targetSlotId);
+          if (live !== app || app.exited) return;
+          const isStarterStillIncomplete =
+            app.programId === STARTER_PROGRAM_ID &&
+            (this.#settingsStore.getSnapshot().resolved.initialLaunchFlags & 1) === 0;
+          if (!isStarterStillIncomplete) {
+            this.#completeLibraryAppletExit(app, 0);
+          }
+        }, 900);
         return;
       }
     }

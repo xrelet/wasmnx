@@ -934,13 +934,13 @@ public:
 
                 std::array<u32, 6> order{};
                 if (lang == "zh-Hans" || lang == "zh-CN") {
-                    order = {5, 2, 1, 3, 0, 4};
+                    order = {5, 1, 2, 0, 3, 4};
                 } else if (lang == "zh-Hant" || lang == "zh-TW") {
-                    order = {5, 3, 0, 2, 1, 4};
+                    order = {5, 3, 0, 1, 4, 2};
                 } else if (lang == "ko") {
-                    order = {5, 4, 0, 2, 1, 3};
+                    order = {5, 4, 0, 1, 3, 2};
                 } else {
-                    order = {5, 0, 2, 1, 3, 4};
+                    order = {5, 0, 1, 3, 4, 2};
                 }
                 const u32 max_slots = static_cast<u32>(std::min<u64>(
                     {6ULL,
@@ -977,33 +977,28 @@ public:
                 std::memcpy(lang_buf, &lang_raw, 8);
                 std::string_view lang(lang_buf);
 
+                // Horizon OS caps GetSharedFontInOrderOfPriority* at 6 fonts (nn::pl::SharedFontType max 6).
+                // Returning 7 fonts pushes index 6 (Korean) past starter's 6-slot MultiScalableFont table.
                 const u32 max_slots = static_cast<u32>(std::min<u64>(
-                    {7ULL,
+                    {6ULL,
                      ctx.OutAutoBufferSize(0) / sizeof(u32),
                      ctx.OutAutoBufferSize(1) / sizeof(u32),
                      ctx.OutAutoBufferSize(2) / sizeof(u32)}));
 
-                // System applets (qlaunch / starter FW 19+/23.6.0) use NintendoExtension2 (6) for
-                // Switch controller glyphs, plus ALL CJK/Korean fallback fonts so multi-language UI
-                // (e.g. starter's language picker) renders 简体中文 and 한국어 cleanly without tofu boxes.
                 const u32 ext_slot = (entries[6].loaded && entries[6].size > 0) ? 6u : 5u;
-                std::vector<u32> order;
+                std::array<u32, 6> order{};
                 if (lang == "zh-Hans" || lang == "zh-CN") {
-                    order = {ext_slot, 2, 1, 3, 0, 4};
+                    order = {ext_slot, 1, 2, 0, 3, 4};
                 } else if (lang == "zh-Hant" || lang == "zh-TW") {
-                    order = {ext_slot, 3, 0, 2, 1, 4};
+                    order = {ext_slot, 3, 0, 1, 4, 2};
                 } else if (lang == "ko") {
-                    order = {ext_slot, 4, 0, 2, 1, 3};
+                    order = {ext_slot, 4, 0, 1, 3, 2};
                 } else {
-                    order = {ext_slot, 0, 2, 1, 3, 4};
+                    order = {ext_slot, 0, 1, 3, 4, 2};
                 }
-                // Include NintendoExtension (5) right after NintendoExtension2 (6) when caller fits 7 fonts.
-                if (max_slots >= 7u && ext_slot == 6u && entries[5].loaded && entries[5].size > 0) {
-                    order.insert(order.begin() + 1, 5u);
-                }
-                u32 types[7]{};
-                u32 offsets[7]{};
-                u32 sizes[7]{};
+                u32 types[6]{};
+                u32 offsets[6]{};
+                u32 sizes[6]{};
                 u32 count = 0;
                 for (u32 idx : order) {
                     if (count >= max_slots) break;

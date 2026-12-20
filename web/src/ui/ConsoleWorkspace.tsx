@@ -770,7 +770,7 @@ export function ConsoleWorkspace({
                 id="input-user-avatar"
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif"
-                class="sr-only"
+                hidden
                 onChange={async (event) => {
                   const input = event.currentTarget as HTMLInputElement;
                   const file = input.files?.[0];
