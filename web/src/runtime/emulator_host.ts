@@ -805,6 +805,7 @@ export class EmulatorHost {
   #overlayLogoAppId = 0n;
   #overlayLogoHideSent = false;
   #overlayLogoFallbackTimer = 0;
+  #overlayToastUntilMs = 0;
   #lastHomeBlockMask = 0;
   #pendingAppletSwitch = false;
   #activeWebApplet: WebAppletSession | null = null;
@@ -1524,6 +1525,11 @@ export class EmulatorHost {
     if (ov && !ov.stopRequested && !ov.exited) {
       // nn::ovln::FormatForOverlay: 2000 = HomeButtonIsNotPermittedDataTag,
       // 2001 = HomeButtonLongPressedIsNotPermittedDataTag
+      this.#overlayToastUntilMs = performance.now() + 3600;
+      if (!this.#overlayComposited) {
+        this.#overlayComposited = true;
+        this.#gpu?.setOverlaySlot('overlay', true);
+      }
       ov.emu._wasmnx_emu_push_ovln_message?.(isLongPress ? 2001 : 2000);
       this.#scheduleSlotPump(ov);
     }
@@ -1597,10 +1603,46 @@ export class EmulatorHost {
     this.#overlayLogoActive = true;
     this.#overlayLogoAppId = appId;
     this.#overlayLogoHideSent = false;
+    const tidHex = appId.toString(16).toUpperCase().padStart(16, '0');
+    // Register the launching title's real NACP on overlayDisp so IReadOnlyApplicationControlDataInterface
+    // cmd 19 succeeds instead of returning kControlDataNotFound.
+    const libEntry = this.#titleLibrary.getTitle(tidHex);
+    if (libEntry && typeof ov.emu._wasmnx_emu_register_vgc_title === 'function') {
+      const nacpBytes = libEntry.nacpBase64 ? base64ToBytes(libEntry.nacpBase64) : new Uint8Array(0);
+      const iconBytes = libEntry.iconBase64 ? base64ToBytes(libEntry.iconBase64) : new Uint8Array(0);
+      const namePtr = this.#allocCString(ov.emu, libEntry.name || `Title ${tidHex}`);
+      const authorPtr = this.#allocCString(ov.emu, libEntry.author || 'Unknown');
+      const verPtr = this.#allocCString(ov.emu, libEntry.displayVersion || '1.0.0');
+      const nacpPtr = this.#allocBytes(ov.emu, nacpBytes);
+      const iconPtr = this.#allocBytes(ov.emu, iconBytes);
+      try {
+        ov.emu._wasmnx_emu_register_vgc_title(
+          appId,
+          libEntry.version >>> 0,
+          1,
+          BigInt(namePtr),
+          BigInt(authorPtr),
+          BigInt(verPtr),
+          BigInt(nacpPtr),
+          nacpBytes.byteLength,
+          BigInt(iconPtr),
+          iconBytes.byteLength,
+        );
+      } finally {
+        ov.emu._free(namePtr);
+        ov.emu._free(authorPtr);
+        ov.emu._free(verPtr);
+        if (nacpPtr !== 0) ov.emu._free(nacpPtr);
+        if (iconPtr !== 0) ov.emu._free(iconPtr);
+      }
+    }
+    if (!this.#overlayComposited) {
+      this.#overlayComposited = true;
+      this.#gpu?.setOverlaySlot('overlay', true);
+    }
     ov.emu._wasmnx_emu_set_application_running?.(appId, 1);
     ov.emu._wasmnx_emu_push_applet_message?.(55); // AppletMessage::ShowApplicationLogo
     this.#scheduleSlotPump(ov);
-    const tidHex = appId.toString(16).toUpperCase().padStart(16, '0');
     this.#appendLog(
       'SYS',
       'info',
@@ -6036,8 +6078,10 @@ export class EmulatorHost {
       const mask = emu._wasmnx_emu_overlay_status();
       slot.overlayVisible = (mask & 1) !== 0;
       slot.overlayWatchingHome = (mask & 2) !== 0 || (mask & 4) !== 0;
-      const nextComposited = slot.overlayVisible;
-      const nextOpen = slot.overlayVisible && slot.overlayWatchingHome;
+      const toastActive = performance.now() < this.#overlayToastUntilMs;
+      const nextComposited =
+        slot.overlayVisible || slot.overlayWatchingHome || this.#overlayLogoActive || toastActive;
+      const nextOpen = slot.overlayWatchingHome;
       let changed = false;
       if (nextComposited !== this.#overlayComposited) {
         this.#overlayComposited = nextComposited;

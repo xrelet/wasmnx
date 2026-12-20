@@ -414,12 +414,17 @@ public:
                 return svc_result::kSuccess;
             }
             case 30:  // GetHomeButtonReaderLockAccessor -> ILockAccessor
-            case 31:  // GetReaderLockAccessorEx -> ILockAccessor
-            case 32:  // GetWriterLockAccessorEx -> ILockAccessor
+            case 31:  // GetReaderLockAccessorEx(u32 button_type) -> ILockAccessor
                 return ctx.PushInterface(std::make_shared<LockAccessorService>(&services_, false));
+            case 32: {  // GetWriterLockAccessorEx(u32 button_type: 0=HomeButton) -> ILockAccessor
+                const bool is_home_lock = (ctx.req.ReadArgOr<u32>(0, 0) == 0u);
+                return ctx.PushInterface(std::make_shared<LockAccessorService>(&services_, is_home_lock));
+            }
             case 100: {  // SetHandlingHomeButtonShortPressedEnabled(bool enabled)
-                // Controls whether this applet handles DetectShortPressingHomeButton itself;
-                // it does NOT block the HOME button (blocking uses IApplicationFunctions cmds 30..33).
+                // Enables delivering DetectShortPressingHomeButton directly to this applet
+                // (e.g. starter's SceneEndHome "Setup complete! Press HOME").
+                const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetHandlingHomeButtonShortPressedEnabled(enabled);
                 return svc_result::kSuccess;
             }
             case 50:  // IsVrModeEnabled -> bool
@@ -1696,6 +1701,11 @@ public:
                 ctx.resp.Push<u64>(logo_id != 0 ? logo_id : ActiveMainApplicationId(services_, ctx.kernel));
                 return svc_result::kSuccess;
             }
+            case 3: {  // SetGpuTimeSliceBoost(u64 ns): FW 23.x overlayDisp boosts GPU while showing logo
+                const u64 ns = ctx.req.ReadArgOr<u64>(0, 0);
+                services_.SetOverlayWindowVisible(ns > 0);
+                return svc_result::kSuccess;
+            }
             case 40: {  // GetApplicationNintendoLogo -> (s64 out_size, OutBuffer data)
                 const auto png = services_.CopyLogoNintendoPng();
                 if (png.empty()) {
@@ -1731,6 +1741,7 @@ public:
                 return svc_result::kSuccess;
             }
             case 71: {  // NotifyStartupLogoDisappeared (FW 21.0+)
+                services_.SetOverlayWindowVisible(false);
                 services_.PushHostWindowEvent(HostWindowEvent::StartupLogoDisappeared);
                 return svc_result::kSuccess;
             }

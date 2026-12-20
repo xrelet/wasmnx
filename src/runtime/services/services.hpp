@@ -420,10 +420,16 @@ public:
     void SetHomeButtonWriterLocked(bool locked) {
         home_button_writer_locked_.store(locked, std::memory_order_release);
     }
+    void SetHandlingHomeButtonShortPressedEnabled(bool enabled) {
+        handling_home_short_enabled_.store(enabled, std::memory_order_release);
+    }
     bool IsHomeButtonDoubleClickEnabled() const {
         return home_button_double_click_.load(std::memory_order_acquire);
     }
     bool IsHomeButtonShortBlocked() const {
+        if (handling_home_short_enabled_.load(std::memory_order_acquire)) {
+            return false;
+        }
         return home_button_short_blocked_.load(std::memory_order_acquire) ||
                home_button_writer_locked_.load(std::memory_order_acquire);
     }
@@ -700,6 +706,7 @@ private:
     std::atomic<bool> home_button_long_blocked_{false};
     std::atomic<bool> home_button_double_click_{false};
     std::atomic<bool> home_button_writer_locked_{false};
+    std::atomic<bool> handling_home_short_enabled_{false};
     std::deque<OvlnQueuedMessage> ovln_messages_;
     std::vector<std::weak_ptr<KWritableEvent>> ovln_receive_events_;
     u32 system_applet_kind_ = 0;

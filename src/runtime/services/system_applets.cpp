@@ -209,8 +209,18 @@ enum class ControlDataMode {
 Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u64 title_id,
                                    ControlDataMode mode, u8 flag1 = 0) {
     const InstalledTitleEntry* entry = services.FindTitle(title_id);
+    InstalledTitleEntry logo_fallback{};
     if (!entry) {
-        return ns_result::kControlDataNotFound;
+        if (title_id != 0 && title_id == services.LogoApplicationId()) {
+            logo_fallback.title_id = title_id;
+            logo_fallback.name = "Application";
+            logo_fallback.author = "Nintendo";
+            logo_fallback.display_version = "1.0.0";
+            logo_fallback.vgc_inserted = true;
+            entry = &logo_fallback;
+        } else {
+            return ns_result::kControlDataNotFound;
+        }
     }
 
     const std::vector<u8>* icon_to_write = &entry->icon_jpeg;
