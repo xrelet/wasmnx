@@ -3,6 +3,12 @@
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
 
+/og-banner.png
+  Cross-Origin-Resource-Policy: cross-origin
+
+/icons/*
+  Cross-Origin-Resource-Policy: cross-origin
+
 /sw.js
   Cache-Control: no-cache
   Cross-Origin-Opener-Policy: same-origin
