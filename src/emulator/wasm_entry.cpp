@@ -407,10 +407,16 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_build_trampolines() {
     try {
         g_trampolines = g_emu->BuildInterposeTrampolines();
         const wasmnx::u32 present_hook_id = g_emu->Gpu().GetHookId("nvnQueuePresentTexture");
+        const wasmnx::u32 egl_swap_hook_id = wasmnx::interpose::FindEglGlesHookId("eglSwapBuffers").value_or(0);
+        const wasmnx::u32 vk_present_hook_id = wasmnx::interpose::FindVulkanHookId("vkQueuePresentKHR").value_or(0);
         g_trampolines_json = "{\"next_free_slot\":";
         g_trampolines_json += std::to_string(g_trampolines.next_free_slot);
         g_trampolines_json += ",\"present_hook_id\":";
         g_trampolines_json += std::to_string(present_hook_id);
+        g_trampolines_json += ",\"egl_swap_hook_id\":";
+        g_trampolines_json += std::to_string(egl_swap_hook_id);
+        g_trampolines_json += ",\"vk_present_hook_id\":";
+        g_trampolines_json += std::to_string(vk_present_hook_id);
         g_trampolines_json += ",\"entries\":[";
         for (size_t i = 0; i < g_trampolines.entries.size(); ++i) {
             if (i > 0) g_trampolines_json.push_back(',');

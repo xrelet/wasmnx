@@ -492,17 +492,21 @@ public:
                 u64 data_id = ctx.req.ReadArgOr<u64>(8, 0);
                 if (data_id != 0) {
                     if (auto sys_st = services_.OpenSystemDataRomFs(data_id)) {
-                        char b[96];
-                        std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> mounted (%llu B)",
-                                      static_cast<unsigned long long>(data_id),
-                                      static_cast<unsigned long long>(sys_st->GetSize()));
-                        ctx.kernel.AppendLog(b);
+                        if (ctx.kernel.TraceIpcEnabled()) {
+                            char b[96];
+                            std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> mounted (%llu B)",
+                                          static_cast<unsigned long long>(data_id),
+                                          static_cast<unsigned long long>(sys_st->GetSize()));
+                            ctx.kernel.AppendLog(b);
+                        }
                         return ctx.PushInterface(std::make_shared<StorageService>(std::move(sys_st)));
                     }
-                    char b[96];
-                    std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> NOT FOUND",
-                                  static_cast<unsigned long long>(data_id));
-                    ctx.kernel.AppendLog(b);
+                    if (ctx.kernel.TraceIpcEnabled()) {
+                        char b[96];
+                        std::snprintf(b, sizeof(b), "[fsp-srv] OpenDataStorageByDataId(0x%016llx) -> NOT FOUND",
+                                      static_cast<unsigned long long>(data_id));
+                        ctx.kernel.AppendLog(b);
+                    }
                     return fs_result::kPathNotFound;
                 }
                 return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));

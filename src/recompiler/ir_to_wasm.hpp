@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -56,5 +57,12 @@ struct EmitStats {
 wasm::ModuleWriter EmitWasmModuleWriter(const LiftedModule& lifted,
                                         const EmitOptions& options,
                                         EmitStats* stats = nullptr);
+
+// Streaming variant: lifts each function on demand via `lift_one`, emits its WASM body,
+// and immediately releases its Dynarmic IR blocks to minimize peak memory on huge NSOs.
+wasm::ModuleWriter EmitWasmModuleWriterStreaming(LiftedModule& lifted,
+                                                 const EmitOptions& options,
+                                                 const std::function<void(LiftedFunction&)>& lift_one,
+                                                 EmitStats* stats = nullptr);
 
 }  // namespace wasmnx::recompiler

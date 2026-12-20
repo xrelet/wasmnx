@@ -4,6 +4,7 @@ build-*/
 *.a
 *.wasm
 *.js
+!web/public/audio/audren_worklet.js
 *.mjs.map
 node_modules/
 dist/

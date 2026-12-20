@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:5173:5173"
+      - "${WASMNX_DEV_BIND:-127.0.0.1}:5173:5173"
     environment:
       NODE_ENV: development
     restart: unless-stopped

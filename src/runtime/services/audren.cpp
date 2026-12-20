@@ -481,10 +481,17 @@ private:
 // ============================================================================
 // audout:u (IAudioOutManager / IAudioOut)
 // ============================================================================
+struct PendingAudioOutBuffer {
+    u64 tag = 0;
+    u32 frames = 0;
+};
+
 struct AudioOutQueueState {
     KEventPair release_event;
-    std::vector<u64> pending_tags;
+    std::vector<PendingAudioOutBuffer> pending;
     std::vector<u64> released_tags;
+    u64 accum_frames = 0;
+    u32 sample_rate = 48000;
     bool started = false;
 };
 
@@ -496,17 +503,36 @@ public:
           channels_(channels ? channels : 2),
           queue_(std::make_shared<AudioOutQueueState>()) {
         queue_->release_event = KEventPair::Create(false);
+        queue_->sample_rate = sample_rate_;
         services_.AudioRing().SetSampleRate(sample_rate_);
         std::weak_ptr<AudioOutQueueState> weak_q = queue_;
-        services_.AddVsyncHook([weak_q]() {
-            if (auto q = weak_q.lock()) {
-                if (!q->pending_tags.empty()) {
-                    q->released_tags.push_back(q->pending_tags.front());
-                    q->pending_tags.erase(q->pending_tags.begin());
-                    if (q->release_event.writable) {
-                        q->release_event.writable->Signal();
-                    }
+        HorizonServices* svc_ptr = &services_;
+        services_.AddVsyncHook([weak_q, svc_ptr]() {
+            auto q = weak_q.lock();
+            if (!q || !q->started) return;
+            if (q->pending.empty()) {
+                q->accum_frames = 0;
+                return;
+            }
+            // Apply mild backpressure if >128ms of stereo audio is already queued for Web Audio.
+            if (svc_ptr->AudioRing().AvailableReadFrames() >= 6144) {
+                return;
+            }
+            const u32 frames_per_vsync = std::max(1u, q->sample_rate / 60u);
+            q->accum_frames += frames_per_vsync;
+            bool released_any = false;
+            while (!q->pending.empty()) {
+                const u32 need = q->pending.front().frames > 0 ? q->pending.front().frames : frames_per_vsync;
+                if (q->accum_frames < need) {
+                    break;
                 }
+                q->accum_frames -= need;
+                q->released_tags.push_back(q->pending.front().tag);
+                q->pending.erase(q->pending.begin());
+                released_any = true;
+            }
+            if (released_any && q->release_event.writable) {
+                q->release_event.writable->Signal();
             }
         });
     }
@@ -520,60 +546,100 @@ public:
                 return svc_result::kSuccess;
             case 1:  // Start
                 queue_->started = true;
-                if (!queue_->pending_tags.empty() && queue_->released_tags.empty()) {
-                    queue_->released_tags.push_back(queue_->pending_tags.front());
-                    queue_->pending_tags.erase(queue_->pending_tags.begin());
-                    if (queue_->release_event.writable) queue_->release_event.writable->Signal();
-                }
                 return svc_result::kSuccess;
             case 2:  // Stop
                 queue_->started = false;
+                if (!queue_->pending.empty()) {
+                    for (const auto& b : queue_->pending) {
+                        queue_->released_tags.push_back(b.tag);
+                    }
+                    queue_->pending.clear();
+                    if (queue_->release_event.writable) {
+                        queue_->release_event.writable->Signal();
+                    }
+                }
                 return svc_result::kSuccess;
             case 3:  // AppendAudioOutBuffer
             case 7: {  // AppendAudioOutBufferAuto
                 const u64 tag = ctx.req.ReadArgOr<u64>(0, 0);
                 std::vector<u8> buf_desc = (ctx.req.command_id == 7) ? ctx.ReadInAutoBuffer(0) : ctx.ReadInBuffer(0);
+                u32 frames = 0;
                 if (buf_desc.size() >= 0x20) {
-                    u64 data_addr = 0, data_size = 0;
+                    u64 data_addr = 0, data_size = 0, data_offset = 0;
                     std::memcpy(&data_addr, buf_desc.data() + 0x08, 8);
                     std::memcpy(&data_size, buf_desc.data() + 0x18, 8);
-                    if (data_addr != 0 && data_size >= 4 && data_size <= 256 * 1024) {
+                    if (buf_desc.size() >= 0x28) {
+                        std::memcpy(&data_offset, buf_desc.data() + 0x20, 8);
+                    }
+                    const u64 src_addr = data_addr + data_offset;
+                    if (data_addr != 0 && data_size >= 4 && data_size <= 512 * 1024) {
                         std::vector<i16> pcm(data_size / 2);
-                        if (ctx.memory.ReadBytes(data_addr, pcm.data(), pcm.size() * 2)) {
-                            const u32 frames = static_cast<u32>(pcm.size() / std::max(1u, channels_));
-                            if (channels_ == 2) {
-                                services_.AudioRing().PushFramesS16(pcm.data(), frames);
-                            } else {
-                                std::vector<i16> stereo(static_cast<std::size_t>(frames) * 2);
-                                for (u32 i = 0; i < frames; ++i) {
-                                    stereo[i * 2 + 0] = pcm[i];
-                                    stereo[i * 2 + 1] = pcm[i];
+                        if (ctx.memory.ReadBytes(src_addr, pcm.data(), pcm.size() * 2)) {
+                            const u32 ch = std::max(1u, channels_);
+                            frames = static_cast<u32>(pcm.size() / ch);
+                            if (frames > 0) {
+                                const f32 scale = volume_ * (1.0f / 32768.0f);
+                                std::vector<f32> stereo(static_cast<std::size_t>(frames) * 2);
+                                if (ch == 2) {
+                                    for (u32 i = 0; i < frames; ++i) {
+                                        stereo[i * 2 + 0] = static_cast<f32>(pcm[i * 2 + 0]) * scale;
+                                        stereo[i * 2 + 1] = static_cast<f32>(pcm[i * 2 + 1]) * scale;
+                                    }
+                                } else if (ch == 6) {
+                                    // 5.1 downmix: FL, FR, C, LFE, RL, RR
+                                    for (u32 i = 0; i < frames; ++i) {
+                                        const f32 fl = static_cast<f32>(pcm[i * 6 + 0]);
+                                        const f32 fr = static_cast<f32>(pcm[i * 6 + 1]);
+                                        const f32 c  = static_cast<f32>(pcm[i * 6 + 2]) * 0.7071f;
+                                        const f32 rl = static_cast<f32>(pcm[i * 6 + 4]) * 0.7071f;
+                                        const f32 rr = static_cast<f32>(pcm[i * 6 + 5]) * 0.7071f;
+                                        stereo[i * 2 + 0] = std::clamp((fl + c + rl) * scale, -1.0f, 1.0f);
+                                        stereo[i * 2 + 1] = std::clamp((fr + c + rr) * scale, -1.0f, 1.0f);
+                                    }
+                                } else {
+                                    for (u32 i = 0; i < frames; ++i) {
+                                        const f32 s = static_cast<f32>(pcm[i * ch]) * scale;
+                                        stereo[i * 2 + 0] = s;
+                                        stereo[i * 2 + 1] = s;
+                                    }
                                 }
-                                services_.AudioRing().PushFramesS16(stereo.data(), frames);
+                                services_.AudioRing().PushFramesF32(stereo.data(), frames);
                             }
                         }
                     }
                 }
-                queue_->pending_tags.push_back(tag);
-                if (queue_->released_tags.empty() && queue_->release_event.readable) {
-                    queue_->release_event.readable->Clear();
-                }
+                queue_->pending.push_back(PendingAudioOutBuffer{tag, frames});
                 return svc_result::kSuccess;
             }
             case 4:  // RegisterBufferEvent -> CopyHandle
                 return ctx.PushCopyHandle(queue_->release_event.readable);
             case 5:  // GetReleasedAudioOutBuffers
             case 8: {  // GetReleasedAudioOutBuffersAuto
-                const u32 count = static_cast<u32>(queue_->released_tags.size());
+                const u64 out_bytes = (ctx.req.command_id == 8)
+                    ? ctx.OutAutoBufferSize(0)
+                    : ctx.OutBufferSize(0);
+                const u32 max_tags = static_cast<u32>(out_bytes / sizeof(u64));
+                const u32 count = std::min<u32>(static_cast<u32>(queue_->released_tags.size()), max_tags);
                 if (count > 0) {
                     if (ctx.req.command_id == 8) {
                         ctx.WriteOutAutoBuffer(queue_->released_tags.data(), count * sizeof(u64), 0);
                     } else {
                         ctx.WriteOutBuffer(queue_->released_tags.data(), count * sizeof(u64), 0);
                     }
-                    queue_->released_tags.clear();
+                    queue_->released_tags.erase(
+                        queue_->released_tags.begin(),
+                        queue_->released_tags.begin() + static_cast<std::ptrdiff_t>(count));
+                } else if (out_bytes >= sizeof(u64)) {
+                    // nnsdk's nn::audio::GetReleasedAudioOutBuffer reads out_audio_buffer[0]
+                    // without clearing its stack slot first; always write 0 when none released.
+                    const u64 zero = 0;
+                    if (ctx.req.command_id == 8) {
+                        ctx.WriteOutAutoBuffer(&zero, sizeof(zero), 0);
+                    } else {
+                        ctx.WriteOutBuffer(&zero, sizeof(zero), 0);
+                    }
                 }
-                if (queue_->release_event.readable) {
+                if (queue_->released_tags.empty() && queue_->release_event.readable) {
                     queue_->release_event.readable->Clear();
                 }
                 ctx.resp.Push<u32>(count);
@@ -582,18 +648,37 @@ public:
             case 6: {  // ContainsAudioOutBuffer
                 const u64 tag = ctx.req.ReadArgOr<u64>(0, 0);
                 u32 found = 0;
-                for (u64 t : queue_->pending_tags) {
-                    if (t == tag) { found = 1; break; }
+                for (const auto& b : queue_->pending) {
+                    if (b.tag == tag) { found = 1; break; }
+                }
+                if (!found) {
+                    for (u64 t : queue_->released_tags) {
+                        if (t == tag) { found = 1; break; }
+                    }
                 }
                 ctx.resp.Push<u32>(found);
                 return svc_result::kSuccess;
             }
             case 9: {  // GetAudioOutBufferCount
-                ctx.resp.Push<u32>(static_cast<u32>(queue_->pending_tags.size()));
+                ctx.resp.Push<u32>(static_cast<u32>(queue_->pending.size()));
                 return svc_result::kSuccess;
             }
             case 10: {  // GetAudioOutPlayedSampleCount
                 ctx.resp.Push<u64>(services_.AudioRing().TotalFramesPushed());
+                return svc_result::kSuccess;
+            }
+            case 11: {  // FlushAudioOutBuffers -> out bool flushed
+                const bool flushed = queue_->started && !queue_->pending.empty();
+                if (flushed) {
+                    for (const auto& b : queue_->pending) {
+                        queue_->released_tags.push_back(b.tag);
+                    }
+                    queue_->pending.clear();
+                    if (queue_->release_event.writable) {
+                        queue_->release_event.writable->Signal();
+                    }
+                }
+                ctx.resp.Push<u8>(flushed ? 1u : 0u);
                 return svc_result::kSuccess;
             }
             case 12:  // SetAudioOutVolume

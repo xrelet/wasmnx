@@ -469,6 +469,7 @@ void ParseDynamicSection(std::span<const u8> image, u64 dynamic_off,
                          u64 hint_dynsym_count, LoadedModule& out) {
     u64 strtab = 0, strsz = 0, symtab = 0, syment = sizeof(Elf64Sym);
     u64 rela = 0, relasz = 0, relaent = sizeof(Elf64Rela);
+    u64 relr = 0, relrsz = 0;
     u64 jmprel = 0, pltrelsz = 0;
     u64 dt_hash = 0, dt_gnu_hash = 0;
     u64 init_arr = 0, init_arr_sz = 0;
@@ -488,6 +489,8 @@ void ParseDynamicSection(std::span<const u8> image, u64 dynamic_off,
         case kDtRela:        rela = dyn.d_val; break;
         case kDtRelaSz:      relasz = dyn.d_val; break;
         case kDtRelaEnt:     relaent = dyn.d_val; break;
+        case 35:             relrsz = dyn.d_val; break;  // DT_RELRSZ
+        case 36:             relr = dyn.d_val; break;    // DT_RELR
         case kDtJmpRel:      jmprel = dyn.d_val; break;
         case kDtPltRelSz:    pltrelsz = dyn.d_val; break;
         case kDtHash:        dt_hash = dyn.d_val; break;
@@ -515,6 +518,37 @@ void ParseDynamicSection(std::span<const u8> image, u64 dynamic_off,
     }
     if (jmprel != 0 && pltrelsz != 0) {
         ParseRelaTable(image, jmprel, pltrelsz, sizeof(Elf64Rela), true, out.relocations);
+    }
+    if (relr != 0 && relrsz >= 8 && relr + relrsz <= image.size()) {
+        const u64 text_start = out.text_offset;
+        const u64 text_end = out.text_offset + out.text_size;
+        std::unordered_set<u64> seen;
+        auto record_loc = [&](u64 loc) {
+            u64 target = 0;
+            if (ReadLe<u64>(image, loc, target) &&
+                target >= text_start && target < text_end &&
+                (target & 3ULL) == 0 && seen.insert(target).second) {
+                out.relr_code_targets.push_back(target);
+            }
+        };
+        u64 where = 0;
+        for (u64 p = relr; p + 8 <= relr + relrsz; p += 8) {
+            u64 entry = 0;
+            if (!ReadLe<u64>(image, p, entry)) break;
+            if ((entry & 1ULL) == 0) {
+                where = entry;
+                record_loc(where);
+                where += 8;
+            } else {
+                const u64 bm = entry >> 1;
+                for (u32 bit = 0; bit < 63; ++bit) {
+                    if ((bm & (1ULL << bit)) != 0) {
+                        record_loc(where + static_cast<u64>(bit) * 8);
+                    }
+                }
+                where += 63ULL * 8;
+            }
+        }
     }
 
     if (has_symtab && has_strtab) {

@@ -4161,9 +4161,12 @@ private:
 
 }  // namespace
 
-wasm::ModuleWriter EmitWasmModuleWriter(const LiftedModule& lifted,
-                                        const EmitOptions& options,
-                                        EmitStats* stats) {
+namespace {
+
+wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
+                                            const EmitOptions& options,
+                                            const std::function<void(LiftedFunction&)>& lift_one,
+                                            EmitStats* stats) {
     wasm::ModuleWriter mod;
 
     // 1. Declare canonical function types
@@ -4253,15 +4256,24 @@ wasm::ModuleWriter EmitWasmModuleWriter(const LiftedModule& lifted,
     std::vector<u32> guest_mv_wasm_indices;
     guest_mv_wasm_indices.reserve(num_guest_funcs);
 
-    for (const auto& fn : lifted.functions) {
+    for (auto& fn : lifted.functions) {
         if (stats) stats->total_functions++;
         std::vector<u8> body;
         if (fn.is_interposed) {
             if (stats) stats->interposed_functions++;
             body = BuildInterposeFunction(fn.hook_id);
         } else {
+            if (lift_one) {
+                lift_one(fn);
+            }
             FunctionEmitter emitter(lifted, fn, options, helpers, stats);
             body = emitter.Emit();
+            fn.lifted_block_count = static_cast<u32>(fn.blocks.size());
+            if (lift_one) {
+                fn.blocks.clear();
+                fn.blocks.shrink_to_fit();
+                fn.pc_to_block.clear();
+            }
         }
         const u32 wasm_idx = mod.AddFunction(ty_mv_guest, std::move(body));
         guest_mv_wasm_indices.push_back(wasm_idx);
@@ -4316,6 +4328,21 @@ wasm::ModuleWriter EmitWasmModuleWriter(const LiftedModule& lifted,
     }
 
     return mod;
+}
+
+}  // namespace
+
+wasm::ModuleWriter EmitWasmModuleWriter(const LiftedModule& lifted,
+                                        const EmitOptions& options,
+                                        EmitStats* stats) {
+    return EmitWasmModuleWriterImpl(const_cast<LiftedModule&>(lifted), options, nullptr, stats);
+}
+
+wasm::ModuleWriter EmitWasmModuleWriterStreaming(LiftedModule& lifted,
+                                                 const EmitOptions& options,
+                                                 const std::function<void(LiftedFunction&)>& lift_one,
+                                                 EmitStats* stats) {
+    return EmitWasmModuleWriterImpl(lifted, options, lift_one, stats);
 }
 
 }  // namespace wasmnx::recompiler

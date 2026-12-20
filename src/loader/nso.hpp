@@ -71,6 +71,7 @@ struct LoadedModule {
     std::vector<Symbol> symbols;
     std::unordered_map<std::string, u32> symbol_by_name;
     std::vector<Relocation> relocations;
+    std::vector<u64> relr_code_targets;  // .text code targets decoded from ELF DT_RELR
     std::vector<EhFde> eh_fdes;
 
     // Well-known Nintendo Switch NVN entry symbols (module-relative offset if defined)

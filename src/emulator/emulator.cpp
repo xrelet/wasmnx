@@ -49,12 +49,15 @@ u32 ParseMainNpdmStackSize(const runtime::fs::NspPackage& nsp) {
 WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_profile)
     : memory_(ram_bytes),
       kernel_(memory_),
-      services_(kernel_, service_profile) {
+      services_(kernel_, service_profile),
+      gles_(gpu_.Runtime().CmdWriter(), 100000),
+      vk_(gpu_.Runtime().CmdWriter(), 200000) {
     gpu_mem_cb_.user_data = &memory_;
     gpu_mem_cb_.read_fn = &GpuMemRead;
     gpu_mem_cb_.write_fn = &GpuMemWrite;
     gpu_mem_cb_.translate_fn = &GpuMemTranslate;
     gpu_.Runtime().EnableUploadStaging(32ULL * 1024 * 1024);
+    gles_.EnableUploadStaging(4ULL * 1024 * 1024);
 
     services_.Video().SetFindNvnTextureCallback([this](VAddr guest_va) -> u32 {
         const u32 tex_id = gpu_.Runtime().FindTextureIdAtGuestVa(guest_va);
@@ -852,6 +855,14 @@ TrampolineModule WasmNxEmulator::BuildInterposeTrampolines() {
     for (u32 i = 0; i <= 23; ++i) {
         add_hook(abi::kHookLibcBase + i);
     }
+    // Add all EGL / OpenGL ES / Desktop GL interpose hooks
+    for (u32 i = 0; i < static_cast<u32>(interpose::kEglGlesSymbolNames.size()); ++i) {
+        add_hook(abi::kHookEglGlesBase + i);
+    }
+    // Add all Vulkan interpose hooks
+    for (u32 i = 0; i < static_cast<u32>(interpose::kVulkanSymbolNames.size()); ++i) {
+        add_hook(abi::kHookVulkanBase + i);
+    }
 
     next_dispatch_slot_ = slot;
     out.next_free_slot = slot;
@@ -1055,6 +1066,48 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     }
     if (hook_id >= abi::kHookLibcBase && hook_id < abi::kHookLibcBase + 0x100u) {
         interpose::DispatchLibc(hook_id, *ctx, libc_mem_acc_);
+        return;
+    }
+    if (hook_id >= abi::kHookEglGlesBase && hook_id < abi::kHookEglGlesBase + 0x1000u) {
+        if (!gl_vk_scratch_mapped_) {
+            constexpr u64 kScratchSize = 2ULL * 1024 * 1024;
+            constexpr VAddr kScratchVa = abi::kAliasRegionBase + abi::kAliasRegionSize - kScratchSize;
+            if (memory_.MapPages(kScratchVa, kScratchSize, runtime::MemoryState::Normal,
+                                 runtime::MemoryPermission::ReadWrite).IsSuccess()) {
+                gles_.SetGuestScratchArena(kScratchVa, kScratchSize);
+                vk_.SetGuestScratchArena(kScratchVa, kScratchSize);
+            }
+            gl_vk_scratch_mapped_ = true;
+        }
+        if (!gles_.Dispatch(*ctx, gpu_mem_cb_, hook_id)) {
+            const std::string_view name = interpose::GetEglGlesSymbolName(hook_id);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "[gles] UNHANDLED hook_id=0x%x (%.*s)",
+                          hook_id, static_cast<int>(name.size()), name.data());
+            kernel_.AppendLog(buf);
+            ctx->x[0] = 0;
+        }
+        return;
+    }
+    if (hook_id >= abi::kHookVulkanBase && hook_id < abi::kHookVulkanBase + 0x1000u) {
+        if (!gl_vk_scratch_mapped_) {
+            constexpr u64 kScratchSize = 2ULL * 1024 * 1024;
+            constexpr VAddr kScratchVa = abi::kAliasRegionBase + abi::kAliasRegionSize - kScratchSize;
+            if (memory_.MapPages(kScratchVa, kScratchSize, runtime::MemoryState::Normal,
+                                 runtime::MemoryPermission::ReadWrite).IsSuccess()) {
+                gles_.SetGuestScratchArena(kScratchVa, kScratchSize);
+                vk_.SetGuestScratchArena(kScratchVa, kScratchSize);
+            }
+            gl_vk_scratch_mapped_ = true;
+        }
+        if (!vk_.Dispatch(*ctx, gpu_mem_cb_, hook_id)) {
+            const std::string_view name = interpose::GetVulkanSymbolName(hook_id);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "[vk] UNHANDLED hook_id=0x%x (%.*s)",
+                          hook_id, static_cast<int>(name.size()), name.data());
+            kernel_.AppendLog(buf);
+            ctx->x[0] = 0;
+        }
         return;
     }
     char buf[96];

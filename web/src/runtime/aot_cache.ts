@@ -161,9 +161,11 @@ export class AotCache {
     if (this.#backend === 'opfs' && this.#opfsDir) {
       const wasmHandle = await this.#opfsDir.getFileHandle(`${cacheKey}.wasm`, { create: true });
       const wasmStream = await wasmHandle.createWritable();
-      const copy = new Uint8Array(wasmBytes.byteLength);
-      copy.set(wasmBytes);
-      await wasmStream.write(copy);
+      const writableView =
+        wasmBytes.buffer instanceof ArrayBuffer
+          ? new Uint8Array(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength)
+          : wasmBytes.slice();
+      await wasmStream.write(writableView);
       await wasmStream.close();
 
       const metaHandle = await this.#opfsDir.getFileHandle(`${cacheKey}.json`, { create: true });

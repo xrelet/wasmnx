@@ -39,6 +39,7 @@ struct LiftedFunction {
 
     bool is_interposed = false;
     u32 hook_id = 0;
+    u32 lifted_block_count = 0;  // Preserved after streaming emission releases `blocks`
 
     // Lifted basic blocks; blocks[0] is ALWAYS the entry block at `vaddr`
     std::vector<LiftedBlock> blocks;
@@ -57,6 +58,17 @@ struct CfgOptions {
     bool run_optimizations = true;
     u32 max_blocks_per_function = 65536;
 };
+
+// Phase 1: Discover all function entries and populate vaddr_to_func (zero IR allocated)
+LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
+                                     const InterposeTable& interpose,
+                                     const CfgOptions& options);
+
+// Phase 2: Lift a single discovered function's intra-function CFG into Dynarmic A64 IR
+void LiftSingleFunction(const loader::LoadedModule& mod,
+                        const LiftedModule& module_meta,
+                        LiftedFunction& fn,
+                        const CfgOptions& options);
 
 // Recover function entries and lift all intra-function CFGs into Dynarmic A64 IR
 LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,

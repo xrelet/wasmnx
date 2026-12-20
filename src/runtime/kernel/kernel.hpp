@@ -54,6 +54,7 @@ public:
     // Host logging hook (captures svcOutputDebugString and lm::Log packets)
     void SetLogCallback(LogCallback cb) { log_callback_ = std::move(cb); }
     void SetTraceIpc(bool enabled) { trace_ipc_ = enabled; }
+    bool TraceIpcEnabled() const { return trace_ipc_; }
     void AppendLog(std::string_view msg);
     const std::vector<std::string>& Logs() const { return logs_; }
 

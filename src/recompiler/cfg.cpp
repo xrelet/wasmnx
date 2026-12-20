@@ -302,9 +302,9 @@ std::optional<u32> ExtractSwitchCmpBound(const loader::LoadedModule& mod, VAddr 
 
 }  // namespace
 
-LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
-                               const InterposeTable& interpose,
-                               const CfgOptions& options) {
+LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
+                                     const InterposeTable& interpose,
+                                     const CfgOptions& options) {
     LiftedModule out;
     out.base_vaddr = options.base_vaddr;
 
@@ -358,6 +358,9 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
     if (mod.init_offset != 0) add_entry(mod.init_offset, 0, {});
     if (mod.fini_offset != 0) add_entry(mod.fini_offset, 0, {});
     for (u64 fn_off : mod.init_array) {
+        add_entry(fn_off, 0, {});
+    }
+    for (u64 fn_off : mod.relr_code_targets) {
         add_entry(fn_off, 0, {});
     }
 
@@ -492,7 +495,19 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
         out.vaddr_to_func[fn.vaddr] = fn.func_index;
     }
 
-    // Code reader for Dynarmic::A64::Translate
+    return out;
+}
+
+void LiftSingleFunction(const loader::LoadedModule& mod,
+                        const LiftedModule& module_meta,
+                        LiftedFunction& fn,
+                        const CfgOptions& options) {
+    if (fn.is_interposed) {
+        return;
+    }
+
+    const u64 text_start = mod.text_offset;
+    const u64 text_end = std::min<u64>(mod.image.size(), mod.text_offset + mod.text_size);
     const VAddr text_start_va = options.base_vaddr + text_start;
     const VAddr text_end_va = options.base_vaddr + text_end;
 
@@ -517,122 +532,124 @@ LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
         .vector_multiply_widen = true,
     };
 
-    // Lift each non-interposed function's intra-function CFG
-    for (auto& fn : out.functions) {
-        if (fn.is_interposed) {
-            continue;
+    const VAddr func_limit_va = options.base_vaddr + fn.limit_offset;
+    std::deque<VAddr> worklist;
+    std::unordered_map<VAddr, std::optional<u32>> pred_cmp_bound;
+    worklist.push_back(fn.vaddr);
+
+    while (!worklist.empty() && fn.blocks.size() < options.max_blocks_per_function) {
+        const VAddr blk_pc = worklist.front();
+        worklist.pop_front();
+
+        if (fn.pc_to_block.contains(blk_pc)) continue;
+        if (blk_pc < text_start_va || blk_pc + 4 > text_end_va || (blk_pc & 3u) != 0) continue;
+
+        const Dynarmic::A64::LocationDescriptor loc{blk_pc, Dynarmic::FP::FPCR{}};
+        auto ir_block = std::make_unique<Dynarmic::IR::Block>(
+            Dynarmic::A64::Translate(loc, read_code, tr_opts));
+
+        LiftedBlock lb;
+        lb.pc = blk_pc;
+        lb.end_pc = Dynarmic::A64::LocationDescriptor{ir_block->EndLocation()}.PC();
+
+        // Inspect block instructions for PushRSB, SVC, ISB, SetFPCR
+        for (const auto& inst : *ir_block) {
+            switch (inst.GetOpcode()) {
+            case Dynarmic::IR::Opcode::PushRSB:
+                lb.has_push_rsb = true;
+                lb.rsb_return_pc = Dynarmic::A64::LocationDescriptor{
+                    Dynarmic::IR::LocationDescriptor{inst.GetArg(0).GetU64()}}.PC();
+                break;
+            case Dynarmic::IR::Opcode::A64CallSupervisor:
+                lb.is_svc = true;
+                break;
+            case Dynarmic::IR::Opcode::A64InstructionSynchronizationBarrier:
+            case Dynarmic::IR::Opcode::A64SetFPCR:
+                lb.is_isb_or_fpcr = true;
+                break;
+            default:
+                break;
+            }
         }
 
-        const VAddr func_limit_va = options.base_vaddr + fn.limit_offset;
-        std::deque<VAddr> worklist;
-        std::unordered_map<VAddr, std::optional<u32>> pred_cmp_bound;
-        worklist.push_back(fn.vaddr);
+        const bool has_fast_dispatch = TerminalContainsFastDispatch(ir_block->GetTerminal());
+        lb.is_br = (!lb.has_push_rsb && !lb.is_isb_or_fpcr && has_fast_dispatch);
 
-        while (!worklist.empty() && fn.blocks.size() < options.max_blocks_per_function) {
-            const VAddr blk_pc = worklist.front();
-            worklist.pop_front();
+        auto enqueue_intra = [&](VAddr target, std::optional<u32> cmp_b) {
+            if (target < text_start_va || target + 4 > text_end_va || (target & 3u) != 0) return;
+            // Do not absorb another known function's entry (unless it's our own entry for self-loop)
+            if (target != fn.vaddr && module_meta.vaddr_to_func.contains(target)) return;
+            if (cmp_b.has_value() && !pred_cmp_bound.contains(target)) {
+                pred_cmp_bound[target] = cmp_b;
+            }
+            if (!fn.pc_to_block.contains(target)) {
+                worklist.push_back(target);
+            }
+        };
 
-            if (fn.pc_to_block.contains(blk_pc)) continue;
-            if (blk_pc < text_start_va || blk_pc + 4 > text_end_va || (blk_pc & 3u) != 0) continue;
+        const auto this_cmp_bound = ExtractSwitchCmpBound(mod, options.base_vaddr, lb.pc, lb.end_pc);
 
-            const Dynarmic::A64::LocationDescriptor loc{blk_pc, Dynarmic::FP::FPCR{}};
-            auto ir_block = std::make_unique<Dynarmic::IR::Block>(
-                Dynarmic::A64::Translate(loc, read_code, tr_opts));
-
-            LiftedBlock lb;
-            lb.pc = blk_pc;
-            lb.end_pc = Dynarmic::A64::LocationDescriptor{ir_block->EndLocation()}.PC();
-
-            // Inspect block instructions for PushRSB, SVC, ISB, SetFPCR
-            for (const auto& inst : *ir_block) {
-                switch (inst.GetOpcode()) {
-                case Dynarmic::IR::Opcode::PushRSB:
-                    lb.has_push_rsb = true;
-                    lb.rsb_return_pc = Dynarmic::A64::LocationDescriptor{
-                        Dynarmic::IR::LocationDescriptor{inst.GetArg(0).GetU64()}}.PC();
-                    break;
-                case Dynarmic::IR::Opcode::A64CallSupervisor:
-                    lb.is_svc = true;
-                    break;
-                case Dynarmic::IR::Opcode::A64InstructionSynchronizationBarrier:
-                case Dynarmic::IR::Opcode::A64SetFPCR:
-                    lb.is_isb_or_fpcr = true;
-                    break;
-                default:
-                    break;
-                }
+        if (lb.is_svc) {
+            enqueue_intra(lb.has_push_rsb ? lb.rsb_return_pc : lb.end_pc, std::nullopt);
+        } else if (lb.is_isb_or_fpcr) {
+            enqueue_intra(lb.end_pc, std::nullopt);
+        } else if (lb.has_push_rsb) {
+            // BL or BLR: continuation is the return address right after the call instruction
+            enqueue_intra(lb.rsb_return_pc, std::nullopt);
+        } else {
+            // Direct branches (B, B.cond, CBZ, CBNZ, TBZ, TBNZ)
+            std::vector<VAddr> targets;
+            CollectTerminalTargets(ir_block->GetTerminal(), targets);
+            for (VAddr t : targets) {
+                enqueue_intra(t, this_cmp_bound);
             }
 
-            const bool has_fast_dispatch = TerminalContainsFastDispatch(ir_block->GetTerminal());
-            lb.is_br = (!lb.has_push_rsb && !lb.is_isb_or_fpcr && has_fast_dispatch);
-
-            auto enqueue_intra = [&](VAddr target, std::optional<u32> cmp_b) {
-                if (target < text_start_va || target + 4 > text_end_va || (target & 3u) != 0) return;
-                // Do not absorb another known function's entry (unless it's our own entry for self-loop)
-                if (target != fn.vaddr && out.vaddr_to_func.contains(target)) return;
-                if (cmp_b.has_value() && !pred_cmp_bound.contains(target)) {
-                    pred_cmp_bound[target] = cmp_b;
-                }
-                if (!fn.pc_to_block.contains(target)) {
-                    worklist.push_back(target);
-                }
-            };
-
-            const auto this_cmp_bound = ExtractSwitchCmpBound(mod, options.base_vaddr, lb.pc, lb.end_pc);
-
-            if (lb.is_svc) {
-                enqueue_intra(lb.has_push_rsb ? lb.rsb_return_pc : lb.end_pc, std::nullopt);
-            } else if (lb.is_isb_or_fpcr) {
-                enqueue_intra(lb.end_pc, std::nullopt);
-            } else if (lb.has_push_rsb) {
-                // BL or BLR: continuation is the return address right after the call instruction
-                enqueue_intra(lb.rsb_return_pc, std::nullopt);
-            } else {
-                // Direct branches (B, B.cond, CBZ, CBNZ, TBZ, TBNZ)
-                std::vector<VAddr> targets;
-                CollectTerminalTargets(ir_block->GetTerminal(), targets);
-                for (VAddr t : targets) {
-                    enqueue_intra(t, this_cmp_bound);
-                }
-
-                // Indirect branch BR Xn: analyze switch jump tables
-                if (lb.is_br) {
-                    std::optional<u32> bound = this_cmp_bound;
-                    if (!bound.has_value()) {
-                        auto it = pred_cmp_bound.find(blk_pc);
-                        if (it != pred_cmp_bound.end()) {
-                            bound = it->second;
-                        }
-                    }
-                    std::vector<VAddr> jt_targets;
-                    AnalyzeJumpTable(mod, options.base_vaddr, fn.vaddr, func_limit_va,
-                                     lb.pc, lb.end_pc, bound, jt_targets);
-                    for (VAddr t : jt_targets) {
-                        enqueue_intra(t, std::nullopt);
+            // Indirect branch BR Xn: analyze switch jump tables
+            if (lb.is_br) {
+                std::optional<u32> bound = this_cmp_bound;
+                if (!bound.has_value()) {
+                    auto it = pred_cmp_bound.find(blk_pc);
+                    if (it != pred_cmp_bound.end()) {
+                        bound = it->second;
                     }
                 }
+                std::vector<VAddr> jt_targets;
+                AnalyzeJumpTable(mod, options.base_vaddr, fn.vaddr, func_limit_va,
+                                 lb.pc, lb.end_pc, bound, jt_targets);
+                for (VAddr t : jt_targets) {
+                    enqueue_intra(t, std::nullopt);
+                }
             }
-
-            // Run Dynarmic IR optimization passes (matches upstream A64AddressSpace ordering:
-            // DCE right after A64GetSetElimination removes dead GetNZCVFromOp pseudo-ops
-            // before ConstantPropagation can turn their parent op into Identity).
-            if (options.run_optimizations) {
-                Dynarmic::Optimization::PolyfillPass(*ir_block, polyfill_opts);
-                Dynarmic::Optimization::A64GetSetElimination(*ir_block);
-                Dynarmic::Optimization::DeadCodeElimination(*ir_block);
-                Dynarmic::Optimization::ConstantPropagation(*ir_block);
-                Dynarmic::Optimization::DeadCodeElimination(*ir_block);
-                Dynarmic::Optimization::IdentityRemovalPass(*ir_block);
-                Dynarmic::Optimization::NamingPass(*ir_block);
-            }
-
-            const u32 idx = static_cast<u32>(fn.blocks.size());
-            fn.pc_to_block[blk_pc] = idx;
-            lb.ir_block = std::move(ir_block);
-            fn.blocks.push_back(std::move(lb));
         }
+
+        // Run Dynarmic IR optimization passes (matches upstream A64AddressSpace ordering:
+        // DCE right after A64GetSetElimination removes dead GetNZCVFromOp pseudo-ops
+        // before ConstantPropagation can turn their parent op into Identity).
+        if (options.run_optimizations) {
+            Dynarmic::Optimization::PolyfillPass(*ir_block, polyfill_opts);
+            Dynarmic::Optimization::A64GetSetElimination(*ir_block);
+            Dynarmic::Optimization::DeadCodeElimination(*ir_block);
+            Dynarmic::Optimization::ConstantPropagation(*ir_block);
+            Dynarmic::Optimization::DeadCodeElimination(*ir_block);
+            Dynarmic::Optimization::IdentityRemovalPass(*ir_block);
+            Dynarmic::Optimization::NamingPass(*ir_block);
+        }
+
+        const u32 idx = static_cast<u32>(fn.blocks.size());
+        fn.pc_to_block[blk_pc] = idx;
+        lb.ir_block = std::move(ir_block);
+        fn.blocks.push_back(std::move(lb));
     }
+    fn.lifted_block_count = static_cast<u32>(fn.blocks.size());
+}
 
+LiftedModule RecoverAndLiftCfg(const loader::LoadedModule& mod,
+                               const InterposeTable& interpose,
+                               const CfgOptions& options) {
+    LiftedModule out = DiscoverModuleFunctions(mod, interpose, options);
+    for (auto& fn : out.functions) {
+        LiftSingleFunction(mod, out, fn, options);
+    }
     return out;
 }
 

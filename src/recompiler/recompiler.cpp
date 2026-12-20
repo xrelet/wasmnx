@@ -145,7 +145,7 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
     cfg_opts.extra_entry_offsets = opts.extra_entry_offsets;
     cfg_opts.run_optimizations = opts.run_optimizations;
 
-    LiftedModule lifted = RecoverAndLiftCfg(mod, interpose, cfg_opts);
+    LiftedModule lifted = DiscoverModuleFunctions(mod, interpose, cfg_opts);
     if (lifted.functions.empty()) {
         res.error = "CFG recovery produced zero functions";
         return res;
@@ -156,7 +156,10 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
     emit_opts.dispatch_base_slot = opts.dispatch_base_slot;
     emit_opts.export_symbol_names = opts.export_symbol_names;
 
-    wasm::ModuleWriter writer = EmitWasmModuleWriter(lifted, emit_opts, &res.stats);
+    wasm::ModuleWriter writer = EmitWasmModuleWriterStreaming(
+        lifted, emit_opts,
+        [&](LiftedFunction& fn) { LiftSingleFunction(mod, lifted, fn, cfg_opts); },
+        &res.stats);
 
     res.functions.reserve(lifted.functions.size());
     for (const auto& fn : lifted.functions) {
@@ -168,7 +171,7 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
         m.export_name     = fn.export_name;
         m.dispatch_export = fn.dispatch_export;
         m.symbol_name     = fn.symbol_name;
-        m.block_count     = static_cast<u32>(fn.blocks.size());
+        m.block_count     = fn.lifted_block_count ? fn.lifted_block_count : static_cast<u32>(fn.blocks.size());
         m.is_interposed   = fn.is_interposed;
         m.hook_id         = fn.hook_id;
         res.functions.push_back(std::move(m));

@@ -10,7 +10,9 @@
 #include "common/abi.hpp"
 #include "common/types.hpp"
 #include "firmware/firmware.hpp"
+#include "gpu/gles/gles_runtime.hpp"
 #include "gpu/nvn/nvn_dispatcher.hpp"
+#include "gpu/vulkan/vk_runtime.hpp"
 #include "interpose/interpose_registry.hpp"
 #include "loader/nso.hpp"
 #include "recompiler/recompiler.hpp"
@@ -180,6 +182,8 @@ private:
     runtime::HorizonKernel kernel_;
     runtime::HorizonServices services_;
     gpu::NvnDispatcher gpu_;
+    gpu::GlesRuntime gles_;
+    gpu::VulkanRuntime vk_;
     gpu::GuestMemCallbacks gpu_mem_cb_{};
     interpose::MemoryAccessor libc_mem_acc_{};
 
@@ -199,6 +203,7 @@ private:
 
     u64 svc_count_ = 0;
     u64 interpose_count_ = 0;
+    bool gl_vk_scratch_mapped_ = false;
     bool trace_ = false;
     std::string last_error_;
 };

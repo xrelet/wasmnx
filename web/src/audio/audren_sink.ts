@@ -1,8 +1,10 @@
-// Web Audio AudioWorklet PCM sink backed by a lock-free SharedArrayBuffer ring buffer.
+// Web Audio AudioWorklet PCM sink backed by a lock-free SharedArrayBuffer ring buffer,
+// with automatic fallback to ScriptProcessorNode when AudioWorklet or SharedArrayBuffer
+// is unavailable (e.g. non-secure HTTP origins).
 
 const RING_HEADER_INTS = 4; // [readFrame, writeFrame, capacityFrames, underrunCount]
 const DEFAULT_SAMPLE_RATE = 48000;
-const DEFAULT_CAPACITY_FRAMES = 8192; // ~170 ms at 48 kHz stereo
+const DEFAULT_CAPACITY_FRAMES = 16384; // ~341 ms at 48 kHz stereo
 
 const WORKLET_PROCESSOR_SOURCE = `
 class WasmnxAudrenProcessor extends AudioWorkletProcessor {
@@ -29,7 +31,7 @@ class WasmnxAudrenProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    let readIdx = Atomics.load(this.ctrl, 0);
+    const readIdx = Atomics.load(this.ctrl, 0);
     const writeIdx = Atomics.load(this.ctrl, 1);
     let available = writeIdx - readIdx;
     if (available < 0) {
@@ -75,6 +77,7 @@ export interface AudrenStats {
 export class AudrenSink {
   #context: AudioContext | null = null;
   #workletNode: AudioWorkletNode | null = null;
+  #fallbackNode: ScriptProcessorNode | null = null;
   #gainNode: GainNode | null = null;
   #ctrlBuffer: SharedArrayBuffer | ArrayBuffer;
   #pcmBuffer: SharedArrayBuffer | ArrayBuffer;
@@ -110,10 +113,107 @@ export class AudrenSink {
     return { ctrlBuffer: this.#ctrlBuffer, pcmBuffer: this.#pcmBuffer };
   }
 
+  async #attachWorklet(ctx: AudioContext): Promise<boolean> {
+    if (!ctx.audioWorklet || !this.#sharedRingActive) {
+      return false;
+    }
+
+    let loaded = false;
+    try {
+      await ctx.audioWorklet.addModule('/audio/audren_worklet.js');
+      loaded = true;
+    } catch {
+      const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
+      const moduleUrl = URL.createObjectURL(blob);
+      try {
+        await ctx.audioWorklet.addModule(moduleUrl);
+        loaded = true;
+      } catch {
+        loaded = false;
+      } finally {
+        URL.revokeObjectURL(moduleUrl);
+      }
+    }
+
+    if (!loaded || !this.#gainNode) {
+      return false;
+    }
+
+    const node = new AudioWorkletNode(ctx, 'wasmnx-audren-processor', {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      processorOptions: {
+        ctrlBuffer: this.#ctrlBuffer,
+        pcmBuffer: this.#pcmBuffer,
+      },
+    });
+    node.connect(this.#gainNode);
+    this.#workletNode = node;
+    return true;
+  }
+
+  #attachFallbackNode(ctx: AudioContext): boolean {
+    if (typeof ctx.createScriptProcessor !== 'function' || !this.#gainNode) {
+      return false;
+    }
+    const node = ctx.createScriptProcessor(1024, 0, 2);
+    const mask = this.#capacityFrames - 1;
+    node.onaudioprocess = (event: AudioProcessingEvent) => {
+      const left = event.outputBuffer.getChannelData(0);
+      const right = event.outputBuffer.numberOfChannels > 1 ? event.outputBuffer.getChannelData(1) : null;
+      const frames = left.length;
+
+      const readIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 0) : this.#ctrl[0]!;
+      const writeIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 1) : this.#ctrl[1]!;
+      let available = writeIdx - readIdx;
+      if (available < 0) {
+        available += this.#capacityFrames;
+      }
+
+      if (available < frames) {
+        if (this.#sharedRingActive) {
+          Atomics.add(this.#ctrl, 3, 1);
+        } else {
+          this.#ctrl[3] = (this.#ctrl[3] ?? 0) + 1;
+        }
+      }
+
+      const toRead = Math.min(available, frames);
+      for (let i = 0; i < toRead; i += 1) {
+        const slot = ((readIdx + i) & mask) * 2;
+        left[i] = this.#pcm[slot]!;
+        if (right) {
+          right[i] = this.#pcm[slot + 1]!;
+        }
+      }
+      for (let i = toRead; i < frames; i += 1) {
+        left[i] = 0;
+        if (right) {
+          right[i] = 0;
+        }
+      }
+
+      const nextRead = (readIdx + toRead) & mask;
+      if (this.#sharedRingActive) {
+        Atomics.store(this.#ctrl, 0, nextRead);
+      } else {
+        this.#ctrl[0] = nextRead;
+      }
+    };
+    node.connect(this.#gainNode);
+    this.#fallbackNode = node;
+    return true;
+  }
+
   async start(): Promise<void> {
     if (this.#context) {
       if (this.#context.state === 'suspended') {
-        await this.#context.resume();
+        try {
+          await this.#context.resume();
+        } catch {
+          // Deferred until next user gesture.
+        }
       }
       return;
     }
@@ -126,29 +226,19 @@ export class AudrenSink {
     this.#gainNode.gain.value = this.#volume;
     this.#gainNode.connect(ctx.destination);
 
-    if (ctx.audioWorklet && this.#sharedRingActive) {
-      const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
-      const moduleUrl = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(moduleUrl);
-      } finally {
-        URL.revokeObjectURL(moduleUrl);
-      }
-
-      const node = new AudioWorkletNode(ctx, 'wasmnx-audren-processor', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        processorOptions: {
-          ctrlBuffer: this.#ctrlBuffer,
-          pcmBuffer: this.#pcmBuffer,
-        },
-      });
-      node.connect(this.#gainNode);
-      this.#workletNode = node;
+    const workletAttached = await this.#attachWorklet(ctx);
+    if (!workletAttached) {
+      this.#attachFallbackNode(ctx);
     }
 
     this.#context = ctx;
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Browser autoplay policy may defer resume until user gesture.
+      }
+    }
   }
 
   writeInterleavedPcm(stereoSamples: Float32Array): number {
@@ -206,6 +296,11 @@ export class AudrenSink {
     if (this.#workletNode) {
       this.#workletNode.disconnect();
       this.#workletNode = null;
+    }
+    if (this.#fallbackNode) {
+      this.#fallbackNode.onaudioprocess = null;
+      this.#fallbackNode.disconnect();
+      this.#fallbackNode = null;
     }
     if (this.#context) {
       await this.#context.close();

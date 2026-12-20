@@ -215,8 +215,12 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       // Cache persistence is best-effort and should not abort an otherwise valid build.
     }
 
-    const copy = new ArrayBuffer(emitted.byteLength);
-    new Uint8Array(copy).set(emitted);
+    const transferable =
+      emitted.buffer instanceof ArrayBuffer &&
+      emitted.byteOffset === 0 &&
+      emitted.byteLength === emitted.buffer.byteLength
+        ? emitted.buffer
+        : emitted.slice().buffer;
     const resp: RecompileNsoResponse = {
       type: 'recompile-result',
       id: req.id,
@@ -227,10 +231,10 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       elapsedMs: performance.now() - start,
       storageBackend: backend,
       header,
-      wasmBytes: copy,
+      wasmBytes: transferable,
       metadataJson,
     };
-    self.postMessage(resp, { transfer: [copy] });
+    self.postMessage(resp, { transfer: [transferable] });
   } catch (err) {
     const resp: RecompileNsoResponse = {
       type: 'recompile-result',

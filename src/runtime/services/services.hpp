@@ -25,7 +25,7 @@ namespace wasmnx::runtime {
 // Lock-free-friendly interleaved stereo Float32 ring buffer (with s16 conversion helper)
 class AudioRingBuffer {
 public:
-    static constexpr u32 kDefaultCapacityFrames = 8192;  // Power of two (~170ms @ 48kHz)
+    static constexpr u32 kDefaultCapacityFrames = 16384;  // Power of two (~341ms @ 48kHz)
 
     explicit AudioRingBuffer(u32 capacity_frames = kDefaultCapacityFrames, u32 sample_rate = 48000);
 

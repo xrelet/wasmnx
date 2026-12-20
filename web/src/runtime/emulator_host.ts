@@ -182,6 +182,8 @@ interface TrampolineEntry {
 interface TrampolineMetadata {
   next_free_slot: number;
   present_hook_id?: number;
+  egl_swap_hook_id?: number;
+  vk_present_hook_id?: number;
   entries: TrampolineEntry[];
 }
 
@@ -409,6 +411,8 @@ export class EmulatorHost {
   #paused = false;
   #muted = false;
   #devMode = false;
+  #verboseTrace = false;
+  #audioUnlockHandler: (() => void) | null = null;
   #phaseTimingsMs: Record<string, number> = {};
   #lastErrorDetail: string | null = null;
   #bootStartedAtMs = 0;
@@ -427,6 +431,9 @@ export class EmulatorHost {
   #aotCachedEntries: AotCacheEntryMeta[] = [];
   #loadedModules: LoadedModuleInfo[] = [];
   #logs: LogEntry[] = [];
+  #lastLogKey = '';
+  #lastLogBase = '';
+  #lastLogRepeat = 1;
   #nextLogId = 1;
   #nextRequestId = 1;
 
@@ -444,7 +451,9 @@ export class EmulatorHost {
     this.#gpu = new WebGpuExecutor(
       canvas,
       (syncId, value) => {
-        this.#appendLog('GPU', 'info', `SignalSync #${syncId} = ${value.toString()}`);
+        if (this.#verboseTrace) {
+          this.#appendLog('GPU', 'info', `SignalSync #${syncId} = ${value.toString()}`);
+        }
       },
       (errorMsg) => {
         this.#appendLog('GPU', 'error', `WebGPU error: ${errorMsg}`);
@@ -454,6 +463,19 @@ export class EmulatorHost {
       this.#appendLog('GPU', level, `[nvdec] ${msg}`);
     });
     this.#devMode = this.#loadInitialDevMode();
+    this.#verboseTrace = this.#loadInitialVerboseTrace();
+  }
+
+  #loadInitialVerboseTrace(): boolean {
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('trace') === '1';
+      }
+    } catch {
+      // Ignore storage/location restrictions.
+    }
+    return false;
   }
 
   #loadInitialDevMode(): boolean {
@@ -515,6 +537,15 @@ export class EmulatorHost {
 
   async initialize(): Promise<TelemetrySnapshot> {
     this.#hid.attach(window);
+    if (typeof window !== 'undefined' && !this.#audioUnlockHandler) {
+      this.#audioUnlockHandler = () => {
+        if (!this.#paused) {
+          void this.#audio.resume().catch(() => {});
+        }
+      };
+      window.addEventListener('pointerdown', this.#audioUnlockHandler, { passive: true });
+      window.addEventListener('keydown', this.#audioUnlockHandler, { passive: true });
+    }
     await this.#aotCache.init();
     this.#aotCachedEntries = await this.#aotCache.listEntries();
 
@@ -692,13 +723,13 @@ export class EmulatorHost {
       // Ignore storage errors.
     }
     if (this.#emu) {
-      this.#emu._wasmnx_emu_set_trace(enabled ? 1 : 0);
+      this.#emu._wasmnx_emu_set_trace(this.#verboseTrace ? 1 : 0);
     }
     this.#appendLog(
       'DEV',
       'info',
       enabled
-        ? 'Dev telemetry enabled: tracing SVCs, NVN calls, timings, and mirroring to browser console.'
+        ? 'Dev telemetry enabled: phase timings, runtime counters, and console mirroring active.'
         : 'Dev telemetry disabled.',
     );
     this.#emitTelemetry();
@@ -747,6 +778,9 @@ export class EmulatorHost {
 
   clearLogs(): void {
     this.#logs = [];
+    this.#lastLogKey = '';
+    this.#lastLogBase = '';
+    this.#lastLogRepeat = 1;
     for (const listener of this.#logListeners) {
       listener(this.#logs);
     }
@@ -1842,8 +1876,8 @@ export class EmulatorHost {
     try {
       await this.#audio.start();
       this.#audio.setVolume(this.#muted ? 0 : 0.8);
-    } catch {
-      // Allow booting even if audio autoplay policy defers AudioContext resume.
+    } catch (err) {
+      this.#appendLog('SYS', 'warn', `Audio output initialization deferred: ${this.#formatError(err)}`);
     }
     if (this.#isBootCancelled(gen)) return;
 
@@ -1884,7 +1918,7 @@ export class EmulatorHost {
       const reason = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error()));
       throw new Error(`wasmnx_emu_create failed: ${reason}`);
     }
-    if (this.#devMode) {
+    if (this.#verboseTrace) {
       emu._wasmnx_emu_set_trace(1);
     }
     this.#recordPhaseTiming('emu_create', performance.now() - tCreate);
@@ -2249,7 +2283,10 @@ export class EmulatorHost {
     };
     const wa = WebAssembly as unknown as WasmJspiNamespace;
     const useJspi = typeof wa.Suspending === 'function' && typeof wa.promising === 'function';
-    const presentHookId = trampMeta.present_hook_id ?? -1;
+    const presentHookIds = new Set<number>();
+    if ((trampMeta.present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.present_hook_id!);
+    if ((trampMeta.egl_swap_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.egl_swap_hook_id!);
+    if ((trampMeta.vk_present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.vk_present_hook_id!);
 
     const envImports: WebAssembly.ModuleImports = {
       ram: emu.wasmMemory,
@@ -2316,7 +2353,7 @@ export class EmulatorHost {
           getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
           return undefined;
         }
-        if (hookId === presentHookId) {
+        if (presentHookIds.has(hookId)) {
           this.#drainGuestOutputs();
           return new Promise<void>((resolve) => {
             this.#emuFrameWaiters.push(resolve);
@@ -2605,20 +2642,29 @@ export class EmulatorHost {
       }
     }
 
-    const audioFrames = emu._wasmnx_emu_drain_audio_f32(2048);
-    if (audioFrames > 0 && !this.#muted) {
-      const audioPtr = Number(emu._wasmnx_emu_audio_ptr());
-      const samples = new Float32Array(emu.wasmMemory.buffer, audioPtr, audioFrames * 2);
-      this.#audio.writeInterleavedPcm(samples);
+    for (let iter = 0; iter < 8; iter += 1) {
+      const audioFrames = emu._wasmnx_emu_drain_audio_f32(2048);
+      if (audioFrames <= 0) {
+        break;
+      }
+      if (!this.#muted) {
+        const audioPtr = Number(emu._wasmnx_emu_audio_ptr());
+        const samples = new Float32Array(emu.wasmMemory.buffer, audioPtr, audioFrames * 2);
+        this.#audio.writeInterleavedPcm(samples);
+      }
     }
 
     const logCount = emu._wasmnx_emu_log_count();
     while (this.#emuLastLogCursor < logCount) {
-      const line = emu.UTF8ToString(Number(emu._wasmnx_emu_get_log(this.#emuLastLogCursor)));
+      const line = emu.UTF8ToString(Number(emu._wasmnx_emu_get_log(this.#emuLastLogCursor))).trim();
       this.#emuLastLogCursor += 1;
-      if (line.trim().length > 0) {
-        this.#appendLog('SVC', 'info', line.trim());
+      if (line.length === 0) {
+        continue;
       }
+      if (!this.#verboseTrace && line.startsWith('[lm] File not found:')) {
+        continue;
+      }
+      this.#appendLog('SVC', 'info', line);
     }
   }
 
@@ -2813,6 +2859,27 @@ export class EmulatorHost {
   #appendLog(source: LogEntry['source'], level: LogEntry['level'], message: string): void {
     const now = new Date();
     const timestamp = now.toTimeString().slice(0, 8);
+    const key = `${source}|${level}|${message}`;
+
+    if (this.#logs.length > 0 && key === this.#lastLogKey) {
+      this.#lastLogRepeat += 1;
+      const last = this.#logs[this.#logs.length - 1]!;
+      const updated: LogEntry = {
+        ...last,
+        timestamp,
+        message: `${this.#lastLogBase} (x${this.#lastLogRepeat})`,
+      };
+      this.#logs = [...this.#logs.slice(0, -1), updated];
+      for (const listener of this.#logListeners) {
+        listener(this.#logs);
+      }
+      return;
+    }
+
+    this.#lastLogKey = key;
+    this.#lastLogBase = message;
+    this.#lastLogRepeat = 1;
+
     const entry: LogEntry = {
       id: this.#nextLogId,
       timestamp,
@@ -2854,6 +2921,11 @@ export class EmulatorHost {
     this.stopGuestThreads();
     this.#videoBridge.dispose();
     this.#hid.detach(window);
+    if (typeof window !== 'undefined' && this.#audioUnlockHandler) {
+      window.removeEventListener('pointerdown', this.#audioUnlockHandler);
+      window.removeEventListener('keydown', this.#audioUnlockHandler);
+      this.#audioUnlockHandler = null;
+    }
     void this.#audio.stop();
     this.#gpu.destroy();
   }

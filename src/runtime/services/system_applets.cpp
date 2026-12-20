@@ -230,7 +230,7 @@ Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u
 
     const u32 actual_size = static_cast<u32>(to_write);
     const u32 icon_size = (to_write > 0x4000) ? static_cast<u32>(to_write - 0x4000) : 0u;
-    {
+    if (ctx.kernel.TraceIpcEnabled()) {
         char logbuf[160];
         std::snprintf(logbuf, sizeof(logbuf),
                       "[ns:am2] ControlData(tid=0x%016llx, mode=%d, flag1=%u, inserted=%d) -> %u B (icon=%u B)",
@@ -459,7 +459,7 @@ Result WriteApplicationRecordList(HorizonServices& services, IpcContext& ctx) {
         }
         ctx.WriteOutAutoBuffer(recs.data(), recs.size() * sizeof(NsApplicationRecord), 0);
     }
-    {
+    if (ctx.kernel.TraceIpcEnabled()) {
         char logbuf[128];
         std::snprintf(logbuf, sizeof(logbuf),
                       "[ns:am2] ListApplicationRecord(offset=%d) -> %zu/%zu records",
@@ -764,11 +764,13 @@ private:
                 views[i].application_id = tid;
                 views[i].version = ViewVersionForTitle(entry);
                 views[i].flags = ViewFlagsForTitle(entry);
-                char logbuf[128];
-                std::snprintf(logbuf, sizeof(logbuf),
-                              "[ns:am2] GetApplicationViewV20[%zu]: tid=0x%016llx flags=0x%x",
-                              i, static_cast<unsigned long long>(tid), views[i].flags);
-                ctx.kernel.AppendLog(logbuf);
+                if (ctx.kernel.TraceIpcEnabled()) {
+                    char logbuf[128];
+                    std::snprintf(logbuf, sizeof(logbuf),
+                                  "[ns:am2] GetApplicationViewV20[%zu]: tid=0x%016llx flags=0x%x",
+                                  i, static_cast<unsigned long long>(tid), views[i].flags);
+                    ctx.kernel.AppendLog(logbuf);
+                }
             }
             if (!views.empty()) {
                 ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewV20), 0);
@@ -784,11 +786,13 @@ private:
                 views[i].view.application_id = tid;
                 views[i].view.version = ViewVersionForTitle(entry);
                 views[i].view.flags = ViewFlagsForTitle(entry);
-                char logbuf[144];
-                std::snprintf(logbuf, sizeof(logbuf),
-                              "[ns:am2] GetApplicationViewWithPromoV20[%zu]: tid=0x%016llx flags=0x%x",
-                              i, static_cast<unsigned long long>(tid), views[i].view.flags);
-                ctx.kernel.AppendLog(logbuf);
+                if (ctx.kernel.TraceIpcEnabled()) {
+                    char logbuf[144];
+                    std::snprintf(logbuf, sizeof(logbuf),
+                                  "[ns:am2] GetApplicationViewWithPromoV20[%zu]: tid=0x%016llx flags=0x%x",
+                                  i, static_cast<unsigned long long>(tid), views[i].view.flags);
+                    ctx.kernel.AppendLog(logbuf);
+                }
             }
             if (!views.empty()) {
                 ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewWithPromotionInfoV20), 0);

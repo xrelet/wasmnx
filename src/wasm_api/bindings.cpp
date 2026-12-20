@@ -130,6 +130,10 @@ val JsRecompileNso(val nso_u8, val js_opts) {
         const bool include_image = js_opts.isUndefined() || js_opts.isNull() ||
                                    !js_opts.hasOwnProperty("includeImage") ||
                                    js_opts["includeImage"].as<bool>();
+        if (!include_image) {
+            mod.image.clear();
+            mod.image.shrink_to_fit();
+        }
         return PackResult(res, include_image ? std::span<const u8>(mod.image) : std::span<const u8>{});
     } catch (const std::exception& e) {
         recompiler::RecompileResult fail;
