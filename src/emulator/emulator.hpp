@@ -17,6 +17,7 @@
 #include "loader/nso.hpp"
 #include "recompiler/recompiler.hpp"
 #include "runtime/fs/nsp.hpp"
+#include "runtime/fs/storage.hpp"
 #include "runtime/host_helpers.hpp"
 #include "runtime/kernel/kernel.hpp"
 #include "runtime/memory.hpp"
@@ -120,6 +121,24 @@ public:
                         std::string_view prod_keys_text,
                         std::string_view title_keys_text);
 
+    // Zero-full-RAM on-demand streamed NSP loading (reads 1 MiB blocks via BlobReadCoordinator)
+    bool BeginLoadNspStreamed(u64 base_size, u64 update_size,
+                              std::string_view prod_keys_text,
+                              std::string_view title_keys_text);
+    // Returns: 1 = done, 2 = need_chunk, 0 = error (see LastError())
+    i32 StepLoadNspStreamed();
+
+    bool HasPendingBlobRead() const { return blob_coord_ && blob_coord_->HasPendingRead(); }
+    u32 BlobPendingId() const { return blob_coord_ ? blob_coord_->Pending().blob_id : 0; }
+    u64 BlobPendingOffset() const { return blob_coord_ ? blob_coord_->Pending().offset : 0; }
+    u32 BlobPendingSize() const { return blob_coord_ ? blob_coord_->Pending().length : 0; }
+    u8* BlobStagingPtr(u32 size) { return blob_coord_ ? blob_coord_->StagingBuffer(size) : nullptr; }
+    bool BlobFeedChunk(u32 blob_id, u64 offset, u32 actual_size) {
+        return blob_coord_ && blob_coord_->FeedChunkFromStaging(blob_id, offset, actual_size);
+    }
+    bool RetryPendingSvc(abi::CpuContext* ctx) { return kernel_.RetryPendingSvc(ctx); }
+    std::shared_ptr<runtime::fs::BlobReadCoordinator> BlobCoordinator() const { return blob_coord_; }
+
     // Build tiny WASM64 module containing multi-value trampolines for slot 0 (fallback) +
     // every NVN proc & libc hook, and register their synthetic PCs in pc_to_slot_.
     TrampolineModule BuildInterposeTrampolines();
@@ -190,6 +209,34 @@ private:
     runtime::fs::KeyStore keys_;
     runtime::fs::NspPackage nsp_;
     std::unique_ptr<firmware::FirmwarePackage> firmware_;
+
+    enum class StreamedLoadStage : u8 {
+        Idle = 0,
+        OpenBaseNsp,
+        ApplyUpdateNsp,
+        OpenExeFs,
+        ReadNpdm,
+        LoadNsos,
+        OpenRomFs,
+        MountRomFs,
+        Finalize,
+        Done,
+    };
+
+    std::shared_ptr<runtime::fs::BlobReadCoordinator> blob_coord_;
+    StreamedLoadStage streamed_stage_ = StreamedLoadStage::Idle;
+    std::shared_ptr<runtime::fs::PagedBlobStorage> streamed_base_storage_;
+    std::shared_ptr<runtime::fs::PagedBlobStorage> streamed_update_storage_;
+    runtime::fs::Pfs0 streamed_exefs_;
+    u64 streamed_stack_size_ = 0x100000ULL;
+    std::size_t streamed_nso_order_idx_ = 0;
+    std::shared_ptr<runtime::fs::IStorage> streamed_cur_nso_file_;
+    std::string streamed_cur_nso_name_;
+    std::vector<u8> streamed_cur_nso_raw_;
+    std::size_t streamed_cur_nso_read_off_ = 0;
+    std::vector<runtime::fs::LoadedNso> streamed_loaded_nsos_;
+    std::vector<std::vector<u8>> streamed_raw_nsos_;
+    std::shared_ptr<runtime::fs::IStorage> streamed_romfs_storage_;
 
     runtime::LoadedProcessInfo proc_info_;
     std::vector<LoadedRecompiledModule> modules_;

@@ -160,6 +160,97 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_nsp(const uint8_t* base_bytes, uint64_t
     }
 }
 
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_begin_load_nsp_streamed(uint64_t base_size, uint64_t update_size,
+                                                            const char* prod_keys, const char* title_keys) {
+    g_last_exception.clear();
+    if (!g_emu || base_size == 0) return 0;
+    try {
+        return g_emu->BeginLoadNspStreamed(base_size, update_size,
+                                           prod_keys ? prod_keys : "",
+                                           title_keys ? title_keys : "")
+                   ? 1
+                   : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_begin_load_nsp_streamed", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_begin_load_nsp_streamed");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_step_load_nsp_streamed() {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        return g_emu->StepLoadNspStreamed();
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_step_load_nsp_streamed", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_step_load_nsp_streamed");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_blob_pending() {
+    return (g_emu && g_emu->HasPendingBlobRead()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_id() {
+    return g_emu ? g_emu->BlobPendingId() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_blob_pending_offset() {
+    return g_emu ? g_emu->BlobPendingOffset() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_size() {
+    return g_emu ? g_emu->BlobPendingSize() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_blob_staging_ptr(uint32_t size) {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        return reinterpret_cast<uint64_t>(g_emu->BlobStagingPtr(size));
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_blob_staging_ptr", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_blob_staging_ptr");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_blob_feed_chunk(uint32_t blob_id, uint64_t offset, uint32_t actual_size) {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        return g_emu->BlobFeedChunk(blob_id, offset, actual_size) ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_blob_feed_chunk", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_blob_feed_chunk");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_retry_pending_svc(wasmnx::abi::CpuContext* ctx) {
+    g_last_exception.clear();
+    if (!g_emu || !ctx) return 0;
+    try {
+        return g_emu->RetryPendingSvc(ctx) ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_retry_pending_svc", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_retry_pending_svc");
+        return 0;
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint64_t zip_len,
                                                   const char* prod_keys) {
     g_last_exception.clear();

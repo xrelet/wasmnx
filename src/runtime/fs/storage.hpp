@@ -1,12 +1,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/types.hpp"
@@ -179,6 +182,209 @@ private:
     Key128 tweak_key_{};
     u64 first_sector_ = 0;
     std::size_t sector_size_ = 0x200;
+};
+
+struct PendingBlobRead {
+    bool active = false;
+    u32 blob_id = 0;
+    u64 offset = 0;  // aligned to kBlockSize (1 MiB)
+    u32 length = 0;  // <= kBlockSize (clamped to blob total size)
+};
+
+// Coordinates on-demand host reads for large browser File/Blob-backed NSPs.
+// Holds a bounded 1 MiB block LRU cache (48 MiB max) and a single staging buffer
+// so multi-gigabyte NSPs never live in JS or WASM linear RAM.
+class BlobReadCoordinator {
+public:
+    static constexpr u64 kBlockSize = 1ULL << 20;        // 1 MiB
+    static constexpr std::size_t kMaxCachedBlocks = 48;  // 48 MiB max cached blocks
+
+    bool HasPendingRead() const {
+        std::lock_guard lock(mutex_);
+        return pending_.active;
+    }
+
+    PendingBlobRead Pending() const {
+        std::lock_guard lock(mutex_);
+        return pending_;
+    }
+
+    void ClearPending() {
+        std::lock_guard lock(mutex_);
+        pending_ = {};
+    }
+
+    void RequestBlock(u32 blob_id, u64 aligned_offset, u32 length) {
+        std::lock_guard lock(mutex_);
+        if (pending_.active) return;
+        pending_.active = true;
+        pending_.blob_id = blob_id;
+        pending_.offset = aligned_offset;
+        pending_.length = length;
+    }
+
+    u8* StagingBuffer(std::size_t size) {
+        std::lock_guard lock(mutex_);
+        if (staging_.size() < size) {
+            staging_.resize(size);
+        }
+        return staging_.data();
+    }
+
+    bool FeedChunkFromStaging(u32 blob_id, u64 aligned_offset, u32 actual_size) {
+        std::lock_guard lock(mutex_);
+        if ((aligned_offset % kBlockSize) != 0 ||
+            actual_size > staging_.size() ||
+            actual_size > kBlockSize) {
+            return false;
+        }
+        InsertBlockLocked(blob_id, aligned_offset / kBlockSize, staging_.data(), actual_size);
+        pending_ = {};
+        return true;
+    }
+
+    bool FeedChunk(u32 blob_id, u64 aligned_offset, const u8* data, u32 actual_size) {
+        std::lock_guard lock(mutex_);
+        if ((aligned_offset % kBlockSize) != 0 ||
+            (!data && actual_size > 0) ||
+            actual_size > kBlockSize) {
+            return false;
+        }
+        InsertBlockLocked(blob_id, aligned_offset / kBlockSize, data, actual_size);
+        pending_ = {};
+        return true;
+    }
+
+    bool TryReadCachedBlock(u32 blob_id, u64 block_index, std::size_t in_block_offset,
+                            void* dst, std::size_t len, std::size_t& out_copied) {
+        std::lock_guard lock(mutex_);
+        auto it = cache_.find(BlockKey{blob_id, block_index});
+        if (it == cache_.end()) {
+            return false;
+        }
+        it->second.last_used = ++lru_clock_;
+        const auto& bytes = it->second.data;
+        if (in_block_offset >= bytes.size()) {
+            out_copied = 0;
+            return true;
+        }
+        const std::size_t avail = std::min(len, bytes.size() - in_block_offset);
+        if (avail > 0) {
+            std::memcpy(dst, bytes.data() + in_block_offset, avail);
+        }
+        out_copied = avail;
+        return true;
+    }
+
+    void ClearCache() {
+        std::lock_guard lock(mutex_);
+        cache_.clear();
+        pending_ = {};
+        staging_.clear();
+        staging_.shrink_to_fit();
+        lru_clock_ = 0;
+    }
+
+private:
+    struct BlockKey {
+        u32 blob_id = 0;
+        u64 block_index = 0;
+        bool operator==(const BlockKey& other) const = default;
+    };
+
+    struct BlockKeyHash {
+        std::size_t operator()(const BlockKey& k) const noexcept {
+            const std::size_t h1 = std::hash<u32>{}(k.blob_id);
+            const std::size_t h2 = std::hash<u64>{}(k.block_index);
+            return h2 ^ (h1 * static_cast<std::size_t>(0x9E3779B97F4A7C15ULL) +
+                         static_cast<std::size_t>(0x9E3779B9ULL) + (h2 << 6) + (h2 >> 2));
+        }
+    };
+
+    struct CachedBlock {
+        std::vector<u8> data;
+        u64 last_used = 0;
+    };
+
+    void InsertBlockLocked(u32 blob_id, u64 block_index, const u8* data, u32 actual_size) {
+        const BlockKey key{blob_id, block_index};
+        auto it = cache_.find(key);
+        if (it != cache_.end()) {
+            if (actual_size > 0 && data) {
+                it->second.data.assign(data, data + actual_size);
+            } else {
+                it->second.data.clear();
+            }
+            it->second.last_used = ++lru_clock_;
+            return;
+        }
+        while (cache_.size() >= kMaxCachedBlocks) {
+            auto victim = cache_.begin();
+            for (auto cur = cache_.begin(); cur != cache_.end(); ++cur) {
+                if (cur->second.last_used < victim->second.last_used) {
+                    victim = cur;
+                }
+            }
+            cache_.erase(victim);
+        }
+        CachedBlock blk;
+        if (actual_size > 0 && data) {
+            blk.data.assign(data, data + actual_size);
+        }
+        blk.last_used = ++lru_clock_;
+        cache_.emplace(key, std::move(blk));
+    }
+
+    mutable std::mutex mutex_;
+    PendingBlobRead pending_{};
+    std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> cache_;
+    std::vector<u8> staging_;
+    u64 lru_clock_ = 0;
+};
+
+class PagedBlobStorage final : public IStorage {
+public:
+    PagedBlobStorage(std::shared_ptr<BlobReadCoordinator> coord, u32 blob_id, u64 total_size)
+        : coord_(std::move(coord)), blob_id_(blob_id), total_size_(total_size) {}
+
+    u64 GetSize() const override { return total_size_; }
+
+    std::size_t Read(u64 offset, void* dst, std::size_t size) const override {
+        if (!coord_ || !dst || offset >= total_size_ || size == 0) return 0;
+        if (coord_->HasPendingRead()) return 0;
+
+        const std::size_t to_read = static_cast<std::size_t>(std::min<u64>(size, total_size_ - offset));
+        u8* out = static_cast<u8*>(dst);
+        std::size_t copied = 0;
+
+        while (copied < to_read) {
+            const u64 cur_off = offset + copied;
+            const u64 block_idx = cur_off / BlobReadCoordinator::kBlockSize;
+            const std::size_t in_block = static_cast<std::size_t>(cur_off % BlobReadCoordinator::kBlockSize);
+            const std::size_t chunk = std::min<std::size_t>(
+                to_read - copied,
+                static_cast<std::size_t>(BlobReadCoordinator::kBlockSize) - in_block);
+
+            std::size_t got = 0;
+            if (!coord_->TryReadCachedBlock(blob_id_, block_idx, in_block, out + copied, chunk, got)) {
+                const u64 block_off = block_idx * BlobReadCoordinator::kBlockSize;
+                const u32 block_len = static_cast<u32>(
+                    std::min<u64>(BlobReadCoordinator::kBlockSize, total_size_ - block_off));
+                coord_->RequestBlock(blob_id_, block_off, block_len);
+                return 0;
+            }
+            copied += got;
+            if (got < chunk) {
+                break;
+            }
+        }
+        return copied;
+    }
+
+private:
+    std::shared_ptr<BlobReadCoordinator> coord_;
+    u32 blob_id_ = 0;
+    u64 total_size_ = 0;
 };
 
 }  // namespace wasmnx::runtime::fs

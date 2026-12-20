@@ -78,6 +78,7 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         VAddr table_va = 0;
         u32 elem_size = 0;
         bool is_signed = false;
+        u32 shift = 0;
     };
     struct TargetExprInfo {
         bool valid = false;
@@ -92,7 +93,22 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
     std::array<TableLoadInfo, 32> tbl_load;
     std::array<TargetExprInfo, 32> target_expr;
 
-    // Seed const_reg with loop-invariant ADR/ADRP+ADD bases hoisted into the function prologue/preheader
+    auto read_ro_const_addr = [&](VAddr addr) -> std::optional<u64> {
+        if (addr < base_vaddr) return std::nullopt;
+        const u64 off = addr - base_vaddr;
+        if (off + 8 > mod.image.size()) return std::nullopt;
+        const bool in_text = (off >= mod.text_offset && off + 8 <= mod.text_offset + mod.text_size);
+        const bool in_ro = (off >= mod.ro_offset && off + 8 <= mod.ro_offset + mod.ro_size);
+        if (!in_text && !in_ro) return std::nullopt;
+        u64 val = 0;
+        std::memcpy(&val, mod.image.data() + off, 8);
+        if (val >= base_vaddr && val < base_vaddr + mod.image.size()) {
+            return val;
+        }
+        return std::nullopt;
+    };
+
+    // Seed const_reg with loop-invariant ADR/ADRP+ADD/MOV/LDR bases hoisted into the function prologue/preheader
     const VAddr pre_start = (block_start_va > func_start_va && (block_start_va - func_start_va) <= 4096)
                                 ? func_start_va
                                 : (block_start_va > 4096 ? block_start_va - 4096 : func_start_va);
@@ -102,6 +118,7 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
         const u32 rd = insn & 0x1Fu;
         const u32 rn = (insn >> 5) & 0x1Fu;
+        if (rd == 31) continue;
         if ((insn & 0x1F000000u) == 0x10000000u) {
             const bool is_adrp = (insn >> 31) != 0;
             const u64 immlo = (insn >> 29) & 0x3u;
@@ -112,14 +129,34 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         } else if ((insn & 0xFF800000u) == 0x91000000u) {
             const u64 imm12 = (insn >> 10) & 0xFFFu;
             const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (const_reg[rn].has_value()) {
+            if (rn != 31 && const_reg[rn].has_value()) {
                 const_reg[rd] = *const_reg[rn] + (imm12 << shift);
             }
         } else if ((insn & 0xFF800000u) == 0xD1000000u) {
             const u64 imm12 = (insn >> 10) & 0xFFFu;
             const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (const_reg[rn].has_value()) {
+            if (rn != 31 && const_reg[rn].has_value()) {
                 const_reg[rd] = *const_reg[rn] - (imm12 << shift);
+            }
+        } else if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
+            // MOV Xd, Xm (ORR Xd, XZR, Xm)
+            const u32 rm = (insn >> 16) & 0x1Fu;
+            if (rm != 31 && const_reg[rm].has_value()) {
+                const_reg[rd] = const_reg[rm];
+            }
+        } else if ((insn & 0xFF000000u) == 0x58000000u) {
+            // LDR Xd, label (64-bit PC-relative literal load)
+            const i64 imm = SignExtendBits((insn >> 5) & 0x7FFFFu, 19) * 4;
+            if (auto v = read_ro_const_addr(pc + static_cast<u64>(imm))) {
+                const_reg[rd] = *v;
+            }
+        } else if ((insn & 0xFFC00000u) == 0xF9400000u) {
+            // LDR Xd, [Xn, #pimm] (64-bit unsigned immediate load from read-only table)
+            const u64 imm12 = (insn >> 10) & 0xFFFu;
+            if (rn != 31 && const_reg[rn].has_value()) {
+                if (auto v = read_ro_const_addr(*const_reg[rn] + (imm12 << 3))) {
+                    const_reg[rd] = *v;
+                }
             }
         }
     }
@@ -135,66 +172,204 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
 
         // ADR / ADRP: op (bit 31), immlo (30:29), 10000 (28:24), immhi (23:5), Rd (4:0)
         if ((insn & 0x1F000000u) == 0x10000000u) {
-            const bool is_adrp = (insn >> 31) != 0;
-            const u64 immlo = (insn >> 29) & 0x3u;
-            const u64 immhi = (insn >> 5) & 0x7FFFFu;
-            const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
-            if (is_adrp) {
-                const_reg[rd] = (pc & ~0xFFFULL) + static_cast<u64>(imm << 12);
-            } else {
-                const_reg[rd] = pc + static_cast<u64>(imm);
+            if (rd != 31) {
+                const bool is_adrp = (insn >> 31) != 0;
+                const u64 immlo = (insn >> 29) & 0x3u;
+                const u64 immhi = (insn >> 5) & 0x7FFFFu;
+                const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
+                if (is_adrp) {
+                    const_reg[rd] = (pc & ~0xFFFULL) + static_cast<u64>(imm << 12);
+                } else {
+                    const_reg[rd] = pc + static_cast<u64>(imm);
+                }
+                tbl_load[rd].valid = false;
+                target_expr[rd].valid = false;
             }
-            tbl_load[rd].valid = false;
-            target_expr[rd].valid = false;
             continue;
         }
 
         // ADD (immediate) 64-bit: 100 10001 sh(22) imm12(21:10) Rn(9:5) Rd(4:0)
         if ((insn & 0xFF800000u) == 0x91000000u) {
-            const u64 imm12 = (insn >> 10) & 0xFFFu;
-            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (const_reg[rn].has_value()) {
-                const_reg[rd] = *const_reg[rn] + (imm12 << shift);
-            } else {
-                const_reg[rd].reset();
+            if (rd != 31) {
+                const u64 imm12 = (insn >> 10) & 0xFFFu;
+                const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+                const u64 delta = imm12 << shift;
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    const_reg[rd] = *const_reg[rn] + delta;
+                    tbl_load[rd].valid = false;
+                    target_expr[rd].valid = false;
+                } else if (rn != 31 && target_expr[rn].valid) {
+                    TargetExprInfo expr = target_expr[rn];
+                    expr.base_va += delta;
+                    target_expr[rd] = expr;
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                } else {
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    target_expr[rd].valid = false;
+                }
             }
-            tbl_load[rd].valid = false;
-            target_expr[rd].valid = false;
             continue;
         }
 
         // SUB (immediate) 64-bit
         if ((insn & 0xFF800000u) == 0xD1000000u) {
-            const u64 imm12 = (insn >> 10) & 0xFFFu;
-            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (const_reg[rn].has_value()) {
-                const_reg[rd] = *const_reg[rn] - (imm12 << shift);
-            } else {
-                const_reg[rd].reset();
+            if (rd != 31) {
+                const u64 imm12 = (insn >> 10) & 0xFFFu;
+                const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+                const u64 delta = imm12 << shift;
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    const_reg[rd] = *const_reg[rn] - delta;
+                    tbl_load[rd].valid = false;
+                    target_expr[rd].valid = false;
+                } else if (rn != 31 && target_expr[rn].valid) {
+                    TargetExprInfo expr = target_expr[rn];
+                    expr.base_va -= delta;
+                    target_expr[rd] = expr;
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                } else {
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    target_expr[rd].valid = false;
+                }
             }
-            tbl_load[rd].valid = false;
-            target_expr[rd].valid = false;
             continue;
         }
 
-        // Load register (register offset):
-        // size(31:30) 111 0 00 opc(23:22) 1 Rm(20:16) option(15:13) S(12) 10 Rn(9:5) Rt(4:0)
-        if ((insn & 0x3B200C00u) == 0x38200800u) {
-            const u32 size_code = (insn >> 30) & 3u;
-            const u32 opc = (insn >> 22) & 3u;
-            // opc == 1: unsigned load, opc == 2/3: signed load (LDRSB/LDRSH/LDRSW)
-            if (opc >= 1 && const_reg[rn].has_value()) {
-                const u32 elem_size = 1u << size_code;
-                const bool is_signed = (opc >= 2);
-                tbl_load[rd] = TableLoadInfo{true, *const_reg[rn], elem_size, is_signed};
-                if (elem_size == 8) {
-                    // Direct table of 64-bit absolute addresses
-                    target_expr[rd] = TargetExprInfo{true, 0, *const_reg[rn], 8, false, 0};
+        // MOV Xd, Xm (ORR Xd, XZR, Xm): 10101010 000 Rm(20:16) 000000 11111 Rd(4:0)
+        if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
+            if (rd != 31) {
+                if (rm != 31) {
+                    const_reg[rd] = const_reg[rm];
+                    tbl_load[rd] = tbl_load[rm];
+                    target_expr[rd] = target_expr[rm];
                 } else {
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
                     target_expr[rd].valid = false;
                 }
+            }
+            continue;
+        }
+
+        // MOV Wd, Wm (ORR Wd, WZR, Wm): 00101010 000 Rm(20:16) 000000 11111 Rd(4:0)
+        if ((insn & 0xFFE0FFE0u) == 0x2A0003E0u) {
+            if (rd != 31) {
                 const_reg[rd].reset();
+                target_expr[rd].valid = false;
+                if (rm != 31 && tbl_load[rm].valid && tbl_load[rm].elem_size <= 4u) {
+                    tbl_load[rd] = tbl_load[rm];
+                    if (tbl_load[rd].elem_size == 4u) {
+                        tbl_load[rd].is_signed = false;
+                    }
+                } else {
+                    tbl_load[rd].valid = false;
+                }
+            }
+            continue;
+        }
+
+        // LDR Xd, label (64-bit PC-relative literal load): 01 011 0 00 imm19(23:5) Rt(4:0)
+        if ((insn & 0xFF000000u) == 0x58000000u) {
+            if (rd != 31) {
+                const i64 imm = SignExtendBits((insn >> 5) & 0x7FFFFu, 19) * 4;
+                const_reg[rd] = read_ro_const_addr(pc + static_cast<u64>(imm));
+                tbl_load[rd].valid = false;
+                target_expr[rd].valid = false;
+            }
+            continue;
+        }
+
+        // Load register (unsigned immediate):
+        // size(31:30) 111 V=0(26) 01 opc(23:22) imm12(21:10) Rn(9:5) Rt(4:0)
+        if ((insn & 0x3F000000u) == 0x39000000u) {
+            const u32 size_code = (insn >> 30) & 3u;
+            const u32 opc = (insn >> 22) & 3u;
+            const bool is_load = (opc == 1u) || (opc >= 2u && size_code < 3u);
+            if (is_load && rd != 31) {
+                if (size_code == 3u && opc == 1u && rn != 31 && const_reg[rn].has_value()) {
+                    const u64 imm12 = (insn >> 10) & 0xFFFu;
+                    const_reg[rd] = read_ro_const_addr(*const_reg[rn] + (imm12 << 3));
+                } else {
+                    const_reg[rd].reset();
+                }
+                tbl_load[rd].valid = false;
+                target_expr[rd].valid = false;
                 continue;
+            }
+        }
+
+        // Load register (register offset):
+        // size(31:30) 111 V=0(26) 00 opc(23:22) 1 Rm(20:16) option(15:13) S(12) 10 Rn(9:5) Rt(4:0)
+        if ((insn & 0x3F200C00u) == 0x38200800u) {
+            const u32 size_code = (insn >> 30) & 3u;
+            const u32 opc = (insn >> 22) & 3u;
+            // opc == 1: unsigned load, opc == 2/3 (size < 3): signed load (LDRSB/LDRSH/LDRSW); excludes PRFM (size==3,opc==2)
+            const bool is_load = (opc == 1u) || (opc >= 2u && size_code < 3u);
+            if (is_load && rd != 31) {
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    const u32 elem_size = 1u << size_code;
+                    const bool is_signed = (opc >= 2u);
+                    tbl_load[rd] = TableLoadInfo{true, *const_reg[rn], elem_size, is_signed, 0u};
+                    if (elem_size == 8u) {
+                        // Direct table of 64-bit absolute addresses
+                        target_expr[rd] = TargetExprInfo{true, 0, *const_reg[rn], 8u, false, 0u};
+                    } else {
+                        target_expr[rd].valid = false;
+                    }
+                    const_reg[rd].reset();
+                } else {
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    target_expr[rd].valid = false;
+                }
+                continue;
+            }
+        }
+
+        // UBFM / SBFM (LSL, UBFIZ, SBFIZ, UXTB/H, SXTB/H/W) on a table load
+        if ((insn & 0xFFC00000u) == 0xD3400000u ||  // UBFM 64-bit
+            (insn & 0xFFC00000u) == 0x53000000u ||  // UBFM 32-bit
+            (insn & 0xFFC00000u) == 0x93400000u) {  // SBFM 64-bit
+            if (rd != 31 && rn != 31 && tbl_load[rn].valid) {
+                const bool is_64 = (insn >> 31) != 0;
+                const bool is_sbfm = ((insn >> 29) & 3u) == 0u;
+                const u32 immr = (insn >> 16) & 0x3Fu;
+                const u32 imms = (insn >> 10) & 0x3Fu;
+                const u32 reg_bits = is_64 ? 64u : 32u;
+                bool matched = false;
+                u32 extra_shift = 0;
+                bool force_signed = false;
+                bool force_unsigned = false;
+                if (!is_sbfm && imms + 1u == immr && immr >= reg_bits - 4u && immr < reg_bits) {
+                    // LSL Xd/Wd, Xn/Wn, #k (1 <= k <= 4)
+                    extra_shift = reg_bits - immr;
+                    matched = true;
+                } else if (immr == 0u && (imms == 7u || imms == 15u || (is_64 && imms == 31u))) {
+                    // SXTB/SXTH/SXTW or UXTB/UXTH
+                    force_signed = is_sbfm;
+                    force_unsigned = !is_sbfm;
+                    matched = true;
+                } else if (immr >= reg_bits - 4u && immr < reg_bits &&
+                           (imms == 7u || imms == 15u || (is_64 && imms == 31u))) {
+                    // SBFIZ / UBFIZ with shift 1..4
+                    extra_shift = reg_bits - immr;
+                    force_signed = is_sbfm;
+                    force_unsigned = !is_sbfm;
+                    matched = true;
+                }
+                if (matched && tbl_load[rn].shift + extra_shift <= 8u) {
+                    TableLoadInfo info = tbl_load[rn];
+                    info.shift += extra_shift;
+                    if (force_signed) info.is_signed = true;
+                    if (force_unsigned) info.is_signed = false;
+                    tbl_load[rd] = info;
+                    const_reg[rd].reset();
+                    target_expr[rd].valid = false;
+                    continue;
+                }
             }
         }
 
@@ -202,11 +377,12 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         if ((insn & 0xFF200000u) == 0x8B000000u) {
             const u32 shift_type = (insn >> 22) & 3u;
             const u32 imm6 = (insn >> 10) & 0x3Fu;
-            if (shift_type == 0) {  // LSL
+            if (rd != 31 && rn != 31 && rm != 31 && shift_type == 0) {  // LSL
                 if (const_reg[rn].has_value() && tbl_load[rm].valid) {
                     target_expr[rd] = TargetExprInfo{
                         true, *const_reg[rn], tbl_load[rm].table_va,
-                        tbl_load[rm].elem_size, tbl_load[rm].is_signed, imm6};
+                        tbl_load[rm].elem_size, tbl_load[rm].is_signed,
+                        tbl_load[rm].shift + imm6};
                     const_reg[rd].reset();
                     tbl_load[rd].valid = false;
                     continue;
@@ -214,7 +390,8 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
                 if (const_reg[rm].has_value() && tbl_load[rn].valid && imm6 == 0) {
                     target_expr[rd] = TargetExprInfo{
                         true, *const_reg[rm], tbl_load[rn].table_va,
-                        tbl_load[rn].elem_size, tbl_load[rn].is_signed, 0};
+                        tbl_load[rn].elem_size, tbl_load[rn].is_signed,
+                        tbl_load[rn].shift};
                     const_reg[rd].reset();
                     tbl_load[rd].valid = false;
                     continue;
@@ -226,14 +403,27 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         if ((insn & 0xFFE00000u) == 0x8B200000u) {
             const u32 option = (insn >> 13) & 7u;
             const u32 imm3 = (insn >> 10) & 7u;
-            if (const_reg[rn].has_value() && tbl_load[rm].valid) {
-                const bool sign_ext = (option >= 4);
-                target_expr[rd] = TargetExprInfo{
-                    true, *const_reg[rn], tbl_load[rm].table_va,
-                    tbl_load[rm].elem_size, tbl_load[rm].is_signed || sign_ext, imm3};
-                const_reg[rd].reset();
-                tbl_load[rd].valid = false;
-                continue;
+            if (rd != 31 && rn != 31 && rm != 31) {
+                if (const_reg[rn].has_value() && tbl_load[rm].valid) {
+                    const bool sign_ext = (option >= 4u);
+                    target_expr[rd] = TargetExprInfo{
+                        true, *const_reg[rn], tbl_load[rm].table_va,
+                        tbl_load[rm].elem_size, tbl_load[rm].is_signed || sign_ext,
+                        tbl_load[rm].shift + imm3};
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    continue;
+                }
+                if (const_reg[rm].has_value() && tbl_load[rn].valid &&
+                    (option == 3u || option == 7u) && imm3 == 0u) {
+                    target_expr[rd] = TargetExprInfo{
+                        true, *const_reg[rm], tbl_load[rn].table_va,
+                        tbl_load[rn].elem_size, tbl_load[rn].is_signed,
+                        tbl_load[rn].shift};
+                    const_reg[rd].reset();
+                    tbl_load[rd].valid = false;
+                    continue;
+                }
             }
         }
 
@@ -265,8 +455,8 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
                         raw = static_cast<i64>(v);
                     }
 
-                    const VAddr target = static_cast<VAddr>(
-                        static_cast<i64>(expr.base_va) + (raw << expr.shift));
+                    const u64 disp = (expr.shift < 64u) ? (static_cast<u64>(raw) << expr.shift) : 0ULL;
+                    const VAddr target = expr.base_va + disp;
                     if ((target & 3u) != 0 || target < func_start_va || target >= func_limit_va) {
                         if (!cmp_bound.has_value()) break;
                         continue;

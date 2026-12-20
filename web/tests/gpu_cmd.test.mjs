@@ -23,7 +23,11 @@ import {
   gpuFormatToVertexFormat,
 } from '../src/gpu/gpu_cmd_types.ts';
 import { convert16BitToRgba8, deswizzleTegraBlockLinear } from '../src/gpu/tegra_swizzle.ts';
-import { WebGpuExecutor, parseWgslBindings } from '../src/gpu/webgpu_executor.ts';
+import {
+  WebGpuExecutor,
+  parseWgslBindings,
+  parseWgslVertexInputs,
+} from '../src/gpu/webgpu_executor.ts';
 import {
   HID_ATTR_IS_CONNECTED,
   HID_LIFO_ENTRY_COUNT,
@@ -741,6 +745,401 @@ test('WebGpuExecutor validates cb1/cb3 reflection, 28->32 padding, unaligned UBO
   assert.equal(unboundBg0.entries[0].resource.size, 16);
   assert.equal(unboundBg1.entries[0].resource.textureLabel, 'wasmnx-dummy-tex-2d:d');
   assert.equal(unboundBg1.entries[1].resource.compare, 'less');
+
+  executor.destroy();
+});
+
+test('parseWgslVertexInputs parses direct @location params and input structs while ignoring output structs', () => {
+  const directWgsl = `
+    struct ShaderOutput {
+      @builtin(position) position: vec4<f32>,
+      @location(0) out0: vec4<f32>,
+      @location(5) out5: vec4<f32>,
+    }
+    @vertex
+    fn main(
+      @builtin(vertex_index) vid: u32,
+      @location(0) pos: vec4<f32>,
+      @location(2) idx: vec4<u32>,
+      @location(4) signedVal: i32,
+    ) -> ShaderOutput {
+      var out: ShaderOutput;
+      return out;
+    }
+  `;
+  assert.deepEqual(parseWgslVertexInputs(directWgsl), [
+    { location: 0, wgslType: 'vec4<f32>', vertexFormat: 'float32x4' },
+    { location: 2, wgslType: 'vec4<u32>', vertexFormat: 'uint32x4' },
+    { location: 4, wgslType: 'i32', vertexFormat: 'sint32x4' },
+  ]);
+
+  const structWgsl = `
+    struct VertexIn {
+      @builtin(instance_index) inst: u32,
+      @location(0) attr0: vec3<f32>,
+      @location(1) attr1: vec4<u32>,
+    };
+    struct VertexOut {
+      @builtin(position) position: vec4<f32>,
+      @location(0) v0: vec4<f32>,
+      @location(7) v7: vec4<f32>,
+    };
+    @vertex
+    fn main(in: VertexIn) -> VertexOut {
+      var out: VertexOut;
+      return out;
+    }
+  `;
+  assert.deepEqual(parseWgslVertexInputs(structWgsl), [
+    { location: 0, wgslType: 'vec3<f32>', vertexFormat: 'float32x4' },
+    { location: 1, wgslType: 'vec4<u32>', vertexFormat: 'uint32x4' },
+  ]);
+});
+
+test('WebGpuExecutor hardens vertex compaction, dummy VS slots, attachmentView, stripIndexFormat, anisotropy, and shader stages', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdTextures = [];
+  const createdSamplers = [];
+  const createdShaders = [];
+  const createdPipelines = [];
+  const renderPasses = [];
+  const vertexBufferBinds = [];
+  const viewports = [];
+  const scissors = [];
+  const writeTextureCalls = [];
+
+  const mockDevice = {
+    limits: {
+      maxVertexBuffers: 8,
+      maxVertexAttributes: 16,
+      maxVertexBufferArrayStride: 2048,
+    },
+    features: new Set(['texture-compression-bc']),
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return { label: desc.label ?? 'buf', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      const texObj = {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        mipLevelCount: desc.mipLevelCount ?? 1,
+        dimension: desc.dimension ?? '2d',
+        format: desc.format,
+        usage: desc.usage,
+        views: [],
+        createView(viewDesc = {}) {
+          const v = { textureLabel: desc.label ?? 'tex', ...viewDesc };
+          texObj.views.push(v);
+          return v;
+        },
+        destroy() {},
+      };
+      createdTextures.push(texObj);
+      return texObj;
+    },
+    createSampler(desc) {
+      createdSamplers.push(desc);
+      return { label: desc.label ?? 'samp', ...desc };
+    },
+    createShaderModule(desc) {
+      const sm = { label: desc.label ?? 'sm', code: desc.code };
+      createdShaders.push(sm);
+      return sm;
+    },
+    createRenderPipeline(desc) {
+      const maxVB = mockDevice.limits.maxVertexBuffers;
+      const buffers = desc.vertex?.buffers ?? [];
+      assert.ok(
+        buffers.length <= maxVB,
+        `Vertex buffer count (${buffers.length}) exceeds maxVertexBuffers (${maxVB})`,
+      );
+      createdPipelines.push(desc);
+      return {
+        label: desc.label ?? 'rp',
+        desc,
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'rp', group };
+        },
+      };
+    },
+    createComputePipeline(desc) {
+      return {
+        label: desc.label ?? 'cp',
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'cp', group };
+        },
+      };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        copyTextureToTexture() {},
+        beginRenderPass(desc) {
+          renderPasses.push(desc);
+          return {
+            setViewport(x, y, w, h, z0, z1) {
+              viewports.push({ x, y, w, h, z0, z1 });
+            },
+            setScissorRect(x, y, w, h) {
+              scissors.push({ x, y, w, h });
+            },
+            setPipeline() {},
+            setVertexBuffer(slot, buffer, offset, size) {
+              vertexBufferBinds.push({ slot, label: buffer.label, offset, size });
+            },
+            setIndexBuffer() {},
+            setBindGroup() {},
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture(dst, data, layout, size) {
+        writeTextureCalls.push({ dst, layout, size });
+      },
+      submit() {},
+    },
+  };
+
+  const mockContext = {
+    getCurrentTexture() {
+      return { createView: () => ({ textureLabel: 'swapchain' }) };
+    },
+  };
+
+  const executor = new WebGpuExecutor({});
+  executor.initializeWithDevice(mockDevice, mockContext, 'bgra8unorm', 'StrictMockGPU');
+
+  const vsTwoInputs = `
+    struct ShaderOutput {
+      @builtin(position) position: vec4<f32>,
+      @location(1) out1: vec4<f32>,
+    }
+    @vertex
+    fn main(@location(0) attr0: vec4<f32>, @location(1) attr1: vec4<f32>, @location(2) attr2: vec4<u32>) -> ShaderOutput {
+      var result: ShaderOutput;
+      result.position = attr0 + attr1 + vec4<f32>(f32(attr2.x), 0.0, 0.0, 0.0);
+      result.out1 = attr0;
+      return result;
+    }
+  `;
+  const fsNeedsExtraVarying = `
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    struct FragmentIn {
+      @builtin(position) pos: vec4<f32>,
+      @location(1) v1: vec4<f32>,
+      @location(5) v5: vec4<f32>,
+    }
+    @fragment
+    fn main(in: FragmentIn) -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, in.v1.xy + in.v5.xy);
+    }
+  `;
+
+  const sixteenStreams = Array.from({ length: 16 }, (_, idx) => ({
+    stride: idx === 12 ? 12 : 16,
+    divisor: 0,
+  }));
+
+  const ram = new Uint8Array(65536);
+  const b = new GpuCmdStreamBuilder(8192, true);
+  b.createBufferPool(10, 0n, 4096n, 0)
+    .createBufferPool(11, 0n, 4096n, 0)
+    .createBufferPool(12, 0n, 4096n, 0)
+    // Mipmapped 64x64 RT with excessive mip count (12 -> clamped to 7)
+    .createTexture({
+      texId: 100,
+      poolId: 10,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      levels: 12,
+      layers: 2,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2DArray,
+    })
+    // Mismatched 32x32 color and depth targets (must be skipped in 64x64 render pass)
+    .createTexture({
+      texId: 101,
+      poolId: 10,
+      poolOffset: 0n,
+      width: 32,
+      height: 32,
+      levels: 1,
+      layers: 1,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 102,
+      poolId: 10,
+      poolOffset: 0n,
+      width: 32,
+      height: 32,
+      levels: 1,
+      layers: 1,
+      format: GpuFormat.D32Float,
+      target: GpuTextureTarget.Tex2D,
+    })
+    // Unsupported ASTC texture on device without texture-compression-astc
+    .createTexture({
+      texId: 103,
+      poolId: 10,
+      poolOffset: 0n,
+      width: 32,
+      height: 32,
+      levels: 1,
+      layers: 1,
+      format: GpuFormat.ASTC4x4Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    // Out-of-range mip upload and fallback-compressed upload must be safely ignored
+    .uploadTexture({ texId: 100, mipLevel: 9, arrayLayer: 0, guestRamOffset: 0n, byteSize: 64n })
+    .uploadTexture({ texId: 103, mipLevel: 0, arrayLayer: 0, guestRamOffset: 0n, byteSize: 64n })
+    // Samplers: nearest mip must force maxAnisotropy=1, linear mip keeps maxAnisotropy=8
+    .createSampler({ samplerId: 1, minFilter: 1, magFilter: 1, mipFilter: 0, maxAniso: 8 })
+    .createSampler({ samplerId: 2, minFilter: 1, magFilter: 1, mipFilter: 1, maxAniso: 8 })
+    // Non-WebGPU shader stages must be skipped cleanly
+    .createShaderModule(50, GpuShaderStage.Geometry, 'invalid geometry wgsl {{{')
+    .createShaderModule(51, GpuShaderStage.TessControl, 'invalid tess control {{{')
+    .createShaderModule(52, GpuShaderStage.TessEval, 'invalid tess eval {{{')
+    .createShaderModule(1, GpuShaderStage.Vertex, vsTwoInputs)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsNeedsExtraVarying)
+    .setRenderTargets([100, 101], 102, 1280, 720)
+    .setViewport(0, 0, 1280, 720, 0, 1)
+    .setScissor(0, 0, 1280, 720)
+    // 16 NVN streams, only stream 0 (@location 0) and stream 12 (@location 1, offset 8 + 8B > stride 12 -> widened to 16),
+    // while @location 2 is missing and must be synthesized in a dummy vertex buffer slot!
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float }, // duplicate location ignored
+        { location: 1, stream: 12, offset: 8, format: GpuFormat.RG32Float },
+        { location: 20, stream: 15, offset: 0, format: GpuFormat.RGBA32Float }, // >= maxVertexAttributes ignored
+      ],
+      sixteenStreams,
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 10, 0n, 256n)
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 12, 11, 0n, 256n)
+    .bindBuffer(GpuCmdOp.BindIndexBuffer, 0, 0, 12, 0n, 256n, GpuIndexType.Uint16)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleStrip })
+    // Indexed TriangleStrip uint16
+    .drawElements(GpuTopology.TriangleStrip, GpuIndexType.Uint16, 4, 0n, 0, 0, 1)
+    // Indexed TriangleStrip uint32 (must create distinct pipeline with stripIndexFormat='uint32')
+    .drawElements(GpuTopology.TriangleStrip, GpuIndexType.Uint32, 4, 0n, 0, 0, 1)
+    // Non-indexed TriangleStrip (must omit stripIndexFormat)
+    .drawArrays(GpuTopology.TriangleStrip, 0, 4, 0, 1);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // 1. Mip level clamping + single-mip attachmentView on mipmapped render target
+  const tex100 = createdTextures.find((t) => t.label === 'tex-100');
+  assert.ok(tex100, 'missing tex-100');
+  assert.equal(tex100.mipLevelCount, 7, '64x64 mipLevelCount should be clamped from 12 to 7');
+  assert.equal(renderPasses.length, 1);
+  assert.equal(renderPasses[0].colorAttachments.length, 1, 'mismatched 32x32 color target should be skipped');
+  assert.equal(renderPasses[0].depthStencilAttachment, undefined, 'mismatched 32x32 depth target should be skipped');
+  assert.deepEqual(renderPasses[0].colorAttachments[0].view, {
+    textureLabel: 'tex-100',
+    dimension: '2d',
+    baseMipLevel: 0,
+    mipLevelCount: 1,
+    baseArrayLayer: 0,
+    arrayLayerCount: 1,
+  });
+  // Viewport and scissor must clamp to actual active pass size (64x64), not rtState header (1280x720)
+  assert.equal(viewports[0].w, 64);
+  assert.equal(viewports[0].h, 64);
+  assert.equal(scissors[0].w, 64);
+  assert.equal(scissors[0].h, 64);
+
+  // 2. UploadTexture skipped out-of-range mip and unsupported-compressed fallback (only dummy tex2d write ran)
+  assert.equal(
+    writeTextureCalls.filter((c) => c.dst.texture.label === 'tex-100' || c.dst.texture.label === 'tex-103').length,
+    0,
+  );
+
+  // 3. Sampler anisotropy check: nearest mip forces 1, linear mip keeps 8
+  const samp1 = createdSamplers.find((s) => s.label === 'sampler-1');
+  const samp2 = createdSamplers.find((s) => s.label === 'sampler-2');
+  assert.equal(samp1.mipmapFilter, 'nearest');
+  assert.equal(samp1.maxAnisotropy, 1);
+  assert.equal(samp2.mipmapFilter, 'linear');
+  assert.equal(samp2.maxAnisotropy, 8);
+
+  // 4. Non-WebGPU stages skipped + fragment derivative_uniformity injected + VS inter-stage output patched
+  assert.equal(
+    createdShaders.some((s) => s.label.startsWith('shader-50') || s.label.startsWith('shader-51') || s.label.startsWith('shader-52')),
+    false,
+  );
+  const fs2Mod = createdShaders.find((s) => s.label === 'shader-2-s1');
+  assert.ok(fs2Mod && fs2Mod.code.startsWith('diagnostic(off, derivative_uniformity);'));
+
+  // 5. Vertex compaction (16 NVN streams -> 3 compacted WebGPU slots: stream 0, stream 12, dummy slot for @location 2)
+  const stripPipelines = createdPipelines.filter((p) => p.label === 'rp-v1-f2');
+  assert.equal(stripPipelines.length, 3, 'expected uint16 strip, uint32 strip, and non-indexed strip pipelines');
+  assert.equal(stripPipelines[0].primitive.topology, 'triangle-strip');
+  assert.equal(stripPipelines[0].primitive.stripIndexFormat, 'uint16');
+  assert.equal(stripPipelines[1].primitive.stripIndexFormat, 'uint32');
+  assert.equal(stripPipelines[2].primitive.stripIndexFormat, undefined);
+
+  const vbLayouts = stripPipelines[0].vertex.buffers;
+  assert.equal(vbLayouts.length, 3);
+  assert.equal(vbLayouts[0].arrayStride, 16);
+  assert.deepEqual(vbLayouts[0].attributes, [{ shaderLocation: 0, offset: 0, format: 'float32x4' }]);
+  assert.equal(vbLayouts[1].arrayStride, 16, 'stream 12 stride 12 should widen to 16 for offset 8 + 8B');
+  assert.deepEqual(vbLayouts[1].attributes, [{ shaderLocation: 1, offset: 8, format: 'float32x2' }]);
+  assert.equal(vbLayouts[2].arrayStride, 0);
+  assert.equal(vbLayouts[2].stepMode, 'vertex');
+  assert.deepEqual(vbLayouts[2].attributes, [{ shaderLocation: 2, offset: 0, format: 'uint32x4' }]);
+
+  // Patched VS module adds @location(5) to satisfy FS FragmentIn
+  assert.match(stripPipelines[0].vertex.module.code, /@location\(5\)\s+wasmnx_pad_out_5:\s*vec4<f32>/);
+
+  // Verify vertex buffer slot remapping + dummy uniform buffer binding on draw 1
+  const firstDrawVbs = vertexBufferBinds.slice(0, 3);
+  assert.deepEqual(
+    firstDrawVbs.map((v) => ({ slot: v.slot, label: v.label })),
+    [
+      { slot: 0, label: 'pool-10' },
+      { slot: 1, label: 'pool-11' },
+      { slot: 2, label: 'wasmnx-dummy-uniform' },
+    ],
+  );
 
   executor.destroy();
 });

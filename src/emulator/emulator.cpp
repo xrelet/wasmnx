@@ -70,7 +70,9 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
 }
 
-WasmNxEmulator::~WasmNxEmulator() = default;
+WasmNxEmulator::~WasmNxEmulator() {
+    kernel_.SetBlobCoordinator(nullptr);
+}
 
 bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text) {
     if (!prod_keys_text.empty()) {
@@ -639,6 +641,241 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
     return LoadLoadedNsosAndLink(loaded_nsos, raws, nsp_.ProgramId(), stack_sz);
+}
+
+bool WasmNxEmulator::BeginLoadNspStreamed(u64 base_size, u64 update_size,
+                                          std::string_view prod_keys_text,
+                                          std::string_view title_keys_text) {
+    if (base_size == 0) {
+        last_error_ = "Base NSP size is 0";
+        return false;
+    }
+    if (!prod_keys_text.empty()) keys_.LoadProdKeysText(prod_keys_text);
+    if (!title_keys_text.empty()) keys_.LoadTitleKeysText(title_keys_text);
+
+    blob_coord_ = std::make_shared<runtime::fs::BlobReadCoordinator>();
+    kernel_.SetBlobCoordinator(blob_coord_.get());
+
+    streamed_base_storage_ = std::make_shared<runtime::fs::PagedBlobStorage>(blob_coord_, 0u, base_size);
+    streamed_update_storage_ = (update_size > 0)
+        ? std::make_shared<runtime::fs::PagedBlobStorage>(blob_coord_, 1u, update_size)
+        : nullptr;
+
+    streamed_stage_ = StreamedLoadStage::OpenBaseNsp;
+    streamed_exefs_ = {};
+    streamed_stack_size_ = 0x100000ULL;
+    streamed_nso_order_idx_ = 0;
+    streamed_cur_nso_file_.reset();
+    streamed_cur_nso_name_.clear();
+    streamed_cur_nso_raw_.clear();
+    streamed_cur_nso_read_off_ = 0;
+    streamed_loaded_nsos_.clear();
+    streamed_raw_nsos_.clear();
+    streamed_romfs_storage_.reset();
+    last_error_.clear();
+    return true;
+}
+
+i32 WasmNxEmulator::StepLoadNspStreamed() {
+    if (!blob_coord_ || streamed_stage_ == StreamedLoadStage::Idle) {
+        last_error_ = "Streamed NSP load not initialized";
+        return 0;
+    }
+    if (streamed_stage_ == StreamedLoadStage::Done) {
+        return 1;
+    }
+    if (blob_coord_->HasPendingRead()) {
+        return 2;
+    }
+
+    auto cleanup_temp = [&]() {
+        streamed_exefs_ = {};
+        streamed_cur_nso_file_.reset();
+        streamed_cur_nso_name_.clear();
+        streamed_cur_nso_raw_.clear();
+        streamed_cur_nso_raw_.shrink_to_fit();
+        streamed_cur_nso_read_off_ = 0;
+        streamed_loaded_nsos_.clear();
+        streamed_loaded_nsos_.shrink_to_fit();
+        streamed_raw_nsos_.clear();
+        streamed_raw_nsos_.shrink_to_fit();
+        streamed_romfs_storage_.reset();
+    };
+
+    while (true) {
+        switch (streamed_stage_) {
+            case StreamedLoadStage::OpenBaseNsp: {
+                const bool ok = nsp_.Open(streamed_base_storage_, keys_);
+                if (blob_coord_->HasPendingRead()) return 2;
+                if (!ok) {
+                    cleanup_temp();
+                    streamed_stage_ = StreamedLoadStage::Idle;
+                    last_error_ = "Failed to open Base NSP (streamed)";
+                    return 0;
+                }
+                streamed_stage_ = streamed_update_storage_
+                    ? StreamedLoadStage::ApplyUpdateNsp
+                    : StreamedLoadStage::OpenExeFs;
+                break;
+            }
+            case StreamedLoadStage::ApplyUpdateNsp: {
+                const bool ok = nsp_.ApplyUpdate(streamed_update_storage_, keys_);
+                if (blob_coord_->HasPendingRead()) return 2;
+                if (!ok) {
+                    cleanup_temp();
+                    streamed_stage_ = StreamedLoadStage::Idle;
+                    last_error_ = "Failed to apply Update NSP (streamed)";
+                    return 0;
+                }
+                streamed_stage_ = StreamedLoadStage::OpenExeFs;
+                break;
+            }
+            case StreamedLoadStage::OpenExeFs: {
+                streamed_exefs_ = {};
+                const bool ok = nsp_.OpenExeFs(streamed_exefs_);
+                if (blob_coord_->HasPendingRead()) return 2;
+                if (!ok) {
+                    cleanup_temp();
+                    streamed_stage_ = StreamedLoadStage::Idle;
+                    last_error_ = "Failed to open ExeFS PFS0 (streamed)";
+                    return 0;
+                }
+                streamed_stage_ = StreamedLoadStage::ReadNpdm;
+                break;
+            }
+            case StreamedLoadStage::ReadNpdm: {
+                streamed_stack_size_ = 0x100000ULL;
+                if (auto f = streamed_exefs_.OpenFile("main.npdm")) {
+                    if (f->GetSize() >= 0x20) {
+                        std::array<u8, 0x20> hdr{};
+                        const std::size_t got = f->Read(0, hdr.data(), hdr.size());
+                        if (blob_coord_->HasPendingRead()) return 2;
+                        if (got == hdr.size() && std::memcmp(hdr.data(), "META", 4) == 0) {
+                            u32 stack_sz = 0;
+                            std::memcpy(&stack_sz, hdr.data() + 0x1C, 4);
+                            if (stack_sz > streamed_stack_size_) {
+                                streamed_stack_size_ = stack_sz;
+                            }
+                        }
+                    }
+                }
+                streamed_nso_order_idx_ = 0;
+                streamed_cur_nso_file_.reset();
+                streamed_cur_nso_name_.clear();
+                streamed_cur_nso_raw_.clear();
+                streamed_cur_nso_read_off_ = 0;
+                streamed_loaded_nsos_.clear();
+                streamed_raw_nsos_.clear();
+                streamed_stage_ = StreamedLoadStage::LoadNsos;
+                break;
+            }
+            case StreamedLoadStage::LoadNsos: {
+                static constexpr const char* kLoadOrder[] = {
+                    "rtld", "main",
+                    "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+                    "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
+                    "sdk"
+                };
+                constexpr std::size_t kLoadOrderCount = sizeof(kLoadOrder) / sizeof(kLoadOrder[0]);
+                constexpr std::size_t kNsoReadChunk = 1ULL << 20;  // 1 MiB incremental chunks
+
+                while (streamed_nso_order_idx_ < kLoadOrderCount) {
+                    if (!streamed_cur_nso_file_) {
+                        const char* name = kLoadOrder[streamed_nso_order_idx_];
+                        const runtime::fs::Pfs0Entry* e = streamed_exefs_.FindEntry(name);
+                        if (!e) {
+                            ++streamed_nso_order_idx_;
+                            continue;
+                        }
+                        auto f = streamed_exefs_.OpenFile(*e);
+                        if (!f) {
+                            cleanup_temp();
+                            streamed_stage_ = StreamedLoadStage::Idle;
+                            last_error_ = std::string("Missing ExeFS NSO file: ") + name;
+                            return 0;
+                        }
+                        streamed_cur_nso_file_ = std::move(f);
+                        streamed_cur_nso_name_ = name;
+                        streamed_cur_nso_raw_.resize(static_cast<std::size_t>(streamed_cur_nso_file_->GetSize()));
+                        streamed_cur_nso_read_off_ = 0;
+                    }
+
+                    const std::size_t total_sz = streamed_cur_nso_raw_.size();
+                    while (streamed_cur_nso_read_off_ < total_sz) {
+                        const std::size_t chunk = std::min(kNsoReadChunk, total_sz - streamed_cur_nso_read_off_);
+                        const std::size_t got = streamed_cur_nso_file_->Read(
+                            streamed_cur_nso_read_off_,
+                            streamed_cur_nso_raw_.data() + streamed_cur_nso_read_off_,
+                            chunk);
+                        if (blob_coord_->HasPendingRead()) return 2;
+                        if (got == 0) {
+                            cleanup_temp();
+                            streamed_stage_ = StreamedLoadStage::Idle;
+                            last_error_ = "Unexpected EOF reading ExeFS NSO: " + streamed_cur_nso_name_;
+                            return 0;
+                        }
+                        streamed_cur_nso_read_off_ += got;
+                    }
+
+                    runtime::fs::LoadedNso parsed;
+                    if (!runtime::fs::ParseNso(streamed_cur_nso_name_, streamed_cur_nso_raw_, parsed)) {
+                        cleanup_temp();
+                        streamed_stage_ = StreamedLoadStage::Idle;
+                        last_error_ = "Failed to parse ExeFS NSO: " + streamed_cur_nso_name_;
+                        return 0;
+                    }
+                    streamed_loaded_nsos_.push_back(std::move(parsed));
+                    streamed_raw_nsos_.push_back(std::move(streamed_cur_nso_raw_));
+                    streamed_cur_nso_file_.reset();
+                    streamed_cur_nso_name_.clear();
+                    streamed_cur_nso_raw_.clear();
+                    streamed_cur_nso_read_off_ = 0;
+                    ++streamed_nso_order_idx_;
+                }
+
+                if (streamed_loaded_nsos_.empty()) {
+                    cleanup_temp();
+                    streamed_stage_ = StreamedLoadStage::Idle;
+                    last_error_ = "Failed to load ExeFS NSOs (streamed)";
+                    return 0;
+                }
+                streamed_stage_ = StreamedLoadStage::OpenRomFs;
+                break;
+            }
+            case StreamedLoadStage::OpenRomFs: {
+                auto romfs_storage = nsp_.OpenRomFsStorage();
+                if (blob_coord_->HasPendingRead()) return 2;
+                streamed_romfs_storage_ = std::move(romfs_storage);
+                streamed_stage_ = streamed_romfs_storage_
+                    ? StreamedLoadStage::MountRomFs
+                    : StreamedLoadStage::Finalize;
+                break;
+            }
+            case StreamedLoadStage::MountRomFs: {
+                services_.MountRomFs(streamed_romfs_storage_);
+                if (blob_coord_->HasPendingRead()) return 2;
+                streamed_stage_ = StreamedLoadStage::Finalize;
+                break;
+            }
+            case StreamedLoadStage::Finalize: {
+                const bool ok = LoadLoadedNsosAndLink(
+                    streamed_loaded_nsos_, streamed_raw_nsos_, nsp_.ProgramId(), streamed_stack_size_);
+                cleanup_temp();
+                if (!ok) {
+                    streamed_stage_ = StreamedLoadStage::Idle;
+                    return 0;
+                }
+                streamed_stage_ = StreamedLoadStage::Done;
+                return 1;
+            }
+            case StreamedLoadStage::Done:
+                return 1;
+            case StreamedLoadStage::Idle:
+            default:
+                last_error_ = "Invalid streamed NSP load stage";
+                return 0;
+        }
+    }
 }
 
 bool WasmNxEmulator::LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,

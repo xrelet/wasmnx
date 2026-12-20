@@ -53,14 +53,17 @@ bool RomFs::Open(std::shared_ptr<IStorage> storage) {
 
     body_offset_ = static_cast<u64>(hdr.body_offset);
     dir_entries_.resize(static_cast<std::size_t>(hdr.dir_entry_size));
-    file_entries_.resize(static_cast<std::size_t>(hdr.file_entry_size));
-
     if (!dir_entries_.empty() &&
         storage_->Read(static_cast<u64>(hdr.dir_entry_offset), dir_entries_.data(), dir_entries_.size()) != dir_entries_.size()) {
+        dir_entries_.clear();
         return false;
     }
+
+    file_entries_.resize(static_cast<std::size_t>(hdr.file_entry_size));
     if (!file_entries_.empty() &&
         storage_->Read(static_cast<u64>(hdr.file_entry_offset), file_entries_.data(), file_entries_.size()) != file_entries_.size()) {
+        dir_entries_.clear();
+        file_entries_.clear();
         return false;
     }
 

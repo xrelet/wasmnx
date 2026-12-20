@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "runtime/fs/storage.hpp"
 #include "runtime/host_helpers.hpp"
 
 namespace wasmnx::runtime {
@@ -1123,7 +1124,14 @@ Result HorizonKernel::HandleControlCommand(KClientSession& session, const Parsed
     }
 }
 
+bool HorizonKernel::HasPendingBlobRead() const {
+    return blob_coord_ && blob_coord_->HasPendingRead();
+}
+
 Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size) {
+    if (blob_coord_) {
+        blob_coord_->ClearPending();
+    }
     if (msg_buf_size < 0x20 || msg_buf_size > 0x10000) {
         return svc_result::kInvalidSize;
     }
@@ -1211,6 +1219,11 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
     } else {
         IpcContext ipc_ctx{*this, memory_, *session, req, resp};
         resp.result = target->HandleCommand(ipc_ctx);
+        if (HasPendingBlobRead()) {
+            // Abort without writing IPC response so guest TLS/user buffer remains
+            // intact for RetryPendingSvc after the host feeds the missing chunk.
+            return svc_result::kSuccess;
+        }
         if (trace_ipc_) {
             u64 arg0 = req.raw_data.size() >= 8 ? req.ReadArgOr<u64>(0, 0)
                                                 : static_cast<u64>(req.ReadArgOr<u32>(0, 0));
@@ -1233,7 +1246,14 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
 void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
     Handle session_handle = static_cast<Handle>(ctx->x[0]);
     VAddr tls_va = ctx->tpidrro_el0;
+    current_pending_read_progress_ = 0;
     Result r = HandleSyncRequest(session_handle, tls_va, 0x100);
+    if (HasPendingBlobRead()) {
+        std::lock_guard lock(mutex_);
+        pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
+            session_handle, tls_va, 0x100, false, current_pending_read_progress_};
+        return;
+    }
     ctx->x[0] = r.raw;
     ClearCallerRegs(ctx, 1);
 }
@@ -1242,9 +1262,47 @@ void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
     VAddr buf_addr = ctx->x[0];
     u64 buf_size = ctx->x[1];
     Handle session_handle = static_cast<Handle>(ctx->x[2]);
+    current_pending_read_progress_ = 0;
     Result r = HandleSyncRequest(session_handle, buf_addr, buf_size);
+    if (HasPendingBlobRead()) {
+        std::lock_guard lock(mutex_);
+        pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
+            session_handle, buf_addr, buf_size, true, current_pending_read_progress_};
+        return;
+    }
     ctx->x[0] = r.raw;
     ClearCallerRegs(ctx, 1);
+}
+
+bool HorizonKernel::RetryPendingSvc(abi::CpuContext* ctx) {
+    if (!ctx) return false;
+    if (blob_coord_) {
+        blob_coord_->ClearPending();
+    }
+    PendingBlobSvc pending{};
+    {
+        std::lock_guard lock(mutex_);
+        auto it = pending_svc_by_slot_.find(ctx->thread_id);
+        if (it == pending_svc_by_slot_.end()) {
+            return false;
+        }
+        pending = it->second;
+    }
+    current_pending_read_progress_ = pending.read_progress;
+    Result r = HandleSyncRequest(pending.session_handle, pending.msg_buf_va, pending.msg_buf_size);
+    if (HasPendingBlobRead()) {
+        std::lock_guard lock(mutex_);
+        pending_svc_by_slot_[ctx->thread_id].read_progress = current_pending_read_progress_;
+        return true;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        pending_svc_by_slot_.erase(ctx->thread_id);
+    }
+    current_pending_read_progress_ = 0;
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+    return true;
 }
 
 void HorizonKernel::SvcGetProcessId(abi::CpuContext* ctx) {
@@ -1280,6 +1338,18 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
     u32 reason = static_cast<u32>(ctx->x[0]);
     constexpr u32 kNotificationOnly = 0x80000000u;
     if ((reason & kNotificationOnly) == 0) {
+        u32 result_code = 0;
+        if (ctx->x[1] != 0 && ctx->x[2] >= 4) {
+            memory_.ReadBytes(ctx->x[1], &result_code, sizeof(result_code));
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[svcBreak] reason=0x%x pc=0x%llx lr=0x%llx result=0x%x",
+                      reason,
+                      static_cast<unsigned long long>(ctx->pc),
+                      static_cast<unsigned long long>(ctx->x[30]),
+                      result_code);
+        AppendLog(buf);
         ctx->halt_reason = static_cast<u32>(abi::HaltReason::Break);
     }
     ClearCallerRegs(ctx, 0);

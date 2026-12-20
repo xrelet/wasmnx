@@ -18,6 +18,10 @@
 
 namespace wasmnx::runtime {
 
+namespace fs {
+class BlobReadCoordinator;
+}  // namespace fs
+
 // Horizon OS HLE Kernel + SVC Dispatcher
 class HorizonKernel {
 public:
@@ -67,6 +71,18 @@ public:
 
     // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
     Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size);
+
+    // On-demand streaming blob read coordinator (owned by WasmNxEmulator)
+    void SetBlobCoordinator(fs::BlobReadCoordinator* coord) { blob_coord_ = coord; }
+    fs::BlobReadCoordinator* BlobCoordinator() const { return blob_coord_; }
+    bool HasPendingBlobRead() const;
+
+    // Resumable chunked read progress for the currently executing HandleSyncRequest
+    u64 CurrentPendingReadProgress() const { return current_pending_read_progress_; }
+    void SetCurrentPendingReadProgress(u64 bytes_done) { current_pending_read_progress_ = bytes_done; }
+
+    // Re-execute a suspended svcSendSyncRequest / svcSendSyncRequestWithUserBuffer after host feeds a blob chunk
+    bool RetryPendingSvc(abi::CpuContext* ctx);
 
     // Pseudo-handle aware object lookup
     std::shared_ptr<KAutoObject> ResolveHandle(const abi::CpuContext* ctx, Handle handle) const;
@@ -145,6 +161,17 @@ private:
     std::vector<std::string> logs_;
     LogCallback log_callback_;
     bool trace_ipc_ = false;
+
+    struct PendingBlobSvc {
+        Handle session_handle = kInvalidHandle;
+        VAddr msg_buf_va = 0;
+        u64 msg_buf_size = 0;
+        bool is_user_buf = false;
+        u64 read_progress = 0;
+    };
+    fs::BlobReadCoordinator* blob_coord_ = nullptr;
+    u64 current_pending_read_progress_ = 0;
+    std::unordered_map<u32, PendingBlobSvc> pending_svc_by_slot_;
 
     mutable std::recursive_mutex mutex_;
 };

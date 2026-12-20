@@ -18,7 +18,6 @@ import {
   GuestMemorySpace,
   HID_SHMEM_OFFSET,
   parseNsoHeader,
-  parsePfs0Header,
   probeWasm64SharedMemory,
   probeWasmSimd,
 } from './memory_layout';
@@ -219,6 +218,20 @@ interface WasmNxEmulatorModule {
     prodKeysPtr: bigint,
     titleKeysPtr: bigint,
   ): number;
+  _wasmnx_emu_begin_load_nsp_streamed?(
+    baseSize: bigint,
+    updateSize: bigint,
+    prodKeysPtr: bigint,
+    titleKeysPtr: bigint,
+  ): number;
+  _wasmnx_emu_step_load_nsp_streamed?(): number;
+  _wasmnx_emu_blob_pending?(): number;
+  _wasmnx_emu_blob_pending_id?(): number;
+  _wasmnx_emu_blob_pending_offset?(): bigint;
+  _wasmnx_emu_blob_pending_size?(): number;
+  _wasmnx_emu_blob_staging_ptr?(size: number): bigint;
+  _wasmnx_emu_blob_feed_chunk?(blobId: number, offset: bigint, actualSize: number): number;
+  _wasmnx_emu_retry_pending_svc?(ctxPtr: bigint): number;
   _wasmnx_emu_load_firmware(zipPtr: bigint, zipSize: bigint, prodKeysPtr: bigint): number;
   _wasmnx_emu_load_firmware_applet?(
     programId: bigint,
@@ -387,6 +400,8 @@ export class EmulatorHost {
   #libraryScanDetail: string | null = null;
   #pendingLaunchTitleId = 0n;
   #stagedNspPair: { baseFile: File; updateFile: File | null } | null = null;
+  #activeBlobs: Array<Blob | null> = [];
+  #inFlightBlobReads = new Map<string, Promise<Uint8Array>>();
 
   #workerPool: Worker[] = [];
   #activeWorkerAbortFns = new Set<() => void>();
@@ -1478,19 +1493,20 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
 
     try {
-      const arrayBuf = await file.arrayBuffer();
+      const headBuf = await file.slice(0, Math.min(file.size, 4096)).arrayBuffer();
       if (this.#isBootCancelled(gen)) return;
 
-      const bytes = new Uint8Array(arrayBuf);
-      const nsoHeader = parseNsoHeader(bytes);
-      const pfs0Entries = parsePfs0Header(bytes);
+      const headBytes = new Uint8Array(headBuf);
+      const nsoHeader = parseNsoHeader(headBytes);
 
       if (nsoHeader) {
+        const arrayBuf = await file.arrayBuffer();
+        if (this.#isBootCancelled(gen)) return;
         await this.#bootViaWasmNxEmulator(
           {
             kind: 'nso',
             name: file.name,
-            nsoBytes: bytes,
+            nsoBytes: new Uint8Array(arrayBuf),
           },
           gen,
           startedAtMs,
@@ -1498,7 +1514,10 @@ export class EmulatorHost {
         return;
       }
 
-      if (pfs0Entries) {
+      const pfs0Header = await readPfs0HeaderFromBlob(file);
+      if (this.#isBootCancelled(gen)) return;
+
+      if (pfs0Header) {
         if (!this.#prodKeysText) {
           this.#errorMessage = 'Add prod.keys before booting an NSP package.';
           this.#appendLog('SYS', 'warn', this.#errorMessage);
@@ -1508,12 +1527,21 @@ export class EmulatorHost {
         void this.#withScanExtractor((extractor) =>
           this.#titleLibrary.registerSingleLoadedNsp(file, null, extractor),
         ).then(() => this.#emitTelemetry());
+        this.#upsertModule({
+          fileName: file.name,
+          format: 'NSP',
+          buildIdHex: 'Base NSP',
+          sizeBytes: file.size,
+          status: 'loading',
+          compileMs: null,
+          detail: 'Streaming Base NSP on demand',
+        });
         await this.#bootViaWasmNxEmulator(
           {
             kind: 'nsp',
             name: file.name,
-            baseNsp: bytes,
-            updateNsp: new Uint8Array(0),
+            baseNsp: file,
+            updateNsp: null,
           },
           gen,
           startedAtMs,
@@ -1566,17 +1594,17 @@ export class EmulatorHost {
     const startedAtMs = performance.now();
     const title = updateFile ? `${baseFile.name} + ${updateFile.name}` : baseFile.name;
     this.#errorMessage = null;
-    this.#loadingMessage = `Reading ${title}...`;
+    this.#loadingMessage = `Streaming ${title}...`;
     this.#bootProgress = {
       active: true,
       title,
       phase: 'reading',
       detail: updateFile
-        ? `Reading Base (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB) and Update (${(
+        ? `Preparing Base (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB) and Update (${(
             updateFile.size /
             (1024 * 1024)
-          ).toFixed(1)} MiB)...`
-        : `Reading ${baseFile.name} (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB)...`,
+          ).toFixed(1)} MiB) for on-demand streaming...`
+        : `Preparing ${baseFile.name} (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB) for on-demand streaming...`,
       percent: 6,
       startedAtMs,
       modules: [],
@@ -1586,39 +1614,22 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
 
     try {
-      const baseBytes = new Uint8Array(await baseFile.arrayBuffer());
-      if (this.#isBootCancelled(gen)) return;
-
-      let updateBytes: Uint8Array = new Uint8Array(0);
-      if (updateFile) {
-        this.#bootProgress = {
-          ...this.#bootProgress,
-          detail: `Reading update package ${updateFile.name}...`,
-          percent: 10,
-        };
-        this.#emitTelemetry();
-        await this.#nextPaint();
-        if (this.#isBootCancelled(gen)) return;
-        updateBytes = new Uint8Array(await updateFile.arrayBuffer());
-        if (this.#isBootCancelled(gen)) return;
-      }
-
       this.#upsertModule({
         fileName: baseFile.name,
         format: 'NSP',
         buildIdHex: updateFile ? 'Base + Update' : 'Base NSP',
-        sizeBytes: baseBytes.byteLength + updateBytes.byteLength,
+        sizeBytes: baseFile.size + (updateFile?.size ?? 0),
         status: 'loading',
         compileMs: null,
-        detail: updateFile ? `Loading Base + ${updateFile.name}` : 'Loading Base NSP',
+        detail: updateFile ? `Streaming Base + ${updateFile.name}` : 'Streaming Base NSP on demand',
       });
 
       await this.#bootViaWasmNxEmulator(
         {
           kind: 'nsp',
           name: baseFile.name,
-          baseNsp: baseBytes,
-          updateNsp: updateBytes,
+          baseNsp: baseFile,
+          updateNsp: updateFile,
         },
         gen,
         startedAtMs,
@@ -1863,10 +1874,116 @@ export class EmulatorHost {
     });
   }
 
+  #readBlobSlice(blobId: number, offset: bigint, size: number): Promise<Uint8Array> {
+    const blob = this.#activeBlobs[blobId] ?? null;
+    if (!blob) {
+      return Promise.reject(new Error(`Missing active NSP blob #${blobId} for streamed read.`));
+    }
+    if (size <= 0) {
+      return Promise.resolve(new Uint8Array(0));
+    }
+    const start = Number(offset);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= blob.size) {
+      return Promise.resolve(new Uint8Array(0));
+    }
+    const end = Math.min(blob.size, start + size);
+    const key = `${blobId}:${start}:${end}`;
+    const existing = this.#inFlightBlobReads.get(key);
+    if (existing) {
+      return existing;
+    }
+    const promise = blob
+      .slice(start, end)
+      .arrayBuffer()
+      .then((buf) => new Uint8Array(buf))
+      .finally(() => {
+        if (this.#inFlightBlobReads.get(key) === promise) {
+          this.#inFlightBlobReads.delete(key);
+        }
+      });
+    this.#inFlightBlobReads.set(key, promise);
+    return promise;
+  }
+
+  #feedBlobChunk(
+    emu: WasmNxEmulatorModule,
+    blobId: number,
+    offset: bigint,
+    chunk: Uint8Array,
+  ): void {
+    const actualSize = chunk.byteLength;
+    if (actualSize > 0) {
+      const stagingPtr = Number(emu._wasmnx_emu_blob_staging_ptr!(actualSize));
+      if (!stagingPtr) {
+        throw new Error(`Failed to allocate ${actualSize} B blob staging buffer in WASM.`);
+      }
+      new Uint8Array(emu.wasmMemory.buffer, stagingPtr, actualSize).set(chunk);
+    }
+    if (emu._wasmnx_emu_blob_feed_chunk!(blobId, offset, actualSize) !== 1) {
+      const reason = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error()));
+      throw new Error(`wasmnx_emu_blob_feed_chunk failed: ${reason}`);
+    }
+  }
+
+  async #fulfillPendingBlobRead(emu: WasmNxEmulatorModule): Promise<number> {
+    const blobId = emu._wasmnx_emu_blob_pending_id!();
+    const offset = emu._wasmnx_emu_blob_pending_offset!();
+    const size = emu._wasmnx_emu_blob_pending_size!();
+    const chunk = await this.#readBlobSlice(blobId, offset, size);
+    if (this.#emu !== emu || this.#emuStopRequested) {
+      return 0;
+    }
+    if (size > 0 && chunk.byteLength === 0) {
+      throw new Error(
+        `Unexpected EOF reading NSP blob #${blobId} at offset 0x${offset.toString(16)}.`,
+      );
+    }
+    this.#feedBlobChunk(emu, blobId, offset, chunk);
+    return chunk.byteLength;
+  }
+
+  async #drainPendingBlobSvc(emu: WasmNxEmulatorModule, ctxBig: bigint): Promise<void> {
+    // Capture the first pending request synchronously before yielding to async I/O.
+    let blobId = emu._wasmnx_emu_blob_pending_id!();
+    let offset = emu._wasmnx_emu_blob_pending_offset!();
+    let size = emu._wasmnx_emu_blob_pending_size!();
+
+    while (!this.#emuStopRequested && this.#emu === emu) {
+      let chunk: Uint8Array;
+      try {
+        chunk = await this.#readBlobSlice(blobId, offset, size);
+      } catch (err) {
+        this.#appendLog('SVC', 'error', `Streamed RomFS read failed: ${this.#formatError(err)}`);
+        break;
+      }
+      if (this.#emuStopRequested || this.#emu !== emu) {
+        return;
+      }
+      if (size > 0 && chunk.byteLength === 0) {
+        this.#appendLog(
+          'SVC',
+          'error',
+          `Streamed RomFS read hit unexpected EOF on blob #${blobId} at offset 0x${offset.toString(16)}.`,
+        );
+        break;
+      }
+      this.#feedBlobChunk(emu, blobId, offset, chunk);
+      const retried = emu._wasmnx_emu_retry_pending_svc!(ctxBig);
+      if (retried === 0 || emu._wasmnx_emu_blob_pending!() === 0) {
+        break;
+      }
+      // Capture the next pending request synchronously before the next async read.
+      blobId = emu._wasmnx_emu_blob_pending_id!();
+      offset = emu._wasmnx_emu_blob_pending_offset!();
+      size = emu._wasmnx_emu_blob_pending_size!();
+    }
+    this.#emuSliceStartMs = performance.now();
+  }
+
   async #bootViaWasmNxEmulator(
     target:
       | { kind: 'nso'; name: string; nsoBytes: Uint8Array }
-      | { kind: 'nsp'; name: string; baseNsp: Uint8Array; updateNsp: Uint8Array }
+      | { kind: 'nsp'; name: string; baseNsp: Blob; updateNsp: Blob | null }
       | { kind: 'applet'; name: string; programId: bigint },
     gen: number,
     startedAtMs: number,
@@ -2025,27 +2142,109 @@ export class EmulatorHost {
       await this.#registerVgcTitlesOnEmulator(emu);
       if (this.#isBootCancelled(gen)) return;
     } else {
-      const basePtr = this.#allocBytes(emu, target.baseNsp);
-      const updPtr = this.#allocBytes(emu, target.updateNsp);
-      const pkPtr = this.#allocCString(emu, this.#prodKeysText);
-      const tkPtr = this.#allocCString(emu, this.#titleKeysText);
+      this.#activeBlobs = [target.baseNsp, target.updateNsp];
       const tLoad = performance.now();
-      const ok = emu._wasmnx_emu_load_nsp(
-        BigInt(basePtr),
-        BigInt(target.baseNsp.byteLength),
-        BigInt(updPtr),
-        BigInt(target.updateNsp.byteLength),
-        BigInt(pkPtr),
-        BigInt(tkPtr),
-      );
-      emu._free(basePtr);
-      if (updPtr !== 0) emu._free(updPtr);
-      emu._free(pkPtr);
-      emu._free(tkPtr);
-      this.#recordPhaseTiming('load_nsp', performance.now() - tLoad);
-      if (ok !== 1) {
-        throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
+      const supportsStreamed =
+        typeof emu._wasmnx_emu_begin_load_nsp_streamed === 'function' &&
+        typeof emu._wasmnx_emu_step_load_nsp_streamed === 'function' &&
+        typeof emu._wasmnx_emu_blob_pending_id === 'function' &&
+        typeof emu._wasmnx_emu_blob_pending_offset === 'function' &&
+        typeof emu._wasmnx_emu_blob_pending_size === 'function' &&
+        typeof emu._wasmnx_emu_blob_staging_ptr === 'function' &&
+        typeof emu._wasmnx_emu_blob_feed_chunk === 'function';
+
+      if (supportsStreamed) {
+        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+        const tkPtr = this.#allocCString(emu, this.#titleKeysText);
+        let beginOk = 0;
+        try {
+          beginOk = emu._wasmnx_emu_begin_load_nsp_streamed!(
+            BigInt(target.baseNsp.size),
+            BigInt(target.updateNsp?.size ?? 0),
+            BigInt(pkPtr),
+            BigInt(tkPtr),
+          );
+        } finally {
+          emu._free(pkPtr);
+          emu._free(tkPtr);
+        }
+        if (beginOk !== 1) {
+          throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
+        }
+
+        let chunksRead = 0;
+        let bytesStreamed = 0;
+        let lastUiUpdateMs = performance.now();
+        while (true) {
+          if (this.#isBootCancelled(gen) || this.#emu !== emu) return;
+          const st = emu._wasmnx_emu_step_load_nsp_streamed!();
+          if (st === 1) {
+            break;
+          }
+          if (st === 2) {
+            const gotBytes = await this.#fulfillPendingBlobRead(emu);
+            if (this.#isBootCancelled(gen) || this.#emu !== emu) return;
+            chunksRead += 1;
+            bytesStreamed += gotBytes;
+            const now = performance.now();
+            if (now - lastUiUpdateMs >= 80) {
+              lastUiUpdateMs = now;
+              this.#bootProgress = {
+                ...this.#bootProgress,
+                phase: 'decrypting',
+                detail: `Streaming NSP boot data (${(bytesStreamed / (1024 * 1024)).toFixed(
+                  1,
+                )} MiB read across ${chunksRead} blocks)...`,
+                percent: Math.min(18, 16 + Math.floor(chunksRead / 8)),
+              };
+              this.#emitTelemetry();
+            }
+            continue;
+          }
+          throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
+        }
+        this.#appendLog(
+          'SYS',
+          'info',
+          `Streamed NSP boot data (${(bytesStreamed / (1024 * 1024)).toFixed(
+            1,
+          )} MiB across ${chunksRead} blocks of ${(
+            (target.baseNsp.size + (target.updateNsp?.size ?? 0)) /
+            (1024 * 1024)
+          ).toFixed(1)} MiB total).`,
+        );
+      } else {
+        const baseBytes = new Uint8Array(await target.baseNsp.arrayBuffer());
+        if (this.#isBootCancelled(gen) || this.#emu !== emu) return;
+        const updateBytes = target.updateNsp
+          ? new Uint8Array(await target.updateNsp.arrayBuffer())
+          : new Uint8Array(0);
+        if (this.#isBootCancelled(gen) || this.#emu !== emu) return;
+        const basePtr = this.#allocBytes(emu, baseBytes);
+        const updPtr = this.#allocBytes(emu, updateBytes);
+        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+        const tkPtr = this.#allocCString(emu, this.#titleKeysText);
+        let ok = 0;
+        try {
+          ok = emu._wasmnx_emu_load_nsp(
+            BigInt(basePtr),
+            BigInt(baseBytes.byteLength),
+            BigInt(updPtr),
+            BigInt(updateBytes.byteLength),
+            BigInt(pkPtr),
+            BigInt(tkPtr),
+          );
+        } finally {
+          emu._free(basePtr);
+          if (updPtr !== 0) emu._free(updPtr);
+          emu._free(pkPtr);
+          emu._free(tkPtr);
+        }
+        if (ok !== 1) {
+          throw new Error(emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())));
+        }
       }
+      this.#recordPhaseTiming('load_nsp', performance.now() - tLoad);
     }
 
     const modCount = emu._wasmnx_emu_module_count();
@@ -2339,7 +2538,27 @@ export class EmulatorHost {
           }
           return undefined;
         };
-        if (imm === 0x21 && emu._wasmnx_emu_video_pending_count() > 0) {
+        if (
+          (imm === 0x21 || imm === 0x22) &&
+          typeof emu._wasmnx_emu_blob_pending === 'function' &&
+          emu._wasmnx_emu_blob_pending() !== 0
+        ) {
+          return this.#drainPendingBlobSvc(emu, ctxBig).then(() => {
+            if (this.#emuStopRequested) {
+              if (this.#emu === emu) {
+                getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+              }
+              return undefined;
+            }
+            if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
+              return this.#videoBridge
+                .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly())
+                .then(() => maybePark());
+            }
+            return maybePark();
+          });
+        }
+        if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
           return this.#videoBridge
             .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly())
             .then(() => maybePark());
@@ -2740,6 +2959,8 @@ export class EmulatorHost {
   stopGuestThreads(): void {
     this.#emuStopRequested = true;
     this.#pendingLaunchTitleId = 0n;
+    this.#activeBlobs = [];
+    this.#inFlightBlobReads.clear();
     this.#wakeAllParked(1);
     this.#videoBridge.dispose();
     if (this.#emu) {

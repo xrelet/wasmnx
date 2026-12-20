@@ -573,6 +573,58 @@ private:
     const char* name_;
 };
 
+class EctxContextRegistrarService final : public IService {
+public:
+    const char* Name() const override { return "ectx::IContextRegistrar"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // Complete(u32 unk, InBuffer context_bytes) -> out u32 unk
+                auto data = ctx.ReadInAutoBuffer(0);
+                if (!data.empty()) {
+                    std::string printable;
+                    printable.reserve(std::min<std::size_t>(data.size(), 160));
+                    for (u8 ch : data) {
+                        if (ch >= 0x20 && ch <= 0x7e) {
+                            printable.push_back(static_cast<char>(ch));
+                            if (printable.size() >= 160) break;
+                        } else if (!printable.empty() && printable.back() != ' ') {
+                            printable.push_back(' ');
+                        }
+                    }
+                    if (printable.size() >= 4) {
+                        ctx.kernel.AppendLog("[ectx:aw] " + printable);
+                    }
+                }
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
+class EctxWriterService final : public IService {
+public:
+    explicit EctxWriterService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // CreateContextRegistrar -> IContextRegistrar
+                return ctx.PushInterface(std::make_shared<EctxContextRegistrarService>());
+            case 1:  // CommitContext
+            case 2:  // RemoveContext
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+};
+
 class BcatUserCreatorService final : public IService {
 public:
     const char* Name() const override { return "bcat:u"; }
@@ -608,6 +660,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("caps:su",  []() { return std::make_shared<GenericStubService>("caps:su"); });
     kernel.RegisterService("csrng",    []() { return std::make_shared<GenericStubService>("csrng"); });
     kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
+    kernel.RegisterService("ectx:aw",  []() { return std::make_shared<EctxWriterService>("ectx:aw"); });
 
     if (services.AllowSystemAppletServices()) {
         kernel.RegisterService("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });
@@ -626,6 +679,8 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
         kernel.RegisterService("bsd:a",    []() { return std::make_shared<GenericStubService>("bsd:a"); });
         kernel.RegisterService("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
         kernel.RegisterService("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
+        kernel.RegisterService("ectx:w",   []() { return std::make_shared<EctxWriterService>("ectx:w"); });
+        kernel.RegisterService("ectx:r",   []() { return std::make_shared<GenericStubService>("ectx:r"); });
     }
 }
 

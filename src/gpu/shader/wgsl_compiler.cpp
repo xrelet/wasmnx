@@ -171,6 +171,15 @@ public:
         out.header = header_;
         out.stage = opts_.stage;
 
+        if (opts_.stage != GpuShaderStage::Vertex &&
+            opts_.stage != GpuShaderStage::Fragment &&
+            opts_.stage != GpuShaderStage::Compute) {
+            // WebGPU does not support Geometry / Tessellation stages; return a valid minimal stub
+            out.success = true;
+            out.wgsl = EmitMinimalFallback();
+            return out;
+        }
+
         if (code_.size() < 16) {
             // Emit a minimal valid fallback shader if code section is empty/tiny
             out.success = true;
@@ -470,13 +479,14 @@ private:
                         for (u32 e = 0; e < count; ++e) {
                             MarkReg(rd + e);
                             const u32 attr = off / 4u + e;
-                            if (attr >= 32 && attr < 160) {
+                            if (attr >= 32 && attr < 160 &&
+                                (opts_.stage == GpuShaderStage::Vertex || opts_.stage == GpuShaderStage::Fragment)) {
                                 input_attr_mask_ |= (1u << ((attr - 32u) / 4u));
-                            } else if (attr == 191) {
+                            } else if (attr == 191 && opts_.stage == GpuShaderStage::Vertex) {
                                 uses_vertex_id_ = true;
-                            } else if (attr == 190) {
+                            } else if (attr == 190 && opts_.stage == GpuShaderStage::Vertex) {
                                 uses_instance_id_ = true;
-                            } else if (attr >= 28 && attr <= 31) {
+                            } else if (attr >= 28 && attr <= 31 && opts_.stage == GpuShaderStage::Fragment) {
                                 uses_frag_coord_ = true;
                             }
                         }
@@ -489,7 +499,7 @@ private:
                         for (u32 e = 0; e < count; ++e) {
                             MarkReg(rd + e);
                             const u32 attr = off / 4u + e;
-                            if (attr >= 32 && attr < 160) {
+                            if (attr >= 32 && attr < 160 && opts_.stage == GpuShaderStage::Vertex) {
                                 output_attr_mask_ |= (1u << ((attr - 32u) / 4u));
                             }
                         }
@@ -500,11 +510,13 @@ private:
                         const u32 attr = static_cast<u32>(ExtractBits<30, 8>(raw));
                         const u32 mode = static_cast<u32>(ExtractBits<54, 2>(raw));
                         if (mode == 1) MarkReg(rb);
-                        if (attr >= 32 && attr < 160) {
-                            input_attr_mask_ |= (1u << ((attr - 32u) / 4u));
-                            if (mode == 1) uses_frag_coord_ = true;
-                        } else if (attr >= 28 && attr <= 31) {
-                            uses_frag_coord_ = true;
+                        if (opts_.stage == GpuShaderStage::Fragment) {
+                            if (attr >= 32 && attr < 160) {
+                                input_attr_mask_ |= (1u << ((attr - 32u) / 4u));
+                                if (mode == 1) uses_frag_coord_ = true;
+                            } else if (attr >= 28 && attr <= 31) {
+                                uses_frag_coord_ = true;
+                            }
                         }
                         break;
                     }
@@ -1272,10 +1284,14 @@ private:
                 const u32 count = sz + 1u;
                 for (u32 e = 0; e < count; ++e) {
                     const u32 attr = off / 4u + e;
-                    if (attr >= 32 && attr < 160) {
+                    if (attr >= 32 && attr < 160 && opts_.stage == GpuShaderStage::Vertex) {
                         const u32 loc = (attr - 32u) / 4u;
                         const u32 comp = (attr - 32u) % 4u;
                         EmitRegWriteF32(os, ind, rd + e, "in.attr" + std::to_string(loc) + "." + CompChar(comp));
+                    } else if (attr >= 32 && attr < 160 && opts_.stage == GpuShaderStage::Fragment) {
+                        const u32 loc = (attr - 32u) / 4u;
+                        const u32 comp = (attr - 32u) % 4u;
+                        EmitRegWriteF32(os, ind, rd + e, "in.v" + std::to_string(loc) + "." + CompChar(comp));
                     } else if (attr == 191 && opts_.stage == GpuShaderStage::Vertex) {
                         EmitRegWriteU32(os, ind, rd + e, "in.vertex_id");
                     } else if (attr == 190 && opts_.stage == GpuShaderStage::Vertex) {
@@ -1313,23 +1329,25 @@ private:
                 const bool sat = ExtractBits<51, 1>(raw) != 0;
                 const u32 interp_mode = static_cast<u32>(ExtractBits<54, 2>(raw));
                 std::string val = "0.0";
-                if (attr >= 28 && attr <= 31) {
-                    val = "in.frag_coord." + CompChar(attr - 28u);
-                } else if (attr >= 32 && attr < 160) {
-                    const u32 loc = (attr - 32u) / 4u;
-                    const u32 comp = (attr - 32u) % 4u;
-                    val = "in.v" + std::to_string(loc) + "." + CompChar(comp);
-                    if (header_.valid) {
-                        const auto imap = header_.PsGenericInputMap(loc);
-                        if (imap[comp] == PixelImap::Perspective && interp_mode == 1) {
+                if (opts_.stage == GpuShaderStage::Fragment) {
+                    if (attr >= 28 && attr <= 31) {
+                        val = "in.frag_coord." + CompChar(attr - 28u);
+                    } else if (attr >= 32 && attr < 160) {
+                        const u32 loc = (attr - 32u) / 4u;
+                        const u32 comp = (attr - 32u) % 4u;
+                        val = "in.v" + std::to_string(loc) + "." + CompChar(comp);
+                        if (header_.valid) {
+                            const auto imap = header_.PsGenericInputMap(loc);
+                            if (imap[comp] == PixelImap::Perspective && interp_mode == 1) {
+                                val = "(" + val + " * in.frag_coord.w)";
+                            }
+                        } else if (interp_mode == 1) {
                             val = "(" + val + " * in.frag_coord.w)";
                         }
-                    } else if (interp_mode == 1) {
-                        val = "(" + val + " * in.frag_coord.w)";
                     }
-                }
-                if (interp_mode == 1) {
-                    val = "(" + val + " * " + RegF32(rb) + ")";
+                    if (interp_mode == 1) {
+                        val = "(" + val + " * " + RegF32(rb) + ")";
+                    }
                 }
                 EmitRegWriteF32(os, ind, rd, ApplySat(val, sat));
                 break;
@@ -2273,6 +2291,11 @@ private:
 
     std::string EmitWgsl() {
         std::ostringstream os;
+
+        if (opts_.stage == GpuShaderStage::Fragment) {
+            // Maxwell permits implicit derivatives (textureSample) in non-uniform fragment control flow.
+            os << "diagnostic(off, derivative_uniformity);\n";
+        }
 
         // 1. Bind Group 0: Uniform/Constant Buffers (@binding(0..15)) & Storage Buffers (@binding(16..23))
         for (u32 b = 0; b < 16; ++b) {

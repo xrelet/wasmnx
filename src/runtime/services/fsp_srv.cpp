@@ -34,10 +34,25 @@ public:
                 if (offset < 0 || size < 0) return fs_result::kInvalidOffset;
                 u64 out_cap = ctx.OutBufferSize(0);
                 u64 to_read = std::min<u64>(static_cast<u64>(size), out_cap);
-                if (to_read > 0 && storage_) {
-                    std::vector<u8> tmp(static_cast<std::size_t>(to_read), 0);
-                    storage_->Read(static_cast<u64>(offset), tmp.data(), tmp.size());
-                    ctx.WriteOutBuffer(tmp.data(), tmp.size(), 0);
+                if (to_read > 0 && storage_ && !ctx.req.recv_buffers.empty()) {
+                    const VAddr out_va = ctx.req.recv_buffers[0].address;
+                    if (out_va != 0) {
+                        constexpr std::size_t kChunkSize = 1ULL << 20;  // 1 MiB
+                        std::vector<u8> tmp(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                        u64 done = std::min<u64>(ctx.kernel.CurrentPendingReadProgress(), to_read);
+                        while (done < to_read) {
+                            const std::size_t chunk = static_cast<std::size_t>(
+                                std::min<u64>(to_read - done, tmp.size()));
+                            std::fill_n(tmp.begin(), chunk, static_cast<u8>(0));
+                            storage_->Read(static_cast<u64>(offset) + done, tmp.data(), chunk);
+                            if (ctx.kernel.HasPendingBlobRead()) {
+                                ctx.kernel.SetCurrentPendingReadProgress(done);
+                                return svc_result::kSuccess;
+                            }
+                            ctx.memory.WriteBytes(out_va + done, tmp.data(), chunk);
+                            done += chunk;
+                        }
+                    }
                 }
                 return svc_result::kSuccess;
             }
@@ -119,13 +134,33 @@ public:
                 i64 size = ctx.req.ReadArgOr<i64>(16);
                 if (offset < 0 || size < 0) return fs_result::kInvalidOffset;
                 u64 to_read = std::min<u64>(static_cast<u64>(size), ctx.OutBufferSize(0));
-                std::size_t got = 0;
-                if (to_read > 0 && storage_) {
-                    std::vector<u8> tmp(static_cast<std::size_t>(to_read));
-                    got = storage_->Read(static_cast<u64>(offset), tmp.data(), tmp.size());
-                    if (got > 0) ctx.WriteOutBuffer(tmp.data(), got, 0);
+                u64 done = 0;
+                if (to_read > 0 && storage_ && !ctx.req.recv_buffers.empty()) {
+                    const VAddr out_va = ctx.req.recv_buffers[0].address;
+                    if (out_va != 0) {
+                        constexpr std::size_t kChunkSize = 1ULL << 20;  // 1 MiB
+                        std::vector<u8> tmp(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                        done = std::min<u64>(ctx.kernel.CurrentPendingReadProgress(), to_read);
+                        while (done < to_read) {
+                            const std::size_t chunk = static_cast<std::size_t>(
+                                std::min<u64>(to_read - done, tmp.size()));
+                            const std::size_t got = storage_->Read(
+                                static_cast<u64>(offset) + done, tmp.data(), chunk);
+                            if (ctx.kernel.HasPendingBlobRead()) {
+                                ctx.kernel.SetCurrentPendingReadProgress(done);
+                                return svc_result::kSuccess;
+                            }
+                            if (got > 0) {
+                                ctx.memory.WriteBytes(out_va + done, tmp.data(), got);
+                                done += got;
+                            }
+                            if (got < chunk) {
+                                break;
+                            }
+                        }
+                    }
                 }
-                ctx.resp.Push<i64>(static_cast<i64>(got));
+                ctx.resp.Push<i64>(static_cast<i64>(done));
                 return svc_result::kSuccess;
             }
             case 1: return fs_result::kUnsupportedOperation;
