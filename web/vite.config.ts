@@ -1,4 +1,4 @@
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
 import { createDevNsoCapturePlugin } from './dev_nso_capture.mjs';
 
@@ -28,12 +28,25 @@ function crossOriginIsolationPlugin(): Plugin {
   };
 }
 
-export default defineConfig(({ command }) => {
+function siteUrlMetaPlugin(rawUrl: string): Plugin {
+  const origin = (rawUrl.trim() || 'https://wasmnx.pages.dev').replace(/\/+$/, '');
+  return {
+    name: 'wasmnx-site-url-meta',
+    transformIndexHtml(html) {
+      return html.replaceAll('__WASMNX_SITE_URL__', origin);
+    },
+  };
+}
+
+export default defineConfig(({ command, mode }) => {
   const isServe = command === 'serve';
   const httpsOptions = isServe ? loadOrCreateDevHttpsOptions() : null;
+  const env = loadEnv(mode, '.', '');
+  const siteUrl = env.WASMNX_SITE_URL || 'https://wasmnx.pages.dev';
 
   return {
     plugins: [
+      siteUrlMetaPlugin(siteUrl),
       crossOriginIsolationPlugin(),
       ...(isServe ? [createDevNsoCapturePlugin()] : []),
     ],

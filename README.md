@@ -41,10 +41,10 @@ Or via Docker Compose (`127.0.0.1:5173` over self-signed HTTPS):
 docker compose up -d --build
 ```
 
-Production build (`web/dist/`):
+Production build (`web/dist/`, set `WASMNX_SITE_URL` to override the canonical and OpenGraph base URL):
 
 ```bash
-pnpm run build:web
+WASMNX_SITE_URL=https://wasmnx.pages.dev pnpm run build:web
 ```
 
 ### Tests
