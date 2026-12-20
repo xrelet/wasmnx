@@ -1195,14 +1195,24 @@ bool ParseNso(std::span<const u8> nso_bytes, LoadedModule& out, std::string* err
 
     const u64 end_text = out.text_offset + out.text_size;
     const u64 end_ro = out.ro_offset + out.ro_size;
-    const u64 end_data_bss = out.data_offset + out.data_size + out.bss_size;
-    const u64 image_size = AlignUp(std::max({end_text, end_ro, end_data_bss, u64{0x1000}}), 0x1000);
-    if (image_size > (512ULL << 20)) {
-        if (err) *err = "NSO virtual image exceeds 512 MiB sanity limit";
+    const u64 end_data = out.data_offset + out.data_size;
+    const u64 end_data_bss = end_data + out.bss_size;
+    const u64 loaded_size = AlignUp(std::max({end_text, end_ro, end_data, u64{0x1000}}), 0x1000);
+    const u64 virtual_size = AlignUp(std::max({loaded_size, end_data_bss}), 0x1000);
+    if (loaded_size > (1024ULL << 20)) {
+        if (err) *err = "NSO loaded segments exceed 1 GiB sanity limit";
         return false;
     }
+    if (virtual_size > (4096ULL << 20)) {
+        if (err) *err = "NSO virtual image exceeds 4 GiB sanity limit";
+        return false;
+    }
+    out.virtual_size = virtual_size;
 
-    out.image.assign(static_cast<size_t>(image_size), 0);
+    // Avoid allocating hundreds of MiB of zero-filled .bss inside the recompiler;
+    // keep .bss in `out.image` only for small images (<= 16 MiB) used by standalone raw tests.
+    const u64 alloc_size = (virtual_size <= (16ULL << 20)) ? virtual_size : loaded_size;
+    out.image.assign(static_cast<size_t>(alloc_size), 0);
 
     auto load_segment = [&](const NsoSegmentHeader& seg, u32 comp_size, bool compressed,
                             const char* seg_name) -> bool {
@@ -1356,6 +1366,7 @@ bool ParseElf64(std::span<const u8> elf_bytes, LoadedModule& out, std::string* e
 
     const u64 base_vaddr = min_vaddr;
     const u64 image_size = AlignUp(max_vaddr - base_vaddr, 0x1000);
+    out.virtual_size = image_size;
     out.image.assign(static_cast<size_t>(image_size), 0);
 
     if (has_pt_load) {
@@ -1525,6 +1536,7 @@ LoadedModule LoadRawCode(std::span<const u8> code, std::string name) {
     mod.text_offset = 0;
     mod.text_size = code.size();
     const u64 image_size = AlignUp(std::max<u64>(code.size(), 0x1000), 0x1000);
+    mod.virtual_size = image_size;
     mod.image.assign(static_cast<size_t>(image_size), 0);
     if (!code.empty()) {
         std::memcpy(mod.image.data(), code.data(), code.size());

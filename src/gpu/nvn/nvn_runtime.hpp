@@ -118,6 +118,9 @@ struct NvnTextureInfo {
     u32 layer_size = 0;
     bool is_pitch = false;
     bool dirty_upload = false;
+    bool dirty_from_uncached_bind = false;
+    bool uploaded_once = false;
+    u64 last_upload_hash = 0;
     bool host_video_owned = false;
 };
 

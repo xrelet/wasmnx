@@ -115,6 +115,50 @@ test('compactProdKeysText preserves eticket_rsa_keypair (or extended kek fallbac
   assert.ok(resExt.rootKeyNames.includes('eticket_rsa_kek'));
 });
 
+test('KeyVault merges multiple console prod.keys dumps, keeping all unique eticket_rsa_keypairs and highest master_key', async () => {
+  const vault = new KeyVault();
+  await vault.init();
+
+  const makeConsoleDump = (maxGen, seed) => [
+    ...LIBHAC_DERIVATION_SOURCES.map((name, i) => `${name} = ${fakeHex(name === 'header_key_source' ? 32 : 16, i + 1)}`),
+    `master_key_${maxGen.toString(16).padStart(2, '0')} = ${fakeHex(16, 100 + maxGen)}`,
+    `eticket_rsa_keypair = ${fakeHex(528, seed)}`,
+  ].join('\n');
+
+  const r1 = await vault.saveProdKeys('switch_v1.keys', makeConsoleDump(0x10, 11));
+  assert.equal(r1.consoleKeypairCount, 1);
+  assert.equal(r1.addedConsoleKeypairs, 1);
+  assert.equal(r1.highestMasterKeyGen, 0x10);
+
+  const r2 = await vault.saveProdKeys('switch_oled.keys', makeConsoleDump(0x16, 22));
+  assert.equal(r2.consoleKeypairCount, 2);
+  assert.equal(r2.addedConsoleKeypairs, 1);
+  assert.equal(r2.highestMasterKeyGen, 0x16);
+
+  const r3 = await vault.saveProdKeys('switch_lite.keys', makeConsoleDump(0x12, 33));
+  assert.equal(r3.consoleKeypairCount, 3);
+  assert.equal(r3.addedConsoleKeypairs, 1);
+  assert.equal(r3.highestMasterKeyGen, 0x16);
+
+  // Duplicate console dump deduplicates cleanly
+  const rDup = await vault.saveProdKeys('switch_v1_copy.keys', makeConsoleDump(0x10, 11));
+  assert.equal(rDup.consoleKeypairCount, 3);
+  assert.equal(rDup.addedConsoleKeypairs, 0);
+
+  const r4 = await vault.saveProdKeys('switch_4.keys', makeConsoleDump(0x14, 44));
+  assert.equal(r4.consoleKeypairCount, 4);
+  assert.equal(r4.addedConsoleKeypairs, 1);
+  assert.ok(r4.compactedText.includes('eticket_rsa_keypair ='));
+  assert.ok(r4.compactedText.includes('eticket_rsa_keypair_01 ='));
+  assert.ok(r4.compactedText.includes('eticket_rsa_keypair_02 ='));
+  assert.ok(r4.compactedText.includes('eticket_rsa_keypair_03 ='));
+
+  const hydrated = await vault.loadHydrated();
+  assert.equal(hydrated.summary.consoleKeypairCount, 4);
+  assert.equal(hydrated.summary.highestMasterKeyGen, 0x16);
+  assert.equal(hydrated.summary.prodKeysFileNames.length, 5);
+});
+
 test('compactProdKeysText preserves explicit keys for stripped/partial keyfiles missing derivation sources', () => {
   const raw = [
     `header_key = ${fakeHex(32, 1)}`,

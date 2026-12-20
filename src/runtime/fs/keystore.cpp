@@ -145,21 +145,28 @@ bool KeyStore::LoadProdKeysText(std::string_view text) {
         } else if (name == "key_area_key_system_source") {
             Key128 k{};
             if (ParseHex(val, k.data(), 16)) key_area_key_sources_[2] = k;
-        } else if (name == "eticket_rsa_keypair") {
+        } else if (name == "eticket_rsa_keypair" ||
+                   (name.size() > 20 && name.substr(0, 20) == "eticket_rsa_keypair_")) {
             std::array<u8, 528> raw{};
             if (ParseHex(val, raw.data(), raw.size())) {
                 EticketRsaKeyPair kp{};
                 std::memcpy(kp.private_exp.data(), raw.data(), 256);
                 std::memcpy(kp.modulus.data(), raw.data() + 256, 256);
                 std::memcpy(kp.public_exp.data(), raw.data() + 512, 16);
-                eticket_rsa_keypair_ = kp;
+                AddEticketRsaKeyPair(kp);
             }
         } else if (name == "eticket_rsa_kek") {
             Key128 k{};
             if (ParseHex(val, k.data(), 16)) eticket_rsa_kek_ = k;
-        } else if (name == "eticket_extended_kek") {
+        } else if (name == "eticket_extended_kek" ||
+                   (name.size() > 21 && name.substr(0, 21) == "eticket_extended_kek_")) {
             std::array<u8, 576> raw{};
-            if (ParseHex(val, raw.data(), raw.size())) eticket_extended_kek_ = raw;
+            if (ParseHex(val, raw.data(), raw.size())) {
+                if (std::find(eticket_extended_keks_.begin(), eticket_extended_keks_.end(), raw) ==
+                    eticket_extended_keks_.end()) {
+                    eticket_extended_keks_.push_back(raw);
+                }
+            }
         } else if (ParseIndexedKey(name, "master_key_", idx)) {
             Key128 k{};
             if (ParseHex(val, k.data(), 16)) master_keys_[idx] = k;
@@ -320,17 +327,28 @@ void KeyStore::DeriveKeys() {
         }
     }
 
-    // Derive ETicket RSA-2048 keypair from eticket_extended_kek + eticket_rsa_kek when needed
-    if (!eticket_rsa_keypair_ && eticket_extended_kek_ && eticket_rsa_kek_) {
-        std::array<u8, 560> dec{};
-        Aes128CtrCrypt(*eticket_rsa_kek_, eticket_extended_kek_->data(),
-                       eticket_extended_kek_->data() + 16, dec.data(), dec.size());
-        EticketRsaKeyPair kp{};
-        std::memcpy(kp.private_exp.data(), dec.data(), 256);
-        std::memcpy(kp.modulus.data(), dec.data() + 256, 256);
-        std::memcpy(kp.public_exp.data(), dec.data() + 512, 16);
-        eticket_rsa_keypair_ = kp;
+    // Derive ETicket RSA-2048 keypairs from any loaded eticket_extended_kek_* + eticket_rsa_kek
+    if (eticket_rsa_kek_ && !eticket_extended_keks_.empty()) {
+        for (const auto& ext_kek : eticket_extended_keks_) {
+            std::array<u8, 560> dec{};
+            Aes128CtrCrypt(*eticket_rsa_kek_, ext_kek.data(),
+                           ext_kek.data() + 16, dec.data(), dec.size());
+            EticketRsaKeyPair kp{};
+            std::memcpy(kp.private_exp.data(), dec.data(), 256);
+            std::memcpy(kp.modulus.data(), dec.data() + 256, 256);
+            std::memcpy(kp.public_exp.data(), dec.data() + 512, 16);
+            AddEticketRsaKeyPair(kp);
+        }
     }
+}
+
+void KeyStore::AddEticketRsaKeyPair(const EticketRsaKeyPair& kp) {
+    for (const auto& existing : eticket_rsa_keypairs_) {
+        if (existing.modulus == kp.modulus) {
+            return;
+        }
+    }
+    eticket_rsa_keypairs_.push_back(kp);
 }
 
 std::optional<Key128> KeyStore::GetMasterKey(std::size_t gen) const {
@@ -379,18 +397,23 @@ bool KeyStore::ParseAndAddTicket(std::span<const u8> ticket_bytes) {
         // Common ticket: first 16 bytes of title_key_block are titlekek-encrypted title key
         std::memcpy(enc_title_key.data(), body + 0x040, 16);
     } else if (title_key_type == 1) {
-        // Personalized ticket: 256-byte RSA-2048-OAEP-SHA256 encrypted title key block
-        if (!eticket_rsa_keypair_) {
+        // Personalized ticket: try every registered console ETicket RSA-2048 keypair
+        if (eticket_rsa_keypairs_.empty()) {
             return false;
         }
         Rsa2048Block ciphertext{};
         std::memcpy(ciphertext.data(), body + 0x040, ciphertext.size());
-        std::size_t out_len = 0;
-        if (!Rsa2048OaepSha256Decrypt(ciphertext,
-                                      eticket_rsa_keypair_->private_exp,
-                                      eticket_rsa_keypair_->modulus,
-                                      enc_title_key.data(), enc_title_key.size(), out_len) ||
-            out_len != 16) {
+        bool decrypted = false;
+        for (const auto& kp : eticket_rsa_keypairs_) {
+            std::size_t out_len = 0;
+            if (Rsa2048OaepSha256Decrypt(ciphertext, kp.private_exp, kp.modulus,
+                                         enc_title_key.data(), enc_title_key.size(), out_len) &&
+                out_len == 16) {
+                decrypted = true;
+                break;
+            }
+        }
+        if (!decrypted) {
             return false;
         }
     } else {

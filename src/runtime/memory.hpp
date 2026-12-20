@@ -153,6 +153,8 @@ public:
     // Virtual mapping operations
     Result MapPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
                     MemoryAttribute attr = MemoryAttribute::None);
+    Result MapDemandZeroPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
+                              MemoryAttribute attr = MemoryAttribute::None);
     Result MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pages,
                             MemoryState state, MemoryPermission perm,
                             MemoryAttribute attr = MemoryAttribute::None);

@@ -170,6 +170,12 @@ bool GuestMemory::MaterializeDemandZeroLocked(VAddr page_va) {
     return true;
 }
 
+Result GuestMemory::MapDemandZeroPages(VAddr va, u64 size, MemoryState state,
+                                       MemoryPermission perm, MemoryAttribute attr) {
+    std::lock_guard lock(mutex_);
+    return MapDemandZeroPagesLocked(va, size, state, perm, attr);
+}
+
 Result GuestMemory::MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState state,
                                              MemoryPermission perm, MemoryAttribute attr) {
     if (!IsPageAligned(va)) return svc_result::kInvalidAddress;

@@ -2279,6 +2279,25 @@ void TestPersonalizedTicketRsaOaep() {
         CHECK(*got == expected_plain_tk);
     }
 
+    // 3c. Multi-console prod.keys: wrong console first, matching console second (eticket_rsa_keypair_01)
+    {
+        std::string wrong_n(kTestN);
+        wrong_n[10] = (wrong_n[10] == '0') ? '1' : '0';
+        const std::string wrong_kp_hex = std::string(kTestD) + wrong_n + "00010001000000000000000000000000";
+        const std::string right_kp_hex = std::string(kTestD) + std::string(kTestN) + "00010001000000000000000000000000";
+        const std::string prod_text =
+            "header_key = 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"
+            "titlekek_00 = " + tkek00_hex + "\n"
+            "eticket_rsa_keypair = " + wrong_kp_hex + "\n"
+            "eticket_rsa_keypair_01 = " + right_kp_hex + "\n";
+        fs::KeyStore ks;
+        CHECK(ks.LoadProdKeysText(prod_text));
+        CHECK(ks.ParseAndAddTicket(tik));
+        auto got = ks.GetTitleKey(rid, 0);
+        CHECK(got.has_value());
+        CHECK(*got == expected_plain_tk);
+    }
+
     std::printf("  PASS\n");
 }
 

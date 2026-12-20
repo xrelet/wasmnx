@@ -162,6 +162,16 @@ private:
     LogCallback log_callback_;
     bool trace_ipc_ = false;
 
+    struct LastFailedSvc {
+        bool valid = false;
+        u32 svc_id = 0;
+        u32 result = 0;
+        u64 arg0 = 0;
+        u64 arg1 = 0;
+        VAddr pc = 0;
+    };
+    LastFailedSvc last_failed_svc_{};
+
     struct PendingBlobSvc {
         Handle session_handle = kInvalidHandle;
         VAddr msg_buf_va = 0;

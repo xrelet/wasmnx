@@ -135,6 +135,7 @@ class WasmNxShell {
   #btnLauncherViewAll = requireEl<HTMLButtonElement>('btn-launcher-view-all');
   #launcherVgcScanningEl = requireEl<HTMLDivElement>('launcher-vgc-scanning');
   #launcherVgcGridEl = requireEl<HTMLDivElement>('launcher-vgc-grid');
+  #btnLauncherKeysAdd = requireEl<HTMLButtonElement>('btn-launcher-keys-add');
   #btnLauncherKeysAction = requireEl<HTMLButtonElement>('btn-launcher-keys-action');
   #btnLauncherFwAction = requireEl<HTMLButtonElement>('btn-launcher-fw-action');
   #btnLauncherClearCache = requireEl<HTMLButtonElement>('btn-launcher-clear-cache');
@@ -228,7 +229,9 @@ class WasmNxShell {
     this.#host.subscribeTelemetry((snap) => this.#renderTelemetry(snap));
     this.#host.subscribeLogs((entries) => {
       this.#lastLogs = entries;
-      this.#renderLogs();
+      if (this.#drawerOpen) {
+        this.#renderLogs();
+      }
     });
     this.#host.subscribeModules((modules) => {
       this.#lastModules = modules;
@@ -291,8 +294,9 @@ class WasmNxShell {
       void this.#host.clearCachedLibrary();
     });
 
+    this.#btnLauncherKeysAdd.addEventListener('click', () => this.#inputKeysEl.click());
     this.#btnLauncherKeysAction.addEventListener('click', () => {
-      if (this.#lastVault?.keysPersisted) {
+      if (this.#lastVault?.keysPersisted || (this.#lastVault?.titleKeyCount ?? 0) > 0) {
         void this.#host.forgetKeys();
       } else {
         this.#inputKeysEl.click();
@@ -446,6 +450,10 @@ class WasmNxShell {
     this.#workspaceEl.classList.toggle('drawer-collapsed', !open);
     this.#btnToggleDrawer.setAttribute('aria-expanded', String(open));
     this.#btnToggleDrawer.textContent = open ? 'Close Inspector' : 'Inspector';
+    this.#host.setInspectorVisible(open);
+    if (open) {
+      this.#renderLogs();
+    }
   }
 
   #setActiveTab(tab: InspectorTab): void {
@@ -569,18 +577,27 @@ class WasmNxShell {
         vault.highestMasterKeyGen !== null
           ? ` · gen 0x${vault.highestMasterKeyGen.toString(16).padStart(2, '0')}`
           : '';
+      const consoleText =
+        vault.consoleKeypairCount > 0
+          ? ` · ${vault.consoleKeypairCount} console${vault.consoleKeypairCount === 1 ? '' : 's'}`
+          : '';
       const titleText = vault.titleKeyCount > 0 ? ` · ${vault.titleKeyCount} title` : '';
-      this.#launcherKeysStatusEl.textContent = `Saved: ${vault.rootKeyCount} root keys${genText}${titleText}`;
+      this.#launcherKeysStatusEl.textContent = `Saved: ${vault.rootKeyCount} root keys${genText}${consoleText}${titleText}`;
       this.#launcherKeysStatusEl.className = 'vault-row-value is-ready';
+      this.#btnLauncherKeysAdd.textContent = 'Add Keys';
+      this.#btnLauncherKeysAction.hidden = false;
       this.#btnLauncherKeysAction.textContent = 'Forget';
     } else if (vault.titleKeyCount > 0) {
       this.#launcherKeysStatusEl.textContent = `${vault.titleKeyCount} title keys (add prod.keys)`;
       this.#launcherKeysStatusEl.className = 'vault-row-value is-muted';
-      this.#btnLauncherKeysAction.textContent = 'Add prod.keys';
+      this.#btnLauncherKeysAdd.textContent = 'Add prod.keys';
+      this.#btnLauncherKeysAction.hidden = false;
+      this.#btnLauncherKeysAction.textContent = 'Forget';
     } else {
       this.#launcherKeysStatusEl.textContent = 'Not loaded';
       this.#launcherKeysStatusEl.className = 'vault-row-value is-muted';
-      this.#btnLauncherKeysAction.textContent = 'Add prod.keys';
+      this.#btnLauncherKeysAdd.textContent = 'Add prod.keys';
+      this.#btnLauncherKeysAction.hidden = true;
     }
 
     // Launcher Firmware row
@@ -618,9 +635,15 @@ class WasmNxShell {
               vault.derivedGenerationsEstimate
             } generations derived)`
           : '';
-      this.#storageKeysSummaryEl.textContent = `${vault.rootKeyCount} minimal root keys from ${
-        vault.prodKeysFileName ?? 'prod.keys'
-      }${genText}.`;
+      const consoleText =
+        vault.consoleKeypairCount > 0
+          ? `, ${vault.consoleKeypairCount} console keypair${vault.consoleKeypairCount === 1 ? '' : 's'}`
+          : '';
+      const sourcesLabel =
+        vault.prodKeysFileNames.length > 0
+          ? vault.prodKeysFileNames.join(', ')
+          : (vault.prodKeysFileName ?? 'prod.keys');
+      this.#storageKeysSummaryEl.textContent = `${vault.rootKeyCount} minimal root keys from ${sourcesLabel}${genText}${consoleText}.`;
       this.#storageRootKeysEl.hidden = vault.rootKeyNames.length === 0;
       const frag = document.createDocumentFragment();
       for (const name of vault.rootKeyNames) {
@@ -801,6 +824,9 @@ class WasmNxShell {
   }
 
   #renderLogs(): void {
+    if (!this.#drawerOpen) {
+      return;
+    }
     const filtered =
       this.#logFilter === 'ALL'
         ? this.#lastLogs

@@ -300,8 +300,94 @@ void HorizonKernel::ClearCallerRegs(abi::CpuContext* ctx, u32 start_reg) {
     }
 }
 
+const char* SvcShortName(u32 id) {
+    switch (id) {
+        case 0x01: return "SetHeapSize";
+        case 0x02: return "SetMemoryPermission";
+        case 0x03: return "SetMemoryAttribute";
+        case 0x04: return "MapMemory";
+        case 0x05: return "UnmapMemory";
+        case 0x06: return "QueryMemory";
+        case 0x08: return "CreateThread";
+        case 0x09: return "StartThread";
+        case 0x0C: return "GetThreadPriority";
+        case 0x0D: return "SetThreadPriority";
+        case 0x0E: return "GetThreadCoreMask";
+        case 0x0F: return "SetThreadCoreMask";
+        case 0x11: return "SignalEvent";
+        case 0x12: return "ClearEvent";
+        case 0x13: return "MapSharedMemory";
+        case 0x14: return "UnmapSharedMemory";
+        case 0x15: return "CreateTransferMemory";
+        case 0x16: return "CloseHandle";
+        case 0x17: return "ResetSignal";
+        case 0x18: return "WaitSynchronization";
+        case 0x19: return "CancelSynchronization";
+        case 0x1A: return "ArbitrateLock";
+        case 0x1B: return "ArbitrateUnlock";
+        case 0x1C: return "WaitProcessWideKeyAtomic";
+        case 0x1D: return "SignalProcessWideKey";
+        case 0x1F: return "ConnectToNamedPort";
+        case 0x21: return "SendSyncRequest";
+        case 0x22: return "SendSyncRequestWithUserBuffer";
+        case 0x24: return "GetProcessId";
+        case 0x25: return "GetThreadId";
+        case 0x29: return "GetInfo";
+        case 0x2C: return "MapPhysicalMemory";
+        case 0x2D: return "UnmapPhysicalMemory";
+        case 0x34: return "WaitForAddress";
+        case 0x35: return "SignalToAddress";
+        default:   return "Unknown";
+    }
+}
+
+const char* KernelResultName(u32 raw) {
+    const u32 mod = raw & 0x1FFu;
+    const u32 desc = (raw >> 9) & 0x1FFFu;
+    if (mod == result_module::kKernel) {
+        switch (desc) {
+            case 7:   return "Kernel::OutOfSessions";
+            case 14:  return "Kernel::InvalidArgument";
+            case 33:  return "Kernel::NotImplemented";
+            case 101: return "Kernel::InvalidSize";
+            case 102: return "Kernel::InvalidAddress";
+            case 103: return "Kernel::OutOfResource";
+            case 104: return "Kernel::OutOfMemory";
+            case 105: return "Kernel::OutOfHandles";
+            case 106: return "Kernel::InvalidCurrentMemory";
+            case 108: return "Kernel::InvalidNewMemoryPermission";
+            case 110: return "Kernel::InvalidMemoryRegion";
+            case 112: return "Kernel::InvalidPriority";
+            case 113: return "Kernel::InvalidCoreId";
+            case 114: return "Kernel::InvalidHandle";
+            case 115: return "Kernel::InvalidPointer";
+            case 116: return "Kernel::InvalidCombination";
+            case 117: return "Kernel::TimedOut";
+            case 118: return "Kernel::Cancelled";
+            case 119: return "Kernel::OutOfRange";
+            case 120: return "Kernel::InvalidEnumValue";
+            case 121: return "Kernel::NotFound";
+            case 122: return "Kernel::Busy";
+            case 123: return "Kernel::SessionClosed";
+            case 125: return "Kernel::InvalidState";
+            default:  return "Kernel::Error";
+        }
+    }
+    if (mod == result_module::kFs) return "FS::Error";
+    if (mod == result_module::kSm) return "SM::Error";
+    if (mod == result_module::kHipc) return "HIPC::Error";
+    if (mod == result_module::kAm) return "AM::Error";
+    if (mod == result_module::kVi) return "VI::Error";
+    if (mod == result_module::kAudio) return "Audio::Error";
+    return nullptr;
+}
+
 void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
     if (!ctx) return;
+
+    const u64 pre_x0 = ctx->x[0];
+    const u64 pre_x1 = ctx->x[1];
+    const VAddr pre_pc = ctx->pc;
 
     switch (svc_id) {
         case 0x01: SvcSetHeapSize(ctx); break;
@@ -364,6 +450,18 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
             ctx->x[0] = svc_result::kNotImplemented.raw;
             ClearCallerRegs(ctx, 1);
             break;
+    }
+
+    // Track last non-timeout failing SVC so SvcBreak logs show the root cause immediately
+    const bool returns_result =
+        svc_id != 0x07 && svc_id != 0x0A && svc_id != 0x0B &&
+        svc_id != 0x10 && svc_id != 0x1E && svc_id != 0x26 &&
+        svc_id != 0x27 && svc_id != 0x2A && svc_id != 0x36;
+    if (returns_result && ctx->halt_reason != static_cast<u32>(abi::HaltReason::Yield)) {
+        const u32 res = static_cast<u32>(ctx->x[0]);
+        if (res != 0 && res != svc_result::kTimedOut.raw && res != svc_result::kCancelled.raw) {
+            last_failed_svc_ = LastFailedSvc{true, svc_id, res, pre_x0, pre_x1, pre_pc};
+        }
     }
 }
 
@@ -1342,13 +1440,30 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
         if (ctx->x[1] != 0 && ctx->x[2] >= 4) {
             memory_.ReadBytes(ctx->x[1], &result_code, sizeof(result_code));
         }
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "[svcBreak] reason=0x%x pc=0x%llx lr=0x%llx result=0x%x",
-                      reason,
-                      static_cast<unsigned long long>(ctx->pc),
-                      static_cast<unsigned long long>(ctx->x[30]),
-                      result_code);
+        const char* res_name = result_code != 0 ? KernelResultName(result_code) : nullptr;
+        char buf[320];
+        int n = std::snprintf(buf, sizeof(buf),
+                              "[svcBreak] reason=0x%x pc=0x%llx lr=0x%llx result=0x%x%s%s%s",
+                              reason,
+                              static_cast<unsigned long long>(ctx->pc),
+                              static_cast<unsigned long long>(ctx->x[30]),
+                              result_code,
+                              res_name ? " (" : "",
+                              res_name ? res_name : "",
+                              res_name ? ")" : "");
+        if (last_failed_svc_.valid && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
+            const char* last_name = KernelResultName(last_failed_svc_.result);
+            std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                          " | last_err: svc 0x%02x %s -> 0x%x%s%s%s (x0=0x%llx x1=0x%llx)",
+                          last_failed_svc_.svc_id,
+                          SvcShortName(last_failed_svc_.svc_id),
+                          last_failed_svc_.result,
+                          last_name ? " (" : "",
+                          last_name ? last_name : "",
+                          last_name ? ")" : "",
+                          static_cast<unsigned long long>(last_failed_svc_.arg0),
+                          static_cast<unsigned long long>(last_failed_svc_.arg1));
+        }
         AppendLog(buf);
         ctx->halt_reason = static_cast<u32>(abi::HaltReason::Break);
     }

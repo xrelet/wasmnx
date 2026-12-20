@@ -63,12 +63,21 @@ Result ProcessLoader::LoadNsos(HorizonKernel& kernel,
             if (r.IsFailure()) return r;
         }
 
-        // Map & populate data + zeroed bss (CodeData, RW)
+        // Map & populate data + demand-zero bss (CodeData, RW)
         if (data_map_sz > 0) {
-            Result r = mem.MapPages(data_va, data_map_sz, MemoryState::CodeData, MemoryPermission::ReadWrite);
-            if (r.IsFailure()) return r;
-            if (!nso.data.empty() && !mem.WriteBytes(data_va, nso.data.data(), nso.data.size())) {
-                return svc_result::kInvalidPointer;
+            const u64 data_only_sz = AlignUpPage(hdr.data.decompressed_size);
+            const u64 bss_tail_sz = (data_map_sz > data_only_sz) ? (data_map_sz - data_only_sz) : 0;
+            if (data_only_sz > 0) {
+                Result r = mem.MapPages(data_va, data_only_sz, MemoryState::CodeData, MemoryPermission::ReadWrite);
+                if (r.IsFailure()) return r;
+                if (!nso.data.empty() && !mem.WriteBytes(data_va, nso.data.data(), nso.data.size())) {
+                    return svc_result::kInvalidPointer;
+                }
+            }
+            if (bss_tail_sz > 0) {
+                Result r = mem.MapDemandZeroPages(data_va + data_only_sz, bss_tail_sz,
+                                                  MemoryState::CodeData, MemoryPermission::ReadWrite);
+                if (r.IsFailure()) return r;
             }
         }
 

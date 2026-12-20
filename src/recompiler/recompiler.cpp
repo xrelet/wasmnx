@@ -47,7 +47,7 @@ std::string BuildMetadataJson(const loader::LoadedModule& mod,
        << ",\"module\":\"" << EscapeJson(mod.module_name) << "\""
        << ",\"base_vaddr\":\"" << HexU64(opts.base_vaddr) << "\""
        << ",\"memory_mode\":" << static_cast<u32>(opts.memory_mode)
-       << ",\"image_size\":" << mod.image.size()
+       << ",\"image_size\":" << (mod.virtual_size ? mod.virtual_size : mod.image.size())
        << ",\"text_offset\":" << mod.text_offset
        << ",\"text_size\":" << mod.text_size
        << ",\"ro_offset\":" << mod.ro_offset
@@ -105,7 +105,7 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
                                       const RecompileOptions& opts) {
     RecompileResult res;
     res.module_name = mod.module_name;
-    res.image_size  = mod.image.size();
+    res.image_size  = mod.virtual_size ? mod.virtual_size : mod.image.size();
     res.text_offset = mod.text_offset;
     res.text_size   = mod.text_size;
     res.ro_offset   = mod.ro_offset;

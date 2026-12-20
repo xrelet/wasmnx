@@ -912,6 +912,8 @@ export class WebGpuExecutor {
   #videoBlitPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
   #videoBlitParamsScratch = new Float32Array(4);
   #uploadScratch = new Uint8Array(0);
+  #texUploadScratch = new Uint8Array(0);
+  #inFlightSubmits = 0;
   #textDecoder = new TextDecoder('utf-8');
 
   #rtState: RenderTargetState = {
@@ -1345,7 +1347,11 @@ export class WebGpuExecutor {
       }
       this.#flushPendingClears(device);
       this.#endActiveRenderPass();
-      device.queue.submit([this.#activeEncoder.finish()]);
+      if (this.#encoderHasCommands) {
+        this.#submitCommandBuffer(device, this.#activeEncoder.finish());
+      } else {
+        this.#activeEncoder.finish();
+      }
     } finally {
       this.#activePass = null;
       this.#activeEncoder = null;
@@ -1705,8 +1711,15 @@ export class WebGpuExecutor {
           bytesPerRow = minRowBytes;
         }
         const minUploadBytes = blocksY > 1 ? bytesPerRow * (blocksY - 1) + minRowBytes : minRowBytes;
-        const uploadBytes = new Uint8Array(Math.max(data.byteLength, minUploadBytes));
-        uploadBytes.set(data);
+        const needBytes = Math.max(data.byteLength, minUploadBytes);
+        if (this.#texUploadScratch.byteLength < needBytes) {
+          this.#texUploadScratch = new Uint8Array(needBytes);
+        }
+        const uploadView = this.#texUploadScratch.subarray(0, needBytes);
+        uploadView.set(data);
+        if (needBytes > data.byteLength) {
+          uploadView.fill(0, data.byteLength, needBytes);
+        }
         const copyW = isCompressed
           ? blocksX * fmtInfo.blockWidth
           : Math.min(blocksX * fmtInfo.blockWidth, mipW);
@@ -1718,7 +1731,7 @@ export class WebGpuExecutor {
               : Math.min(blocksY * fmtInfo.blockHeight, mipH);
         device.queue.writeTexture(
           { texture: tex.texture, mipLevel, origin: { x: 0, y: 0, z: arrayLayer } },
-          uploadBytes,
+          uploadView,
           { bytesPerRow, rowsPerImage: blocksY },
           { width: copyW, height: copyH, depthOrArrayLayers: 1 },
         );
@@ -2397,10 +2410,25 @@ export class WebGpuExecutor {
     }
   }
 
+  #submitCommandBuffer(device: GPUDevice, cmdBuf: GPUCommandBuffer): void {
+    device.queue.submit([cmdBuf]);
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      this.#inFlightSubmits += 1;
+      void device.queue.onSubmittedWorkDone().then(
+        () => {
+          this.#inFlightSubmits = Math.max(0, this.#inFlightSubmits - 1);
+        },
+        () => {
+          this.#inFlightSubmits = Math.max(0, this.#inFlightSubmits - 1);
+        },
+      );
+    }
+  }
+
   #flushEncoderBeforeQueueWrite(device: GPUDevice): void {
     this.#endActiveRenderPass();
     if (this.#activeEncoder && this.#encoderHasCommands) {
-      device.queue.submit([this.#activeEncoder.finish()]);
+      this.#submitCommandBuffer(device, this.#activeEncoder.finish());
       this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-stream' });
       this.#encoderHasCommands = false;
       this.#blitWrittenInEncoder = false;
@@ -3072,6 +3100,9 @@ export class WebGpuExecutor {
           const cacheKey = `${pipelineKey}|g0|${prepared.group0KeyParts.join('|')}`;
           bg = this.#bindGroupCache.get(cacheKey);
           if (!bg) {
+            if (this.#bindGroupCache.size >= 4096) {
+              this.#bindGroupCache.clear();
+            }
             bg = device.createBindGroup({ layout: layout0, entries: prepared.group0Entries });
             this.#bindGroupCache.set(cacheKey, bg);
           }
@@ -3090,6 +3121,9 @@ export class WebGpuExecutor {
         const cacheKey = `${pipelineKey}|g1|${prepared.group1KeyParts.join('|')}`;
         let bg = this.#bindGroupCache.get(cacheKey);
         if (!bg) {
+          if (this.#bindGroupCache.size >= 4096) {
+            this.#bindGroupCache.clear();
+          }
           bg = device.createBindGroup({ layout: layout1, entries: prepared.group1Entries });
           this.#bindGroupCache.set(cacheKey, bg);
         }
@@ -3312,6 +3346,13 @@ export class WebGpuExecutor {
         { binding: 2, resource: blitSampler },
       ],
     });
+
+    if (this.#inFlightSubmits >= 6) {
+      this.#frameCount += 1;
+      this.#drawsLastFrame = this.#drawsCurrentFrame;
+      this.#drawsCurrentFrame = 0;
+      return;
+    }
 
     const swapView = ctx.getCurrentTexture().createView();
     const pass = activeEnc.beginRenderPass({

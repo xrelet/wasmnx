@@ -102,7 +102,8 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
         if (!in_text && !in_ro) return std::nullopt;
         u64 val = 0;
         std::memcpy(&val, mod.image.data() + off, 8);
-        if (val >= base_vaddr && val < base_vaddr + mod.image.size()) {
+        const u64 virt_bound = mod.virtual_size ? mod.virtual_size : mod.image.size();
+        if (val >= base_vaddr && val < base_vaddr + virt_bound) {
             return val;
         }
         return std::nullopt;
@@ -432,7 +433,7 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
             const auto& expr = target_expr[rn];
             if (expr.valid && expr.table_va >= base_vaddr && expr.elem_size > 0) {
                 const u64 table_off = expr.table_va - base_vaddr;
-                const u32 max_entries = cmp_bound.value_or(256u);
+                const u32 max_entries = cmp_bound.value_or(2048u);
                 for (u32 i = 0; i < max_entries; ++i) {
                     const u64 elem_off = table_off + static_cast<u64>(i) * expr.elem_size;
                     if (elem_off + expr.elem_size > mod.image.size()) break;

@@ -46,8 +46,9 @@ struct LoadedModule {
     std::string module_name;
     std::array<u8, 0x20> build_id{};
 
-    // Contiguous virtual image starting at module offset 0 (.text, .rodata, .data, .bss)
+    // Contiguous loaded image starting at module offset 0 (.text, .rodata, .data; excludes huge .bss)
     std::vector<u8> image;
+    u64 virtual_size = 0;  // Full page-aligned virtual size including .bss
 
     // Segment layout (module-relative offsets)
     u64 text_offset = 0;

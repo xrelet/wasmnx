@@ -456,6 +456,8 @@ export class EmulatorHost {
   #bootProgress: BootProgressState = createIdleBootProgress();
   #loadingMessage: string | null = null;
   #errorMessage: string | null = null;
+  #lastGuestCrashLine: string | null = null;
+  #inspectorVisible = false;
 
   #telemetryListeners = new Set<HostListener>();
   #logListeners = new Set<LogListener>();
@@ -471,7 +473,7 @@ export class EmulatorHost {
         }
       },
       (errorMsg) => {
-        this.#appendLog('GPU', 'error', `WebGPU error: ${errorMsg}`);
+        this.#handleGpuError(errorMsg);
       },
     );
     this.#videoBridge = new NvdecWebCodecsBridge((level, msg) => {
@@ -893,6 +895,45 @@ export class EmulatorHost {
     }
   }
 
+  setInspectorVisible(visible: boolean): void {
+    this.#inspectorVisible = visible;
+    if (visible) {
+      for (const listener of this.#logListeners) {
+        listener(this.#logs);
+      }
+    }
+  }
+
+  #handleGpuError(errorMsg: string): void {
+    const lower = errorMsg.toLowerCase();
+    const isFatal =
+      lower.includes('device lost') ||
+      lower.includes('out_of_device_memory') ||
+      lower.includes('out of memory') ||
+      lower.includes('vkallocatememory') ||
+      lower.includes('destroyed');
+
+    this.#appendLog('GPU', 'error', `WebGPU error: ${errorMsg}`);
+    if (isFatal) {
+      this.stopGuestThreads();
+      this.#runMode = 'idle';
+      this.#paused = false;
+      void this.#audio.stop();
+      this.#errorMessage = `WebGPU fatal error (emulation stopped): ${errorMsg}`;
+      this.#emitTelemetry();
+    }
+  }
+
+  #formatGuestCrash(line: string): string {
+    if (line.startsWith('[svcBreak]')) {
+      return `Guest aborted (${line.replace('[svcBreak] ', '')})`;
+    }
+    if (line.startsWith('[cpu]')) {
+      return `Guest CPU fault (${line.replace('[cpu] ', '')})`;
+    }
+    return `Guest stopped unexpectedly: ${line}`;
+  }
+
   async loadProdKeys(file: File): Promise<number> {
     const text = await file.text();
     const isTitleKeys = file.name.toLowerCase().includes('title') || isLikelyTitleKeysText(text);
@@ -925,18 +966,26 @@ export class EmulatorHost {
     }
 
     this.#prodKeysText = res.compactedText;
-    this.#keysFileName = file.name;
+    this.#keysFileName = res.sourceFileNames.length === 1
+      ? res.sourceFileNames[0]!
+      : `${res.sourceFileNames.length} keydumps`;
     this.#errorMessage = null;
     const mkTag =
       res.highestMasterKeyGen !== null
         ? `, mk 0x${res.highestMasterKeyGen.toString(16).padStart(2, '0')}`
         : '';
+    const kpTag =
+      res.consoleKeypairCount > 0
+        ? `, ${res.consoleKeypairCount} console keypair${res.consoleKeypairCount === 1 ? '' : 's'}${
+            res.addedConsoleKeypairs > 0 ? ` (+${res.addedConsoleKeypairs} new)` : ''
+          }`
+        : '';
     this.#appendLog(
       'SYS',
       'info',
       res.compacted
-        ? `Saved ${res.rootKeyCount} minimal root keys from ${file.name} (compacted from ${res.inputKeyCount} entries${mkTag}, derives ${res.derivedGenerationsEstimate} generations).`
-        : `Saved ${res.rootKeyCount} keys from ${file.name} (${res.inputKeyCount} parsed${mkTag}).`,
+        ? `Merged ${file.name}: ${res.rootKeyCount} root keys (${res.inputKeyCount} parsed${mkTag}${kpTag}, derives ${res.derivedGenerationsEstimate} generations).`
+        : `Merged ${file.name}: ${res.rootKeyCount} keys (${res.inputKeyCount} parsed${mkTag}${kpTag}).`,
     );
     this.#emitTelemetry();
 
@@ -2592,29 +2641,28 @@ export class EmulatorHost {
       }) as unknown as WebAssembly.ImportValue;
     }
 
-    let instantiatedCount = 0;
-    const [trampRes, ...guestInsts] = await Promise.all([
-      WebAssembly.instantiate(trampBytes, { env: envImports }),
-      ...compiledMods.map((cm, idx) =>
-        WebAssembly.instantiate(cm.wasmBytes, { env: envImports }).then((res) => {
-          if (!this.#isBootCancelled(gen)) {
-            instantiatedCount += 1;
-            moduleProgress[idx] = { ...moduleProgress[idx]!, stage: 'ready' };
-            const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
-            this.#bootProgress = {
-              ...this.#bootProgress,
-              phase: 'instantiating',
-              detail: `Instantiated ${instantiatedCount}/${compiledMods.length} WASM64 modules`,
-              percent: Math.min(96, pct),
-              modules: moduleProgress,
-            };
-            this.#emitTelemetry();
-          }
-          return res.instance;
-        }),
-      ),
-    ]);
+    // Instantiate sequentially and release each raw .wasm Uint8Array right away to minimize peak RAM
+    const trampRes = await WebAssembly.instantiate(trampBytes, { env: envImports });
     if (this.#isBootCancelled(gen)) return;
+
+    const guestInsts: WebAssembly.Instance[] = [];
+    for (let idx = 0; idx < compiledMods.length; idx += 1) {
+      const cm = compiledMods[idx]!;
+      const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
+      cm.wasmBytes = new ArrayBuffer(0);
+      guestInsts.push(res.instance);
+      if (this.#isBootCancelled(gen)) return;
+      moduleProgress[idx] = { ...moduleProgress[idx]!, stage: 'ready' };
+      const pct = 82 + Math.round((14 * (idx + 1)) / Math.max(1, compiledMods.length));
+      this.#bootProgress = {
+        ...this.#bootProgress,
+        phase: 'instantiating',
+        detail: `Instantiated ${idx + 1}/${compiledMods.length} WASM64 modules`,
+        percent: Math.min(96, pct),
+        modules: moduleProgress,
+      };
+      this.#emitTelemetry();
+    }
 
     const trampInst = trampRes.instance;
     for (const entry of trampMeta.entries) {
@@ -2669,6 +2717,7 @@ export class EmulatorHost {
 
     this.#runMode = 'guest';
     this.#paused = false;
+    this.#lastGuestCrashLine = null;
     this.#bootProgress = createIdleBootProgress();
     this.#loadingMessage = null;
     this.#emuActiveThreadCount = emu._wasmnx_emu_thread_count();
@@ -2690,13 +2739,38 @@ export class EmulatorHost {
       void promisingRun(ctxPtr)
         .then(() => {
           this.#drainGuestOutputs();
+          const hr =
+            this.#emu === emu
+              ? getDv().getUint32(Number(ctxPtr) + CPU_CTX_OFFSETS.HALT_REASON, true)
+              : 1;
+          const finalPc =
+            this.#emu === emu
+              ? getDv().getBigUint64(Number(ctxPtr) + CPU_CTX_OFFSETS.PC, true)
+              : 0n;
           this.#emuStopRequested = true;
           this.#wakeAllParked(1);
           if (this.#runMode === 'guest') {
             this.#runMode = 'idle';
           }
           this.#emuActiveThreadCount = 0;
-          this.#appendLog('SYS', 'info', `${target.name} main thread exited.`);
+          if (!this.#errorMessage) {
+            if (this.#lastGuestCrashLine) {
+              this.#errorMessage = `${target.name}: ${this.#formatGuestCrash(this.#lastGuestCrashLine)}`;
+            } else if (hr === 2) {
+              this.#errorMessage = `${target.name}: Guest hit svcBreak at PC=0x${finalPc.toString(16)}`;
+            } else if (hr === 4) {
+              this.#errorMessage = `${target.name}: Unresolved guest PC 0x${finalPc.toString(16)}`;
+            } else if (hr === 5) {
+              this.#errorMessage = `${target.name}: Guest memory access fault at PC=0x${finalPc.toString(16)}`;
+            } else if (hr === 6) {
+              this.#errorMessage = `${target.name}: Unhandled guest CPU exception at PC=0x${finalPc.toString(16)}`;
+            }
+          }
+          this.#appendLog(
+            'SYS',
+            this.#errorMessage ? 'error' : 'info',
+            `${target.name} main thread exited.`,
+          );
           this.#emitTelemetry();
         })
         .catch((err) => {
@@ -2863,7 +2937,7 @@ export class EmulatorHost {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.#appendLog('GPU', 'error', `WebGPU executeStream fault: ${msg}`);
+        this.#handleGpuError(`executeStream fault: ${msg}`);
       }
     }
 
@@ -2884,6 +2958,19 @@ export class EmulatorHost {
       const line = emu.UTF8ToString(Number(emu._wasmnx_emu_get_log(this.#emuLastLogCursor))).trim();
       this.#emuLastLogCursor += 1;
       if (line.length === 0) {
+        continue;
+      }
+      const isCrashLine =
+        line.startsWith('[svcBreak]') ||
+        line.startsWith('[cpu] Unresolved') ||
+        line.startsWith('[cpu] MemFault') ||
+        line.startsWith('[cpu] Exception');
+      if (isCrashLine) {
+        this.#lastGuestCrashLine = line;
+        this.#appendLog('SVC', 'error', line);
+        continue;
+      }
+      if (!this.#inspectorVisible && !this.#devMode) {
         continue;
       }
       if (!this.#verboseTrace && line.startsWith('[lm] File not found:')) {
@@ -3085,6 +3172,11 @@ export class EmulatorHost {
   }
 
   #appendLog(source: LogEntry['source'], level: LogEntry['level'], message: string): void {
+    // Skip storing/printing chatter logs while Inspector is hidden unless Dev Mode is on or level is warn/error
+    if (!this.#inspectorVisible && !this.#devMode && level === 'info') {
+      return;
+    }
+
     const now = new Date();
     const timestamp = now.toTimeString().slice(0, 8);
     const key = `${source}|${level}|${message}`;
@@ -3098,8 +3190,10 @@ export class EmulatorHost {
         message: `${this.#lastLogBase} (x${this.#lastLogRepeat})`,
       };
       this.#logs = [...this.#logs.slice(0, -1), updated];
-      for (const listener of this.#logListeners) {
-        listener(this.#logs);
+      if (this.#inspectorVisible) {
+        for (const listener of this.#logListeners) {
+          listener(this.#logs);
+        }
       }
       return;
     }
@@ -3127,8 +3221,10 @@ export class EmulatorHost {
         console.info(line);
       }
     }
-    for (const listener of this.#logListeners) {
-      listener(this.#logs);
+    if (this.#inspectorVisible) {
+      for (const listener of this.#logListeners) {
+        listener(this.#logs);
+      }
     }
   }
 

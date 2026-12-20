@@ -523,6 +523,24 @@ std::vector<u8> BuildRunTrampoline(u32 ty_mv_guest) {
     return fb.Finish();
 }
 
+struct SplitBlockLoc {
+    u32 chunk_idx = 0;
+    u32 local_idx = 0;
+};
+
+struct SplitChunkContext {
+    std::vector<std::vector<u32>> chunks;  // chunk_idx -> global block indices in fn_.blocks
+    std::vector<SplitBlockLoc> block_loc;  // global_blk_idx -> (chunk_idx, local_idx)
+    std::vector<u32> chunk_wasm_idx;       // chunk_idx -> WASM func index (ty_mv_chunk)
+    u32 br_dispatch_wasm_idx = 0;          // WASM func index (ty_mv_guest) when has_br_dispatch
+    bool has_br_dispatch = false;
+};
+
+struct ExtraWasmFunc {
+    u32 type_idx = 0;
+    std::vector<u8> body;
+};
+
 // Per-function WASM emitter
 class FunctionEmitter {
 public:
@@ -530,9 +548,18 @@ public:
                     const LiftedFunction& fn,
                     const EmitOptions& opts,
                     const ModuleHelpers& helpers,
-                    EmitStats* stats)
-        : mod_(mod), fn_(fn), opts_(opts), helpers_(helpers), stats_(stats), fb_(kNumMvParams) {
-        loc_blk_idx_   = fb_.AddLocal(ValType::I32);
+                    EmitStats* stats,
+                    const SplitChunkContext* chunk_ctx = nullptr,
+                    u32 my_chunk_idx = 0)
+        : mod_(mod),
+          fn_(fn),
+          opts_(opts),
+          helpers_(helpers),
+          stats_(stats),
+          chunk_ctx_(chunk_ctx),
+          my_chunk_idx_(my_chunk_idx),
+          fb_(chunk_ctx ? (kNumMvParams + 1) : kNumMvParams) {
+        loc_blk_idx_   = chunk_ctx ? kNumMvParams : fb_.AddLocal(ValType::I32);
         loc_check_bit_ = fb_.AddLocal(ValType::I32);
         loc_tmp32_a_   = fb_.AddLocal(ValType::I32);
         loc_tmp32_b_   = fb_.AddLocal(ValType::I32);
@@ -551,6 +578,35 @@ public:
     }
 
     std::vector<u8> Emit() {
+        if (chunk_ctx_) {
+            const auto& my_blocks = chunk_ctx_->chunks[my_chunk_idx_];
+            const u32 num_local = static_cast<u32>(my_blocks.size());
+            if (num_local == 0) {
+                EmitReturnHotRegs();
+                return fb_.Finish();
+            }
+
+            fb_.Loop();  // $dispatch
+            for (u32 i = 0; i < num_local; ++i) {
+                fb_.Block();
+            }
+            fb_.LocalGet(loc_blk_idx_);
+            std::vector<u32> targets(num_local);
+            for (u32 i = 0; i < num_local; ++i) targets[i] = i;
+            fb_.BrTable(targets, 0);
+
+            for (u32 i = 0; i < num_local; ++i) {
+                fb_.End();
+                base_dispatch_depth_ = (num_local - 1) - i;
+                extra_depth_ = 0;
+                EmitBlock(fn_.blocks[my_blocks[i]]);
+            }
+
+            fb_.End();  // Close loop $dispatch
+            EmitReturnHotRegs();
+            return fb_.Finish();
+        }
+
         const u32 num_blocks = static_cast<u32>(fn_.blocks.size());
         if (num_blocks == 0) {
             EmitReturnHotRegs();
@@ -558,30 +614,45 @@ public:
         }
 
         // Pre-sort (pc, blk_idx) pairs for intra-function BR binary search dispatch
+        u32 br_block_count = 0;
         sorted_blocks_.reserve(num_blocks);
         for (u32 i = 0; i < num_blocks; ++i) {
             sorted_blocks_.emplace_back(fn_.blocks[i].pc, i);
+            if (fn_.blocks[i].is_br) ++br_block_count;
         }
         std::sort(sorted_blocks_.begin(), sorted_blocks_.end());
+
+        // Share a single intra-function BR dispatch block when multiple BR sites exist,
+        // avoiding O(num_br * num_blocks) bytecode blowup in multi-switch / VM functions.
+        use_shared_br_block_ = (br_block_count > 1 && num_blocks > 1);
+        shared_br_slot_ = num_blocks;
+        const u32 dispatch_slots = use_shared_br_block_ ? (num_blocks + 1) : num_blocks;
 
         // Use structured (loop $dispatch (block $b_{M-1} ... (block $b_0 br_table) ...))
         // Even for M == 1, the loop cleanly supports self-loops!
         fb_.Loop();  // $dispatch
-        for (u32 i = 0; i < num_blocks; ++i) {
+        for (u32 i = 0; i < dispatch_slots; ++i) {
             fb_.Block();
         }
         fb_.LocalGet(loc_blk_idx_);
-        std::vector<u32> targets(num_blocks);
-        for (u32 i = 0; i < num_blocks; ++i) targets[i] = i;
+        std::vector<u32> targets(dispatch_slots);
+        for (u32 i = 0; i < dispatch_slots; ++i) targets[i] = i;
         fb_.BrTable(targets, 0);
 
         for (u32 i = 0; i < num_blocks; ++i) {
             fb_.End();  // Close block $b_i -> execution for block i lands here!
-            // From here, $dispatch is at depth (num_blocks - 1 - i)
-            base_dispatch_depth_ = (num_blocks - 1) - i;
+            // From here, $dispatch is at depth (dispatch_slots - 1 - i)
+            base_dispatch_depth_ = (dispatch_slots - 1) - i;
             extra_depth_ = 0;
 
             EmitBlock(fn_.blocks[i]);
+        }
+
+        if (use_shared_br_block_) {
+            fb_.End();  // Close shared BR dispatch slot
+            base_dispatch_depth_ = 0;
+            extra_depth_ = 0;
+            EmitInlineBrDispatch();
         }
 
         fb_.End();  // Close loop $dispatch
@@ -642,6 +713,8 @@ private:
     const EmitOptions& opts_;
     const ModuleHelpers& helpers_;
     EmitStats* stats_;
+    const SplitChunkContext* chunk_ctx_ = nullptr;
+    u32 my_chunk_idx_ = 0;
     FuncBuilder fb_;
 
     u32 loc_blk_idx_ = 0;
@@ -659,6 +732,8 @@ private:
     std::unordered_map<const IRInst*, std::vector<IRValue>> vector_tables_;
 
     std::vector<std::pair<VAddr, u32>> sorted_blocks_;
+    bool use_shared_br_block_ = false;
+    u32 shared_br_slot_ = 0;
     u32 base_dispatch_depth_ = 0;
     u32 extra_depth_ = 0;
 
@@ -670,10 +745,47 @@ private:
     void PushBlock(BlockType bt = BlockType::Empty) { fb_.Block(bt); ++extra_depth_; }
     void PopEnd() { fb_.End(); --extra_depth_; }
 
-    void JumpToBlock(u32 blk_idx) {
-        fb_.I32ConstU(blk_idx);
-        fb_.LocalSet(loc_blk_idx_);
-        fb_.Br(CurDispatchDepth());
+    void JumpToBlock(u32 global_blk_idx) {
+        if (chunk_ctx_) {
+            const auto& loc = chunk_ctx_->block_loc[global_blk_idx];
+            if (loc.chunk_idx == my_chunk_idx_) {
+                fb_.I32ConstU(loc.local_idx);
+                fb_.LocalSet(loc_blk_idx_);
+                fb_.Br(CurDispatchDepth());
+            } else {
+                EmitPushCallArgs();
+                fb_.I32ConstU(loc.local_idx);
+                fb_.ReturnCall(chunk_ctx_->chunk_wasm_idx[loc.chunk_idx]);
+            }
+        } else {
+            fb_.I32ConstU(global_blk_idx);
+            fb_.LocalSet(loc_blk_idx_);
+            fb_.Br(CurDispatchDepth());
+        }
+    }
+
+    void EmitInlineBrDispatch() {
+        fb_.LocalGet(kParamCtx);
+        fb_.I64Load(3, abi::kOffPc, kMemRam);
+        fb_.LocalSet(loc_tmp64_a_);
+
+        if (sorted_blocks_.size() > 1) {
+            fb_.LocalGet(loc_tmp64_a_);
+            fb_.I64ConstU(sorted_blocks_.front().first);
+            fb_.I64GeU();
+            fb_.LocalGet(loc_tmp64_a_);
+            fb_.I64ConstU(sorted_blocks_.back().first);
+            fb_.I64LeU();
+            fb_.I32And();
+            PushIf();
+                EmitBrIntraDispatch(0, sorted_blocks_.size());
+            PopEnd();
+        }
+
+        EmitPushCallArgs();
+        fb_.LocalGet(loc_tmp64_a_);
+        fb_.Call(HostFn(HostImport::ResolvePc));
+        fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
     }
 
     u32 AllocPoolLocal(ValType ty) {
@@ -4092,27 +4204,24 @@ private:
                     } else {
                         // BR reg -> check intra-function blocks first (switch jump tables!),
                         // then fall back to inter-function multi-value tail call via resolve_pc
-                        fb_.LocalGet(kParamCtx);
-                        fb_.I64Load(3, abi::kOffPc, kMemRam);
-                        fb_.LocalSet(loc_tmp64_a_);
-
-                        if (sorted_blocks_.size() > 1) {
-                            fb_.LocalGet(loc_tmp64_a_);
-                            fb_.I64ConstU(sorted_blocks_.front().first);
-                            fb_.I64GeU();
-                            fb_.LocalGet(loc_tmp64_a_);
-                            fb_.I64ConstU(sorted_blocks_.back().first);
-                            fb_.I64LeU();
-                            fb_.I32And();
-                            PushIf();
-                                EmitBrIntraDispatch(0, sorted_blocks_.size());
-                            PopEnd();
+                        if (chunk_ctx_) {
+                            if (chunk_ctx_->has_br_dispatch) {
+                                EmitPushCallArgs();
+                                fb_.ReturnCall(chunk_ctx_->br_dispatch_wasm_idx);
+                            } else {
+                                EmitPushCallArgs();
+                                fb_.LocalGet(kParamCtx);
+                                fb_.I64Load(3, abi::kOffPc, kMemRam);
+                                fb_.Call(HostFn(HostImport::ResolvePc));
+                                fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
+                            }
+                        } else if (use_shared_br_block_) {
+                            fb_.I32ConstU(shared_br_slot_);
+                            fb_.LocalSet(loc_blk_idx_);
+                            fb_.Br(CurDispatchDepth());
+                        } else {
+                            EmitInlineBrDispatch();
                         }
-
-                        EmitPushCallArgs();
-                        fb_.LocalGet(loc_tmp64_a_);
-                        fb_.Call(HostFn(HostImport::ResolvePc));
-                        fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
                     }
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::PopRSBHint>) {
                     // RET: ctx->pc is already set to X30 (or Rn); return hot regs to caller!
@@ -4163,6 +4272,234 @@ private:
 
 namespace {
 
+// Recursively builds a tree of small ty_mv_guest functions (<= 512 leaves each, < 20 KiB each)
+// that binary-search ctx->pc across all blocks of a split function and tail-call the owning chunk
+// (or fall back to resolve_pc + return_call_indirect).
+u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_blocks,
+                             const SplitChunkContext& chunk_ctx,
+                             size_t lo, size_t hi,
+                             bool is_root,
+                             u32 ty_mv_guest,
+                             u32& next_extra_func_idx,
+                             std::vector<ExtraWasmFunc>& out_funcs) {
+    constexpr size_t kMaxLeavesPerDispatchFn = 512;
+
+    auto emit_fallback = [&](FuncBuilder& fb, u32 loc_pc) {
+        for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+        fb.LocalGet(loc_pc);
+        fb.Call(static_cast<u32>(HostImport::ResolvePc));
+        fb.ReturnCallIndirect(ty_mv_guest, 0);
+    };
+
+    if (hi - lo > kMaxLeavesPerDispatchFn) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const u32 left_fn = BuildSplitBrDispatchNode(
+            sorted_blocks, chunk_ctx, lo, mid, false, ty_mv_guest, next_extra_func_idx, out_funcs);
+        const u32 right_fn = BuildSplitBrDispatchNode(
+            sorted_blocks, chunk_ctx, mid, hi, false, ty_mv_guest, next_extra_func_idx, out_funcs);
+
+        FuncBuilder fb(kNumMvParams);
+        const u32 loc_pc = fb.AddLocal(ValType::I64);
+        fb.LocalGet(kParamCtx);
+        fb.I64Load(3, abi::kOffPc, kMemRam);
+        fb.LocalSet(loc_pc);
+
+        if (is_root) {
+            fb.LocalGet(loc_pc);
+            fb.I64ConstU(sorted_blocks.front().first);
+            fb.I64LtU();
+            fb.LocalGet(loc_pc);
+            fb.I64ConstU(sorted_blocks.back().first);
+            fb.I64GtU();
+            fb.I32Or();
+            fb.If(BlockType::Empty);
+                emit_fallback(fb, loc_pc);
+            fb.End();
+        }
+
+        fb.LocalGet(loc_pc);
+        fb.I64ConstU(sorted_blocks[mid].first);
+        fb.I64LtU();
+        fb.If(BlockType::Empty);
+            for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+            fb.ReturnCall(left_fn);
+        fb.Else();
+            for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+            fb.ReturnCall(right_fn);
+        fb.End();
+        fb.Unreachable();
+
+        const u32 my_idx = next_extra_func_idx++;
+        out_funcs.push_back(ExtraWasmFunc{ty_mv_guest, fb.Finish()});
+        return my_idx;
+    }
+
+    FuncBuilder fb(kNumMvParams);
+    const u32 loc_pc = fb.AddLocal(ValType::I64);
+    fb.LocalGet(kParamCtx);
+    fb.I64Load(3, abi::kOffPc, kMemRam);
+    fb.LocalSet(loc_pc);
+
+    if (is_root) {
+        fb.LocalGet(loc_pc);
+        fb.I64ConstU(sorted_blocks.front().first);
+        fb.I64LtU();
+        fb.LocalGet(loc_pc);
+        fb.I64ConstU(sorted_blocks.back().first);
+        fb.I64GtU();
+        fb.I32Or();
+        fb.If(BlockType::Empty);
+            emit_fallback(fb, loc_pc);
+        fb.End();
+    }
+
+    std::function<void(size_t, size_t)> emit_tree = [&](size_t a, size_t b) {
+        if (a >= b) return;
+        if (b - a == 1) {
+            const u32 global_blk = sorted_blocks[a].second;
+            const auto& loc = chunk_ctx.block_loc[global_blk];
+            fb.LocalGet(loc_pc);
+            fb.I64ConstU(sorted_blocks[a].first);
+            fb.I64Eq();
+            fb.If(BlockType::Empty);
+                for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+                fb.I32ConstU(loc.local_idx);
+                fb.ReturnCall(chunk_ctx.chunk_wasm_idx[loc.chunk_idx]);
+            fb.End();
+            return;
+        }
+        const size_t m = a + (b - a) / 2;
+        fb.LocalGet(loc_pc);
+        fb.I64ConstU(sorted_blocks[m].first);
+        fb.I64LtU();
+        fb.If(BlockType::Empty);
+            emit_tree(a, m);
+        fb.Else();
+            emit_tree(m, b);
+        fb.End();
+    };
+    emit_tree(lo, hi);
+    emit_fallback(fb, loc_pc);
+
+    const u32 my_idx = next_extra_func_idx++;
+    out_funcs.push_back(ExtraWasmFunc{ty_mv_guest, fb.Finish()});
+    return my_idx;
+}
+
+std::vector<u8> EmitSplitFunction(const LiftedModule& lifted,
+                                  const LiftedFunction& fn,
+                                  const EmitOptions& options,
+                                  const ModuleHelpers& helpers,
+                                  u32 ty_mv_guest,
+                                  u32 ty_mv_chunk,
+                                  u32& next_extra_func_idx,
+                                  std::vector<ExtraWasmFunc>& extra_funcs,
+                                  EmitStats* stats) {
+    // Keep well below V8's hard 7,654,321-byte per-function limit (kV8MaxWasmFunctionSize)
+    constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
+    u32 target_max_blocks = 384;
+    u32 target_max_ir = 6000;
+
+    // Preserve block 0 (function entry) first, then order remaining blocks by PC for loop locality
+    const u32 num_blocks = static_cast<u32>(fn.blocks.size());
+    std::vector<u32> ordered_blocks;
+    ordered_blocks.reserve(num_blocks);
+    ordered_blocks.push_back(0);
+    std::vector<std::pair<VAddr, u32>> tail_sorted;
+    tail_sorted.reserve(num_blocks > 0 ? num_blocks - 1 : 0);
+    for (u32 i = 1; i < num_blocks; ++i) {
+        tail_sorted.emplace_back(fn.blocks[i].pc, i);
+    }
+    std::sort(tail_sorted.begin(), tail_sorted.end());
+    for (const auto& [pc, idx] : tail_sorted) {
+        ordered_blocks.push_back(idx);
+    }
+
+    bool has_br = false;
+    std::vector<std::pair<VAddr, u32>> sorted_all;
+    sorted_all.reserve(num_blocks);
+    for (u32 i = 0; i < num_blocks; ++i) {
+        sorted_all.emplace_back(fn.blocks[i].pc, i);
+        if (fn.blocks[i].is_br) has_br = true;
+    }
+    std::sort(sorted_all.begin(), sorted_all.end());
+
+    const u32 saved_next_idx = next_extra_func_idx;
+    const EmitStats saved_stats = stats ? *stats : EmitStats{};
+
+    while (true) {
+        if (stats) *stats = saved_stats;
+        u32 local_next_idx = saved_next_idx;
+
+        SplitChunkContext ctx;
+        ctx.block_loc.resize(num_blocks);
+
+        std::vector<u32> cur_chunk;
+        u32 cur_ir = 0;
+        for (u32 gidx : ordered_blocks) {
+            const u32 blk_ir = fn.blocks[gidx].ir_block
+                                   ? static_cast<u32>(fn.blocks[gidx].ir_block->size())
+                                   : 0u;
+            if (!cur_chunk.empty() &&
+                (cur_chunk.size() >= target_max_blocks || cur_ir + blk_ir > target_max_ir)) {
+                ctx.chunks.push_back(std::move(cur_chunk));
+                cur_chunk.clear();
+                cur_ir = 0;
+            }
+            const u32 cidx = static_cast<u32>(ctx.chunks.size());
+            const u32 lidx = static_cast<u32>(cur_chunk.size());
+            ctx.block_loc[gidx] = SplitBlockLoc{cidx, lidx};
+            cur_chunk.push_back(gidx);
+            cur_ir += blk_ir;
+        }
+        if (!cur_chunk.empty()) {
+            ctx.chunks.push_back(std::move(cur_chunk));
+        }
+
+        const u32 num_chunks = static_cast<u32>(ctx.chunks.size());
+        ctx.chunk_wasm_idx.resize(num_chunks);
+        for (u32 c = 0; c < num_chunks; ++c) {
+            ctx.chunk_wasm_idx[c] = local_next_idx++;
+        }
+
+        std::vector<ExtraWasmFunc> br_funcs;
+        if (has_br && num_blocks > 1) {
+            ctx.has_br_dispatch = true;
+            ctx.br_dispatch_wasm_idx = BuildSplitBrDispatchNode(
+                sorted_all, ctx, 0, sorted_all.size(), true, ty_mv_guest, local_next_idx, br_funcs);
+        }
+
+        std::vector<ExtraWasmFunc> chunk_funcs;
+        chunk_funcs.reserve(num_chunks);
+        size_t max_chunk_bytes = 0;
+        for (u32 c = 0; c < num_chunks; ++c) {
+            FunctionEmitter emitter(lifted, fn, options, helpers, stats, &ctx, c);
+            std::vector<u8> chunk_body = emitter.Emit();
+            max_chunk_bytes = std::max(max_chunk_bytes, chunk_body.size());
+            chunk_funcs.push_back(ExtraWasmFunc{ty_mv_chunk, std::move(chunk_body)});
+        }
+
+        if (max_chunk_bytes > kHardMaxWasmFuncBytes && (target_max_blocks > 1 || target_max_ir > 256)) {
+            target_max_blocks = std::max<u32>(1, target_max_blocks / 2);
+            target_max_ir = std::max<u32>(256, target_max_ir / 2);
+            continue;
+        }
+
+        // Commit chunks (indices saved_next_idx .. saved_next_idx + num_chunks - 1),
+        // then BR dispatch helpers (indices saved_next_idx + num_chunks .. local_next_idx - 1).
+        for (auto& cf : chunk_funcs) extra_funcs.push_back(std::move(cf));
+        for (auto& bf : br_funcs) extra_funcs.push_back(std::move(bf));
+        next_extra_func_idx = local_next_idx;
+
+        // Emit thin ty_mv_guest entry trampoline tail-calling chunk 0 at local block 0
+        FuncBuilder entry_fb(kNumMvParams);
+        for (u32 p = 0; p < kNumMvParams; ++p) entry_fb.LocalGet(p);
+        entry_fb.I32ConstU(0);
+        entry_fb.ReturnCall(ctx.chunk_wasm_idx[0]);
+        return entry_fb.Finish();
+    }
+}
+
 wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
                                             const EmitOptions& options,
                                             const std::function<void(LiftedFunction&)>& lift_one,
@@ -4176,6 +4513,12 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     //   (ctx: i64, x0: i64, x1: i64, x2: i64, x3: i64, sp: i64) -> (x0: i64, x1: i64, x2: i64, x3: i64, sp: i64)
     const u32 ty_mv_guest    = mod.AddType({
         {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64},
+        {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64},
+    });
+    // Multi-value split-chunk signature with entry local block index:
+    //   (ctx, x0, x1, x2, x3, sp, entry_blk: i32) -> (x0, x1, x2, x3, sp)
+    const u32 ty_mv_chunk    = mod.AddType({
+        {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I32},
         {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64},
     });
     const u32 ty_i64_i32_v   = mod.AddType({{ValType::I64, ValType::I32}, {}});
@@ -4249,6 +4592,17 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     helpers.fn_pt_st128   = helper_base + 13;
 
     // 4. Emit every guest multi-value function (WASM func index = HostImport::Count + i)
+    // Oversized functions (> kSplitBlockThreshold blocks, > kSplitIrThreshold IR insts, or > 4 MiB WASM)
+    // are split into tail-called chunk functions placed immediately after the 14 internal helpers so
+    // every single WASM function stays well under V8's 7,654,321-byte limit without shifting indices.
+    constexpr u32 kNumInternalHelpers = 14;
+    constexpr u32 kSplitBlockThreshold = 1024;
+    constexpr u32 kSplitIrThreshold = 12000;
+    constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
+
+    u32 next_extra_func_idx = helper_base + kNumInternalHelpers;
+    std::vector<ExtraWasmFunc> extra_funcs;
+
     std::unordered_set<std::string> used_export_names;
     used_export_names.insert("run");
     used_export_names.insert("call_fn");
@@ -4266,8 +4620,26 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
             if (lift_one) {
                 lift_one(fn);
             }
-            FunctionEmitter emitter(lifted, fn, options, helpers, stats);
-            body = emitter.Emit();
+            u32 total_ir_insts = 0;
+            for (const auto& blk : fn.blocks) {
+                if (blk.ir_block) total_ir_insts += static_cast<u32>(blk.ir_block->size());
+            }
+            const bool eager_split = (fn.blocks.size() > kSplitBlockThreshold ||
+                                      total_ir_insts > kSplitIrThreshold) &&
+                                     fn.blocks.size() > 1;
+            if (eager_split) {
+                body = EmitSplitFunction(lifted, fn, options, helpers, ty_mv_guest, ty_mv_chunk,
+                                         next_extra_func_idx, extra_funcs, stats);
+            } else {
+                const EmitStats pre_stats = stats ? *stats : EmitStats{};
+                FunctionEmitter emitter(lifted, fn, options, helpers, stats);
+                body = emitter.Emit();
+                if (body.size() > kHardMaxWasmFuncBytes && fn.blocks.size() > 1) {
+                    if (stats) *stats = pre_stats;
+                    body = EmitSplitFunction(lifted, fn, options, helpers, ty_mv_guest, ty_mv_chunk,
+                                             next_extra_func_idx, extra_funcs, stats);
+                }
+            }
             fn.lifted_block_count = static_cast<u32>(fn.blocks.size());
             if (lift_one) {
                 fn.blocks.clear();
@@ -4284,7 +4656,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
         }
     }
 
-    // 5. Emit internal pure-WASM helper functions
+    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 13)
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiU64Helper());
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiS64Helper(helpers.fn_mulhi_u64));
     mod.AddFunction(ty_i32_r32,     BuildF16ToF32Helper());
@@ -4299,6 +4671,11 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(4));
     mod.AddFunction(ty_i64_i64_i64_v,  BuildPtWriteHelper(8));
     mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16));
+
+    // 5b. Emit internal split-chunk and BR-dispatch helper functions at exact pre-assigned indices
+    for (auto& ef : extra_funcs) {
+        mod.AddFunction(ef.type_idx, std::move(ef.body));
+    }
 
     // 6. Emit universal thin (ctx) -> () / (ctx, slot) -> () entry trampolines
     const u32 fn_run = mod.AddFunction(ty_ctx_void, BuildRunTrampoline(ty_mv_guest));

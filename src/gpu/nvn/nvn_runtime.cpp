@@ -2203,6 +2203,44 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
             if (auto pit = pools_.find(tex.pool_id); pit != pools_.end() && pit->second.cpu_va != 0) {
                 tex_cpu_va = pit->second.cpu_va + tex.pool_offset;
             }
+            // Deduplicate unchanged CPU-uncached texture re-uploads BEFORE staging/uploading
+            // (e.g. qlaunch 6 MiB font atlas bound every draw in a CPU_UNCACHED pool).
+            u64 content_hash = 0xcbf29ce484222325ULL;
+            bool hashed = false;
+            if (tex_cpu_va != 0 && tex.storage_size <= (32ULL << 20)) {
+                u8 hash_buf[16384];
+                u64 off = 0;
+                bool ok_read = true;
+                while (off < tex.storage_size) {
+                    const size_t chunk = static_cast<size_t>(
+                        std::min<u64>(sizeof(hash_buf), tex.storage_size - off));
+                    if (!mem.ReadBytes(tex_cpu_va + off, hash_buf, chunk)) {
+                        ok_read = false;
+                        break;
+                    }
+                    const size_t n64 = chunk / 8;
+                    for (size_t i = 0; i < n64; ++i) {
+                        u64 w = 0;
+                        std::memcpy(&w, hash_buf + i * 8, 8);
+                        content_hash ^= w;
+                        content_hash *= 0x100000001b3ULL;
+                    }
+                    for (size_t i = n64 * 8; i < chunk; ++i) {
+                        content_hash ^= hash_buf[i];
+                        content_hash *= 0x100000001b3ULL;
+                    }
+                    off += chunk;
+                }
+                hashed = ok_read;
+            }
+            if (hashed && tex.uploaded_once && tex.dirty_from_uncached_bind &&
+                content_hash == tex.last_upload_hash) {
+                tex.dirty_upload = false;
+                tex.dirty_from_uncached_bind = false;
+                continue;
+            }
+            const PAddr resolved_off = StageOrResolveGuestRange(
+                mem, tex_cpu_va, tex.storage_size, tex.guest_ram_offset);
             GpuCmdUploadTexture pkt{};
             pkt.tex_id = tid;
             pkt.mip_level = 0;
@@ -2210,10 +2248,15 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
             pkt.is_block_linear = tex.is_pitch ? 0u : 1u;
             pkt.gob_height_log2 = tex.gob_y_log2;
             pkt.row_stride = tex.stride;
-            pkt.guest_ram_offset = StageOrResolveGuestRange(mem, tex_cpu_va, tex.storage_size, tex.guest_ram_offset);
+            pkt.guest_ram_offset = resolved_off;
             pkt.byte_size = tex.storage_size;
             cmd_writer_.EmitUploadTexture(pkt);
+            if (hashed) {
+                tex.last_upload_hash = content_hash;
+                tex.uploaded_once = true;
+            }
             tex.dirty_upload = false;
+            tex.dirty_from_uncached_bind = false;
         }
     }
 }
@@ -2443,6 +2486,9 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (auto pit = pools_.find(tit->second.pool_id);
                         pit != pools_.end() && pit->second.cpu_mapped &&
                         (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        if (!tit->second.dirty_upload) {
+                            tit->second.dirty_from_uncached_bind = true;
+                        }
                         tit->second.dirty_upload = true;
                     }
                 }
@@ -2461,6 +2507,9 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (auto pit = pools_.find(tit->second.pool_id);
                         pit != pools_.end() && pit->second.cpu_mapped &&
                         (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        if (!tit->second.dirty_upload) {
+                            tit->second.dirty_from_uncached_bind = true;
+                        }
                         tit->second.dirty_upload = true;
                     }
                 }

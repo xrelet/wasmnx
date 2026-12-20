@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "common/types.hpp"
 #include "runtime/fs/crypto.hpp"
@@ -83,15 +84,17 @@ private:
     std::array<std::optional<Key128>, kMaxKeyGenerations> titlekeks_;
     std::array<std::array<std::optional<Key128>, kMaxKeyGenerations>, 3> key_area_keys_;
 
-    // Console ETicket RSA-2048 keypair for personalized ticket decryption (title_key_type == 1)
+    // Console ETicket RSA-2048 keypairs for personalized ticket decryption (supports multiple consoles)
     struct EticketRsaKeyPair {
         Rsa2048Block private_exp{};  // D (256 B BE)
         Rsa2048Block modulus{};      // N (256 B BE)
         Key128 public_exp{};         // E (16 B, first 4 B BE)
     };
-    std::optional<EticketRsaKeyPair> eticket_rsa_keypair_;
+    void AddEticketRsaKeyPair(const EticketRsaKeyPair& kp);
+
+    std::vector<EticketRsaKeyPair> eticket_rsa_keypairs_;
     std::optional<Key128> eticket_rsa_kek_;
-    std::optional<std::array<u8, 576>> eticket_extended_kek_;
+    std::vector<std::array<u8, 576>> eticket_extended_keks_;
 
     // Decrypted title keys (from title.keys or decrypted from .tik)
     std::unordered_map<Key128, Key128, RightsIdHash> decrypted_title_keys_;
