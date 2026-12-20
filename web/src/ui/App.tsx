@@ -8,8 +8,16 @@ import {
   type LoadedModuleInfo,
   type LogEntry,
   type PlatformCapabilities,
+  type PreparedSaveImport,
   type TelemetrySnapshot,
 } from '../runtime/emulator_host';
+import {
+  isRunningStandalonePwa,
+  readStoragePersistence,
+  requestStoragePersistence,
+  type BeforeInstallPromptEvent,
+  type StoragePersistenceInfo,
+} from '../runtime/storage_persistence';
 import { BootOverlay } from './BootOverlay';
 import { CompatGate } from './CompatGate';
 import {
@@ -37,6 +45,9 @@ import {
   IconVolumeMuted,
 } from './Icons';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
+import { SaveImportModal } from './SaveImportModal';
+import { SetupWizard } from './SetupWizard';
+import { WebAppletModal } from './WebAppletModal';
 
 function readCompatAccepted(): boolean {
   try {
@@ -138,13 +149,27 @@ export function App() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('console');
   const [pageSection, setPageSection] = useState<WorkspaceSection>('library');
   const [modalSection, setModalSection] = useState<WorkspaceSection | null>(null);
+  const [wizardOpen, setWizardOpen] = useState<boolean>(false);
+  const [wizardAutoChecked, setWizardAutoChecked] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<SaveFeedbackNotice | null>(null);
+  const [pendingSaveImport, setPendingSaveImport] = useState<PreparedSaveImport | null>(null);
+  const [saveImportBusy, setSaveImportBusy] = useState<boolean>(false);
+  const [saveImportError, setSaveImportError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => host.getTelemetry());
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
   const [modules, setModules] = useState<readonly LoadedModuleInfo[]>([]);
+  const [storagePersistence, setStoragePersistence] = useState<StoragePersistenceInfo>({
+    supported: false,
+    persisted: false,
+    usageBytes: null,
+    quotaBytes: null,
+  });
+  const [deferredInstallPrompt, setDeferredInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [pwaInstalled, setPwaInstalled] = useState<boolean>(() => isRunningStandalonePwa());
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dropZoneRef = useRef<HTMLDivElement | null>(null);
@@ -157,11 +182,79 @@ export function App() {
   const inputSaveFolderRef = useRef<HTMLInputElement | null>(null);
   const pendingSaveTargetRef = useRef<string | undefined>(undefined);
 
-  // Sync Horizon theme (Basic White / Basic Black) to document root
+  // Sync Horizon theme (Basic White / Basic Black) to document root & PWA theme-color
   const uiTheme = telemetry.settings.resolved.colorSetId === 1 ? 'dark' : 'light';
   useEffect(() => {
     document.documentElement.dataset.theme = uiTheme;
+    const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.content = uiTheme === 'dark' ? '#1c1c1c' : '#e2e2e2';
+    }
   }, [uiTheme]);
+
+  // Monitor Persistent Storage & PWA installability
+  useEffect(() => {
+    let active = true;
+    const refreshStorage = () => {
+      void readStoragePersistence().then((info) => {
+        if (active) setStoragePersistence(info);
+      });
+    };
+    refreshStorage();
+
+    const onBeforeInstallPrompt = (event: Event) => {
+      event.preventDefault();
+      if (active) setDeferredInstallPrompt(event as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      if (active) {
+        setDeferredInstallPrompt(null);
+        setPwaInstalled(true);
+        // Installed PWAs get automatic persistent storage in Chromium
+        void requestStoragePersistence().then((info) => {
+          if (active) setStoragePersistence(info);
+        });
+      }
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      active = false;
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  // Re-check storage usage whenever keys, firmware, saves, or AOT cache changes
+  useEffect(() => {
+    void readStoragePersistence().then(setStoragePersistence);
+  }, [
+    telemetry.vault.keysPersisted,
+    telemetry.vault.firmwarePersisted,
+    telemetry.saves.length,
+    telemetry.aotCachedCount,
+  ]);
+
+  const handleRequestPersistentStorage = useCallback(() => {
+    void requestStoragePersistence().then((info) => {
+      setStoragePersistence(info);
+    });
+  }, []);
+
+  const handleInstallPwa = useCallback(() => {
+    const promptEvent = deferredInstallPrompt;
+    if (!promptEvent) return;
+    void promptEvent.prompt().then(async () => {
+      try {
+        const choice = await promptEvent.userChoice;
+        if (choice.outcome === 'accepted') {
+          setDeferredInstallPrompt(null);
+        }
+      } catch {
+        // Ignore dismissed prompt errors.
+      }
+    });
+  }, [deferredInstallPrompt]);
 
   useEffect(() => {
     const unsubTelemetry = host.subscribeTelemetry((snap) => {
@@ -261,7 +354,42 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (compatGateOpen || modalSection !== null) {
+    if (
+      wizardAutoChecked ||
+      !telemetry.initialized ||
+      !compatAccepted ||
+      compatGateOpen ||
+      telemetry.runMode !== 'idle'
+    ) {
+      return;
+    }
+    setWizardAutoChecked(true);
+    if (
+      !telemetry.settings.stored.setupWizardCompleted &&
+      !telemetry.vault.keysPersisted &&
+      !telemetry.vault.firmwarePersisted
+    ) {
+      setWizardOpen(true);
+    }
+  }, [
+    wizardAutoChecked,
+    telemetry.initialized,
+    telemetry.runMode,
+    telemetry.settings.stored.setupWizardCompleted,
+    telemetry.vault.keysPersisted,
+    telemetry.vault.firmwarePersisted,
+    compatAccepted,
+    compatGateOpen,
+  ]);
+
+  useEffect(() => {
+    if (
+      compatGateOpen ||
+      modalSection !== null ||
+      wizardOpen ||
+      pendingSaveImport !== null ||
+      telemetry.activeWebApplet !== null
+    ) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -293,7 +421,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [host, drawerOpen, compatGateOpen, modalSection]);
+  }, [
+    host,
+    drawerOpen,
+    compatGateOpen,
+    modalSection,
+    wizardOpen,
+    pendingSaveImport,
+    telemetry.activeWebApplet,
+  ]);
 
   const openCompatGate = useCallback(() => {
     host.probeCapabilities();
@@ -386,9 +522,9 @@ export function App() {
   };
 
   const handleExportSave = useCallback(
-    async (titleId: string): Promise<void> => {
+    async (storageKeyOrTitleId: string): Promise<void> => {
       try {
-        const res = await host.exportSaveDataZip(titleId);
+        const res = await host.exportSaveDataZip(storageKeyOrTitleId);
         const blobBytes = new Uint8Array(res.bytes.byteLength);
         blobBytes.set(res.bytes);
         const blob = new Blob([blobBytes], { type: 'application/zip' });
@@ -414,6 +550,32 @@ export function App() {
     [host],
   );
 
+  const handleExportAllSaves = useCallback(async (): Promise<void> => {
+    try {
+      const res = await host.exportAllSaveDataZip();
+      const blobBytes = new Uint8Array(res.bytes.byteLength);
+      blobBytes.set(res.bytes);
+      const blob = new Blob([blobBytes], { type: 'application/zip' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setSaveNotice({
+        tone: 'ok',
+        text: `Exported ${res.saveCount} save${res.saveCount === 1 ? '' : 's'} (${res.fileCount} file${res.fileCount === 1 ? '' : 's'}) to ${res.fileName}.`,
+      });
+    } catch (err) {
+      setSaveNotice({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [host]);
+
   const handleRequestImportSaveZip = useCallback((targetTitleId?: string): void => {
     pendingSaveTargetRef.current = targetTitleId;
     inputSaveZipRef.current?.click();
@@ -424,6 +586,54 @@ export function App() {
     inputSaveFolderRef.current?.click();
   }, []);
 
+  const handlePrepareSaveImportFiles = useCallback(
+    async (fileList: File[], targetStorageKey?: string): Promise<void> => {
+      setSaveNotice(null);
+      setSaveImportError(null);
+      try {
+        const prepared = await host.prepareSaveImport(fileList, targetStorageKey);
+        setPendingSaveImport(prepared);
+      } catch (err) {
+        setSaveNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [host],
+  );
+
+  const handleConfirmSaveImport = useCallback(
+    async (targetTitleId: string, targetAccountUid: string | null): Promise<void> => {
+      if (!pendingSaveImport || saveImportBusy) return;
+      setSaveImportBusy(true);
+      setSaveImportError(null);
+      try {
+        const res = await host.commitPreparedSaveImport(
+          pendingSaveImport,
+          targetTitleId,
+          targetAccountUid,
+        );
+        setPendingSaveImport(null);
+        setSaveNotice({
+          tone: res.warning ? 'warn' : 'ok',
+          text: `Imported ${res.fileCount} file${res.fileCount === 1 ? '' : 's'} for ${res.titleId}.${res.warning ? ` ${res.warning}` : ''}`,
+        });
+      } catch (err) {
+        setSaveImportError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSaveImportBusy(false);
+      }
+    },
+    [host, pendingSaveImport, saveImportBusy],
+  );
+
+  const handleCancelSaveImport = useCallback((): void => {
+    if (saveImportBusy) return;
+    setPendingSaveImport(null);
+    setSaveImportError(null);
+  }, [saveImportBusy]);
+
   const handleSaveZipInputChange = (input: HTMLInputElement | null): void => {
     if (!input) return;
     const files = input.files;
@@ -432,23 +642,7 @@ export function App() {
     pendingSaveTargetRef.current = undefined;
     const fileList = Array.from(files);
     input.value = '';
-    void (async () => {
-      try {
-        const res =
-          fileList.length === 1
-            ? await host.importSaveDataZip(fileList[0]!, target)
-            : await host.importSaveDataFiles(fileList, target);
-        setSaveNotice({
-          tone: res.warning ? 'warn' : 'ok',
-          text: `Imported ${res.fileCount} file${res.fileCount === 1 ? '' : 's'} for ${res.titleId}.${res.warning ? ` ${res.warning}` : ''}`,
-        });
-      } catch (err) {
-        setSaveNotice({
-          tone: 'err',
-          text: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
+    void handlePrepareSaveImportFiles(fileList, target);
   };
 
   const handleSaveFolderInputChange = (input: HTMLInputElement | null): void => {
@@ -459,20 +653,7 @@ export function App() {
     pendingSaveTargetRef.current = undefined;
     const fileList = Array.from(files);
     input.value = '';
-    void (async () => {
-      try {
-        const res = await host.importSaveDataFiles(fileList, target);
-        setSaveNotice({
-          tone: res.warning ? 'warn' : 'ok',
-          text: `Imported ${res.fileCount} file${res.fileCount === 1 ? '' : 's'} for ${res.titleId}.${res.warning ? ` ${res.warning}` : ''}`,
-        });
-      } catch (err) {
-        setSaveNotice({
-          tone: 'err',
-          text: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
+    void handlePrepareSaveImportFiles(fileList, target);
   };
 
   const handleDragOver = (event: JSX.TargetedDragEvent<HTMLElement>): void => {
@@ -539,8 +720,16 @@ export function App() {
   }
 
   const showInit = isInitializing && !telemetry.bootProgress.active && !isRunning;
+  const showBlockingBootOverlay =
+    telemetry.bootProgress.active && !telemetry.bootProgress.immersive;
+  const showImmersiveCompilePill =
+    telemetry.bootProgress.active && telemetry.bootProgress.immersive;
   const showHomePage = !isInitializing && !telemetry.bootProgress.active && !isRunning;
-  const hasOverlay = telemetry.bootProgress.active || showInit;
+  const hasOverlay = showBlockingBootOverlay || showInit;
+  const homeShortBlocked =
+    telemetry.processes.homeShortBlocked && !telemetry.processes.overlayOpen;
+  const homeLongBlocked =
+    telemetry.processes.homeLongBlocked && !telemetry.processes.overlayOpen;
   const fullscreenSupported = typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
   const errorText = telemetry.errorMessage?.trim() || null;
 
@@ -607,16 +796,49 @@ export function App() {
     onClearAotCache: () => {
       void host.clearAotCache();
     },
-    onExportSave: (titleId: string) => {
-      void handleExportSave(titleId);
+    onExportSave: (storageKey: string) => {
+      void handleExportSave(storageKey);
+    },
+    onExportAllSaves: () => {
+      void handleExportAllSaves();
     },
     onImportSaveZip: handleRequestImportSaveZip,
     onImportSaveFolder: handleRequestImportSaveFolder,
-    onDeleteSave: (titleId: string) => {
+    onDeleteSave: (storageKey: string) => {
       setSaveNotice(null);
-      void host.deleteSaveData(titleId);
+      void host.deleteSaveData(storageKey);
+    },
+    onAddAccount: (nickname: string, bgColorId?: number) => {
+      host.addUserAccount(nickname, bgColorId);
+    },
+    onUpdateAccount: (
+      uid: string,
+      patch: { nickname?: string; bgColorId?: number; iconId?: number; avatarJpegBase64?: string },
+    ) => {
+      host.updateUserAccount(uid, patch);
+    },
+    onDeleteAccount: (uid: string) => {
+      host.deleteUserAccount(uid);
+    },
+    onSetActiveAccount: (uid: string) => {
+      host.setActiveUserAccount(uid);
+    },
+    onEditAccountIconInHorizon: (uid: string) => {
+      setModalSection(null);
+      void host.launchUserIconEditor(uid);
+    },
+    onLaunchStarter: () => {
+      void host.launchSwitchInitialSetup();
+    },
+    onOpenSetupWizard: () => {
+      setWizardOpen(true);
     },
     onOpenCompatGate: openCompatGate,
+    storagePersistence,
+    onRequestPersistentStorage: handleRequestPersistentStorage,
+    pwaCanInstall: deferredInstallPrompt !== null,
+    pwaInstalled,
+    onInstallPwa: handleInstallPwa,
     onUpdateSettings: (patch: Parameters<EmulatorHost['updateSystemSettings']>[0]) =>
       host.updateSystemSettings(patch),
     onResetSettings: () => host.resetSystemSettings(),
@@ -626,6 +848,7 @@ export function App() {
     <div class="shell" id="app-shell" data-theme={uiTheme}>
       <header class="topbar">
         <div class="brand">
+          <img class="brand-logo" src="/icons/icon.svg" alt="" width={22} height={22} />
           <span class="wordmark">WasmNX</span>
           <span class="state-readout" id="topbar-state" data-state={stateAttr}>
             {stateLabel}
@@ -666,9 +889,14 @@ export function App() {
                 type="button"
                 class="icon-btn"
                 id="btn-home"
-                aria-label="Home Menu"
-                data-tooltip="Home (Home key)"
-                title="Short press HOME (Home key or Gamepad Guide)"
+                disabled={homeShortBlocked}
+                aria-label={homeShortBlocked ? 'Home button blocked by running title' : 'Home Menu'}
+                data-tooltip={homeShortBlocked ? 'HOME blocked' : 'Home (Home key)'}
+                title={
+                  homeShortBlocked
+                    ? 'Home button is blocked by the running title'
+                    : 'Short press HOME (Home key or Gamepad Guide)'
+                }
                 onClick={() => host.pressHomeShort()}
               >
                 <IconHome size={18} />
@@ -679,10 +907,17 @@ export function App() {
                   type="button"
                   class={`icon-btn ${telemetry.processes.overlayOpen ? 'is-active' : ''}`.trim()}
                   id="btn-overlay"
-                  aria-label="Quick Settings"
+                  disabled={homeLongBlocked}
+                  aria-label={
+                    homeLongBlocked ? 'Quick Settings blocked by running title' : 'Quick Settings'
+                  }
                   aria-pressed={telemetry.processes.overlayOpen}
-                  data-tooltip="Quick Settings (F9)"
-                  title="Long press HOME (F9, Shift+Home, or hold Gamepad Guide)"
+                  data-tooltip={homeLongBlocked ? 'Quick Settings blocked' : 'Quick Settings (F9)'}
+                  title={
+                    homeLongBlocked
+                      ? 'Quick Settings is blocked by the running title'
+                      : 'Long press HOME (F9, Shift+Home, or hold Gamepad Guide)'
+                  }
                   onClick={() => host.pressHomeLong()}
                 >
                   <IconQuickSettings size={18} />
@@ -822,10 +1057,15 @@ export function App() {
           onChange={(event) => handleFileInputChange(event.currentTarget)}
         />
         <input
-          ref={inputFolderRef}
+          ref={(el) => {
+            inputFolderRef.current = el;
+            if (el) {
+              el.setAttribute('webkitdirectory', '');
+              el.setAttribute('directory', '');
+            }
+          }}
           type="file"
           id="input-folder"
-          {...({ webkitdirectory: '' } as Record<string, string>)}
           multiple
           accept=".nsp,.xci"
           hidden
@@ -841,10 +1081,15 @@ export function App() {
           onChange={(event) => handleSaveZipInputChange(event.currentTarget)}
         />
         <input
-          ref={inputSaveFolderRef}
+          ref={(el) => {
+            inputSaveFolderRef.current = el;
+            if (el) {
+              el.setAttribute('webkitdirectory', '');
+              el.setAttribute('directory', '');
+            }
+          }}
           type="file"
           id="input-save-folder"
-          {...({ webkitdirectory: '' } as Record<string, string>)}
           multiple
           hidden
           onChange={(event) => handleSaveFolderInputChange(event.currentTarget)}
@@ -920,7 +1165,7 @@ export function App() {
                     </div>
                   )}
 
-                  {telemetry.bootProgress.active && (
+                  {showBlockingBootOverlay && (
                     <BootOverlay
                       progress={telemetry.bootProgress}
                       onCancel={() => host.abortBoot()}
@@ -1022,6 +1267,33 @@ export function App() {
                   </button>
                 </>
               )}
+              {showImmersiveCompilePill && (
+                <>
+                  <span class="status-div" aria-hidden="true" />
+                  <div
+                    class="status-compile-pill"
+                    id="status-compile-pill"
+                    role="status"
+                    aria-live="polite"
+                    title={telemetry.bootProgress.detail}
+                  >
+                    <span class="status-compile-dot" aria-hidden="true" />
+                    <span class="status-compile-text">
+                      {`${telemetry.bootProgress.title || 'Launching'} ${Math.max(0, Math.min(100, Math.round(telemetry.bootProgress.percent)))}%`}
+                    </span>
+                    <button
+                      type="button"
+                      class="status-compile-cancel"
+                      id="btn-status-cancel-boot"
+                      aria-label="Cancel launch"
+                      title="Cancel launch"
+                      onClick={() => host.abortBoot()}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
 
             <dl class="metric-strip">
@@ -1114,6 +1386,50 @@ export function App() {
           onSelectSection={setModalSection}
           onClose={() => setModalSection(null)}
           {...workspaceSharedProps}
+        />
+      )}
+
+      {wizardOpen && !compatGateOpen && (
+        <SetupWizard
+          telemetry={telemetry}
+          onAddKeys={() => inputKeysRef.current?.click()}
+          onAddFirmware={() => inputFirmwareRef.current?.click()}
+          onSelectFolder={handleOpenGameFolderPicker}
+          onUpdateSettings={(patch) => host.updateSystemSettings(patch)}
+          onUpdateAccount={(uid, patch) => host.updateUserAccount(uid, patch)}
+          onFinish={(launchStarter) => {
+            host.updateSystemSettings({ setupWizardCompleted: true });
+            setWizardOpen(false);
+            handleRequestPersistentStorage();
+            if (launchStarter) {
+              void host.launchSwitchInitialSetup();
+            }
+          }}
+          onSkip={() => {
+            host.updateSystemSettings({ setupWizardCompleted: true });
+            setWizardOpen(false);
+          }}
+        />
+      )}
+
+      {pendingSaveImport && (
+        <SaveImportModal
+          key={`${pendingSaveImport.preview.sourceName}:${pendingSaveImport.presetTitleId ?? ''}:${pendingSaveImport.presetAccountUid ?? ''}:${pendingSaveImport.preview.fileCount}`}
+          prepared={pendingSaveImport}
+          telemetry={telemetry}
+          busy={saveImportBusy}
+          error={saveImportError}
+          onConfirm={(targetTitleId, targetAccountUid) => {
+            void handleConfirmSaveImport(targetTitleId, targetAccountUid);
+          }}
+          onCancel={handleCancelSaveImport}
+        />
+      )}
+
+      {telemetry.activeWebApplet && (
+        <WebAppletModal
+          session={telemetry.activeWebApplet}
+          onComplete={(exitReason, lastUrl) => host.completeWebApplet(exitReason, lastUrl)}
         />
       )}
 

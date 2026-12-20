@@ -9,6 +9,7 @@ import {
 import {
   FS_SAVE_TYPE_ACCOUNT,
   FS_SAVE_TYPE_DEVICE,
+  FS_SAVE_TYPE_SYSTEM,
   NX_SAVE_META_FILENAME,
   NX_SAVE_META_MAGIC,
   NX_SAVE_META_SIZE,
@@ -17,9 +18,12 @@ import {
   createEmptySaveTree,
   decodeWxSave,
   encodeWxSave,
+  exportAllSavesToJksvZip,
   exportWxSaveToJksvZip,
   importSaveFromEntries,
   importSaveFromZip,
+  inspectSaveImportFromEntries,
+  inspectSaveImportFromZip,
   parseNxSaveMeta,
   sniffZipKind,
 } from '../src/runtime/save_archive.ts';
@@ -229,4 +233,141 @@ test('importSaveFromEntries reports mismatch warning when target overrides .nx_s
   );
   assert.equal(res.titleId, '0100554023408000');
   assert.ok(res.titleIdMismatchWarning && res.titleIdMismatchWarning.includes('0100A55003B5C000'));
+});
+
+test('exportAllSavesToJksvZip packs multiple per-user and system saves into one master ZIP', async () => {
+  const tree1 = createEmptySaveTree();
+  tree1.files.set('/Profile.dat', new Uint8Array([1, 2, 3]));
+  const tree2 = createEmptySaveTree();
+  tree2.files.set('/slot0/save.bin', new Uint8Array([4, 5, 6, 7]));
+
+  const bulk = await exportAllSavesToJksvZip(
+    [
+      {
+        titleId: '0100A55003B5C000',
+        titleName: 'Cave Story+',
+        nickname: 'WasmNX',
+        accountUidHex: '01000000000000005741534D4E580001',
+        wxSaveBytes: encodeWxSave(tree1),
+      },
+      {
+        titleId: '0100A55003B5C000',
+        titleName: 'Cave Story+',
+        nickname: 'Link',
+        accountUidHex: '02000000000000005741534D4E580002',
+        wxSaveBytes: encodeWxSave(tree2),
+      },
+    ],
+    new Date(2026, 11, 20, 20, 30, 0),
+  );
+
+  assert.equal(bulk.fileName, 'WasmNX_AllSaves_2026-12-20_20-30-00.zip');
+  assert.equal(bulk.saveCount, 2);
+  assert.equal(bulk.fileCount, 2);
+  assert.equal(bulk.totalBytes, 7);
+
+  const names = listZipEntryNames(bulk.bytes);
+  assert.ok(names.includes('WasmNX/Cave Story+ [0100A55003B5C000]/.nx_save_meta.bin'));
+  assert.ok(names.includes('WasmNX/Cave Story+ [0100A55003B5C000]/Profile.dat'));
+  assert.ok(names.includes('Link/Cave Story+ [0100A55003B5C000]/.nx_save_meta.bin'));
+  assert.ok(names.includes('Link/Cave Story+ [0100A55003B5C000]/slot0/save.bin'));
+});
+
+test('System save (0100000000001013 with /__sys_80000000000000d1/data.bin) preserves titleId and round-trips cleanly', async () => {
+  const tree = createEmptySaveTree();
+  const payload = new Uint8Array([0x53, 0x59, 0x53, 0x01, 0x02, 0x03]);
+  tree.dirs.add('/__sys_80000000000000d1');
+  tree.files.set('/__sys_80000000000000d1/data.bin', payload);
+
+  const exported = await exportWxSaveToJksvZip(encodeWxSave(tree), {
+    titleId: '0100000000001013',
+    titleName: 'My Page',
+    now: new Date(2026, 11, 20, 21, 0, 0),
+  });
+
+  assert.equal(exported.saveDataType, FS_SAVE_TYPE_SYSTEM);
+  assert.equal(exported.fileCount, 1);
+  assert.equal(exported.totalBytes, payload.byteLength);
+
+  const preview = await inspectSaveImportFromZip(exported.bytes, exported.fileName);
+  assert.equal(preview.isJksv, true);
+  assert.equal(preview.isRawWxSave, false);
+  assert.equal(preview.detectedTitleId, '0100000000001013');
+  assert.equal(preview.detectedAccountUid, null);
+  assert.equal(preview.saveDataType, FS_SAVE_TYPE_SYSTEM);
+  assert.equal(preview.fileCount, 1);
+  assert.equal(preview.totalBytes, payload.byteLength);
+
+  const imported = await importSaveFromZip(exported.bytes);
+  assert.equal(imported.titleId, '0100000000001013');
+  assert.equal(imported.saveDataType, FS_SAVE_TYPE_SYSTEM);
+  assert.equal(imported.fileCount, 1);
+  assert.equal(imported.totalBytes, payload.byteLength);
+
+  const restored = decodeWxSave(imported.wxSaveBytes);
+  assert.deepEqual(
+    Array.from(restored.files.get('/__sys_80000000000000d1/data.bin') ?? []),
+    Array.from(payload),
+  );
+});
+
+test('inspectSaveImportFromZip detects JKSV metadata vs plain ZIPs and raw WXSAVE01', async () => {
+  const accountId = new Uint8Array([
+    0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+    0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xfe, 0xdc,
+  ]);
+  const tree = createEmptySaveTree();
+  tree.files.set('/slot0/save.dat', new Uint8Array([1, 2, 3, 4, 5]));
+  tree.files.set('/config.bin', new Uint8Array([9, 8]));
+  const wxBytes = encodeWxSave(tree);
+
+  const jksv = await exportWxSaveToJksvZip(wxBytes, {
+    titleId: '0100A55003B5C000',
+    titleName: 'Cave Story+',
+    nickname: 'Tester',
+    accountId,
+  });
+  const jksvPreview = await inspectSaveImportFromZip(jksv.bytes, jksv.fileName);
+  assert.equal(jksvPreview.sourceName, jksv.fileName);
+  assert.equal(jksvPreview.isJksv, true);
+  assert.equal(jksvPreview.isRawWxSave, false);
+  assert.equal(jksvPreview.detectedTitleId, '0100A55003B5C000');
+  assert.equal(jksvPreview.detectedAccountUid, 'AABBCCDD11223344556677889900FEDC');
+  assert.equal(jksvPreview.saveDataType, FS_SAVE_TYPE_ACCOUNT);
+  assert.equal(jksvPreview.fileCount, 2);
+  assert.equal(jksvPreview.totalBytes, 7);
+
+  // Plain ZIP without metadata or Title ID in filename returns detectedTitleId: null
+  const plainZip = await writeZipArchive([
+    { name: 'slot0/save.bin', data: new Uint8Array([10, 20, 30]) },
+    { name: '.DS_Store', data: new Uint8Array([0]) },
+  ]);
+  const plainPreview = await inspectSaveImportFromZip(plainZip, 'my_plain_backup.zip');
+  assert.equal(plainPreview.sourceName, 'my_plain_backup.zip');
+  assert.equal(plainPreview.isJksv, false);
+  assert.equal(plainPreview.isRawWxSave, false);
+  assert.equal(plainPreview.detectedTitleId, null);
+  assert.equal(plainPreview.detectedAccountUid, null);
+  assert.equal(plainPreview.saveDataType, FS_SAVE_TYPE_ACCOUNT);
+  assert.equal(plainPreview.fileCount, 1);
+  assert.equal(plainPreview.totalBytes, 3);
+
+  // Folder entries preview via inspectSaveImportFromEntries
+  const entriesPreview = inspectSaveImportFromEntries(
+    [{ path: '0100554023408000/savedata.bin', data: new Uint8Array([1, 2, 3, 4]) }],
+    '0100554023408000',
+  );
+  assert.equal(entriesPreview.isJksv, false);
+  assert.equal(entriesPreview.detectedTitleId, '0100554023408000');
+  assert.equal(entriesPreview.fileCount, 1);
+  assert.equal(entriesPreview.totalBytes, 4);
+
+  // Raw WXSAVE01 binary preview
+  const rawPreview = await inspectSaveImportFromZip(wxBytes, 'raw_save.bin');
+  assert.equal(rawPreview.isJksv, false);
+  assert.equal(rawPreview.isRawWxSave, true);
+  assert.equal(rawPreview.detectedTitleId, null);
+  assert.equal(rawPreview.detectedAccountUid, null);
+  assert.equal(rawPreview.fileCount, 2);
+  assert.equal(rawPreview.totalBytes, 7);
 });

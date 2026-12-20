@@ -43,7 +43,9 @@ function createMockWebGl2Context(options = {}) {
     copyBufferSubData: [],
     drawArrays: [],
     drawElements: [],
+    uniform1i: [],
     uniform4f: [],
+    texParameteri: [],
     texSubImage2D: [],
     clearBufferfv: [],
     blitFramebuffer: [],
@@ -278,7 +280,9 @@ function createMockWebGl2Context(options = {}) {
     texSubImage3D() {},
     compressedTexSubImage2D() {},
     compressedTexSubImage3D() {},
-    texParameteri() {},
+    texParameteri(target, pname, param) {
+      calls.texParameteri.push({ target, pname, param });
+    },
     pixelStorei() {},
 
     createSampler: () => makeHandle('sampler', created.samplers),
@@ -337,7 +341,9 @@ function createMockWebGl2Context(options = {}) {
     getUniformLocation(_prog, name) {
       return { name };
     },
-    uniform1i() {},
+    uniform1i(loc, value) {
+      calls.uniform1i.push({ name: loc?.name, value });
+    },
     uniform4f(loc, x, y, z, w) {
       calls.uniform4f.push({ name: loc?.name, values: [x, y, z, w] });
     },
@@ -789,4 +795,82 @@ test('WebGl2Executor defers pool allocation, stages unaligned UBO offsets, and c
   assert.equal(deleted.programs.size, created.programs.size);
   assert.equal(deleted.framebuffers.size, created.framebuffers.size);
   assert.equal(deleted.vaos.size, created.vaos.size);
+});
+
+test('WebGl2Executor handles sRGB present encoding, mip level clamping, and attachment feedback copies', () => {
+  const { gl, created, deleted, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @vertex
+    fn main(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {
+      return pos;
+    }
+  `;
+  const fsWgsl = `
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, vec2<f32>(0.5, 0.5));
+    }
+  `;
+
+  const ram = new Uint8Array(65536);
+  const b = new GpuCmdStreamBuilder(4096, true);
+  b.createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 27,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      levels: 4,
+      format: GpuFormat.RGBA8UnormSrgb,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .uploadTexture({
+      texId: 27,
+      mipLevel: 1,
+      guestRamOffset: 0n,
+      byteSize: 128n * 128n * 4n,
+    })
+    .createSampler({ samplerId: 1 })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([27], 0, 256, 256)
+    .setViewport(0, 0, 256, 256, 0, 1)
+    .setVertexFormat(
+      [{ location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float }],
+      [{ stride: 16, divisor: 0 }],
+    )
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 64n)
+    // Feedback hazard: sample tex-27 while tex-27 is active FBO color attachment
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 27, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Present sRGB tex-27 -> must set u_encode_srgb = 1
+    .present(27, 0, 0, 256, 256, 1, 0);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  // Mip clamping: initially set TEXTURE_MAX_LEVEL=0, then expanded to 1 upon mip 1 upload
+  const maxLevelCalls = calls.texParameteri.filter((c) => c.pname === gl.TEXTURE_MAX_LEVEL);
+  assert.equal(maxLevelCalls[0].param, 0);
+  assert.ok(maxLevelCalls.some((c) => c.param === 1));
+  // Feedback loop resolved via blitFramebuffer into lazily-created feedbackCopy
+  assert.equal(calls.blitFramebuffer.length, 1);
+  // sRGB Present enabled linear->sRGB encoding in BLIT_FS_GLSL
+  const encodeSrgbCalls = calls.uniform1i.filter((c) => c.name === 'u_encode_srgb');
+  assert.deepEqual(encodeSrgbCalls.map((c) => c.value), [1]);
+
+  // Destroy cleans up all textures including feedbackCopy
+  executor.destroy();
+  assert.equal(deleted.textures.size, created.textures.size);
 });

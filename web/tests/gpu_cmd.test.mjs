@@ -1793,11 +1793,11 @@ test('WebGpuExecutor and WebGl2Executor isolate multi-process slots and composit
   const gpu = new WebGpuExecutor({});
   gpu.initializeWithDevice(mockDevice, mockCtx, 'bgra8unorm', 'MockGPU');
 
-  // Verify alpha blit pipeline blend state is configured for standard alpha compositing
+  // Verify alpha blit pipeline blend state is configured for Horizon premultiplied alpha compositing
   const alphaDesc = createdPipelines.get('wasmnx-present-blit-alpha-pipeline');
   assert.ok(alphaDesc, 'missing wasmnx-present-blit-alpha-pipeline');
   assert.deepEqual(alphaDesc.fragment.targets[0].blend, {
-    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
     alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
   });
 
@@ -2029,7 +2029,7 @@ test('WebGpuExecutor and WebGl2Executor isolate multi-process slots and composit
   assert.notEqual(ovGlTexId, qGlTexId);
   assert.equal(glBlitDraws[2].blend, true);
   assert.deepEqual(glBlendFuncs.at(-1), [
-    mockGl.SRC_ALPHA,
+    mockGl.ONE,
     mockGl.ONE_MINUS_SRC_ALPHA,
     mockGl.ONE,
     mockGl.ONE_MINUS_SRC_ALPHA,
@@ -2072,4 +2072,461 @@ struct VsOut {
   assert.match(patched, /@location\(1\)\s+attr1:\s*vec4<f32>/);
   assert.doesNotMatch(patched, /@interpolate\(flat\)/);
   assert.match(patched, /@location\(2\)\s+@interpolate\(linear\)\s+wasmnx_pad_out_2:\s*vec4<f32>/);
+});
+
+test('WebGpuExecutor clamps min/max blend factors to one, resolves TextureBinding|RenderAttachment feedback, and handles sRGB present & swizzled sub-rect copies', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdTextures = [];
+  const destroyedTextures = [];
+  const createdPipelines = [];
+  const copyTexCalls = [];
+  const writeTextureCalls = [];
+  const renderPassLog = [];
+  let inRenderPass = false;
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return { label: desc.label ?? 'buf', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      const tex = {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        mipLevelCount: desc.mipLevelCount ?? 1,
+        format: desc.format,
+        viewFormats: desc.viewFormats ?? [],
+        usage: desc.usage,
+        views: [],
+        createView(vd = {}) {
+          const v = { textureLabel: tex.label, format: vd.format ?? tex.format, ...vd };
+          tex.views.push(v);
+          return v;
+        },
+        destroy() {
+          destroyedTextures.push(tex.label);
+        },
+      };
+      createdTextures.push(tex);
+      return tex;
+    },
+    createSampler(desc) {
+      return { label: desc.label ?? 'samp' };
+    },
+    createShaderModule(desc) {
+      return { label: desc.label ?? 'sm', code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      // Enforce WebGPU validation: min/max blend ops MUST use srcFactor='one' and dstFactor='one'
+      for (const t of desc.fragment?.targets ?? []) {
+        if (!t?.blend) continue;
+        for (const comp of [t.blend.color, t.blend.alpha]) {
+          if (comp.operation === 'min' || comp.operation === 'max') {
+            assert.equal(comp.srcFactor, 'one', `blend op ${comp.operation} requires srcFactor='one'`);
+            assert.equal(comp.dstFactor, 'one', `blend op ${comp.operation} requires dstFactor='one'`);
+          }
+        }
+      }
+      createdPipelines.push(desc);
+      return {
+        label: desc.label ?? 'rp',
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'rp', group };
+        },
+      };
+    },
+    createComputePipeline(desc) {
+      return { label: desc.label ?? 'cp', getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        copyBufferToTexture() {},
+        copyTextureToTexture(src, dst, size) {
+          assert.equal(inRenderPass, false, 'copyTextureToTexture MUST run outside any render pass');
+          copyTexCalls.push({
+            src: src.texture.label,
+            dst: dst.texture.label,
+            srcMip: src.mipLevel ?? 0,
+            dstMip: dst.mipLevel ?? 0,
+            size,
+          });
+        },
+        beginRenderPass(desc) {
+          assert.equal(inRenderPass, false, 'nested render pass');
+          inRenderPass = true;
+          const colorTargets = (desc.colorAttachments ?? []).map((a) => ({
+            textureLabel: a?.view?.textureLabel ?? null,
+            loadOp: a?.loadOp ?? null,
+          }));
+          const depthTarget = desc.depthStencilAttachment
+            ? {
+                textureLabel: desc.depthStencilAttachment.view?.textureLabel ?? null,
+                depthLoadOp: desc.depthStencilAttachment.depthLoadOp ?? null,
+              }
+            : null;
+          const passRec = { colorTargets, depthTarget, draws: [] };
+          renderPassLog.push(passRec);
+          let curBg0 = null;
+          let curBg1 = null;
+          return {
+            setViewport() {},
+            setScissorRect() {},
+            setPipeline() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setBindGroup(group, bg) {
+              if (group === 0) curBg0 = bg;
+              if (group === 1) curBg1 = bg;
+            },
+            draw(count) {
+              const sampledTexLabels = (curBg1?.entries ?? [])
+                .map((e) => e.resource?.textureLabel)
+                .filter(Boolean);
+              const blitTexView = curBg0?.entries?.[1]?.resource ?? null;
+              // Enforce WebGPU synchronization scope hazard rule: sampled texture != active render attachment
+              for (const st of sampledTexLabels) {
+                for (const ct of colorTargets) {
+                  assert.notEqual(
+                    st,
+                    ct.textureLabel,
+                    `TextureBinding|RenderAttachment hazard on color attachment ${st}`,
+                  );
+                }
+                if (depthTarget) {
+                  assert.notEqual(
+                    st,
+                    depthTarget.textureLabel,
+                    `TextureBinding|RenderAttachment hazard on depth attachment ${st}`,
+                  );
+                }
+              }
+              passRec.draws.push({ kind: 'draw', count, sampledTexLabels, blitTexView });
+            },
+            drawIndexed(count) {
+              const sampledTexLabels = (curBg1?.entries ?? [])
+                .map((e) => e.resource?.textureLabel)
+                .filter(Boolean);
+              for (const st of sampledTexLabels) {
+                for (const ct of colorTargets) {
+                  assert.notEqual(
+                    st,
+                    ct.textureLabel,
+                    `TextureBinding|RenderAttachment hazard on color attachment ${st}`,
+                  );
+                }
+                if (depthTarget) {
+                  assert.notEqual(
+                    st,
+                    depthTarget.textureLabel,
+                    `TextureBinding|RenderAttachment hazard on depth attachment ${st}`,
+                  );
+                }
+              }
+              passRec.draws.push({ kind: 'drawIndexed', count, sampledTexLabels });
+            },
+            end() {
+              inRenderPass = false;
+            },
+          };
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture(dst, data, layout, size) {
+        writeTextureCalls.push({
+          texLabel: dst.texture.label,
+          origin: dst.origin,
+          mipLevel: dst.mipLevel ?? 0,
+          bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice(),
+          layout,
+          size,
+        });
+      },
+      submit() {},
+    },
+  };
+
+  const mockCtx = { getCurrentTexture: () => ({ createView: () => ({ textureLabel: 'swapchain' }) }) };
+  const exec = new WebGpuExecutor({});
+  exec.initializeWithDevice(mockDevice, mockCtx, 'bgra8unorm', 'StrictHazardGPU');
+  exec.setActiveSlot('applet');
+  exec.setForegroundSlot('applet');
+
+  const vsWgsl = `
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+      return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+  `;
+  const fsColorSampleWgsl = `
+    @group(1) @binding(0) var srcTex: texture_2d<f32>;
+    @group(1) @binding(1) var srcSamp: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(srcTex, srcSamp, vec2<f32>(0.5, 0.5));
+    }
+  `;
+  const fsDepthSampleWgsl = `
+    @group(1) @binding(0) var depthTex: texture_depth_2d;
+    @group(1) @binding(1) var depthSamp: sampler_comparison;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      let d = textureSampleCompare(depthTex, depthSamp, vec2<f32>(0.5, 0.5), 0.5);
+      return vec4<f32>(d, d, d, 1.0);
+    }
+  `;
+
+  // Pack NVN swizzle [One, One, One, R] (1, 1, 1, 2) for R8 font glyph atlas
+  const a8SwizzleFlags = ((1 << 31) | (1 << 16) | (1 << 19) | (1 << 22) | (2 << 25)) >>> 0;
+
+  const ram = new Uint8Array(65536);
+  // 2x2 R8 glyph sub-rect pixels: [0x10, 0x80, 0xc0, 0xff]
+  ram.set([0x10, 0x80, 0xc0, 0xff], 256);
+
+  const b = new GpuCmdStreamBuilder(8192, true);
+  b.createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 27,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      format: GpuFormat.RGBA8UnormSrgb,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 28,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      levels: 5,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 29,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      format: GpuFormat.D24UnormS8Uint,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 30,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      format: GpuFormat.D32Float,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 31,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 16,
+      height: 16,
+      format: GpuFormat.R8Unorm,
+      target: GpuTextureTarget.Tex2D,
+      flags: a8SwizzleFlags,
+    })
+    .createSampler({ samplerId: 1 })
+    .createSampler({ samplerId: 2, compareMode: 1, compareFunc: 1 })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsColorSampleWgsl)
+    .createShaderModule(3, GpuShaderStage.Fragment, fsDepthSampleWgsl)
+    .bindBuffer(GpuCmdOp.BindIndexBuffer, 0, 0, 1, 0n, 64n, GpuIndexType.Uint16)
+    // 1. Test nn::ui2d alpha=Max(SrcAlpha, OneMinusSrcAlpha) and color=Add(SrcAlpha, OneMinusSrcAlpha)
+    .setRenderTargets([27], 29, 256, 256)
+    .clearColor(0, 0.1, 0.2, 0.3, 1.0)
+    .setPipelineState({
+      vsId: 1,
+      fsId: 2,
+      topology: GpuTopology.TriangleList,
+      blendEnable: 1,
+      blendSrcRgb: 4, // src-alpha
+      blendDstRgb: 5, // one-minus-src-alpha
+      blendOpRgb: 0, // add
+      blendSrcA: 4, // src-alpha -> MUST clamp to 'one' for 'max'
+      blendDstA: 5, // one-minus-src-alpha -> MUST clamp to 'one' for 'max'
+      blendOpA: 4, // max
+    })
+    // Draw 1: normal sampling of tex-28 into tex-27
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 28, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Draw 2 (DrawArrays feedback hazard): sample tex-27 while tex-27 is active color RT!
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 27, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Draw 3 (DrawElements feedback hazard + color=Min clamp): sample tex-27 again -> reuses feedback copy!
+    .setPipelineState({
+      vsId: 1,
+      fsId: 2,
+      topology: GpuTopology.TriangleList,
+      blendEnable: 1,
+      blendSrcRgb: 4, // src-alpha -> MUST clamp to 'one' for 'min'
+      blendDstRgb: 6, // dst-alpha -> MUST clamp to 'one' for 'min'
+      blendOpRgb: 3, // min
+      blendSrcA: 1, // one
+      blendDstA: 5, // one-minus-src-alpha
+      blendOpA: 0, // add
+    })
+    .drawElements(GpuTopology.TriangleList, GpuIndexType.Uint16, 3, 0n, 0, 0, 1)
+    // Draw 4 (D24S8 depth attachment feedback): sample depth tex-29 while bound -> binds dummy depth view!
+    .setPipelineState({ vsId: 1, fsId: 3, topology: GpuTopology.TriangleList })
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 29, 2)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Draw 5 (D32F depth attachment feedback): sample depth tex-30 while bound -> copies to feedbackCopy!
+    .setRenderTargets([27], 30, 256, 256)
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 30, 2)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Draw 6: switch RT to tex-28 and sample tex-27 normally -> must bind tex-27 directly (not stale feedback)!
+    .setRenderTargets([28], 0, 256, 256)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 27, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Present sRGB tex-27 -> must bind non-sRGB presentView ('rgba8unorm') to 'bgra8unorm' swapchain!
+    .present(27, 0, 0, 256, 256, 1, 0);
+
+  const stream = b.finish();
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // Test swizzled R8 CopyBufferToTexture sub-rect into tex-31 at (4, 6) in one stream with UploadBufferData
+  const upBuf = new GpuCmdStreamBuilder(256, false)
+    .uploadBufferData(1, 256n, 4n, 256n)
+    .finish();
+  const cpyPkt = new Uint8Array(GPU_CMD_SIZES.CopyBufferToTexture);
+  const cpyView = new DataView(cpyPkt.buffer);
+  cpyView.setUint16(0, GpuCmdOp.CopyBufferToTexture, true);
+  cpyView.setUint32(4, GPU_CMD_SIZES.CopyBufferToTexture, true);
+  const co = GPU_CMD_OFFSETS.CopyBufferToTexture;
+  cpyView.setUint32(co.srcPool, 1, true);
+  cpyView.setUint32(co.dstTex, 31, true);
+  cpyView.setBigUint64(co.srcOff, 256n, true);
+  cpyView.setUint32(co.x, 4, true);
+  cpyView.setUint32(co.y, 6, true);
+  cpyView.setUint32(co.z, 0, true);
+  cpyView.setUint32(co.w, 2, true);
+  cpyView.setUint32(co.h, 2, true);
+  cpyView.setUint32(co.d, 1, true);
+  cpyView.setUint32(co.mip, 0, true);
+  cpyView.setUint32(co.layer, 0, true);
+  const cpyStream = new Uint8Array(upBuf.byteLength + cpyPkt.byteLength);
+  cpyStream.set(upBuf, 0);
+  cpyStream.set(cpyPkt, upBuf.byteLength);
+  exec.executeStream(cpyStream.buffer, ram, cpyStream.byteOffset, cpyStream.byteLength);
+
+  // 1. Verify min/max blend pipelines were clamped cleanly
+  const maxAlphaPipe = createdPipelines.find(
+    (p) => p.fragment?.targets?.[0]?.blend?.alpha?.operation === 'max',
+  );
+  assert.ok(maxAlphaPipe, 'expected max alpha blend pipeline');
+  assert.deepEqual(maxAlphaPipe.fragment.targets[0].blend, {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'max' },
+  });
+  const minColorPipe = createdPipelines.find(
+    (p) => p.fragment?.targets?.[0]?.blend?.color?.operation === 'min',
+  );
+  assert.ok(minColorPipe, 'expected min color blend pipeline');
+  assert.deepEqual(minColorPipe.fragment.targets[0].blend, {
+    color: { srcFactor: 'one', dstFactor: 'one', operation: 'min' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  });
+
+  // 2. Verify feedback copy allocation, reuse, copy timing, loadOp='load', and cache isolation
+  const fbTextures27 = createdTextures.filter((t) => t.label === 'applet:tex-27-feedback');
+  assert.equal(fbTextures27.length, 1, 'tex-27 feedbackCopy must be lazily created once and reused');
+  assert.equal(
+    fbTextures27[0].usage,
+    GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  );
+  assert.equal(
+    copyTexCalls.filter((c) => c.src === 'applet:tex-27' && c.dst === 'applet:tex-27-feedback').length,
+    2,
+    'expected feedback copy before both DrawArrays and DrawElements feedback draws',
+  );
+  // Pass 0: initial ClearColor + Draw 1 (loadOp='clear'); Pass 1 & 2: feedback draws re-opened with loadOp='load'
+  assert.equal(renderPassLog[0].colorTargets[0].loadOp, 'clear');
+  assert.deepEqual(renderPassLog[0].draws[0].sampledTexLabels, ['applet:tex-28']);
+  assert.equal(renderPassLog[1].colorTargets[0].loadOp, 'load');
+  assert.deepEqual(renderPassLog[1].draws[0].sampledTexLabels, ['applet:tex-27-feedback']);
+  assert.equal(renderPassLog[2].colorTargets[0].loadOp, 'load');
+  assert.deepEqual(renderPassLog[2].draws[0].sampledTexLabels, ['applet:tex-27-feedback']);
+  // Draw 4 (D24S8 feedback) bound dummy depth texture without copying
+  assert.equal(renderPassLog[2].draws[1].sampledTexLabels[0], 'wasmnx-dummy-tex-2d:d');
+  // Draw 5 (D32F feedback) copied depth tex-30 to applet:tex-30-feedback
+  assert.equal(
+    copyTexCalls.filter((c) => c.src === 'applet:tex-30' && c.dst === 'applet:tex-30-feedback').length,
+    1,
+  );
+  assert.deepEqual(renderPassLog[3].draws[0].sampledTexLabels, ['applet:tex-30-feedback']);
+  // Draw 6 (normal sampling of tex-27 into tex-28) bound applet:tex-27 directly
+  assert.deepEqual(renderPassLog[4].draws[0].sampledTexLabels, ['applet:tex-27']);
+
+  // 3. Verify sRGB texture created with viewFormats=['rgba8unorm'] and Present used non-sRGB presentView
+  const tex27 = createdTextures.find((t) => t.label === 'applet:tex-27');
+  assert.deepEqual(tex27.viewFormats, ['rgba8unorm']);
+  const swapPass = renderPassLog.find((p) => p.colorTargets[0]?.textureLabel === 'swapchain');
+  assert.ok(swapPass, 'expected swapchain present pass');
+  assert.equal(swapPass.draws[0].blitTexView.textureLabel, 'applet:tex-27');
+  assert.equal(swapPass.draws[0].blitTexView.format, 'rgba8unorm');
+
+  // 4. Verify mipmapped texture tex-28 (levels=5) restricts initial sampling view to mipLevelCount=1
+  const tex28 = createdTextures.find((t) => t.label === 'applet:tex-28');
+  assert.equal(tex28.mipLevelCount, 5);
+  const tex28SamplingView = tex28.views.find((v) => v.baseArrayLayer === undefined);
+  assert.equal(tex28SamplingView.mipLevelCount, 1);
+
+  // 5. Verify swizzled R8 CopyBufferToTexture sub-rect expanded to RGBA8 [255,255,255,r] at (4, 6)
+  const glyphWrite = writeTextureCalls.find((w) => w.texLabel === 'applet:tex-31');
+  assert.ok(glyphWrite, 'expected CPU-expanded writeTexture for swizzled R8 CopyBufferToTexture');
+  assert.deepEqual(glyphWrite.origin, { x: 4, y: 6, z: 0 });
+  assert.deepEqual(glyphWrite.size, { width: 2, height: 2, depthOrArrayLayers: 1 });
+  assert.deepEqual(
+    [...glyphWrite.bytes.subarray(0, 16)],
+    [255, 255, 255, 0x10, 255, 255, 255, 0x80, 255, 255, 255, 0xc0, 255, 255, 255, 0xff],
+  );
+
+  // 6. Verify DestroyTexture cleans up feedbackCopy cleanly
+  const bDestroy = new GpuCmdStreamBuilder(256, true);
+  bDestroy.destroyTexture(27);
+  const sDestroy = bDestroy.finish();
+  exec.executeStream(sDestroy.buffer, ram, sDestroy.byteOffset, sDestroy.byteLength);
+  assert.ok(destroyedTextures.includes('applet:tex-27'));
+  assert.ok(destroyedTextures.includes('applet:tex-27-feedback'));
+
+  exec.resetGuestResources();
+  assert.ok(destroyedTextures.includes('applet:tex-30-feedback'));
+  exec.destroy();
 });

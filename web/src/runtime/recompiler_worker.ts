@@ -18,6 +18,8 @@ export interface RecompileNsoRequest {
   baseVaddr?: string;
   interposeLibc?: boolean;
   recompilerVersion?: string;
+  shardIndex?: number;
+  shardCount?: number;
 }
 
 export interface RecompileNsoResponse {
@@ -32,6 +34,7 @@ export interface RecompileNsoResponse {
   header: ParsedNsoHeader | null;
   wasmBytes?: ArrayBuffer;
   metadataJson?: string;
+  oversizedShardsNeeded?: number;
   error?: string;
 }
 
@@ -59,6 +62,8 @@ interface EmscriptenRecompilerModule {
       emitThinEntryWrappers?: boolean;
       embedMetadataSection?: boolean;
       compactMetadata?: boolean;
+      shardIndex?: number;
+      shardCount?: number;
       extraEntryOffsets?: number[];
       includeImage?: boolean;
     },
@@ -119,11 +124,16 @@ async function loadWasmRecompiler(): Promise<EmscriptenRecompilerModule> {
   return cachedRecompilerModule;
 }
 
+// Keep emitted WASM binaries safely below V8/Chromium's 1 GiB (1,073,741,824 B) module cap.
+const MAX_SAFE_WASM_MODULE_BYTES = 960 * 1024 * 1024;
+
 function invokeRecompiler(
   mod: EmscriptenRecompilerModule,
   nsoBytes: Uint8Array,
   baseVaddr: string,
   interposeLibc: boolean,
+  shardIndex: number,
+  shardCount: number,
 ): { wasm: Uint8Array; metadataJson: string } {
   if (typeof mod.recompile_nso === 'function') {
     const res = mod.recompile_nso(nsoBytes, {
@@ -136,6 +146,8 @@ function invokeRecompiler(
       emitThinEntryWrappers: false,
       embedMetadataSection: false,
       compactMetadata: true,
+      shardIndex,
+      shardCount,
       extraEntryOffsets: [0],
       includeImage: false,
     });
@@ -164,6 +176,8 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const header = parseNsoHeader(bytes);
   const baseVaddr = req.baseVaddr ?? '0x8000000';
   const version = req.recompilerVersion ?? RECOMPILER_CACHE_VERSION;
+  const shardCount = Math.max(1, Math.trunc(req.shardCount ?? 1));
+  const shardIndex = Math.max(0, Math.min(shardCount - 1, Math.trunc(req.shardIndex ?? 0)));
 
   if (!header) {
     const resp: RecompileNsoResponse = {
@@ -183,10 +197,29 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   }
 
   postProgress(req.id, req.fileName, 'cache-check');
-  const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}`;
+  const shardSuffix = shardCount > 1 ? `s${shardIndex}of${shardCount}` : '';
+  const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}${shardSuffix}`;
   const backend = await cache.init();
   const cached = await cache.get(cacheKeyHex, version);
   if (cached && cached.meta.metadataJson) {
+    if (cached.wasmBytes.byteLength > MAX_SAFE_WASM_MODULE_BYTES && shardCount === 1) {
+      const needed = Math.min(12, Math.max(2, Math.ceil(cached.wasmBytes.byteLength / (400 * 1024 * 1024))));
+      const resp: RecompileNsoResponse = {
+        type: 'recompile-result',
+        id: req.id,
+        ok: false,
+        fileName: req.fileName,
+        buildIdHex: header.buildIdHex,
+        cacheHit: false,
+        elapsedMs: performance.now() - start,
+        storageBackend: backend,
+        header,
+        oversizedShardsNeeded: needed,
+        error: `Cached WASM module (${(cached.wasmBytes.byteLength / (1024 * 1024)).toFixed(0)} MiB) exceeds V8 1 GiB limit; splitting into ${needed} shards.`,
+      };
+      self.postMessage(resp);
+      return;
+    }
     const transferable =
       cached.wasmBytes.buffer instanceof ArrayBuffer &&
       cached.wasmBytes.byteOffset === 0 &&
@@ -219,7 +252,30 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       bytes,
       baseVaddr,
       Boolean(req.interposeLibc),
+      shardIndex,
+      shardCount,
     );
+    if (emitted.byteLength > MAX_SAFE_WASM_MODULE_BYTES) {
+      const needed = Math.min(
+        16,
+        Math.max(shardCount * 2, Math.ceil((emitted.byteLength * shardCount) / (400 * 1024 * 1024))),
+      );
+      const resp: RecompileNsoResponse = {
+        type: 'recompile-result',
+        id: req.id,
+        ok: false,
+        fileName: req.fileName,
+        buildIdHex: header.buildIdHex,
+        cacheHit: false,
+        elapsedMs: performance.now() - start,
+        storageBackend: backend,
+        header,
+        oversizedShardsNeeded: needed,
+        error: `Compiled WASM module (${(emitted.byteLength / (1024 * 1024)).toFixed(0)} MiB) exceeds V8 1 GiB limit; splitting into ${needed} shards.`,
+      };
+      self.postMessage(resp);
+      return;
+    }
     postProgress(req.id, req.fileName, 'caching');
     try {
       await cache.put(cacheKeyHex, emitted, req.fileName, version, metadataJson);

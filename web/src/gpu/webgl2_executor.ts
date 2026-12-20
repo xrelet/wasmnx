@@ -60,10 +60,21 @@ void main() {
 const BLIT_FS_GLSL = `#version 300 es
 precision highp float;
 uniform highp sampler2D u_tex;
+uniform int u_encode_srgb;
 in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
+vec3 linearToSrgb(vec3 c) {
+  vec3 clamped = clamp(c, vec3(0.0), vec3(1.0));
+  vec3 lo = clamped * 12.92;
+  vec3 hi = 1.055 * pow(max(clamped, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
 void main() {
-  o_color = texture(u_tex, clamp(v_uv, vec2(0.0), vec2(1.0)));
+  vec4 c = texture(u_tex, clamp(v_uv, vec2(0.0), vec2(1.0)));
+  if (u_encode_srgb != 0) {
+    c.rgb = linearToSrgb(c.rgb);
+  }
+  o_color = c;
 }
 `;
 
@@ -126,6 +137,7 @@ interface GlFormatSpec {
   isStencil: boolean;
   isInteger: boolean;
   isBgraSwizzle: boolean;
+  isSrgb?: boolean;
   renderable: boolean;
 }
 
@@ -140,11 +152,13 @@ interface GlDepthProxyEntry {
 interface GlTextureEntry {
   id: number;
   texture: WebGLTexture;
+  feedbackCopy: WebGLTexture | null;
   glTarget: number;
   width: number;
   height: number;
   depth: number;
   levels: number;
+  highestUploadedMip: number;
   layers: number;
   guestFormat: GpuFormat;
   target: GpuTextureTarget;
@@ -646,6 +660,7 @@ export class WebGl2Executor implements GpuExecutor {
   #blitProgram: WebGLProgram | null = null;
   #blitUvRectLoc: WebGLUniformLocation | null = null;
   #blitTexLoc: WebGLUniformLocation | null = null;
+  #blitEncodeSrgbLoc: WebGLUniformLocation | null = null;
   #blitVao: WebGLVertexArrayObject | null = null;
   #drawVao: WebGLVertexArrayObject | null = null;
   #enabledAttribs = new Set<number>();
@@ -862,6 +877,7 @@ export class WebGl2Executor implements GpuExecutor {
           this.#blitProgram = prog;
           this.#blitUvRectLoc = gl.getUniformLocation(prog, 'u_uv_rect');
           this.#blitTexLoc = gl.getUniformLocation(prog, 'u_tex');
+          this.#blitEncodeSrgbLoc = gl.getUniformLocation(prog, 'u_encode_srgb');
         } else {
           gl.deleteProgram(prog);
         }
@@ -1114,6 +1130,9 @@ export class WebGl2Executor implements GpuExecutor {
       }
       for (const tex of slot.textures.values()) {
         gl.deleteTexture(tex.texture);
+        if (tex.feedbackCopy) {
+          gl.deleteTexture(tex.feedbackCopy);
+        }
         if (tex.depthProxies) {
           for (const proxy of tex.depthProxies.values()) {
             gl.deleteTexture(proxy.texture);
@@ -1618,6 +1637,7 @@ export class WebGl2Executor implements GpuExecutor {
           isStencil: false,
           isInteger: false,
           isBgraSwizzle: false,
+          isSrgb: true,
           renderable: true,
         };
       case GpuFormat.BGRA8UnormSrgb:
@@ -1631,6 +1651,7 @@ export class WebGl2Executor implements GpuExecutor {
           isStencil: false,
           isInteger: false,
           isBgraSwizzle: true,
+          isSrgb: true,
           renderable: true,
         };
       case GpuFormat.RGBA8Snorm:
@@ -2110,6 +2131,9 @@ export class WebGl2Executor implements GpuExecutor {
         if (existing) {
           this.#invalidateFramebuffersForTexture(gl, texId);
           gl.deleteTexture(existing.texture);
+          if (existing.feedbackCopy) {
+            gl.deleteTexture(existing.feedbackCopy);
+          }
           if (existing.depthProxies) {
             for (const proxy of existing.depthProxies.values()) {
               gl.deleteTexture(proxy.texture);
@@ -2121,21 +2145,22 @@ export class WebGl2Executor implements GpuExecutor {
 
         const fmtInfo = getGpuFormatInfo(guestFormat);
         const swizzleToRgba8 =
-          swizzle !== null &&
-          (guestFormat === GpuFormat.BC4RUnorm ||
-            guestFormat === GpuFormat.BC5RGUnorm ||
-            guestFormat === GpuFormat.R8Unorm ||
-            guestFormat === GpuFormat.RG8Unorm ||
-            guestFormat === GpuFormat.RGBA8Unorm ||
-            guestFormat === GpuFormat.RGBA8UnormSrgb ||
-            guestFormat === GpuFormat.BGRA8Unorm ||
-            guestFormat === GpuFormat.BGRA8UnormSrgb);
+          (swizzle !== null &&
+            (guestFormat === GpuFormat.BC4RUnorm ||
+              guestFormat === GpuFormat.BC5RGUnorm ||
+              guestFormat === GpuFormat.R8Unorm ||
+              guestFormat === GpuFormat.RG8Unorm ||
+              guestFormat === GpuFormat.RGBA8Unorm ||
+              guestFormat === GpuFormat.RGBA8UnormSrgb ||
+              guestFormat === GpuFormat.BGRA8Unorm ||
+              guestFormat === GpuFormat.BGRA8UnormSrgb)) ||
+          (!this.#extRgtc &&
+            (guestFormat === GpuFormat.BC4RUnorm || guestFormat === GpuFormat.BC5RGUnorm));
+        const isSwizzledSrgb =
+          guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb;
         const spec = swizzleToRgba8
           ? {
-              internalFormat:
-                guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb
-                  ? gl.SRGB8_ALPHA8
-                  : gl.RGBA8,
+              internalFormat: isSwizzledSrgb ? gl.SRGB8_ALPHA8 : gl.RGBA8,
               format: gl.RGBA,
               type: gl.UNSIGNED_BYTE,
               isCompressed: false,
@@ -2144,6 +2169,7 @@ export class WebGl2Executor implements GpuExecutor {
               isStencil: false,
               isInteger: false,
               isBgraSwizzle: false,
+              isSrgb: isSwizzledSrgb,
               renderable: true,
             }
           : this.#resolveGlFormat(gl, guestFormat);
@@ -2227,17 +2253,19 @@ export class WebGl2Executor implements GpuExecutor {
         gl.texParameteri(glTarget, gl.TEXTURE_MAG_FILTER, defaultFilter);
         gl.texParameteri(glTarget, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(glTarget, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(glTarget, gl.TEXTURE_MAX_LEVEL, clampedLevels - 1);
+        gl.texParameteri(glTarget, gl.TEXTURE_MAX_LEVEL, 0);
         gl.bindTexture(glTarget, null);
 
         this.#textures.set(texId, {
           id: texId,
           texture,
+          feedbackCopy: null,
           glTarget,
           width: texWidth,
           height: texHeight,
           depth,
           levels: clampedLevels,
+          highestUploadedMip: 0,
           layers: depthOrLayers,
           guestFormat,
           target,
@@ -2261,6 +2289,9 @@ export class WebGl2Executor implements GpuExecutor {
         if (entry) {
           this.#invalidateFramebuffersForTexture(gl, texId);
           gl.deleteTexture(entry.texture);
+          if (entry.feedbackCopy) {
+            gl.deleteTexture(entry.feedbackCopy);
+          }
           if (entry.depthProxies) {
             for (const proxy of entry.depthProxies.values()) {
               gl.deleteTexture(proxy.texture);
@@ -2325,12 +2356,12 @@ export class WebGl2Executor implements GpuExecutor {
         let outBpb = fmtInfo.bytesPerBlock;
         let outBlocksX = blocksX;
         let outBlocksY = blocksY;
-        if (tex.swizzleToRgba8 && tex.swizzle) {
+        if (tex.swizzleToRgba8) {
           if (tex.guestFormat === GpuFormat.BC4RUnorm) {
             data = decodeBc4ToRgba8(data, mipW, mipH, tex.swizzle);
           } else if (tex.guestFormat === GpuFormat.BC5RGUnorm) {
             data = decodeBc5ToRgba8(data, mipW, mipH, tex.swizzle);
-          } else {
+          } else if (tex.swizzle) {
             const ch: 1 | 2 | 4 =
               tex.guestFormat === GpuFormat.R8Unorm
                 ? 1
@@ -2359,6 +2390,9 @@ export class WebGl2Executor implements GpuExecutor {
             data = repacked;
           }
           data = convert16BitToRgba8(data, mipW * mipH, fmtInfo.softwareConvert);
+          if (tex.swizzle) {
+            data = expandUnormToSwizzledRgba8(data, mipW, mipH, mipW * 4, 4, false, tex.swizzle);
+          }
           bytesPerRow = mipW * 4;
           outBpb = 4;
           outBlocksX = mipW;
@@ -2482,6 +2516,10 @@ export class WebGl2Executor implements GpuExecutor {
               uploadView,
             );
           }
+        }
+        if (mipLevel > tex.highestUploadedMip && mipLevel < tex.levels) {
+          tex.highestUploadedMip = mipLevel;
+          gl.texParameteri(tex.glTarget, gl.TEXTURE_MAX_LEVEL, mipLevel);
         }
         gl.bindTexture(tex.glTarget, null);
         return;
@@ -2919,7 +2957,81 @@ export class WebGl2Executor implements GpuExecutor {
         const w = view.getUint32(base + o.w, true);
         const h = view.getUint32(base + o.h, true);
         const mip = view.getUint32(base + o.mip, true);
-        if (srcOff >= srcPool.allocatedSize || mip >= dstTex.levels) return;
+        if (w === 0 || h === 0 || srcOff >= srcPool.allocatedSize || mip >= dstTex.levels) return;
+        const fmtInfo = getGpuFormatInfo(dstTex.guestFormat);
+        if (
+          (dstTex.swizzleToRgba8 || fmtInfo.softwareConvert || dstTex.spec.isBgraSwizzle) &&
+          dstTex.glTarget === gl.TEXTURE_2D
+        ) {
+          const blocksX = Math.ceil(w / fmtInfo.blockWidth);
+          const blocksY = Math.ceil(h / fmtInfo.blockHeight);
+          const srcRowBytes = blocksX * fmtInfo.bytesPerBlock;
+          const needSrc = srcRowBytes * blocksY;
+          let raw: Uint8Array | null = null;
+          if (srcPool.cpuShadow && srcOff + needSrc <= srcPool.cpuShadow.byteLength) {
+            raw = srcPool.cpuShadow.subarray(srcOff, srcOff + needSrc);
+          } else if (srcPool.guestRamOffset + srcOff + needSrc <= guestRam.byteLength) {
+            raw = guestRam.subarray(
+              srcPool.guestRamOffset + srcOff,
+              srcPool.guestRamOffset + srcOff + needSrc,
+            );
+          }
+          if (raw) {
+            let expanded = raw;
+            if (dstTex.swizzleToRgba8) {
+              if (dstTex.guestFormat === GpuFormat.BC4RUnorm) {
+                expanded = decodeBc4ToRgba8(raw, w, h, dstTex.swizzle);
+              } else if (dstTex.guestFormat === GpuFormat.BC5RGUnorm) {
+                expanded = decodeBc5ToRgba8(raw, w, h, dstTex.swizzle);
+              } else if (dstTex.swizzle) {
+                const ch: 1 | 2 | 4 =
+                  dstTex.guestFormat === GpuFormat.R8Unorm
+                    ? 1
+                    : dstTex.guestFormat === GpuFormat.RG8Unorm
+                      ? 2
+                      : 4;
+                const isBgra =
+                  dstTex.guestFormat === GpuFormat.BGRA8Unorm ||
+                  dstTex.guestFormat === GpuFormat.BGRA8UnormSrgb;
+                expanded = expandUnormToSwizzledRgba8(raw, w, h, srcRowBytes, ch, isBgra, dstTex.swizzle);
+              }
+            } else if (fmtInfo.softwareConvert) {
+              expanded = convert16BitToRgba8(raw, w * h, fmtInfo.softwareConvert);
+              if (dstTex.swizzle) {
+                expanded = expandUnormToSwizzledRgba8(expanded, w, h, w * 4, 4, false, dstTex.swizzle);
+              }
+            } else if (dstTex.spec.isBgraSwizzle) {
+              const swapped = new Uint8Array(raw.byteLength);
+              swapped.set(raw);
+              for (let i = 0; i + 3 < swapped.byteLength; i += 4) {
+                const b = swapped[i]!;
+                swapped[i] = swapped[i + 2]!;
+                swapped[i + 2] = b;
+              }
+              expanded = swapped;
+            }
+            gl.bindTexture(gl.TEXTURE_2D, dstTex.texture);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+            gl.texSubImage2D(
+              gl.TEXTURE_2D,
+              mip,
+              x,
+              y,
+              w,
+              h,
+              dstTex.spec.format,
+              dstTex.spec.type,
+              this.#typedTexUploadView(dstTex.spec.type, expanded),
+            );
+            if (mip > dstTex.highestUploadedMip) {
+              dstTex.highestUploadedMip = mip;
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, mip);
+            }
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            return;
+          }
+        }
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, srcBuf);
         gl.bindTexture(dstTex.glTarget, dstTex.texture);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -2936,6 +3048,10 @@ export class WebGl2Executor implements GpuExecutor {
             dstTex.spec.type,
             srcOff,
           );
+        }
+        if (mip > dstTex.highestUploadedMip) {
+          dstTex.highestUploadedMip = mip;
+          gl.texParameteri(dstTex.glTarget, gl.TEXTURE_MAX_LEVEL, mip);
         }
         gl.bindTexture(dstTex.glTarget, null);
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
@@ -2982,6 +3098,12 @@ export class WebGl2Executor implements GpuExecutor {
         gl.blitFramebuffer(srcX, srcY, srcX + w, srcY + h, dstX, dstY, dstX + w, dstY + h, mask, gl.NEAREST);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        if (dstMip > dstTex.highestUploadedMip) {
+          dstTex.highestUploadedMip = dstMip;
+          gl.bindTexture(gl.TEXTURE_2D, dstTex.texture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, dstMip);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
         this.#fboDirty = true;
         return;
       }
@@ -3545,7 +3667,11 @@ export class WebGl2Executor implements GpuExecutor {
     gl.colorMask((m & 1) !== 0, (m & 2) !== 0, (m & 4) !== 0, (m & 8) !== 0);
   }
 
-  #bindResourcesForProgram(gl: WebGL2RenderingContext, prog: GlProgramEntry): void {
+  #bindResourcesForProgram(
+    gl: WebGL2RenderingContext,
+    prog: GlProgramEntry,
+    fbo: GlFramebufferEntry,
+  ): void {
     // 1. Bind UBOs
     for (const ub of prog.uniformBindings) {
       const minBytes = alignUp(Math.max(16, ub.minBytes), 16);
@@ -3597,6 +3723,7 @@ export class WebGl2Executor implements GpuExecutor {
     }
 
     // 2. Bind textures & samplers
+    let copiedFeedbackIds: Set<number> | null = null;
     for (const tb of prog.textureBindings) {
       gl.activeTexture(gl.TEXTURE0 + tb.unit);
       const binding = this.#lookupTextureSamplerBinding(tb.stages, tb.slot);
@@ -3610,7 +3737,81 @@ export class WebGl2Executor implements GpuExecutor {
             : gl.TEXTURE_2D;
 
       if (tex && tex.glTarget === wantedTarget && tex.spec.isDepth === tb.isDepth) {
-        gl.bindTexture(wantedTarget, tex.texture);
+        const isColorFeedback = !tex.spec.isDepth && fbo.colorTexIds.includes(tex.id);
+        const isDepthFeedback =
+          tex.spec.isDepth && fbo.depthTexId === tex.id && fbo.depthProxy === null;
+        if (isColorFeedback) {
+          if (
+            wantedTarget === gl.TEXTURE_2D &&
+            this.#copySrcFbo &&
+            this.#copyDstFbo &&
+            typeof gl.blitFramebuffer === 'function'
+          ) {
+            if (!copiedFeedbackIds) {
+              copiedFeedbackIds = new Set();
+            }
+            if (!copiedFeedbackIds.has(tex.id)) {
+              if (!tex.feedbackCopy) {
+                const fbTex = gl.createTexture();
+                if (fbTex) {
+                  gl.bindTexture(gl.TEXTURE_2D, fbTex);
+                  gl.texStorage2D(gl.TEXTURE_2D, 1, tex.spec.internalFormat, tex.width, tex.height);
+                  const filter = tex.spec.isInteger ? gl.NEAREST : gl.LINEAR;
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+                  gl.bindTexture(gl.TEXTURE_2D, null);
+                  tex.feedbackCopy = fbTex;
+                }
+              }
+              if (tex.feedbackCopy) {
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#copySrcFbo);
+                gl.framebufferTexture2D(
+                  gl.READ_FRAMEBUFFER,
+                  gl.COLOR_ATTACHMENT0,
+                  gl.TEXTURE_2D,
+                  tex.texture,
+                  0,
+                );
+                gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.#copyDstFbo);
+                gl.framebufferTexture2D(
+                  gl.DRAW_FRAMEBUFFER,
+                  gl.COLOR_ATTACHMENT0,
+                  gl.TEXTURE_2D,
+                  tex.feedbackCopy,
+                  0,
+                );
+                gl.disable(gl.SCISSOR_TEST);
+                gl.blitFramebuffer(
+                  0,
+                  0,
+                  tex.width,
+                  tex.height,
+                  0,
+                  0,
+                  tex.width,
+                  tex.height,
+                  gl.COLOR_BUFFER_BIT,
+                  gl.NEAREST,
+                );
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.fbo);
+                if (this.#scissor.active) {
+                  gl.enable(gl.SCISSOR_TEST);
+                }
+                copiedFeedbackIds.add(tex.id);
+              }
+            }
+            gl.bindTexture(gl.TEXTURE_2D, tex.feedbackCopy ?? this.#dummyTexture2D);
+          } else {
+            gl.bindTexture(wantedTarget, this.#dummyTexture2D);
+          }
+        } else if (isDepthFeedback) {
+          gl.bindTexture(wantedTarget, this.#dummyDepthTexture2D);
+        } else {
+          gl.bindTexture(wantedTarget, tex.texture);
+        }
       } else {
         const dummy =
           wantedTarget === gl.TEXTURE_CUBE_MAP
@@ -3724,7 +3925,7 @@ export class WebGl2Executor implements GpuExecutor {
 
     gl.useProgram(prog.program);
     this.#applyPipelineState(gl, fbo);
-    this.#bindResourcesForProgram(gl, prog);
+    this.#bindResourcesForProgram(gl, prog, fbo);
     this.#bindVertexAttributes(gl, prog.vsInputs, 0);
 
     const mode = mapTopology(gl, topology);
@@ -3827,7 +4028,7 @@ export class WebGl2Executor implements GpuExecutor {
 
     gl.useProgram(prog.program);
     this.#applyPipelineState(gl, fbo);
-    this.#bindResourcesForProgram(gl, prog);
+    this.#bindResourcesForProgram(gl, prog, fbo);
     this.#bindVertexAttributes(gl, prog.vsInputs, baseVertex);
     // Dedicated ELEMENT_ARRAY_BUFFER-only staging buffer avoids WebGL2 target-mismatch INVALID_OPERATION
     // when vertex, uniform, and index data share a single NVN memory pool.
@@ -3885,6 +4086,9 @@ export class WebGl2Executor implements GpuExecutor {
     if (this.#blitTexLoc !== null) {
       gl.uniform1i(this.#blitTexLoc, 0);
     }
+    if (this.#blitEncodeSrgbLoc !== null) {
+      gl.uniform1i(this.#blitEncodeSrgbLoc, src.spec.isSrgb ? 1 : 0);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -3925,7 +4129,8 @@ export class WebGl2Executor implements GpuExecutor {
     }
     if (ov) {
       gl.enable(gl.BLEND);
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // Horizon's vi display controller composites layers as premultiplied alpha.
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
       this.#blitSlotToDefaultFbo(gl, ov.slot, ov.src);
       gl.disable(gl.BLEND);
@@ -4056,6 +4261,9 @@ export class WebGl2Executor implements GpuExecutor {
       gl.bindSampler(0, this.#defaultSampler);
       if (this.#blitTexLoc !== null) {
         gl.uniform1i(this.#blitTexLoc, 0);
+      }
+      if (this.#blitEncodeSrgbLoc !== null) {
+        gl.uniform1i(this.#blitEncodeSrgbLoc, 0);
       }
       gl.bindVertexArray(this.#blitVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);

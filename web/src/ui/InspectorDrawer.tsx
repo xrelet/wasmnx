@@ -14,6 +14,7 @@ import {
   type SwitchLanguageCode,
   type ThemeModeSetting,
 } from '../runtime/system_settings';
+import { getSystemTitleInfo } from '../runtime/system_titles';
 import { formatByteSize } from './BootOverlay';
 import { getTitleMonogram } from './ConsoleWorkspace';
 
@@ -716,13 +717,19 @@ export function InspectorDrawer({
                 ) : (
                   <div class="vgc-list">
                     {saves.map((entry) => {
-                      const titleRec = library.titles.find((t) => t.titleId === entry.titleId);
-                      const label = titleRec?.name || entry.titleId;
+                      const titleRec = library.titles.find(
+                        (t) => t.titleId.toUpperCase() === entry.titleId.toUpperCase(),
+                      );
+                      const sysInfo = getSystemTitleInfo(entry.titleId);
+                      const label = titleRec?.name || sysInfo?.name || entry.titleId;
+                      const profile = entry.accountUid
+                        ? settings.resolved.accounts.find((a) => a.uid === entry.accountUid)
+                        : null;
                       return (
-                        <div key={entry.titleId} class="vgc-list-item">
+                        <div key={entry.storageKey} class="vgc-list-item">
                           <div class="vgc-item-info">
                             <div class="vgc-item-title" title={label}>
-                              {label}
+                              {profile ? `${label} (${profile.nickname})` : label}
                             </div>
                             <div class="vgc-item-meta">
                               {entry.titleId} · {entry.fileCount} file
@@ -733,14 +740,14 @@ export function InspectorDrawer({
                             <button
                               type="button"
                               class="btn-inline"
-                              onClick={() => onExportSave(entry.titleId)}
+                              onClick={() => onExportSave(entry.storageKey)}
                             >
                               Export
                             </button>
                             <button
                               type="button"
                               class="btn-inline"
-                              onClick={() => onDeleteSave(entry.titleId)}
+                              onClick={() => onDeleteSave(entry.storageKey)}
                             >
                               Delete
                             </button>

@@ -347,3 +347,42 @@ export function IconImport(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconInfo(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" />
+      <circle cx="12" cy="8.2" r="1.15" fill="currentColor" />
+      <path d="M12 11.2v5.3" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
+export function IconExternalLink(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M14 4.5h5.5V10" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+      <path d="M19 5 11.5 12.5" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+      <path d="M16.5 13.5v5h-11v-11h5" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
+export function IconCheckCircle(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" />
+      <path d="m8.2 12.2 2.5 2.5 5.2-5.4" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
+export function IconAlertCircle(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" />
+      <path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+      <circle cx="12" cy="16" r="1.15" fill="currentColor" />
+    </Svg>
+  );
+}

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SaveDataStore, inspectSaveArchive } from '../src/runtime/save_store.ts';
+import {
+  SaveDataStore,
+  inspectSaveArchive,
+  makeSaveStorageKey,
+  parseSaveStorageKey,
+} from '../src/runtime/save_store.ts';
 
 function buildWxSaveArchive(dirs, files) {
   const enc = new TextEncoder();
@@ -71,4 +76,36 @@ test('SaveDataStore inspects, persists, lists, and deletes WXSAVE01 archives', a
   await store.remove('0100A55003B5C000');
   assert.equal(await store.load('0100A55003B5C000'), null);
   assert.equal((await store.listSummaries()).length, 0);
+});
+
+test('SaveDataStore scopes game saves per user UID and keeps system saves unscoped', async () => {
+  const uidA = '01000000000000005741534D4E580001';
+  const uidB = '02000000000000005741534D4E580002';
+  const saveA = buildWxSaveArchive(['/'], [['/slot.dat', new Uint8Array([1, 1, 1])]]);
+  const saveB = buildWxSaveArchive(['/'], [['/slot.dat', new Uint8Array([2, 2, 2, 2])]]);
+  const sysSave = buildWxSaveArchive(['/'], [['/home.bin', new Uint8Array([9, 9])]]);
+
+  assert.equal(makeSaveStorageKey('0100A55003B5C000', uidA), `0100A55003B5C000:${uidA}`);
+  assert.equal(makeSaveStorageKey('0100000000001000', uidA), '0100000000001000');
+  assert.deepEqual(parseSaveStorageKey(`0100A55003B5C000:${uidB}`), {
+    storageKey: `0100A55003B5C000:${uidB}`,
+    titleId: '0100A55003B5C000',
+    accountUid: uidB,
+  });
+
+  const store = new SaveDataStore();
+  await store.save('0100A55003B5C000', saveA, uidA);
+  await store.save('0100A55003B5C000', saveB, uidB);
+  await store.save('0100000000001000', sysSave, uidA);
+
+  assert.deepEqual(Array.from(await store.load('0100A55003B5C000', uidA)), Array.from(saveA));
+  assert.deepEqual(Array.from(await store.load('0100A55003B5C000', uidB)), Array.from(saveB));
+  assert.equal(await store.load('0100A55003B5C000', '03000000000000005741534D4E580003'), null);
+  assert.deepEqual(Array.from(await store.load('0100000000001000')), Array.from(sysSave));
+
+  const summaries = await store.listSummaries();
+  assert.equal(summaries.length, 3);
+  assert.ok(summaries.some((s) => s.storageKey === `0100A55003B5C000:${uidA}` && s.accountUid === uidA));
+  assert.ok(summaries.some((s) => s.storageKey === `0100A55003B5C000:${uidB}` && s.accountUid === uidB));
+  assert.ok(summaries.some((s) => s.storageKey === '0100000000001000' && s.accountUid === null));
 });

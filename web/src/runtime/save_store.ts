@@ -1,12 +1,16 @@
 export interface SavedTitleSummary {
+  storageKey: string;
   titleId: string;
+  accountUid: string | null;
   updatedAtIso: string;
   fileCount: number;
   totalBytes: number;
 }
 
 interface StoredSaveRecord {
-  titleId: string;
+  titleId: string; // Primary keyPath in IndexedDB: "<TITLE_ID>" or "<TITLE_ID>:<ACCOUNT_UID>"
+  baseTitleId?: string;
+  accountUid?: string | null;
   updatedAtIso: string;
   fileCount: number;
   totalBytes: number;
@@ -17,11 +21,65 @@ const SAVE_DB_NAME = 'wasmnx-savedata-v1';
 const SAVE_DB_STORE = 'saves';
 const SAVE_MAGIC = 'WXSAVE01';
 
+export function isSystemSaveTitleId(titleId: string): boolean {
+  return titleId.trim().replace(/^0x/i, '').toUpperCase().padStart(16, '0').startsWith('010000000000');
+}
+
+export function normalizeSaveAccountUid(uid: string | null | undefined): string | null {
+  if (typeof uid !== 'string') return null;
+  const cleaned = uid.trim().replace(/^0x/i, '').replace(/-/g, '').toUpperCase();
+  if (!/^[0-9A-F]{32}$/.test(cleaned) || /^0+$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
 function normalizeSaveTitleId(titleId: string | bigint): string {
   if (typeof titleId === 'bigint') {
     return titleId.toString(16).toUpperCase().padStart(16, '0');
   }
   return titleId.trim().replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+}
+
+export function makeSaveStorageKey(
+  titleIdOrKey: string | bigint,
+  accountUid?: string | null,
+): string {
+  if (typeof titleIdOrKey === 'string' && titleIdOrKey.includes(':')) {
+    const colon = titleIdOrKey.indexOf(':');
+    const tid = normalizeSaveTitleId(titleIdOrKey.slice(0, colon));
+    const embeddedUid = normalizeSaveAccountUid(titleIdOrKey.slice(colon + 1));
+    const finalUid =
+      accountUid !== undefined ? normalizeSaveAccountUid(accountUid) : embeddedUid;
+    if (finalUid && !isSystemSaveTitleId(tid)) {
+      return `${tid}:${finalUid}`;
+    }
+    return tid;
+  }
+  const tid = normalizeSaveTitleId(titleIdOrKey);
+  const normUid = normalizeSaveAccountUid(accountUid);
+  if (normUid && !isSystemSaveTitleId(tid)) {
+    return `${tid}:${normUid}`;
+  }
+  return tid;
+}
+
+export function parseSaveStorageKey(rawKey: string): {
+  storageKey: string;
+  titleId: string;
+  accountUid: string | null;
+} {
+  const colon = rawKey.indexOf(':');
+  if (colon >= 0) {
+    const tid = normalizeSaveTitleId(rawKey.slice(0, colon));
+    const uid = normalizeSaveAccountUid(rawKey.slice(colon + 1));
+    if (uid && !isSystemSaveTitleId(tid)) {
+      return { storageKey: `${tid}:${uid}`, titleId: tid, accountUid: uid };
+    }
+    return { storageKey: tid, titleId: tid, accountUid: null };
+  }
+  const tid = normalizeSaveTitleId(rawKey);
+  return { storageKey: tid, titleId: tid, accountUid: null };
 }
 
 export function inspectSaveArchive(bytes: Uint8Array): { fileCount: number; totalBytes: number } {
@@ -91,9 +149,7 @@ export class SaveDataStore {
     }
   }
 
-  async load(titleId: string | bigint): Promise<Uint8Array | null> {
-    await this.init();
-    const key = normalizeSaveTitleId(titleId);
+  async #getRaw(key: string): Promise<Uint8Array | null> {
     if (this.#db) {
       const rec = await new Promise<StoredSaveRecord | undefined>((resolve, reject) => {
         const tx = this.#db!.transaction(SAVE_DB_STORE, 'readonly');
@@ -107,14 +163,39 @@ export class SaveDataStore {
     return mem ? new Uint8Array(mem.archive.slice(0)) : null;
   }
 
-  async save(titleId: string | bigint, archiveBytes: Uint8Array): Promise<SavedTitleSummary> {
+  async load(
+    titleIdOrKey: string | bigint,
+    accountUid?: string | null,
+    options?: { fallbackToLegacy?: boolean },
+  ): Promise<Uint8Array | null> {
     await this.init();
-    const key = normalizeSaveTitleId(titleId);
+    const key = makeSaveStorageKey(titleIdOrKey, accountUid);
+    const direct = await this.#getRaw(key);
+    if (direct) {
+      return direct;
+    }
+    if (options?.fallbackToLegacy && key.includes(':')) {
+      const parsed = parseSaveStorageKey(key);
+      return this.#getRaw(parsed.titleId);
+    }
+    return null;
+  }
+
+  async save(
+    titleIdOrKey: string | bigint,
+    archiveBytes: Uint8Array,
+    accountUid?: string | null,
+  ): Promise<SavedTitleSummary> {
+    await this.init();
+    const key = makeSaveStorageKey(titleIdOrKey, accountUid);
+    const parsed = parseSaveStorageKey(key);
     const { fileCount, totalBytes } = inspectSaveArchive(archiveBytes);
     const copy = new ArrayBuffer(archiveBytes.byteLength);
     new Uint8Array(copy).set(archiveBytes);
     const rec: StoredSaveRecord = {
-      titleId: key,
+      titleId: parsed.storageKey,
+      baseTitleId: parsed.titleId,
+      accountUid: parsed.accountUid,
       updatedAtIso: new Date().toISOString(),
       fileCount,
       totalBytes,
@@ -129,20 +210,22 @@ export class SaveDataStore {
         tx.onerror = () => reject(tx.error);
       });
     } else {
-      this.#memoryStore.set(key, rec);
+      this.#memoryStore.set(parsed.storageKey, rec);
     }
 
     return {
-      titleId: rec.titleId,
+      storageKey: parsed.storageKey,
+      titleId: parsed.titleId,
+      accountUid: parsed.accountUid,
       updatedAtIso: rec.updatedAtIso,
       fileCount: rec.fileCount,
       totalBytes: rec.totalBytes,
     };
   }
 
-  async remove(titleId: string | bigint): Promise<void> {
+  async remove(titleIdOrKey: string | bigint, accountUid?: string | null): Promise<void> {
     await this.init();
-    const key = normalizeSaveTitleId(titleId);
+    const key = makeSaveStorageKey(titleIdOrKey, accountUid);
     if (this.#db) {
       await new Promise<void>((resolve, reject) => {
         const tx = this.#db!.transaction(SAVE_DB_STORE, 'readwrite');
@@ -170,12 +253,17 @@ export class SaveDataStore {
       records.push(...this.#memoryStore.values());
     }
     return records
-      .map((r) => ({
-        titleId: r.titleId,
-        updatedAtIso: r.updatedAtIso,
-        fileCount: r.fileCount,
-        totalBytes: r.totalBytes,
-      }))
+      .map((r) => {
+        const parsed = parseSaveStorageKey(r.titleId);
+        return {
+          storageKey: parsed.storageKey,
+          titleId: parsed.titleId,
+          accountUid: parsed.accountUid,
+          updatedAtIso: r.updatedAtIso,
+          fileCount: r.fileCount,
+          totalBytes: r.totalBytes,
+        };
+      })
       .sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
   }
 }

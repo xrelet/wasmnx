@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
+import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
   SYSTEM_APPLETS,
   type SystemSettingsPatch,
@@ -8,34 +9,63 @@ import {
 } from '../runtime/emulator_host';
 import {
   COMMON_TIMEZONES,
+  MAX_USER_ACCOUNTS,
   SWITCH_LANGUAGES,
   SWITCH_REGIONS,
+  getAccountColorHex,
   type OperationModeSetting,
   type SwitchLanguageCode,
   type ThemeModeSetting,
 } from '../runtime/system_settings';
+import { getSystemTitleInfo } from '../runtime/system_titles';
+import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
 import { formatByteSize } from './BootOverlay';
 import {
   HomeMenuCoverArt,
+  IconAlertCircle,
+  IconCheckCircle,
   IconClose,
   IconExport,
+  IconExternalLink,
   IconFolder,
   IconGamepad,
   IconImport,
+  IconInfo,
   IconKeys,
   IconOpenFile,
   IconSaves,
   IconSettings,
+  IconUser,
 } from './Icons';
 
-export type WorkspaceSection = 'library' | 'keys' | 'saves' | 'settings' | 'controls';
+export function isTestedFirmwareVersion(
+  displayVersion: string | null | undefined,
+  displayTitle: string | null | undefined,
+  fileName: string | null | undefined,
+): boolean {
+  const candidates = [displayVersion, displayTitle, fileName].filter(
+    (s): s is string => typeof s === 'string' && s.trim().length > 0,
+  );
+  return candidates.some((s) => /(^|[^0-9])23\.6\.0([^0-9]|$)/.test(s));
+}
+
+export type WorkspaceSection =
+  | 'library'
+  | 'users'
+  | 'keys'
+  | 'saves'
+  | 'settings'
+  | 'controls'
+  | 'about';
 
 const SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
   { id: 'library', label: 'Library' },
+  { id: 'users', label: 'Users' },
   { id: 'keys', label: 'Keys & Firmware' },
   { id: 'saves', label: 'Save Data' },
   { id: 'settings', label: 'Console Settings' },
   { id: 'controls', label: 'Controls' },
+  { id: 'about', label: 'About' },
 ];
 
 export function getTitleMonogram(name: string, titleId: string): string {
@@ -112,11 +142,27 @@ export interface ConsoleWorkspaceProps {
   onAddFirmware: () => void;
   onForgetFirmware: () => void;
   onClearAotCache: () => void;
-  onExportSave: (titleId: string) => void;
-  onImportSaveZip: (targetTitleId?: string) => void;
-  onImportSaveFolder: (targetTitleId?: string) => void;
-  onDeleteSave: (titleId: string) => void;
+  onExportSave: (storageKey: string) => void;
+  onExportAllSaves: () => void;
+  onImportSaveZip: (targetStorageKey?: string) => void;
+  onImportSaveFolder: (targetStorageKey?: string) => void;
+  onDeleteSave: (storageKey: string) => void;
+  onAddAccount: (nickname: string, bgColorId?: number) => void;
+  onUpdateAccount: (
+    uid: string,
+    patch: { nickname?: string; bgColorId?: number; iconId?: number; avatarJpegBase64?: string },
+  ) => void;
+  onDeleteAccount: (uid: string) => void;
+  onSetActiveAccount: (uid: string) => void;
+  onEditAccountIconInHorizon: (uid: string) => void;
+  onLaunchStarter: () => void;
+  onOpenSetupWizard: () => void;
   onOpenCompatGate: () => void;
+  storagePersistence: StoragePersistenceInfo;
+  onRequestPersistentStorage: () => void;
+  pwaCanInstall: boolean;
+  pwaInstalled: boolean;
+  onInstallPwa: () => void;
   onUpdateSettings: (patch: SystemSettingsPatch) => void;
   onResetSettings: () => void;
 }
@@ -142,10 +188,23 @@ export function ConsoleWorkspace({
   onForgetFirmware,
   onClearAotCache,
   onExportSave,
+  onExportAllSaves,
   onImportSaveZip,
   onImportSaveFolder,
   onDeleteSave,
+  onAddAccount,
+  onUpdateAccount,
+  onDeleteAccount,
+  onSetActiveAccount,
+  onEditAccountIconInHorizon,
+  onLaunchStarter,
+  onOpenSetupWizard,
   onOpenCompatGate,
+  storagePersistence,
+  onRequestPersistentStorage,
+  pwaCanInstall,
+  pwaInstalled,
+  onInstallPwa,
   onUpdateSettings,
   onResetSettings,
 }: ConsoleWorkspaceProps) {
@@ -153,8 +212,10 @@ export function ConsoleWorkspace({
     telemetry;
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [importTargetMode, setImportTargetMode] = useState<string>('');
-  const [customImportTitleId, setCustomImportTitleId] = useState<string>('');
+  const [newUserName, setNewUserName] = useState<string>('');
+  const [avatarNotice, setAvatarNotice] = useState<SaveFeedbackNotice | null>(null);
+  const avatarUploadUidRef = useRef<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [nicknameDraft, setNicknameDraft] = useState<string>(() => settings.stored.nickname);
   const [customDateTimeDraft, setCustomDateTimeDraft] = useState<string>(() =>
     formatDateTimeLocalInput(Date.now() + settings.resolved.rtcOffsetSeconds * 1000),
@@ -217,25 +278,6 @@ export function ConsoleWorkspace({
     return 'home menu horizon os qlaunch system 0100000000001000'.includes(q);
   }, [settings.resolved.lowEndMode, searchQuery]);
 
-  const saveTargetOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const t of library.titles) {
-      map.set(t.titleId.toUpperCase(), t.name);
-    }
-    for (const s of saves) {
-      const id = s.titleId.toUpperCase();
-      if (!map.has(id)) {
-        map.set(id, id);
-      }
-    }
-    return Array.from(map.entries()).map(([titleId, name]) => ({ titleId, name }));
-  }, [library.titles, saves]);
-
-  const resolvedImportTargetId =
-    importTargetMode === '__custom__'
-      ? customImportTitleId.trim() || undefined
-      : importTargetMode || undefined;
-
   const browserLangLabel =
     SWITCH_LANGUAGES.find((l) => l.code === settings.browserDetected.language)?.label ??
     settings.browserDetected.language;
@@ -297,6 +339,8 @@ export function ConsoleWorkspace({
     switch (id) {
       case 'library':
         return <IconFolder size={18} />;
+      case 'users':
+        return <IconUser size={18} />;
       case 'keys':
         return <IconKeys size={18} />;
       case 'saves':
@@ -305,6 +349,8 @@ export function ConsoleWorkspace({
         return <IconSettings size={18} />;
       case 'controls':
         return <IconGamepad size={18} />;
+      case 'about':
+        return <IconInfo size={18} />;
     }
   };
 
@@ -347,10 +393,20 @@ export function ConsoleWorkspace({
               const badge =
                 item.id === 'library' && library.titles.length > 0
                   ? String(library.titles.length)
-                  : item.id === 'saves' && saves.length > 0
-                    ? String(saves.length)
-                    : null;
+                  : item.id === 'users' && settings.resolved.accounts.length > 0
+                    ? String(settings.resolved.accounts.length)
+                    : item.id === 'saves' && saves.length > 0
+                      ? String(saves.length)
+                      : null;
               const showAlertDot = item.id === 'keys' && !vault.keysPersisted;
+              const fwTested =
+                vault.firmwarePersisted &&
+                isTestedFirmwareVersion(
+                  vault.firmwareDisplayVersion,
+                  vault.firmwareDisplayTitle,
+                  vault.firmwareFileName,
+                );
+              const showFwStatusIcon = item.id === 'keys' && vault.keysPersisted && vault.firmwarePersisted;
               return (
                 <button
                   key={item.id}
@@ -364,17 +420,41 @@ export function ConsoleWorkspace({
                   <span class="sysnav-label">{item.label}</span>
                   {badge && <span class="sysnav-count">{badge}</span>}
                   {showAlertDot && <span class="sysnav-dot" aria-label="Setup required" />}
+                  {showFwStatusIcon && (
+                    <span
+                      class={`sysnav-status-icon ${fwTested ? 'is-tested' : 'is-untested'}`}
+                      title={
+                        fwTested
+                          ? 'Tested firmware (23.6.0)'
+                          : 'Untested firmware version (23.6.0 recommended)'
+                      }
+                      aria-label={fwTested ? 'Tested firmware' : 'Untested firmware'}
+                    >
+                      {fwTested ? <IconCheckCircle size={15} /> : <IconAlertCircle size={15} />}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
-
-          <div class="sysmodal-sidebar-foot">
-            <div class="sidebar-fw-summary" id="sidebar-fw-summary">
-              {vault.firmwarePersisted && vault.firmwareDisplayTitle
-                ? vault.firmwareDisplayTitle
-                : 'Firmware 23.6.0 recommended'}
-            </div>
+          <div class="sidebar-links" aria-label="Project links">
+            <a
+              href="https://relet.dev"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="sidebar-link"
+            >
+              relet.dev
+            </a>
+            <span aria-hidden="true">·</span>
+            <a
+              href="https://github.com/xrelet/wasmnx"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="sidebar-link"
+            >
+              GitHub
+            </a>
           </div>
         </aside>
 
@@ -651,6 +731,277 @@ export function ConsoleWorkspace({
                   )}
                 </>
               )}
+
+              <div class="mobile-page-links" aria-label="Project links">
+                <a
+                  href="https://relet.dev"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="sidebar-link"
+                >
+                  relet.dev
+                </a>
+                <span aria-hidden="true">·</span>
+                <a
+                  href="https://github.com/xrelet/wasmnx"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="sidebar-link"
+                >
+                  GitHub
+                </a>
+              </div>
+            </div>
+          )}
+
+          {section === 'users' && (
+            <div class="sys-stack" id="users-section">
+              <div class="sys-row-head">
+                <div>
+                  <h1 class="sys-page-heading">User Profiles</h1>
+                  <p class="sys-meta">
+                    {settings.resolved.accounts.length} of {MAX_USER_ACCOUNTS} Switch profiles · Custom icons encode to 256x256 JPEG (128 KiB max)
+                  </p>
+                </div>
+              </div>
+
+              <input
+                ref={avatarInputRef}
+                id="input-user-avatar"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                class="sr-only"
+                onChange={async (event) => {
+                  const input = event.currentTarget as HTMLInputElement;
+                  const file = input.files?.[0];
+                  const targetUid = avatarUploadUidRef.current;
+                  input.value = '';
+                  if (!file || !targetUid) return;
+                  setAvatarNotice(null);
+                  try {
+                    const encoded = await encodeProfileAvatarJpeg(file);
+                    onUpdateAccount(targetUid, { avatarJpegBase64: encoded.base64 });
+                    setAvatarNotice({
+                      tone: 'ok',
+                      text: `Updated profile icon (${(encoded.byteLength / 1024).toFixed(1)} KiB, 256x256 JPEG).`,
+                    });
+                  } catch (err) {
+                    setAvatarNotice({
+                      tone: 'err',
+                      text: err instanceof Error ? err.message : String(err),
+                    });
+                  }
+                }}
+              />
+
+              {avatarNotice && (
+                <div
+                  class={`save-notice is-${avatarNotice.tone}`}
+                  id="users-avatar-notice"
+                  role="status"
+                >
+                  {avatarNotice.text}
+                </div>
+              )}
+
+              <div class="sys-card">
+                <h3 class="sys-heading">Add Profile</h3>
+                <div class="user-add-form">
+                  <input
+                    id="input-new-user-name"
+                    type="text"
+                    class="setting-input"
+                    placeholder="New profile nickname..."
+                    maxLength={32}
+                    value={newUserName}
+                    onInput={(event) =>
+                      setNewUserName((event.currentTarget as HTMLInputElement).value)
+                    }
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'Enter' &&
+                        settings.resolved.accounts.length < MAX_USER_ACCOUNTS
+                      ) {
+                        onAddAccount(
+                          newUserName.trim() || `Player ${settings.resolved.accounts.length + 1}`,
+                        );
+                        setNewUserName('');
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    id="btn-add-user"
+                    disabled={settings.resolved.accounts.length >= MAX_USER_ACCOUNTS}
+                    onClick={() => {
+                      onAddAccount(
+                        newUserName.trim() || `Player ${settings.resolved.accounts.length + 1}`,
+                      );
+                      setNewUserName('');
+                    }}
+                  >
+                    Add Profile
+                  </button>
+                </div>
+              </div>
+
+              {settings.resolved.accounts.length === 0 ? (
+                <div class="setup-strip" id="users-empty-oobe-banner" role="status">
+                  <span class="setup-strip-text">
+                    0 user profiles configured. Booting Home Menu will automatically run Nintendo Switch Initial Setup (starter) to create a profile, or add a profile above.
+                  </span>
+                </div>
+              ) : (
+                <ul class="user-list" aria-label="Configured user profiles">
+                  {settings.resolved.accounts.map((acc) => {
+                    const isActive = acc.uid === settings.resolved.activeAccountUid;
+                    return (
+                      <li
+                        key={acc.uid}
+                        class={`user-card ${isActive ? 'is-active' : ''}`.trim()}
+                        data-uid={acc.uid}
+                      >
+                        <div class="user-card-lead">
+                          <button
+                            type="button"
+                            class="user-avatar-btn"
+                            title="Upload custom 256x256 JPEG profile icon"
+                            aria-label={`Change icon for ${acc.nickname}`}
+                            onClick={() => {
+                              avatarUploadUidRef.current = acc.uid;
+                              avatarInputRef.current?.click();
+                            }}
+                          >
+                            <span
+                              class="user-avatar-circle"
+                              style={{ backgroundColor: getAccountColorHex(acc.bgColorId) }}
+                              aria-hidden="true"
+                            >
+                              {acc.avatarJpegBase64 ? (
+                                <img
+                                  class="user-avatar-img"
+                                  src={`data:image/jpeg;base64,${acc.avatarJpegBase64}`}
+                                  alt=""
+                                />
+                              ) : (
+                                (acc.nickname.slice(0, 2) || 'WX').toUpperCase()
+                              )}
+                            </span>
+                          </button>
+                          <div class="user-card-info">
+                            <input
+                              type="text"
+                              class="user-name-input"
+                              aria-label={`Nickname for ${acc.nickname}`}
+                              maxLength={32}
+                              value={acc.nickname}
+                              onBlur={(event) => {
+                                const val = (event.currentTarget as HTMLInputElement).value.trim();
+                                if (val && val !== acc.nickname) {
+                                  onUpdateAccount(acc.uid, { nickname: val });
+                                }
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  (event.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                            />
+                            <span class="save-item-meta">
+                              {isActive ? 'Active Profile · ' : ''}UID {acc.uid.slice(0, 8)}...{acc.uid.slice(-6)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div class="user-card-actions">
+                          <div class="sys-actions">
+                            <button
+                              type="button"
+                              class="btn"
+                              onClick={() => {
+                                avatarUploadUidRef.current = acc.uid;
+                                avatarInputRef.current?.click();
+                              }}
+                            >
+                              {acc.avatarJpegBase64 ? 'Change Icon' : 'Set Icon'}
+                            </button>
+                            {canLaunchApplets && (
+                              <button
+                                type="button"
+                                class="btn"
+                                disabled={bootActive}
+                                title="Open Nintendo Switch user icon editor (playerSelect mode 3)"
+                                onClick={() => {
+                                  closeIfModal();
+                                  onEditAccountIconInHorizon(acc.uid);
+                                }}
+                              >
+                                Edit in Horizon
+                              </button>
+                            )}
+                            {acc.avatarJpegBase64 && (
+                              <button
+                                type="button"
+                                class="btn"
+                                onClick={() => {
+                                  setAvatarNotice(null);
+                                  onUpdateAccount(acc.uid, { avatarJpegBase64: '' });
+                                }}
+                              >
+                                Reset Icon
+                              </button>
+                            )}
+                            {!isActive && (
+                              <button
+                                type="button"
+                                class="btn"
+                                onClick={() => onSetActiveAccount(acc.uid)}
+                              >
+                                Set Active
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              class="btn"
+                              onClick={() => onDeleteAccount(acc.uid)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {!lowEndMode && (
+                <div class="sys-card">
+                  <div class="sys-row-head">
+                    <div>
+                      <h3 class="sys-heading">Nintendo Switch Initial Setup</h3>
+                      <p class="sys-meta">
+                        Resets InitialLaunchFlags to 0 and boots Home Menu so qlaunch runs starter cleanly from start to finish.
+                      </p>
+                    </div>
+                    <div class="sys-actions">
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        id="btn-launch-starter-qlaunch"
+                        disabled={!canLaunchApplets || bootActive}
+                        onClick={() => {
+                          closeIfModal();
+                          onLaunchStarter();
+                        }}
+                      >
+                        Run Initial Setup
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -698,7 +1049,30 @@ export function ConsoleWorkspace({
               <div class="sys-card">
                 <div class="sys-row-head">
                   <div>
-                    <h3 class="sys-heading">System Firmware</h3>
+                    <div class="fw-heading-row">
+                      <h3 class="sys-heading">System Firmware</h3>
+                      {vault.firmwarePersisted && (() => {
+                        const tested = isTestedFirmwareVersion(
+                          vault.firmwareDisplayVersion,
+                          vault.firmwareDisplayTitle,
+                          vault.firmwareFileName,
+                        );
+                        return (
+                          <span
+                            id="firmware-compat-badge"
+                            class={`fw-compat-badge ${tested ? 'is-tested' : 'is-untested'}`}
+                            title={
+                              tested
+                                ? 'Firmware 23.6.0 is verified with WasmNX'
+                                : 'Only firmware 23.6.0 has been tested; other versions may have issues'
+                            }
+                          >
+                            {tested ? <IconCheckCircle size={14} /> : <IconAlertCircle size={14} />}
+                            <span>{tested ? 'Tested (23.6.0)' : 'Untested firmware'}</span>
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <p class="sys-meta" id="modal-firmware-status">
                       {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
                         ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
@@ -755,6 +1129,49 @@ export function ConsoleWorkspace({
               <div class="sys-card">
                 <div class="sys-row-head">
                   <div>
+                    <h3 class="sys-heading">Persistent Storage & App Install</h3>
+                    <p class="sys-meta" id="storage-persist-status">
+                      {storagePersistence.persisted
+                        ? 'Protected (persistent storage granted; browser will not auto-evict keys, firmware, or saves)'
+                        : storagePersistence.supported
+                          ? 'Best-effort storage (browser may clear data under disk pressure unless protected or installed as an app)'
+                          : 'Persistent storage API unavailable in this browser'}
+                      {storagePersistence.usageBytes !== null
+                        ? ` · ${formatByteSize(storagePersistence.usageBytes)} used`
+                        : ''}
+                      {storagePersistence.quotaBytes !== null
+                        ? ` of ${formatByteSize(storagePersistence.quotaBytes)}`
+                        : ''}
+                    </p>
+                  </div>
+                  <div class="sys-actions">
+                    {storagePersistence.supported && !storagePersistence.persisted && (
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        id="btn-request-persist"
+                        onClick={onRequestPersistentStorage}
+                      >
+                        Protect Storage
+                      </button>
+                    )}
+                    {pwaCanInstall && !pwaInstalled && (
+                      <button
+                        type="button"
+                        class="btn"
+                        id="btn-install-pwa-keys"
+                        onClick={onInstallPwa}
+                      >
+                        Install App
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div class="sys-card">
+                <div class="sys-row-head">
+                  <div>
                     <h3 class="sys-heading">System Applets</h3>
                     <p class="sys-meta">
                       {lowEndMode
@@ -802,9 +1219,19 @@ export function ConsoleWorkspace({
                 <div class="sys-actions">
                   <button
                     type="button"
+                    class="btn btn-with-icon"
+                    id="btn-save-export-all"
+                    disabled={saves.length === 0}
+                    onClick={onExportAllSaves}
+                  >
+                    <IconExport size={15} />
+                    <span>Export All</span>
+                  </button>
+                  <button
+                    type="button"
                     class="btn btn-primary btn-with-icon"
                     id="btn-save-import-zip"
-                    onClick={() => onImportSaveZip(resolvedImportTargetId)}
+                    onClick={() => onImportSaveZip()}
                   >
                     <IconImport size={15} />
                     <span>Import ZIP</span>
@@ -813,60 +1240,12 @@ export function ConsoleWorkspace({
                     type="button"
                     class="btn btn-with-icon"
                     id="btn-save-import-folder"
-                    onClick={() => onImportSaveFolder(resolvedImportTargetId)}
+                    onClick={() => onImportSaveFolder()}
                   >
                     <IconFolder size={15} />
                     <span>Import Folder</span>
                   </button>
                 </div>
-              </div>
-
-              <div class="sys-card">
-                <div class="sys-field-row">
-                  <div class="sys-toggle-copy">
-                    <label class="sys-field-label" htmlFor="select-save-import-target">
-                      Import Target Title
-                    </label>
-                    <span class="sys-field-desc">
-                      JKSV backups include .nx_save_meta.bin and auto-detect the game. Pick a game for plain Ryujinx/Yuzu ZIPs or raw folders.
-                    </span>
-                  </div>
-                  <select
-                    id="select-save-import-target"
-                    class="setting-select"
-                    value={importTargetMode}
-                    onChange={(event) =>
-                      setImportTargetMode((event.currentTarget as HTMLSelectElement).value)
-                    }
-                  >
-                    <option value="">Auto-detect (JKSV metadata / filename)</option>
-                    {saveTargetOptions.map((opt) => (
-                      <option key={opt.titleId} value={opt.titleId}>
-                        {opt.name === opt.titleId ? opt.titleId : `${opt.name} (${opt.titleId})`}
-                      </option>
-                    ))}
-                    <option value="__custom__">Custom Title ID...</option>
-                  </select>
-                </div>
-
-                {importTargetMode === '__custom__' && (
-                  <div class="sys-field-row">
-                    <label class="sys-field-label" htmlFor="input-save-custom-tid">
-                      16-Hex Title ID
-                    </label>
-                    <input
-                      id="input-save-custom-tid"
-                      type="text"
-                      class="setting-input mono-val"
-                      placeholder="0100A55003B5C000"
-                      maxLength={18}
-                      value={customImportTitleId}
-                      onInput={(event) =>
-                        setCustomImportTitleId((event.currentTarget as HTMLInputElement).value)
-                      }
-                    />
-                  </div>
-                )}
               </div>
 
               {saveNotice && (
@@ -889,8 +1268,27 @@ export function ConsoleWorkspace({
                     const titleRec = library.titles.find(
                       (t) => t.titleId.toUpperCase() === save.titleId.toUpperCase(),
                     );
+                    const sysInfo = getSystemTitleInfo(save.titleId);
+                    const displayName = titleRec?.name ?? sysInfo?.name ?? save.titleId;
+                    const isHomeMenuSave = save.titleId.toUpperCase() === '0100000000001000';
+                    const saveProfile = save.accountUid
+                      ? settings.resolved.accounts.find((a) => a.uid === save.accountUid)
+                      : null;
+                    const profileLabel = save.accountUid
+                      ? (saveProfile?.nickname ?? `User ${save.accountUid.slice(-6)}`)
+                      : sysInfo
+                        ? 'System'
+                        : 'Shared';
+                    const profileColor = saveProfile
+                      ? getAccountColorHex(saveProfile.bgColorId)
+                      : undefined;
                     return (
-                      <li key={save.titleId} class="save-item" data-title-id={save.titleId}>
+                      <li
+                        key={save.storageKey}
+                        class="save-item"
+                        data-title-id={save.titleId}
+                        data-storage-key={save.storageKey}
+                      >
                         <div class="save-item-lead">
                           <div class="save-item-thumb" aria-hidden="true">
                             {titleRec?.iconBase64 ? (
@@ -899,15 +1297,30 @@ export function ConsoleWorkspace({
                                 alt=""
                                 loading="lazy"
                               />
+                            ) : isHomeMenuSave ? (
+                              <HomeMenuCoverArt />
                             ) : (
                               <span>
-                                {getTitleMonogram(titleRec?.name ?? save.titleId, save.titleId)}
+                                {getTitleMonogram(displayName, save.titleId)}
                               </span>
                             )}
                           </div>
                           <div class="save-item-info">
-                            <span class="save-item-name">{titleRec?.name ?? save.titleId}</span>
+                            <div class="save-item-title-row">
+                              <span class="save-item-name">{displayName}</span>
+                              <span class="save-user-badge">
+                                {profileColor && (
+                                  <span
+                                    class="save-user-dot"
+                                    style={{ backgroundColor: profileColor }}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{profileLabel}</span>
+                              </span>
+                            </div>
                             <span class="save-item-meta">
+                              {sysInfo ? `${sysInfo.shortName} · ` : ''}
                               {save.titleId} · {save.fileCount} file{save.fileCount === 1 ? '' : 's'} ·{' '}
                               {formatByteSize(save.totalBytes)}
                             </span>
@@ -917,8 +1330,8 @@ export function ConsoleWorkspace({
                           <button
                             type="button"
                             class="btn btn-with-icon"
-                            id={`btn-export-save-${save.titleId}`}
-                            onClick={() => onExportSave(save.titleId)}
+                            id={`btn-export-save-${save.storageKey.replace(/:/g, '-')}`}
+                            onClick={() => onExportSave(save.storageKey)}
                           >
                             <IconExport size={14} />
                             <span>Export ZIP</span>
@@ -926,16 +1339,16 @@ export function ConsoleWorkspace({
                           <button
                             type="button"
                             class="btn"
-                            id={`btn-replace-save-${save.titleId}`}
-                            onClick={() => onImportSaveZip(save.titleId)}
+                            id={`btn-replace-save-${save.storageKey.replace(/:/g, '-')}`}
+                            onClick={() => onImportSaveZip(save.storageKey)}
                           >
                             Replace
                           </button>
                           <button
                             type="button"
                             class="btn"
-                            id={`btn-delete-save-${save.titleId}`}
-                            onClick={() => onDeleteSave(save.titleId)}
+                            id={`btn-delete-save-${save.storageKey.replace(/:/g, '-')}`}
+                            onClick={() => onDeleteSave(save.storageKey)}
                           >
                             Delete
                           </button>
@@ -956,14 +1369,27 @@ export function ConsoleWorkspace({
                     <h3 class="sys-heading">Performance & Mode</h3>
                     <p class="sys-meta">Device profile, dock state, theme, and graphics backend</p>
                   </div>
-                  <button
-                    type="button"
-                    class="btn"
-                    id="btn-modal-reset-settings"
-                    onClick={onResetSettings}
-                  >
-                    Reset Defaults
-                  </button>
+                  <div class="sys-actions">
+                    <button
+                      type="button"
+                      class="btn"
+                      id="btn-open-setup-wizard"
+                      onClick={() => {
+                        closeIfModal();
+                        onOpenSetupWizard();
+                      }}
+                    >
+                      Run Setup Wizard
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      id="btn-modal-reset-settings"
+                      onClick={onResetSettings}
+                    >
+                      Reset Defaults
+                    </button>
+                  </div>
                 </div>
 
                 <div class="sys-field-list">
@@ -1293,6 +1719,140 @@ export function ConsoleWorkspace({
                     )}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          )}
+
+          {section === 'about' && (
+            <div class="sys-stack" id="about-section">
+              <div class="sys-row-head">
+                <div class="about-brand-head">
+                  <img class="about-brand-logo" src="/icons/icon.svg" alt="WasmNX logo" width={48} height={48} />
+                  <div>
+                    <h1 class="sys-page-heading">About WasmNX</h1>
+                    <p class="sys-meta">
+                      Nintendo Switch emulator built for WebAssembly 64-bit, JSPI, and WebGPU
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sys-card">
+                <div class="about-link-list">
+                  <a
+                    href="https://relet.dev"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-relet"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">relet.dev</span>
+                      <span class="about-link-url mono-val">https://relet.dev</span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+
+                  <a
+                    href="https://github.com/xrelet/wasmnx"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-github"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">GitHub Repository</span>
+                      <span class="about-link-url mono-val">https://github.com/xrelet/wasmnx</span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+                </div>
+              </div>
+
+              <div class="sys-card">
+                <div class="sys-row-head">
+                  <div>
+                    <h3 class="sys-heading">Runtime Environment</h3>
+                    <p class="sys-meta">Active graphics backend, firmware, and local storage status</p>
+                  </div>
+                  <div class="sys-actions">
+                    {pwaCanInstall && !pwaInstalled && (
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        id="btn-install-pwa-about"
+                        onClick={onInstallPwa}
+                      >
+                        Install App (PWA)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={onOpenCompatGate}
+                    >
+                      Check Compatibility
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={onOpenSetupWizard}
+                    >
+                      Setup Wizard
+                    </button>
+                  </div>
+                </div>
+
+                <div class="sys-form">
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Graphics Backend</span>
+                    <span class="mono-val">
+                      {gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU'}
+                      {gpu.initialized &&
+                      gpu.adapterDescription &&
+                      gpu.adapterDescription !== 'uninitialized'
+                        ? ` · ${gpu.adapterDescription}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Firmware</span>
+                    <span class="mono-val">
+                      {vault.firmwarePersisted
+                        ? vault.firmwareDisplayTitle ||
+                          vault.firmwareDisplayVersion ||
+                          'Installed'
+                        : 'Not installed (23.6.0 recommended)'}
+                    </span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Cached AOT Modules</span>
+                    <span class="mono-val">{aotCachedCount}</span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Browser Storage</span>
+                    <span class="mono-val">
+                      {storagePersistence.persisted ? 'Persistent' : 'Best-effort'}
+                      {storagePersistence.usageBytes !== null
+                        ? ` · ${formatByteSize(storagePersistence.usageBytes)} used`
+                        : ''}
+                    </span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">App Mode</span>
+                    <span class="mono-val">
+                      {pwaInstalled ? 'Installed PWA (standalone)' : 'Browser tab (PWA ready)'}
+                    </span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Save Format</span>
+                    <span class="mono-val">JKSV ZIP (.nx_save_meta.bin) & plain folders</span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">License</span>
+                    <span class="mono-val">GNU LGPL v2 (LGPL-2.0-only)</span>
+                  </div>
+                </div>
               </div>
             </div>
           )}

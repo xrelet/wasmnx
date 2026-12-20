@@ -83,6 +83,83 @@ export type ThemeModeSetting = 'auto' | 'light' | 'dark';
 export type RtcModeSetting = 'auto' | 'custom';
 export type OperationModeSetting = 'docked' | 'handheld';
 
+export const DEFAULT_ACCOUNT_UID_HEX = '01000000000000005741534D4E580001';
+export const MAX_USER_ACCOUNTS = 8;
+export const INITIAL_LAUNCH_COMPLETED_FLAGS = 0x00010101;
+
+export interface AccountColorOption {
+  id: number;
+  name: string;
+  hex: string;
+}
+
+export const ACCOUNT_BG_PALETTE: readonly AccountColorOption[] = [
+  { id: 0, name: 'Switch Red', hex: '#E60012' },
+  { id: 1, name: 'Horizon Teal', hex: '#006B7D' },
+  { id: 2, name: 'Cobalt Blue', hex: '#2257BF' },
+  { id: 3, name: 'Forest Green', hex: '#1B7A43' },
+  { id: 4, name: 'Amethyst', hex: '#7B3FA0' },
+  { id: 5, name: 'Burnt Orange', hex: '#B84A00' },
+  { id: 6, name: 'Berry', hex: '#B01E68' },
+  { id: 7, name: 'Slate', hex: '#3D4552' },
+] as const;
+
+export interface UserAccountProfile {
+  uid: string; // 32 uppercase hex chars (16 bytes)
+  nickname: string;
+  iconId: number;
+  bgColorId: number;
+  lastEditTimestamp: number;
+  avatarJpegBase64?: string;
+}
+
+export function normalizeAccountUidHex(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^0x/i, '').replace(/-/g, '').toUpperCase();
+  if (!/^[0-9A-F]{32}$/.test(cleaned) || /^0+$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+export function uidHexToBytes(uidHex: string): Uint8Array {
+  const norm = normalizeAccountUidHex(uidHex) ?? DEFAULT_ACCOUNT_UID_HEX;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) {
+    out[i] = Number.parseInt(norm.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function bytesToUidHex(bytes: Uint8Array): string {
+  if (bytes.byteLength < 16) return DEFAULT_ACCOUNT_UID_HEX;
+  let hex = '';
+  for (let i = 0; i < 16; i += 1) {
+    hex += bytes[i]!.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return hex;
+}
+
+export function generateSwitchAccountUid(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  // Ensure non-zero high/low 64-bit halves
+  bytes[0] = (bytes[0]! | 0x01) & 0xff;
+  bytes[8] = (bytes[8]! | 0x01) & 0xff;
+  return bytesToUidHex(bytes);
+}
+
+export function getAccountColorHex(bgColorId: number): string {
+  const found = ACCOUNT_BG_PALETTE.find((c) => c.id === bgColorId);
+  return found ? found.hex : ACCOUNT_BG_PALETTE[1]!.hex;
+}
+
 export interface StoredSystemSettings {
   languageMode: 'auto' | SwitchLanguageCode;
   themeMode: ThemeModeSetting;
@@ -99,6 +176,10 @@ export interface StoredSystemSettings {
   skipAccountSelection: boolean;
   operationMode: OperationModeSetting;
   lowEndMode: boolean;
+  initialLaunchFlags: number;
+  setupWizardCompleted: boolean;
+  activeAccountUid: string;
+  accounts: UserAccountProfile[];
 }
 
 export interface ResolvedSystemSettings {
@@ -118,6 +199,10 @@ export interface ResolvedSystemSettings {
   skipAccountSelection: boolean;
   operationMode: OperationModeSetting;
   lowEndMode: boolean;
+  initialLaunchFlags: number;
+  setupWizardCompleted: boolean;
+  activeAccountUid: string;
+  accounts: readonly UserAccountProfile[];
 }
 
 export interface SystemSettingsSnapshot {
@@ -320,7 +405,18 @@ export function computeTimezoneOffsetSeconds(timezone: string, referenceDate = n
   return 0;
 }
 
+export function createDefaultAccount(nickname = 'WasmNX'): UserAccountProfile {
+  return {
+    uid: DEFAULT_ACCOUNT_UID_HEX,
+    nickname,
+    iconId: 1,
+    bgColorId: 1,
+    lastEditTimestamp: Math.floor(Date.now() / 1000),
+  };
+}
+
 export function createDefaultStoredSettings(): StoredSystemSettings {
+  const defaultAccount = createDefaultAccount('WasmNX');
   return {
     languageMode: 'auto',
     themeMode: 'auto',
@@ -337,13 +433,66 @@ export function createDefaultStoredSettings(): StoredSystemSettings {
     skipAccountSelection: true,
     operationMode: 'docked',
     lowEndMode: false,
+    initialLaunchFlags: INITIAL_LAUNCH_COMPLETED_FLAGS,
+    setupWizardCompleted: false,
+    activeAccountUid: defaultAccount.uid,
+    accounts: [defaultAccount],
   };
 }
 
-function sanitizeNickname(value: unknown): string {
-  if (typeof value !== 'string') return 'WasmNX';
+function sanitizeNickname(value: unknown, fallback = 'WasmNX'): string {
+  if (typeof value !== 'string') return fallback;
   const trimmed = value.replace(/[\r\n\0]/g, '').trim().slice(0, 32);
-  return trimmed.length > 0 ? trimmed : 'WasmNX';
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+function sanitizeAccountList(
+  raw: unknown,
+  fallbackNickname: string,
+  allowEmpty: boolean,
+): UserAccountProfile[] {
+  const seen = new Set<string>();
+  const out: UserAccountProfile[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (out.length >= MAX_USER_ACCOUNTS) break;
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const uid = normalizeAccountUidHex(obj.uid);
+      if (!uid || seen.has(uid)) continue;
+      seen.add(uid);
+      const bgRaw =
+        typeof obj.bgColorId === 'number' && Number.isInteger(obj.bgColorId)
+          ? Math.abs(obj.bgColorId) % ACCOUNT_BG_PALETTE.length
+          : out.length % ACCOUNT_BG_PALETTE.length;
+      const iconRaw =
+        typeof obj.iconId === 'number' && Number.isInteger(obj.iconId) && obj.iconId >= 0
+          ? obj.iconId
+          : 1;
+      const ts =
+        typeof obj.lastEditTimestamp === 'number' && Number.isFinite(obj.lastEditTimestamp)
+          ? Math.max(0, Math.trunc(obj.lastEditTimestamp))
+          : Math.floor(Date.now() / 1000);
+      const avatarJpegBase64 =
+        typeof obj.avatarJpegBase64 === 'string' &&
+        obj.avatarJpegBase64.length > 0 &&
+        obj.avatarJpegBase64.length <= 512 * 1024
+          ? obj.avatarJpegBase64
+          : undefined;
+      out.push({
+        uid,
+        nickname: sanitizeNickname(obj.nickname, `Player ${out.length + 1}`),
+        iconId: iconRaw,
+        bgColorId: bgRaw,
+        lastEditTimestamp: ts,
+        ...(avatarJpegBase64 ? { avatarJpegBase64 } : {}),
+      });
+    }
+  }
+  if (out.length === 0 && !allowEmpty) {
+    out.push(createDefaultAccount(fallbackNickname));
+  }
+  return out;
 }
 
 function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
@@ -386,11 +535,26 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
       ? Math.trunc(obj.rtcOffsetSeconds)
       : 0;
 
+  const nickname = sanitizeNickname(obj.nickname);
+  const rawInitialLaunchFlags =
+    typeof obj.initialLaunchFlags === 'number' && Number.isFinite(obj.initialLaunchFlags)
+      ? obj.initialLaunchFlags >>> 0
+      : def.initialLaunchFlags;
+  const allowEmptyAccounts = Array.isArray(obj.accounts);
+  const accounts = sanitizeAccountList(obj.accounts, nickname, allowEmptyAccounts);
+  // 0 user profiles always enforces Nintendo Switch Initial Setup (starter via qlaunch).
+  const initialLaunchFlags = accounts.length === 0 ? 0 : rawInitialLaunchFlags;
+  const candidateActive = normalizeAccountUidHex(obj.activeAccountUid);
+  const activeAccountUid =
+    candidateActive && accounts.some((a) => a.uid === candidateActive)
+      ? candidateActive
+      : (accounts[0]?.uid ?? '');
+
   return {
     languageMode,
     themeMode,
     regionMode,
-    nickname: sanitizeNickname(obj.nickname),
+    nickname,
     timezoneMode,
     rtcMode,
     rtcOffsetSeconds: rtcMode === 'auto' ? 0 : rtcOffsetSeconds,
@@ -408,6 +572,13 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
         ? obj.operationMode
         : def.operationMode,
     lowEndMode: typeof obj.lowEndMode === 'boolean' ? obj.lowEndMode : def.lowEndMode,
+    initialLaunchFlags,
+    setupWizardCompleted:
+      typeof obj.setupWizardCompleted === 'boolean'
+        ? obj.setupWizardCompleted
+        : def.setupWizardCompleted,
+    activeAccountUid,
+    accounts,
   };
 }
 
@@ -505,7 +676,10 @@ export class SystemSettingsStore {
     const utcOffsetSeconds = computeTimezoneOffsetSeconds(timezone, refDate);
 
     return {
-      stored: { ...this.#stored },
+      stored: {
+        ...this.#stored,
+        accounts: this.#stored.accounts.map((a) => ({ ...a })),
+      },
       resolved: {
         language,
         colorSetId,
@@ -523,6 +697,10 @@ export class SystemSettingsStore {
         skipAccountSelection: this.#stored.skipAccountSelection,
         operationMode: this.#stored.operationMode,
         lowEndMode: this.#stored.lowEndMode,
+        initialLaunchFlags: this.#stored.initialLaunchFlags,
+        setupWizardCompleted: this.#stored.setupWizardCompleted,
+        activeAccountUid: this.#stored.activeAccountUid,
+        accounts: this.#stored.accounts.map((a) => ({ ...a })),
       },
       browserDetected: {
         language: browserLanguage,
@@ -538,7 +716,105 @@ export class SystemSettingsStore {
     return JSON.stringify({
       ...resolved,
       operationMode: resolved.operationMode === 'docked' ? 1 : 0,
+      activeUserUid: resolved.activeAccountUid,
+      accounts: resolved.accounts.map((a) => ({
+        uid: a.uid,
+        nickname: a.nickname,
+        iconId: a.iconId,
+        bgColorId: a.bgColorId,
+        lastEditTimestamp: a.lastEditTimestamp,
+        avatarJpegBase64: a.avatarJpegBase64 ?? '',
+      })),
     });
+  }
+
+  addAccount(nickname: string, bgColorId?: number): UserAccountProfile | null {
+    if (this.#stored.accounts.length >= MAX_USER_ACCOUNTS) {
+      return null;
+    }
+    const cleanNick = sanitizeNickname(
+      nickname,
+      `Player ${this.#stored.accounts.length + 1}`,
+    );
+    const colorIdx =
+      typeof bgColorId === 'number' && Number.isInteger(bgColorId)
+        ? Math.abs(bgColorId) % ACCOUNT_BG_PALETTE.length
+        : this.#stored.accounts.length % ACCOUNT_BG_PALETTE.length;
+    const profile: UserAccountProfile = {
+      uid: generateSwitchAccountUid(),
+      nickname: cleanNick,
+      iconId: 1,
+      bgColorId: colorIdx,
+      lastEditTimestamp: Math.floor(Date.now() / 1000),
+    };
+    const accounts = [...this.#stored.accounts, profile];
+    const activeAccountUid = this.#stored.activeAccountUid || profile.uid;
+    this.update({ accounts, activeAccountUid });
+    return profile;
+  }
+
+  updateAccount(
+    uid: string,
+    patch: { nickname?: string; bgColorId?: number; iconId?: number; avatarJpegBase64?: string },
+  ): boolean {
+    const norm = normalizeAccountUidHex(uid);
+    if (!norm) return false;
+    let found = false;
+    const accounts = this.#stored.accounts.map((acc) => {
+      if (acc.uid !== norm) return acc;
+      found = true;
+      const nextAvatar =
+        patch.avatarJpegBase64 !== undefined
+          ? patch.avatarJpegBase64 || undefined
+          : acc.avatarJpegBase64;
+      return {
+        ...acc,
+        nickname:
+          patch.nickname !== undefined ? sanitizeNickname(patch.nickname, acc.nickname) : acc.nickname,
+        bgColorId:
+          patch.bgColorId !== undefined
+            ? Math.abs(Math.trunc(patch.bgColorId)) % ACCOUNT_BG_PALETTE.length
+            : acc.bgColorId,
+        iconId:
+          patch.iconId !== undefined && Number.isInteger(patch.iconId) && patch.iconId >= 0
+            ? patch.iconId
+            : acc.iconId,
+        ...(nextAvatar ? { avatarJpegBase64: nextAvatar } : {}),
+        lastEditTimestamp: Math.floor(Date.now() / 1000),
+      };
+    });
+    if (!found) return false;
+    this.update({ accounts });
+    return true;
+  }
+
+  deleteAccount(uid: string): boolean {
+    const norm = normalizeAccountUidHex(uid);
+    if (!norm) return false;
+    const accounts = this.#stored.accounts.filter((a) => a.uid !== norm);
+    if (accounts.length === this.#stored.accounts.length) {
+      return false;
+    }
+    const activeAccountUid =
+      this.#stored.activeAccountUid === norm
+        ? (accounts[0]?.uid ?? '')
+        : this.#stored.activeAccountUid;
+    const initialLaunchFlags = accounts.length === 0 ? 0 : this.#stored.initialLaunchFlags;
+    this.update({ accounts, activeAccountUid, initialLaunchFlags });
+    return true;
+  }
+
+  setActiveAccount(uid: string): boolean {
+    const norm = normalizeAccountUidHex(uid);
+    if (!norm) return false;
+    if (!this.#stored.accounts.some((a) => a.uid === norm)) {
+      return false;
+    }
+    if (this.#stored.activeAccountUid === norm) {
+      return true;
+    }
+    this.update({ activeAccountUid: norm });
+    return true;
   }
 
   update(patch: SystemSettingsPatch): SystemSettingsSnapshot {
@@ -651,6 +927,36 @@ export class SystemSettingsStore {
       parsed.skipAccountSelection !== before.skipAccountSelection
     ) {
       next.skipAccountSelection = parsed.skipAccountSelection;
+      changed = true;
+    }
+    if (
+      typeof parsed.initialLaunchFlags === 'number' &&
+      Number.isFinite(parsed.initialLaunchFlags) &&
+      (parsed.initialLaunchFlags >>> 0) !== before.initialLaunchFlags
+    ) {
+      next.initialLaunchFlags = parsed.initialLaunchFlags >>> 0;
+      changed = true;
+    }
+    if (Array.isArray(parsed.accounts)) {
+      const incoming = sanitizeAccountList(parsed.accounts, next.nickname, true);
+      const prevSig = JSON.stringify(before.accounts);
+      const nextSig = JSON.stringify(incoming);
+      if (prevSig !== nextSig) {
+        next.accounts = incoming;
+        if (incoming.length === 0) {
+          next.initialLaunchFlags = 0;
+          next.activeAccountUid = '';
+        }
+        changed = true;
+      }
+    }
+    const incomingActive = normalizeAccountUidHex(parsed.activeUserUid ?? parsed.activeAccountUid);
+    if (
+      incomingActive &&
+      next.accounts.some((a) => a.uid === incomingActive) &&
+      incomingActive !== before.activeAccountUid
+    ) {
+      next.activeAccountUid = incomingActive;
       changed = true;
     }
 

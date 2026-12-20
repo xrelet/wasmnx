@@ -38,25 +38,49 @@ import {
 import {
   SaveDataStore,
   inspectSaveArchive,
+  makeSaveStorageKey,
+  parseSaveStorageKey,
   type SavedTitleSummary,
 } from './save_store';
 import {
+  FS_SAVE_TYPE_DEVICE,
+  FS_SAVE_TYPE_SYSTEM,
   SaveImportTargetRequiredError,
   createEmptySaveTree,
   encodeWxSave,
+  exportAllSavesToJksvZip,
   exportWxSaveToJksvZip,
   importSaveFromEntries,
   importSaveFromZip,
-  normalizeBaseTitleId,
+  inspectSaveImportFromEntries,
+  inspectSaveImportFromZip,
+  isWxSaveBytes,
   parseTitleIdHex,
   sniffZipKind,
+  type BulkSaveExportItem,
   type SaveImportEntry,
+  type SaveImportPreview,
 } from './save_archive';
 import {
+  DEFAULT_ACCOUNT_UID_HEX,
+  INITIAL_LAUNCH_COMPLETED_FLAGS,
   SystemSettingsStore,
+  bytesToUidHex,
+  normalizeAccountUidHex,
+  uidHexToBytes,
   type SystemSettingsPatch,
   type SystemSettingsSnapshot,
+  type UserAccountProfile,
 } from './system_settings';
+import {
+  getSystemTitleInfo,
+  isWebKitAppletProgramId,
+} from './system_titles';
+import {
+  buildWebCommonReturnValue,
+  parseWebAppletInData,
+  type WebAppletSession,
+} from './web_applet';
 import type {
   RecompileNsoResponse,
   RecompileStage,
@@ -67,18 +91,37 @@ export type {
   GpuBackendKind,
   GpuExecutor,
   GpuExecutorStats,
+  SaveImportPreview,
   SavedTitleSummary,
   SystemSettingsPatch,
   SystemSettingsSnapshot,
+  UserAccountProfile,
   VgcStatus,
   VgcTitleRecord,
+  WebAppletSession,
 };
 
 export { SaveImportTargetRequiredError };
 
+export interface PreparedSaveImport {
+  files: File[];
+  isZip: boolean;
+  preview: SaveImportPreview;
+  presetTitleId: string | null;
+  presetAccountUid: string | null;
+}
+
 export interface SaveExportOutput {
   fileName: string;
   bytes: Uint8Array;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface BulkSaveExportOutput {
+  fileName: string;
+  bytes: Uint8Array;
+  saveCount: number;
   fileCount: number;
   totalBytes: number;
 }
@@ -91,7 +134,7 @@ export interface SaveImportOutput {
   warning: string | null;
 }
 
-export type ProcessSlotId = 'qlaunch' | 'game' | 'applet' | 'overlay';
+export type ProcessSlotId = 'qlaunch' | 'game' | 'applet' | 'subapplet' | 'overlay';
 
 export interface ProcessStateSnapshot {
   foregroundSlot: ProcessSlotId | null;
@@ -102,6 +145,9 @@ export interface ProcessStateSnapshot {
   appletAlive: boolean;
   overlayAlive: boolean;
   overlayOpen: boolean;
+  overlayLogoActive: boolean;
+  homeShortBlocked: boolean;
+  homeLongBlocked: boolean;
 }
 
 export const GPU_BACKEND_STORAGE_KEY = 'wasmnx-gpu-backend-v1';
@@ -116,22 +162,28 @@ export interface SystemAppletDescriptor {
 
 export const SYSTEM_APPLETS: readonly SystemAppletDescriptor[] = [
   { id: 'qlaunch', programId: 0x0100000000001000n, label: 'Home Menu', shortName: 'qlaunch' },
-  { id: 'myPage', programId: 0x0100000000001013n, label: 'My Page', shortName: 'myPage' },
-  { id: 'swkbd', programId: 0x0100000000001008n, label: 'Keyboard (swkbd)', shortName: 'swkbd' },
-  { id: 'miiEdit', programId: 0x0100000000001009n, label: 'Mii Editor', shortName: 'miiEdit' },
-  { id: 'playerSelect', programId: 0x0100000000001007n, label: 'Player Select', shortName: 'playerSelect' },
   { id: 'controller', programId: 0x0100000000001003n, label: 'Controllers', shortName: 'controller' },
+  { id: 'splay', programId: 0x0100000000001048n, label: 'GameShare (StreamPlay)', shortName: 'splay' },
+  { id: 'myPage', programId: 0x0100000000001013n, label: 'My Page', shortName: 'myPage' },
+  { id: 'playerSelect', programId: 0x0100000000001007n, label: 'Player Select', shortName: 'playerSelect' },
+  { id: 'miiEdit', programId: 0x0100000000001009n, label: 'Mii Editor', shortName: 'miiEdit' },
   { id: 'photoViewer', programId: 0x010000000000100dn, label: 'Album', shortName: 'photoViewer' },
-  { id: 'error', programId: 0x0100000000001005n, label: 'Error', shortName: 'error' },
+  { id: 'swkbd', programId: 0x0100000000001008n, label: 'Keyboard (swkbd)', shortName: 'swkbd' },
+  { id: 'web', programId: 0x010000000000100an, label: 'Web Browser', shortName: 'web' },
+  { id: 'offlineWeb', programId: 0x010000000000100fn, label: 'Offline Web', shortName: 'offlineWeb' },
+  { id: 'netConnect', programId: 0x0100000000001006n, label: 'Internet Settings', shortName: 'netConnect' },
+  { id: 'maintenance', programId: 0x0100000000001015n, label: 'Maintenance Mode', shortName: 'maintenance' },
+  { id: 'error', programId: 0x0100000000001005n, label: 'Error Viewer', shortName: 'error' },
 ] as const;
 
 const HOME_MENU_PROGRAM_ID = 0x0100000000001000n;
 const OVERLAY_DISP_PROGRAM_ID = 0x010000000000100cn;
+const STARTER_PROGRAM_ID = 0x0100000000001012n;
 
 const HORIZON_APPLET_ID_MAP: Readonly<Record<number, { programId: bigint; label: string }>> = {
   0x02: { programId: 0x010000000000100cn, label: 'Quick Settings' },
   0x03: { programId: 0x0100000000001000n, label: 'Home Menu' },
-  0x04: { programId: 0x0100000000001012n, label: 'Starter' },
+  0x04: { programId: 0x0100000000001012n, label: 'Initial Setup' },
   0x0a: { programId: 0x0100000000001001n, label: 'Auth' },
   0x0b: { programId: 0x0100000000001002n, label: 'amiibo Settings' },
   0x0c: { programId: 0x0100000000001003n, label: 'Controllers' },
@@ -141,9 +193,21 @@ const HORIZON_APPLET_ID_MAP: Readonly<Record<number, { programId: bigint; label:
   0x10: { programId: 0x0100000000001007n, label: 'Player Select' },
   0x11: { programId: 0x0100000000001008n, label: 'Keyboard (swkbd)' },
   0x12: { programId: 0x0100000000001009n, label: 'Mii Editor' },
+  0x13: { programId: 0x010000000000100an, label: 'Web Browser' },
+  0x14: { programId: 0x010000000000100bn, label: 'Nintendo eShop' },
   0x15: { programId: 0x010000000000100dn, label: 'Album' },
   0x16: { programId: 0x010000000000100en, label: 'Settings' },
+  0x17: { programId: 0x010000000000100fn, label: 'Offline Web' },
+  0x18: { programId: 0x0100000000001010n, label: 'Login & Share' },
+  0x19: { programId: 0x0100000000001011n, label: 'Wi-Fi Web Auth' },
   0x1a: { programId: 0x0100000000001013n, label: 'My Page' },
+  0x22: { programId: 0x0100000000001007n, label: 'Player Select' },
+  0x32: { programId: 0x010000000000100fn, label: 'Offline Web' },
+  0x33: { programId: 0x010000000000100fn, label: 'Offline Web' },
+  0x35: { programId: 0x0100000000001010n, label: 'Login & Share' },
+  0x36: { programId: 0x0100000000001010n, label: 'Login & Share' },
+  0x37: { programId: 0x0100000000001010n, label: 'Login & Share' },
+  0x66: { programId: 0x0100000000001048n, label: 'GameShare (StreamPlay)' },
 };
 
 const SKIP_PREWARM_APPLET_IDS = new Set<string>([
@@ -240,6 +304,7 @@ export interface BootModuleProgress {
 
 export interface BootProgressState {
   active: boolean;
+  immersive: boolean;
   title: string;
   subtitle: string | null;
   iconUrl: string | null;
@@ -274,6 +339,7 @@ export interface TelemetrySnapshot {
   saves: readonly SavedTitleSummary[];
   processes: ProcessStateSnapshot;
   settings: SystemSettingsSnapshot;
+  activeWebApplet: WebAppletSession | null;
   dev: DevTelemetrySnapshot;
   loadingMessage: string | null;
   errorMessage: string | null;
@@ -412,6 +478,23 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_extracted_icon_size?(): number;
   _wasmnx_emu_requested_launch_title_id?(): bigint;
   _wasmnx_emu_clear_requested_launch_title_id?(): void;
+  _wasmnx_emu_consume_requested_launch_user_uid?(): bigint;
+  _wasmnx_emu_set_nacp_launch_flags?(
+    startupUserAccount: number,
+    logoHandling: number,
+    hasExplicitPreselectedUser: number,
+  ): void;
+  _wasmnx_emu_loaded_logo_png_ptr?(): bigint;
+  _wasmnx_emu_loaded_logo_png_size?(): number;
+  _wasmnx_emu_loaded_logo_gif_ptr?(): bigint;
+  _wasmnx_emu_loaded_logo_gif_size?(): number;
+  _wasmnx_emu_set_logo_assets?(
+    appId: bigint,
+    pngPtr: bigint,
+    pngSize: number,
+    gifPtr: bigint,
+    gifSize: number,
+  ): void;
   _wasmnx_emu_set_settings_json?(jsonPtr: bigint): number;
   _wasmnx_emu_settings_dirty?(): number;
   _wasmnx_emu_get_settings_json?(): bigint;
@@ -440,6 +523,8 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_application_running?(titleId: bigint, running: number): void;
   _wasmnx_emu_pop_host_window_event?(): number;
   _wasmnx_emu_overlay_status?(): number;
+  _wasmnx_emu_home_button_block_mask?(): number;
+  _wasmnx_emu_push_ovln_message?(tag: number): void;
   _wasmnx_emu_module_count(): number;
   _wasmnx_emu_module_base_va(idx: number): bigint;
   _wasmnx_emu_module_name(idx: number): bigint;
@@ -496,7 +581,8 @@ type EmulatorFactory = () => Promise<WasmNxEmulatorModule>;
 
 const MAX_LOG_ENTRIES = 400;
 const GUEST_RAM_BYTES_NSO = 128n * 1024n * 1024n;
-const GUEST_RAM_BYTES_NSP = 768n * 1024n * 1024n;
+const GUEST_RAM_BYTES_NSP = 2048n * 1024n * 1024n;
+const GUEST_RAM_BYTES_NSP_LOW_END = 768n * 1024n * 1024n;
 const GUEST_RAM_BYTES_QLAUNCH = 320n * 1024n * 1024n;
 const GUEST_RAM_BYTES_APPLET = 256n * 1024n * 1024n;
 const GUEST_RAM_BYTES_OVERLAY = 160n * 1024n * 1024n;
@@ -506,6 +592,11 @@ interface GuestProcessSlot {
   name: string;
   programId: bigint;
   titleIdHex: string;
+  accountUid: string | null;
+  saveStorageKey: string;
+  nacpStartupUserAccount: number;
+  nacpLogoHandling: number;
+  firstFramePresented: boolean;
   isApplication: boolean;
   isOverlay: boolean;
   callerSlotId: ProcessSlotId | null;
@@ -550,6 +641,7 @@ const COMPILE_STAGE_WEIGHTS: Record<BootModuleStage, number> = {
 function createIdleBootProgress(): BootProgressState {
   return {
     active: false,
+    immersive: false,
     title: '',
     subtitle: null,
     iconUrl: null,
@@ -707,8 +799,16 @@ export class EmulatorHost {
   #slots = new Map<ProcessSlotId, GuestProcessSlot>();
   #foregroundSlotId: ProcessSlotId | null = null;
   #overlayOpen = false;
+  #overlayComposited = false;
   #overlayBooting = false;
+  #overlayLogoActive = false;
+  #overlayLogoAppId = 0n;
+  #overlayLogoHideSent = false;
+  #overlayLogoFallbackTimer = 0;
+  #lastHomeBlockMask = 0;
   #pendingAppletSwitch = false;
+  #activeWebApplet: WebAppletSession | null = null;
+  #nextWebAppletId = 1;
   #touchActive = false;
   #touchX = 0;
   #touchY = 0;
@@ -824,6 +924,120 @@ export class EmulatorHost {
     this.#pushSettingsToAllSlots();
     this.#emitTelemetry();
     return snap;
+  }
+
+  addUserAccount(nickname: string, bgColorId?: number): UserAccountProfile | null {
+    const created = this.#settingsStore.addAccount(nickname, bgColorId);
+    if (created) {
+      this.#pushSettingsToAllSlots();
+      this.#appendLog('SYS', 'info', `Added user profile "${created.nickname}" (${created.uid}).`);
+      this.#emitTelemetry();
+    }
+    return created;
+  }
+
+  updateUserAccount(
+    uid: string,
+    patch: { nickname?: string; bgColorId?: number; iconId?: number; avatarJpegBase64?: string },
+  ): boolean {
+    const ok = this.#settingsStore.updateAccount(uid, patch);
+    if (ok) {
+      this.#pushSettingsToAllSlots();
+      this.#emitTelemetry();
+    }
+    return ok;
+  }
+
+  deleteUserAccount(uid: string): boolean {
+    const ok = this.#settingsStore.deleteAccount(uid);
+    if (ok) {
+      this.#pushSettingsToAllSlots();
+      this.#appendLog('SYS', 'info', `Removed user profile ${uid}.`);
+      this.#emitTelemetry();
+    }
+    return ok;
+  }
+
+  setActiveUserAccount(uid: string): boolean {
+    const ok = this.#settingsStore.setActiveAccount(uid);
+    if (ok) {
+      this.#pushSettingsToAllSlots();
+      this.#emitTelemetry();
+    }
+    return ok;
+  }
+
+  async launchSwitchInitialSetup(): Promise<void> {
+    // Horizon OS requires starter to be launched by qlaunch (never directly), otherwise
+    // the final OOBE handoff cannot transition back into the Home Menu.
+    // Switch to Handheld mode automatically so starter skips the "remove from dock" prompt.
+    this.updateSystemSettings({ initialLaunchFlags: 0, operationMode: 'handheld' });
+    await this.bootFirmwareApplet(HOME_MENU_PROGRAM_ID, 'Home Menu');
+  }
+
+  async launchUserIconEditor(uid: string): Promise<void> {
+    const norm = normalizeAccountUidHex(uid);
+    if (!norm) return;
+    const resolved = this.#settingsStore.getSnapshot().resolved;
+    const uidBytes = uidHexToBytes(norm);
+
+    // CommonArguments (0x20 bytes): commonVersion=1, commonSize=0x20, laVersion=0x20000
+    const commonArgs = new Uint8Array(0x20);
+    const commonDv = new DataView(commonArgs.buffer);
+    commonDv.setUint32(0x00, 1, true);
+    commonDv.setUint32(0x04, 0x20, true);
+    commonDv.setUint32(0x08, 0x00020000, true);
+    commonDv.setUint32(0x0c, resolved.colorSetId, true);
+    commonArgs[0x10] = 0; // isPlayStartupSound = false
+    commonDv.setBigUint64(0x18, BigInt(Math.floor(performance.now() * 19200)), true);
+
+    // nn::account::UiSettings (0xA0 bytes): mode=3 (UiMode_EditUserIcon), editUserIcon.uid @ +0x08
+    const uiSettings = new Uint8Array(0xa0);
+    const uiDv = new DataView(uiSettings.buffer);
+    uiDv.setUint32(0x00, 3, true); // UiMode::UserIconEditor
+    uiSettings.set(uidBytes, 0x08);
+
+    const callerSlot = this.#getForegroundSlot();
+    await this.bootFirmwareApplet(0x0100000000001007n, 'Edit User Icon', {
+      callerInData: [commonArgs, uiSettings],
+      callerSlotId: callerSlot && callerSlot.id !== 'overlay' ? callerSlot.id : null,
+      callerAppletId: callerSlot?.isApplication ? 1 : 3,
+      callerProgramId: callerSlot?.programId || HOME_MENU_PROGRAM_ID,
+      keepExistingSlots: Boolean(callerSlot),
+    });
+  }
+
+  completeWebApplet(exitReason = 0, lastUrl = ''): void {
+    const session = this.#activeWebApplet;
+    if (!session) return;
+    this.#activeWebApplet = null;
+    this.#pendingAppletSwitch = false;
+
+    const callerSlotId = session.callerSlotId;
+    if (callerSlotId) {
+      const caller = this.#slots.get(callerSlotId);
+      if (caller && !caller.stopRequested && !caller.exited) {
+        const retBuf = buildWebCommonReturnValue(exitReason, lastUrl || session.initialUrl);
+        caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
+        const ptr = this.#allocBytes(caller.emu, retBuf);
+        try {
+          caller.emu._wasmnx_emu_push_completion_out_data?.(BigInt(ptr), retBuf.byteLength);
+        } finally {
+          caller.emu._free(ptr);
+        }
+        caller.emu._wasmnx_emu_complete_library_applet?.(0);
+        this.#foregroundSlotId = caller.id;
+        this.#gpu?.setForegroundSlot(caller.id);
+        this.#gpu?.compositeNow();
+        this.#resumeSlot(caller, caller.id === 'qlaunch' ? [] : [1, 15]);
+        this.#appendLog(
+          'SYS',
+          'info',
+          `${session.label} closed (exitReason=${exitReason}); resumed ${caller.name}.`,
+        );
+      }
+    }
+    this.#emitTelemetry();
   }
 
   #pushSettingsToAllSlots(excludeSlotId?: ProcessSlotId): void {
@@ -1254,9 +1468,189 @@ export class EmulatorHost {
     return () => this.#moduleListeners.delete(listener);
   }
 
+  #getHomeButtonBlockState(): { shortBlocked: boolean; longBlocked: boolean } {
+    let shortBlocked = this.#overlayLogoActive;
+    let longBlocked = this.#overlayLogoActive;
+    const fg = this.#getForegroundSlot();
+    if (
+      fg &&
+      !fg.stopRequested &&
+      typeof fg.emu._wasmnx_emu_home_button_block_mask === 'function'
+    ) {
+      const m = fg.emu._wasmnx_emu_home_button_block_mask();
+      if ((m & 1) !== 0) shortBlocked = true;
+      if ((m & 2) !== 0) longBlocked = true;
+    }
+    // When a child library applet (e.g. swkbd or netConnect launched by starter or a game) is in
+    // foreground, inherit HOME blocking from its non-qlaunch caller (such as starter OOBE).
+    if (
+      fg &&
+      (fg.id === 'subapplet' || fg.id === 'applet') &&
+      fg.callerSlotId &&
+      fg.callerSlotId !== 'qlaunch'
+    ) {
+      const parent = this.#slots.get(fg.callerSlotId);
+      if (
+        parent &&
+        !parent.stopRequested &&
+        typeof parent.emu._wasmnx_emu_home_button_block_mask === 'function'
+      ) {
+        const pm = parent.emu._wasmnx_emu_home_button_block_mask();
+        if ((pm & 1) !== 0) shortBlocked = true;
+        if ((pm & 2) !== 0) longBlocked = true;
+      }
+    }
+    const ql = this.#slots.get('qlaunch');
+    if (
+      ql &&
+      ql !== fg &&
+      fg?.id !== 'applet' &&
+      fg?.id !== 'subapplet' &&
+      !ql.stopRequested &&
+      typeof ql.emu._wasmnx_emu_home_button_block_mask === 'function'
+    ) {
+      const m = ql.emu._wasmnx_emu_home_button_block_mask();
+      // Home button writer lock (bit 2) held by qlaunch blocks HOME globally during transitions.
+      if ((m & 4) !== 0) {
+        shortBlocked = true;
+        longBlocked = true;
+      }
+    }
+    return { shortBlocked, longBlocked };
+  }
+
+  #sendHomeProhibitedOverlayNotification(isLongPress: boolean): void {
+    const ov = this.#slots.get('overlay');
+    if (ov && !ov.stopRequested && !ov.exited) {
+      // nn::ovln::FormatForOverlay: 2000 = HomeButtonIsNotPermittedDataTag,
+      // 2001 = HomeButtonLongPressedIsNotPermittedDataTag
+      ov.emu._wasmnx_emu_push_ovln_message?.(isLongPress ? 2001 : 2000);
+      this.#scheduleSlotPump(ov);
+    }
+  }
+
+  #resolveSaveAccountUid(explicitUid?: string | null): string | null {
+    const direct = normalizeAccountUidHex(explicitUid);
+    if (direct) return direct;
+    const resolved = this.#settingsStore.getSnapshot().resolved;
+    return normalizeAccountUidHex(resolved.activeAccountUid) ?? resolved.accounts[0]?.uid ?? null;
+  }
+
+  #extractNacpLaunchFlags(titleIdHex: string): {
+    startupUserAccount: number;
+    logoHandling: number;
+  } {
+    const rec = titleIdHex ? this.#titleLibrary.getTitle(titleIdHex) : null;
+    if (rec?.nacpBase64) {
+      const bytes = base64ToBytes(rec.nacpBase64);
+      if (bytes.byteLength >= 0x30f2) {
+        return {
+          startupUserAccount: bytes[0x3025] ?? 1,
+          logoHandling: bytes[0x30f1] ?? 0,
+        };
+      }
+    }
+    return { startupUserAccount: 1, logoHandling: 0 };
+  }
+
+  #clearOverlayLogoState(): void {
+    if (this.#overlayLogoFallbackTimer !== 0) {
+      window.clearTimeout(this.#overlayLogoFallbackTimer);
+      this.#overlayLogoFallbackTimer = 0;
+    }
+    this.#overlayLogoActive = false;
+    this.#overlayLogoAppId = 0n;
+    this.#overlayLogoHideSent = false;
+  }
+
+  #showOverlayBootLogo(appId: bigint, pngBytes: Uint8Array, gifBytes: Uint8Array): boolean {
+    if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return false;
+    const ov = this.#slots.get('overlay');
+    if (
+      !ov ||
+      ov.stopRequested ||
+      ov.exited ||
+      pngBytes.byteLength === 0 ||
+      gifBytes.byteLength === 0 ||
+      typeof ov.emu._wasmnx_emu_set_logo_assets !== 'function'
+    ) {
+      return false;
+    }
+    const pngPtr = this.#allocBytes(ov.emu, pngBytes);
+    const gifPtr = this.#allocBytes(ov.emu, gifBytes);
+    try {
+      ov.emu._wasmnx_emu_set_logo_assets(
+        appId,
+        BigInt(pngPtr),
+        pngBytes.byteLength,
+        BigInt(gifPtr),
+        gifBytes.byteLength,
+      );
+    } finally {
+      if (pngPtr !== 0) ov.emu._free(pngPtr);
+      if (gifPtr !== 0) ov.emu._free(gifPtr);
+    }
+    if (this.#overlayLogoFallbackTimer !== 0) {
+      window.clearTimeout(this.#overlayLogoFallbackTimer);
+      this.#overlayLogoFallbackTimer = 0;
+    }
+    this.#overlayLogoActive = true;
+    this.#overlayLogoAppId = appId;
+    this.#overlayLogoHideSent = false;
+    ov.emu._wasmnx_emu_set_application_running?.(appId, 1);
+    ov.emu._wasmnx_emu_push_applet_message?.(55); // AppletMessage::ShowApplicationLogo
+    this.#scheduleSlotPump(ov);
+    const tidHex = appId.toString(16).toUpperCase().padStart(16, '0');
+    this.#appendLog(
+      'SYS',
+      'info',
+      `overlayDisp animating Nintendo Switch boot logo for ${tidHex} (PNG ${pngBytes.byteLength}B, GIF ${gifBytes.byteLength}B).`,
+    );
+    this.#emitTelemetry();
+    return true;
+  }
+
+  #hideOverlayBootLogo(force = false): void {
+    if (!this.#overlayLogoActive) return;
+    if (!force && this.#overlayLogoHideSent) return;
+    if (this.#overlayLogoFallbackTimer !== 0) {
+      window.clearTimeout(this.#overlayLogoFallbackTimer);
+      this.#overlayLogoFallbackTimer = 0;
+    }
+    this.#overlayLogoHideSent = true;
+    const ov = this.#slots.get('overlay');
+    if (ov && !ov.stopRequested && !ov.exited) {
+      if (force) {
+        ov.emu._wasmnx_emu_set_logo_assets?.(0n, 0n, 0, 0n, 0);
+        ov.emu._wasmnx_emu_set_application_running?.(0n, 0);
+      }
+      ov.emu._wasmnx_emu_push_applet_message?.(force ? 57 : 56); // ForceHideApplicationLogo / HideApplicationLogo
+      this.#scheduleSlotPump(ov);
+    }
+    if (force) {
+      this.#clearOverlayLogoState();
+      this.#emitTelemetry();
+      return;
+    }
+    // Safety fallback in case overlayDisp finishes without emitting NotifyStartupLogoDisappeared (71).
+    this.#overlayLogoFallbackTimer = window.setTimeout(() => {
+      this.#overlayLogoFallbackTimer = 0;
+      if (this.#overlayLogoActive) {
+        this.#clearOverlayLogoState();
+        const game = this.#slots.get('game');
+        if (game && !game.stopRequested && !game.exited) {
+          game.emu._wasmnx_emu_push_applet_message?.(95); // AppletMessage::StartupLogoDisappeared
+          this.#scheduleSlotPump(game);
+        }
+        this.#emitTelemetry();
+      }
+    }, 2600);
+  }
+
   getTelemetry(): TelemetrySnapshot {
     const vault = this.#vault.getSummary();
     const fgSlot = this.#getForegroundSlot();
+    const homeBlock = this.#getHomeButtonBlockState();
     let totalThreads = 0;
     let totalHeapBytes = 0;
     for (const slot of this.#slots.values()) {
@@ -1302,11 +1696,15 @@ export class EmulatorHost {
         foregroundName: fgSlot ? fgSlot.name : null,
         homeMenuAlive: this.#slots.has('qlaunch'),
         gameAlive: this.#slots.has('game'),
-        appletAlive: this.#slots.has('applet'),
+        appletAlive: this.#slots.has('applet') || this.#slots.has('subapplet'),
         overlayAlive: this.#slots.has('overlay'),
         overlayOpen: this.#overlayOpen,
+        overlayLogoActive: this.#overlayLogoActive,
+        homeShortBlocked: homeBlock.shortBlocked,
+        homeLongBlocked: homeBlock.longBlocked,
       },
       settings: this.#settingsStore.getSnapshot(),
+      activeWebApplet: this.#activeWebApplet,
       dev: {
         enabled: this.#devMode,
         svcCount: fgSlot ? Number(fgSlot.emu._wasmnx_emu_svc_count()) : 0,
@@ -1326,10 +1724,17 @@ export class EmulatorHost {
     };
   }
 
-  #pushSaveToLiveSlot(titleIdHex: string, wxSaveBytes: Uint8Array): boolean {
+  #pushSaveToLiveSlot(storageKeyOrTitleId: string, wxSaveBytes: Uint8Array): boolean {
+    const parsed = parseSaveStorageKey(storageKeyOrTitleId);
     let pushed = false;
     for (const slot of this.#slots.values()) {
-      if (slot.isOverlay || slot.stopRequested || slot.titleIdHex !== titleIdHex) {
+      if (slot.isOverlay || slot.stopRequested) {
+        continue;
+      }
+      const matches =
+        slot.saveStorageKey === parsed.storageKey ||
+        (parsed.accountUid === null && slot.titleIdHex === parsed.titleId);
+      if (!matches) {
         continue;
       }
       if (typeof slot.emu._wasmnx_emu_import_savedata !== 'function') {
@@ -1352,35 +1757,52 @@ export class EmulatorHost {
     return pushed;
   }
 
-  async deleteSaveData(titleId: string): Promise<void> {
-    const key = normalizeBaseTitleId(titleId);
-    await this.#saveStore.remove(key);
-    this.#pushSaveToLiveSlot(key, encodeWxSave(createEmptySaveTree()));
+  async deleteSaveData(storageKeyOrTitleId: string): Promise<void> {
+    const parsed = parseSaveStorageKey(storageKeyOrTitleId);
+    await this.#saveStore.remove(parsed.storageKey);
+    this.#pushSaveToLiveSlot(parsed.storageKey, encodeWxSave(createEmptySaveTree()));
     this.#saveSummaries = await this.#saveStore.listSummaries();
-    this.#appendLog('SYS', 'info', `Deleted saved data for ${key}.`);
+    this.#appendLog('SYS', 'info', `Deleted saved data for ${parsed.storageKey}.`);
     this.#emitTelemetry();
   }
 
-  async exportSaveDataZip(titleId: string): Promise<SaveExportOutput> {
-    const key = normalizeBaseTitleId(titleId);
+  async exportSaveDataZip(storageKeyOrTitleId: string): Promise<SaveExportOutput> {
+    const parsed = parseSaveStorageKey(storageKeyOrTitleId);
     for (const slot of this.#slots.values()) {
-      if (!slot.isOverlay && !slot.stopRequested && slot.titleIdHex === key) {
+      if (
+        !slot.isOverlay &&
+        !slot.stopRequested &&
+        (slot.saveStorageKey === parsed.storageKey || slot.titleIdHex === parsed.titleId)
+      ) {
         await this.#flushSlotSaveNow(slot);
       }
     }
-    const raw = await this.#saveStore.load(key);
+    const raw = await this.#saveStore.load(parsed.storageKey);
     if (!raw || raw.byteLength < 16) {
-      throw new Error(`No saved data found for ${key}.`);
+      throw new Error(`No saved data found for ${parsed.titleId}.`);
     }
     const titleRec = this.#titleLibrary
       .getTitles()
-      .find((t) => normalizeTitleId(t.titleId) === key);
+      .find((t) => normalizeTitleId(t.titleId) === parsed.titleId);
+    const sysInfo = getSystemTitleInfo(parsed.titleId);
     const nacpBytes = titleRec?.nacpBase64 ? base64ToBytes(titleRec.nacpBase64) : null;
-    const nickname = this.#settingsStore.getSnapshot().resolved.nickname;
+    const resolvedSettings = this.#settingsStore.getSnapshot().resolved;
+    const matchedAcc = parsed.accountUid
+      ? resolvedSettings.accounts.find((a) => a.uid === parsed.accountUid)
+      : resolvedSettings.accounts.find((a) => a.uid === resolvedSettings.activeAccountUid);
+    const nickname =
+      matchedAcc?.nickname ??
+      (parsed.accountUid ? `User ${parsed.accountUid.slice(-6)}` : resolvedSettings.nickname);
+    const accountId = parsed.accountUid
+      ? uidHexToBytes(parsed.accountUid)
+      : matchedAcc
+        ? uidHexToBytes(matchedAcc.uid)
+        : null;
     const exported = await exportWxSaveToJksvZip(raw, {
-      titleId: key,
-      titleName: titleRec?.name,
+      titleId: parsed.titleId,
+      titleName: titleRec?.name ?? sysInfo?.name,
       nickname,
+      accountId,
       nacpBytes,
     });
     this.#appendLog(
@@ -1396,10 +1818,191 @@ export class EmulatorHost {
     };
   }
 
-  async importSaveDataZip(file: File, targetTitleId?: string): Promise<SaveImportOutput> {
+  async exportAllSaveDataZip(): Promise<BulkSaveExportOutput> {
+    for (const slot of this.#slots.values()) {
+      if (!slot.isOverlay && !slot.stopRequested) {
+        const dirty = slot.saveDirtyPending || slot.emu._wasmnx_emu_savedata_dirty?.() === 1;
+        if (dirty) {
+          await this.#flushSlotSaveNow(slot);
+        }
+      }
+    }
+    const summaries = await this.#saveStore.listSummaries();
+    if (summaries.length === 0) {
+      throw new Error('No saved data found to export.');
+    }
+    const resolvedSettings = this.#settingsStore.getSnapshot().resolved;
+    const titles = this.#titleLibrary.getTitles();
+    const items: BulkSaveExportItem[] = [];
+    for (const entry of summaries) {
+      const raw = await this.#saveStore.load(entry.storageKey);
+      if (!raw || raw.byteLength < 16) continue;
+      const titleRec = titles.find((t) => normalizeTitleId(t.titleId) === entry.titleId);
+      const sysInfo = getSystemTitleInfo(entry.titleId);
+      const nacpBytes = titleRec?.nacpBase64 ? base64ToBytes(titleRec.nacpBase64) : null;
+      const matchedAcc = entry.accountUid
+        ? resolvedSettings.accounts.find((a) => a.uid === entry.accountUid)
+        : null;
+      const nickname = entry.accountUid
+        ? (matchedAcc?.nickname ?? `User ${entry.accountUid.slice(-6)}`)
+        : undefined;
+      const accountId = entry.accountUid ? uidHexToBytes(entry.accountUid) : null;
+      items.push({
+        titleId: entry.titleId,
+        titleName: titleRec?.name ?? sysInfo?.name,
+        nickname,
+        accountId,
+        accountUidHex: entry.accountUid,
+        nacpBytes,
+        wxSaveBytes: raw,
+      });
+    }
+    const exported = await exportAllSavesToJksvZip(items);
+    this.#appendLog(
+      'SYS',
+      'info',
+      `Exported bulk save archive ${exported.fileName} (${exported.saveCount} save${exported.saveCount === 1 ? '' : 's'}, ${exported.fileCount} file${exported.fileCount === 1 ? '' : 's'}, ${(exported.totalBytes / 1024).toFixed(1)} KiB).`,
+    );
+    return {
+      fileName: exported.fileName,
+      bytes: exported.bytes,
+      saveCount: exported.saveCount,
+      fileCount: exported.fileCount,
+      totalBytes: exported.totalBytes,
+    };
+  }
+
+  #resolveImportAccountUid(
+    explicitUid: string | null,
+    metaAccountId: Uint8Array | null | undefined,
+  ): string | null {
+    if (explicitUid) return explicitUid;
+    if (metaAccountId && metaAccountId.byteLength === 16 && metaAccountId.some((b) => b !== 0)) {
+      const metaHex = bytesToUidHex(metaAccountId);
+      const accounts = this.#settingsStore.getSnapshot().resolved.accounts;
+      if (accounts.some((a) => a.uid === metaHex)) {
+        return metaHex;
+      }
+    }
+    return this.#resolveSaveAccountUid();
+  }
+
+  async #readFolderImportFiles(
+    files: readonly File[],
+  ): Promise<{ entries: SaveImportEntry[]; sourceName: string }> {
+    // Strip the browser-provided picked directory root segment if present on every file.
+    const relPaths = files.map((f) => {
+      const rp = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
+      return (rp && rp.length > 0 ? rp : f.name).replace(/\\/g, '/').replace(/^\/+/, '');
+    });
+    let pickedFolderName: string | undefined;
+    const firstSegments = new Set(
+      relPaths.map((p) => (p.includes('/') ? p.slice(0, p.indexOf('/')) : '')),
+    );
+    const stripFirstDir = firstSegments.size === 1 && !firstSegments.has('');
+    if (stripFirstDir) {
+      pickedFolderName = Array.from(firstSegments)[0];
+    }
+
+    const entries: SaveImportEntry[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i]!;
+      let rel = relPaths[i]!;
+      if (stripFirstDir && pickedFolderName) {
+        rel = rel.slice(pickedFolderName.length + 1);
+      }
+      if (!rel) continue;
+      entries.push({
+        path: rel,
+        data: new Uint8Array(await file.arrayBuffer()),
+        isDirectory: false,
+      });
+    }
+
+    return {
+      entries,
+      sourceName: pickedFolderName ?? files[0]!.name,
+    };
+  }
+
+  async prepareSaveImport(
+    files: readonly File[],
+    presetStorageKey?: string,
+  ): Promise<PreparedSaveImport> {
+    if (files.length === 0) {
+      throw new Error('No save files selected.');
+    }
+
+    const fileList = Array.from(files);
+    const singleFile = fileList.length === 1 ? fileList[0]! : null;
+    let isZip = false;
+    if (singleFile) {
+      const lower = singleFile.name.toLowerCase();
+      if (lower.endsWith('.zip')) {
+        isZip = true;
+      } else {
+        const head = new Uint8Array(await singleFile.slice(0, 16).arrayBuffer());
+        if (isWxSaveBytes(head)) {
+          isZip = true;
+        }
+      }
+    }
+
+    let preview: SaveImportPreview;
+    if (isZip && singleFile) {
+      const bytes = new Uint8Array(await singleFile.arrayBuffer());
+      preview = await inspectSaveImportFromZip(bytes, singleFile.name);
+    } else {
+      const { entries, sourceName } = await this.#readFolderImportFiles(fileList);
+      preview = inspectSaveImportFromEntries(entries, sourceName);
+    }
+
+    let presetTitleId: string | null = null;
+    let presetAccountUid: string | null = null;
+    if (presetStorageKey && presetStorageKey.trim().length > 0) {
+      const parsed = parseSaveStorageKey(presetStorageKey);
+      const validTid = parseTitleIdHex(parsed.titleId);
+      if (validTid) {
+        presetTitleId = validTid;
+        presetAccountUid = parsed.accountUid;
+      }
+    }
+
+    return {
+      files: fileList,
+      isZip,
+      preview,
+      presetTitleId,
+      presetAccountUid,
+    };
+  }
+
+  async commitPreparedSaveImport(
+    prepared: PreparedSaveImport,
+    targetTitleId: string,
+    targetAccountUid: string | null,
+  ): Promise<SaveImportOutput> {
+    const validTid = parseTitleIdHex(targetTitleId);
+    if (!validTid) {
+      throw new Error('Select a valid 16-hex Switch Title ID.');
+    }
+    const storageKey = makeSaveStorageKey(validTid, targetAccountUid);
+    if (prepared.isZip && prepared.files.length === 1) {
+      return this.importSaveDataZip(prepared.files[0]!, storageKey);
+    }
+    return this.importSaveDataFiles(prepared.files, storageKey);
+  }
+
+  async importSaveDataZip(file: File, targetStorageKeyOrTitleId?: string): Promise<SaveImportOutput> {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const explicitKey = targetTitleId ? (parseTitleIdHex(targetTitleId) ?? undefined) : undefined;
-    const existingInitial = explicitKey ? await this.#saveStore.load(explicitKey) : null;
+    const explicitParsed =
+      targetStorageKeyOrTitleId && targetStorageKeyOrTitleId.trim().length > 0
+        ? parseSaveStorageKey(targetStorageKeyOrTitleId)
+        : null;
+    const explicitKey = explicitParsed ? (parseTitleIdHex(explicitParsed.titleId) ?? undefined) : undefined;
+    const explicitUid = explicitParsed?.accountUid ?? null;
+    const preTargetKey = explicitKey ? makeSaveStorageKey(explicitKey, explicitUid ?? this.#resolveSaveAccountUid()) : null;
+    const existingInitial = preTargetKey ? await this.#saveStore.load(preTargetKey) : null;
 
     let imported = await importSaveFromZip(bytes, {
       targetTitleId: explicitKey,
@@ -1407,20 +2010,28 @@ export class EmulatorHost {
       existingWxSave: existingInitial,
     });
 
-    // If titleId was auto-detected and a save already existed, re-merge to preserve sibling namespaces.
-    if (!explicitKey) {
-      const existingAuto = await this.#saveStore.load(imported.titleId);
-      if (existingAuto && existingAuto.byteLength >= 16) {
+    const isSharedSaveType =
+      imported.saveDataType === FS_SAVE_TYPE_DEVICE ||
+      imported.saveDataType === FS_SAVE_TYPE_SYSTEM;
+    const targetUid = isSharedSaveType
+      ? null
+      : this.#resolveImportAccountUid(explicitUid, imported.meta?.accountId);
+    const finalStorageKey = makeSaveStorageKey(imported.titleId, targetUid);
+
+    // If final storage key differs from pre-loaded key, re-merge to preserve sibling namespaces.
+    if (finalStorageKey !== preTargetKey) {
+      const existingFinal = await this.#saveStore.load(finalStorageKey);
+      if (existingFinal && existingFinal.byteLength >= 16) {
         imported = await importSaveFromZip(bytes, {
           targetTitleId: imported.titleId,
           sourceName: file.name,
-          existingWxSave: existingAuto,
+          existingWxSave: existingFinal,
         });
       }
     }
 
-    const summary = await this.#saveStore.save(imported.titleId, imported.wxSaveBytes);
-    const syncedLive = this.#pushSaveToLiveSlot(imported.titleId, imported.wxSaveBytes);
+    const summary = await this.#saveStore.save(finalStorageKey, imported.wxSaveBytes);
+    const syncedLive = this.#pushSaveToLiveSlot(finalStorageKey, imported.wxSaveBytes);
     this.#saveSummaries = await this.#saveStore.listSummaries();
 
     const titleRec = this.#titleLibrary
@@ -1444,67 +2055,53 @@ export class EmulatorHost {
 
   async importSaveDataFiles(
     files: readonly File[],
-    targetTitleId?: string,
+    targetStorageKeyOrTitleId?: string,
   ): Promise<SaveImportOutput> {
     if (files.length === 0) {
       throw new Error('No save files selected.');
     }
     if (files.length === 1 && files[0]!.name.toLowerCase().endsWith('.zip')) {
-      return this.importSaveDataZip(files[0]!, targetTitleId);
+      return this.importSaveDataZip(files[0]!, targetStorageKeyOrTitleId);
     }
 
-    // Strip the browser-provided picked directory root segment if present on every file.
-    const relPaths = files.map((f) => {
-      const rp = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
-      return (rp && rp.length > 0 ? rp : f.name).replace(/\\/g, '/').replace(/^\/+/, '');
-    });
-    let pickedFolderName: string | undefined;
-    const firstSegments = new Set(
-      relPaths.map((p) => (p.includes('/') ? p.slice(0, p.indexOf('/')) : '')),
-    );
-    const stripFirstDir =
-      firstSegments.size === 1 && !firstSegments.has('');
-    if (stripFirstDir) {
-      pickedFolderName = Array.from(firstSegments)[0];
-    }
+    const { entries, sourceName } = await this.#readFolderImportFiles(files);
 
-    const entries: SaveImportEntry[] = [];
-    for (let i = 0; i < files.length; i += 1) {
-      const file = files[i]!;
-      let rel = relPaths[i]!;
-      if (stripFirstDir && pickedFolderName) {
-        rel = rel.slice(pickedFolderName.length + 1);
-      }
-      if (!rel) continue;
-      entries.push({
-        path: rel,
-        data: new Uint8Array(await file.arrayBuffer()),
-        isDirectory: false,
-      });
-    }
-
-    const explicitKey = targetTitleId ? (parseTitleIdHex(targetTitleId) ?? undefined) : undefined;
-    const existingInitial = explicitKey ? await this.#saveStore.load(explicitKey) : null;
+    const explicitParsed =
+      targetStorageKeyOrTitleId && targetStorageKeyOrTitleId.trim().length > 0
+        ? parseSaveStorageKey(targetStorageKeyOrTitleId)
+        : null;
+    const explicitKey = explicitParsed ? (parseTitleIdHex(explicitParsed.titleId) ?? undefined) : undefined;
+    const explicitUid = explicitParsed?.accountUid ?? null;
+    const preTargetKey = explicitKey ? makeSaveStorageKey(explicitKey, explicitUid ?? this.#resolveSaveAccountUid()) : null;
+    const existingInitial = preTargetKey ? await this.#saveStore.load(preTargetKey) : null;
 
     let imported = importSaveFromEntries(entries, {
       targetTitleId: explicitKey,
-      sourceName: pickedFolderName ?? files[0]!.name,
+      sourceName,
       existingWxSave: existingInitial,
     });
 
-    if (!explicitKey) {
-      const existingAuto = await this.#saveStore.load(imported.titleId);
-      if (existingAuto && existingAuto.byteLength >= 16) {
+    const isSharedSaveType =
+      imported.saveDataType === FS_SAVE_TYPE_DEVICE ||
+      imported.saveDataType === FS_SAVE_TYPE_SYSTEM;
+    const targetUid = isSharedSaveType
+      ? null
+      : this.#resolveImportAccountUid(explicitUid, imported.meta?.accountId);
+    const finalStorageKey = makeSaveStorageKey(imported.titleId, targetUid);
+
+    if (finalStorageKey !== preTargetKey) {
+      const existingFinal = await this.#saveStore.load(finalStorageKey);
+      if (existingFinal && existingFinal.byteLength >= 16) {
         imported = importSaveFromEntries(entries, {
           targetTitleId: imported.titleId,
-          sourceName: pickedFolderName ?? files[0]!.name,
-          existingWxSave: existingAuto,
+          sourceName,
+          existingWxSave: existingFinal,
         });
       }
     }
 
-    const summary = await this.#saveStore.save(imported.titleId, imported.wxSaveBytes);
-    const syncedLive = this.#pushSaveToLiveSlot(imported.titleId, imported.wxSaveBytes);
+    const summary = await this.#saveStore.save(finalStorageKey, imported.wxSaveBytes);
+    const syncedLive = this.#pushSaveToLiveSlot(finalStorageKey, imported.wxSaveBytes);
     this.#saveSummaries = await this.#saveStore.listSummaries();
 
     const titleRec = this.#titleLibrary
@@ -1765,12 +2362,28 @@ export class EmulatorHost {
     if (!this.#bootProgress.active) {
       return;
     }
+    const wasImmersive = this.#bootProgress.immersive;
     this.#bootGeneration += 1;
     this.#terminateWorkerPool();
-    this.stopGuestThreads();
+    this.#hideOverlayBootLogo(true);
     this.#bootProgress = createIdleBootProgress();
     this.#loadingMessage = null;
-    this.#runMode = 'idle';
+    if (wasImmersive && this.#getForegroundSlot()) {
+      // Preserve live foreground (e.g. Home Menu) when cancelling an in-session launch.
+      if (this.#foregroundSlotId !== 'game' && this.#slots.has('game')) {
+        this.#destroySlot('game');
+      }
+      if (this.#foregroundSlotId !== 'applet' && this.#slots.has('applet')) {
+        this.#destroySlot('applet');
+      }
+      if (this.#foregroundSlotId !== 'subapplet' && this.#slots.has('subapplet')) {
+        this.#destroySlot('subapplet');
+      }
+      this.#pendingAppletSwitch = false;
+    } else {
+      this.stopGuestThreads();
+      this.#runMode = 'idle';
+    }
     this.#appendLog('SYS', 'warn', 'Boot cancelled.');
     this.#emitTelemetry();
   }
@@ -2077,7 +2690,11 @@ export class EmulatorHost {
 
   async bootVgcTitle(
     titleId: string,
-    options?: { keepHomeMenuAlive?: boolean },
+    options?: {
+      keepHomeMenuAlive?: boolean;
+      preselectedAccountUid?: string | null;
+      fromQlaunchPreselected?: boolean;
+    },
   ): Promise<void> {
     const norm = normalizeTitleId(titleId);
     if (!norm) {
@@ -2144,12 +2761,65 @@ export class EmulatorHost {
       return;
     }
 
+    if (isWebKitAppletProgramId(programId)) {
+      const callerSlotId = options?.callerSlotId ?? null;
+      if (callerSlotId) {
+        const caller = this.#slots.get(callerSlotId);
+        if (caller && !caller.stopRequested && !caller.exited) {
+          this.#suspendSlot(caller, true);
+        }
+      }
+      this.#activeWebApplet = parseWebAppletInData(
+        this.#nextWebAppletId++,
+        programId,
+        label,
+        callerSlotId as WebAppletSession['callerSlotId'],
+        options?.callerInData ?? [],
+      );
+      this.#pendingAppletSwitch = false;
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Opened ${label} (HLE WebKit bridge${this.#activeWebApplet.initialUrl ? `: ${this.#activeWebApplet.initialUrl}` : ''}).`,
+      );
+      this.#emitTelemetry();
+      return;
+    }
+
+    // 0 user profiles always enforces Nintendo Switch Initial Setup via qlaunch -> starter.
+    // Auto-switch to Handheld mode whenever entering Initial Setup so starter skips "remove from dock".
+    if (programId === HOME_MENU_PROGRAM_ID) {
+      const curSettings = this.#settingsStore.getSnapshot().resolved;
+      const needsOobe = curSettings.accounts.length === 0 || (curSettings.initialLaunchFlags & 1) === 0;
+      const patch: SystemSettingsPatch = {};
+      if (curSettings.accounts.length === 0 && curSettings.initialLaunchFlags !== 0) {
+        patch.initialLaunchFlags = 0;
+      }
+      if (needsOobe && curSettings.operationMode !== 'handheld') {
+        patch.operationMode = 'handheld';
+      }
+      if (Object.keys(patch).length > 0) {
+        this.updateSystemSettings(patch);
+      }
+    } else if (programId === STARTER_PROGRAM_ID) {
+      const curSettings = this.#settingsStore.getSnapshot().resolved;
+      if (curSettings.operationMode !== 'handheld') {
+        this.updateSystemSettings({ operationMode: 'handheld' });
+      }
+    }
+
     const slotId: ProcessSlotId =
       programId === HOME_MENU_PROGRAM_ID
         ? 'qlaunch'
         : programId === OVERLAY_DISP_PROGRAM_ID
           ? 'overlay'
-          : 'applet';
+          : options?.callerSlotId === 'applet'
+            ? 'subapplet'
+            : 'applet';
+
+    const keepExisting = options?.keepExistingSlots ?? Boolean(options?.callerSlotId);
+    const immersive =
+      keepExisting && this.#runMode === 'guest' && this.#getForegroundSlot() !== null;
 
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
@@ -2159,6 +2829,7 @@ export class EmulatorHost {
     this.#loadingMessage = `Booting ${label}...`;
     this.#bootProgress = {
       active: true,
+      immersive,
       title: label,
       subtitle: fwSubtitle,
       iconUrl: null,
@@ -2186,7 +2857,7 @@ export class EmulatorHost {
         },
         gen,
         startedAtMs,
-        { keepExistingSlots: options?.keepExistingSlots ?? Boolean(options?.callerSlotId) },
+        { keepExistingSlots: keepExisting },
       );
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
@@ -2448,19 +3119,37 @@ export class EmulatorHost {
     }
   }
 
-  async #handleAppletRequestedLaunch(titleIdHex: string): Promise<void> {
+  async #handleAppletRequestedLaunch(
+    titleIdHex: string,
+    preselectedAccountUid: string | null = null,
+  ): Promise<void> {
+    const normHex = titleIdHex.toUpperCase().padStart(16, '0');
     const existingGame = this.#slots.get('game');
-    if (existingGame && existingGame.titleIdHex === titleIdHex && !existingGame.stopRequested) {
+    if (existingGame && existingGame.titleIdHex === normHex && !existingGame.stopRequested) {
       this.#switchForegroundSlot('game');
       return;
     }
-    const record = this.#titleLibrary.getTitle(titleIdHex);
+    const sysTitle = getSystemTitleInfo(normHex);
+    if (sysTitle && this.#firmwareZipBytes && this.#prodKeysText) {
+      await this.bootFirmwareApplet(sysTitle.programId, sysTitle.name, {
+        keepExistingSlots: true,
+        callerSlotId: 'qlaunch',
+        callerAppletId: 3,
+        callerProgramId: HOME_MENU_PROGRAM_ID,
+      });
+      return;
+    }
+    const record = this.#titleLibrary.getTitle(normHex);
     if (record && record.status === 'inserted') {
-      await this.bootVgcTitle(titleIdHex, { keepHomeMenuAlive: true });
+      await this.bootVgcTitle(normHex, {
+        keepHomeMenuAlive: true,
+        preselectedAccountUid,
+        fromQlaunchPreselected: preselectedAccountUid !== null,
+      });
       return;
     }
     this.#errorMessage = `${
-      record ? `${record.name} (${titleIdHex})` : titleIdHex
+      record ? `${record.name} (${normHex})` : normHex
     } is not inserted. Select or remount your Game Folder to launch it.`;
     this.#appendLog('SYS', 'warn', this.#errorMessage);
     this.#emitTelemetry();
@@ -2590,6 +3279,7 @@ export class EmulatorHost {
     this.#loadingMessage = 'Loading System Firmware...';
     this.#bootProgress = {
       active: true,
+      immersive: false,
       title: 'System Firmware',
       subtitle: null,
       iconUrl: null,
@@ -2677,6 +3367,7 @@ export class EmulatorHost {
     this.#loadingMessage = `Loading ${cleanedName}...`;
     this.#bootProgress = {
       active: true,
+      immersive: false,
       title: cleanedName,
       subtitle: null,
       iconUrl: null,
@@ -2801,7 +3492,11 @@ export class EmulatorHost {
 
   async #loadNspFiles(
     nspFiles: readonly File[],
-    options?: { keepHomeMenuAlive?: boolean },
+    options?: {
+      keepHomeMenuAlive?: boolean;
+      preselectedAccountUid?: string | null;
+      fromQlaunchPreselected?: boolean;
+    },
   ): Promise<void> {
     if (!this.#prodKeysText) {
       this.#errorMessage = 'Add prod.keys before booting an NSP or XCI package.';
@@ -2892,11 +3587,15 @@ export class EmulatorHost {
       baseInspected.nameHint,
       updateInspected?.version || baseInspected.version,
     );
+    const keepHomeAlive = Boolean(options?.keepHomeMenuAlive && this.#slots.has('qlaunch'));
+    const immersive =
+      keepHomeAlive && this.#runMode === 'guest' && this.#getForegroundSlot() !== null;
     const totalMiB = ((baseFile.size + (updateFile?.size ?? 0)) / (1024 * 1024)).toFixed(1);
     this.#errorMessage = null;
     this.#loadingMessage = `Booting ${display.title}...`;
     this.#bootProgress = {
       active: true,
+      immersive,
       title: display.title,
       subtitle: display.subtitle,
       iconUrl: display.iconUrl,
@@ -2950,12 +3649,15 @@ export class EmulatorHost {
           name: display.title,
           baseNsp: baseFile,
           updateNsp: updateFile,
+          preselectedAccountUid: options?.preselectedAccountUid ?? null,
+          fromQlaunchPreselected: Boolean(options?.fromQlaunchPreselected),
         },
         gen,
         startedAtMs,
-        { keepExistingSlots: Boolean(options?.keepHomeMenuAlive && this.#slots.has('qlaunch')) },
+        { keepExistingSlots: keepHomeAlive },
       );
     } catch (err) {
+      this.#hideOverlayBootLogo(true);
       if (!this.#isBootCancelled(gen)) {
         this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Failed to boot ${display.title}: ${this.#errorMessage}`);
@@ -3133,6 +3835,8 @@ export class EmulatorHost {
     arrayBuf: ArrayBuffer,
     baseVaddr: string,
     onProgress: (stage: RecompileStage) => void,
+    shardIndex = 0,
+    shardCount = 1,
   ): Promise<{ cancelled: boolean; response: RecompileNsoResponse | null }> {
     const id = this.#nextRequestId;
     this.#nextRequestId += 1;
@@ -3197,6 +3901,8 @@ export class EmulatorHost {
           nsoBytes: copy,
           baseVaddr,
           recompilerVersion: RECOMPILER_CACHE_VERSION,
+          shardIndex,
+          shardCount,
         },
         [copy],
       );
@@ -3321,11 +4027,22 @@ export class EmulatorHost {
     const saveKeyBig = slot.isApplication ? pid & ~0xfffn : pid;
     slot.titleIdHex =
       saveKeyBig !== 0n ? saveKeyBig.toString(16).toUpperCase().padStart(16, '0') : '';
-    if (!slot.titleIdHex || typeof slot.emu._wasmnx_emu_import_savedata !== 'function') {
+    slot.accountUid = slot.isApplication ? this.#resolveSaveAccountUid(slot.accountUid) : null;
+    slot.saveStorageKey = slot.titleIdHex
+      ? makeSaveStorageKey(slot.titleIdHex, slot.accountUid)
+      : '';
+    if (!slot.saveStorageKey || typeof slot.emu._wasmnx_emu_import_savedata !== 'function') {
       return;
     }
     try {
-      const archive = await this.#saveStore.load(slot.titleIdHex);
+      const accounts = this.#settingsStore.getSnapshot().resolved.accounts;
+      const isPrimaryProfile = Boolean(
+        slot.accountUid &&
+          (slot.accountUid === DEFAULT_ACCOUNT_UID_HEX || accounts[0]?.uid === slot.accountUid),
+      );
+      const archive = await this.#saveStore.load(slot.saveStorageKey, undefined, {
+        fallbackToLegacy: isPrimaryProfile,
+      });
       if (!archive || archive.byteLength < 16 || slot.stopRequested) {
         return;
       }
@@ -3352,7 +4069,7 @@ export class EmulatorHost {
   }
 
   #scheduleSaveFlush(slot: GuestProcessSlot): void {
-    if (!slot.titleIdHex || slot.isOverlay) return;
+    if (!slot.saveStorageKey || slot.isOverlay) return;
     slot.saveDirtyPending = true;
     if (slot.saveFlushTimer !== 0) {
       return;
@@ -3368,7 +4085,7 @@ export class EmulatorHost {
       window.clearTimeout(slot.saveFlushTimer);
       slot.saveFlushTimer = 0;
     }
-    if (!slot.titleIdHex || slot.isOverlay || slot.saveInFlight) {
+    if (!slot.saveStorageKey || slot.isOverlay || slot.saveInFlight) {
       return;
     }
     if (
@@ -3386,11 +4103,11 @@ export class EmulatorHost {
       if (ptr === 0) return;
       const bytes = new Uint8Array(slot.emu.wasmMemory.buffer, ptr, sz).slice();
       const info = inspectSaveArchive(bytes);
-      const alreadyStored = this.#saveSummaries.some((s) => s.titleId === slot.titleIdHex);
+      const alreadyStored = this.#saveSummaries.some((s) => s.storageKey === slot.saveStorageKey);
       if (info.fileCount === 0 && !alreadyStored) {
         return;
       }
-      await this.#saveStore.save(slot.titleIdHex, bytes);
+      await this.#saveStore.save(slot.saveStorageKey, bytes);
       this.#saveSummaries = await this.#saveStore.listSummaries();
       this.#emitTelemetry();
     } catch (err) {
@@ -3410,6 +4127,46 @@ export class EmulatorHost {
         void this.#flushSlotSaveNow(slot);
       }
     }
+  }
+
+  #formatAppletBuffersSummary(
+    buffers: readonly Uint8Array[],
+    programId: bigint,
+    kind: 'InData' | 'OutData',
+  ): string {
+    if (buffers.length === 0) return `0 ${kind} buffers`;
+    const parts: string[] = [];
+    for (let i = 0; i < buffers.length; i += 1) {
+      const b = buffers[i]!;
+      let detail = `[${i}]=${b.byteLength}B`;
+      if (kind === 'InData' && i === 0 && b.byteLength >= 24) {
+        const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        const ver = dv.getUint32(0, true);
+        const sz = dv.getUint32(4, true);
+        const libVer = dv.getUint32(8, true);
+        const theme = dv.getUint32(12, true);
+        detail += `(CommonArgs v=${ver} sz=0x${sz.toString(16)} libVer=0x${libVer.toString(16)} theme=${theme})`;
+      } else if (
+        kind === 'InData' &&
+        i === 1 &&
+        programId === 0x0100000000001007n &&
+        b.byteLength >= 4
+      ) {
+        const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        const mode = dv.getUint32(0, true);
+        detail += `(UiMode=${mode})`;
+      }
+      const hexLen = Math.min(b.byteLength, 32);
+      if (hexLen > 0) {
+        let hex = '';
+        for (let j = 0; j < hexLen; j += 1) {
+          hex += b[j]!.toString(16).padStart(2, '0');
+        }
+        detail += ` hex=${hex}${b.byteLength > hexLen ? '...' : ''}`;
+      }
+      parts.push(detail);
+    }
+    return `${buffers.length} ${kind}: ${parts.join(', ')}`;
   }
 
   #suspendSlot(slot: GuestProcessSlot, sendBackgroundMessage = false): void {
@@ -3473,6 +4230,8 @@ export class EmulatorHost {
     this.#gpu?.resetSlot(slotId);
     if (slotId === 'overlay') {
       this.#overlayOpen = false;
+      this.#overlayComposited = false;
+      this.#clearOverlayLogoState();
       this.#gpu?.setOverlaySlot(null, false);
     }
     if (this.#foregroundSlotId === slotId) {
@@ -3516,14 +4275,65 @@ export class EmulatorHost {
       }
     }
 
+    if (
+      typeof appletSlot.emu._wasmnx_emu_settings_dirty === 'function' &&
+      typeof appletSlot.emu._wasmnx_emu_get_settings_json === 'function' &&
+      appletSlot.emu._wasmnx_emu_settings_dirty() === 1
+    ) {
+      const jsonPtr = Number(appletSlot.emu._wasmnx_emu_get_settings_json());
+      if (jsonPtr !== 0) {
+        const rawJson = appletSlot.emu.UTF8ToString(jsonPtr);
+        if (this.#settingsStore.applyFromGuestJson(rawJson)) {
+          this.#pushSettingsToAllSlots(appletSlot.id);
+        }
+      }
+    }
+
+    // If playerSelect returned a chosen account UID (UiReturnArg: u64 result + u8[16] uid), persist it
+    if (appletSlot.programId === 0x0100000000001007n && outBuffers.length > 0 && outBuffers[0]!.byteLength >= 24) {
+      const buf = outBuffers[0]!;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const uiRes = dv.getBigUint64(0, true);
+      if (uiRes === 0n) {
+        const uidSlice = buf.subarray(8, 24);
+        const nonZero = uidSlice.some((b) => b !== 0);
+        if (nonZero) {
+          const uidHex = bytesToUidHex(uidSlice);
+          if (this.#settingsStore.setActiveAccount(uidHex)) {
+            this.#pushSettingsToAllSlots();
+            this.#appendLog('SYS', 'info', `Player Select chose profile ${uidHex}.`);
+          }
+        }
+      }
+    }
+
     const callerSlotId = appletSlot.callerSlotId;
     const appletName = appletSlot.name;
-    this.#destroySlot('applet');
+    const wasStarter = appletSlot.programId === STARTER_PROGRAM_ID;
+    this.#destroySlot(appletSlot.id);
     this.#pendingAppletSwitch = false;
 
     if (callerSlotId) {
       const caller = this.#slots.get(callerSlotId);
       if (caller && !caller.stopRequested && !caller.exited) {
+        if (wasStarter && caller.id === 'qlaunch') {
+          // qlaunch launches starter via IApplicationCreator/IApplicationAccessor, not ILibraryAppletCreator.
+          // Sync updated OOBE settings (initialLaunchFlags + accounts), signal application exit, and
+          // restore qlaunch to foreground so it transitions cleanly into the live HOME Menu.
+          this.#pushSettingsToAllSlots();
+          caller.emu._wasmnx_emu_set_application_running?.(0n, 0);
+          this.#foregroundSlotId = caller.id;
+          this.#gpu?.setForegroundSlot(caller.id);
+          this.#gpu?.compositeNow();
+          this.#resumeSlot(caller, [1]);
+          this.#appendLog(
+            'SYS',
+            'info',
+            `${appletName} finished; transitioned to ${caller.name}.`,
+          );
+          this.#emitTelemetry();
+          return;
+        }
         caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
         for (const buf of outBuffers) {
           if (buf.byteLength === 0) continue;
@@ -3544,7 +4354,7 @@ export class EmulatorHost {
         this.#appendLog(
           'SYS',
           'info',
-          `${appletName} exited (${outBuffers.length} OutData buffer${outBuffers.length === 1 ? '' : 's'}); resumed ${caller.name}.`,
+          `${appletName} exited (${this.#formatAppletBuffersSummary(outBuffers, appletSlot.programId, 'OutData')}); resumed ${caller.name}.`,
         );
         this.#emitTelemetry();
         return;
@@ -3574,16 +4384,30 @@ export class EmulatorHost {
       }
     }
 
-    if (this.#foregroundSlotId === 'applet') {
-      const app = this.#slots.get('applet');
+    if (this.#getHomeButtonBlockState().shortBlocked) {
+      this.#sendHomeProhibitedOverlayNotification(false);
+      this.#appendLog('HID', 'info', 'HOME short press blocked by running title (ovln tag=2000).');
+      return;
+    }
+
+    if (this.#foregroundSlotId === 'applet' || this.#foregroundSlotId === 'subapplet') {
+      const app = this.#slots.get(this.#foregroundSlotId);
       if (app) {
         app.emu._wasmnx_emu_push_applet_message?.(20);
         this.#scheduleSlotPump(app);
-        window.setTimeout(() => {
-          if (this.#slots.get('applet') === app && !app.exited) {
-            this.#completeLibraryAppletExit(app, 0);
-          }
-        }, 650);
+        // For non-starter library applets (or starter once OOBE has completed), fall back cleanly
+        // to exiting the applet if it does not invoke ISelfController::Exit within 900ms.
+        const isStarterIncomplete =
+          app.programId === STARTER_PROGRAM_ID &&
+          (this.#settingsStore.getSnapshot().resolved.initialLaunchFlags & 1) === 0;
+        if (!isStarterIncomplete) {
+          const targetSlotId = app.id;
+          window.setTimeout(() => {
+            if (this.#slots.get(targetSlotId) === app && !app.exited) {
+              this.#completeLibraryAppletExit(app, 0);
+            }
+          }, 900);
+        }
         return;
       }
     }
@@ -3632,6 +4456,11 @@ export class EmulatorHost {
   pressHomeLong(): void {
     if (this.#runMode !== 'guest') return;
     if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return;
+    if (!this.#overlayOpen && this.#getHomeButtonBlockState().longBlocked) {
+      this.#sendHomeProhibitedOverlayNotification(true);
+      this.#appendLog('HID', 'info', 'HOME long press blocked by running title (ovln tag=2001).');
+      return;
+    }
     const ov = this.#slots.get('overlay');
     if (ov && !ov.stopRequested && !ov.exited) {
       if (this.#overlayOpen) {
@@ -3650,6 +4479,12 @@ export class EmulatorHost {
   closeRunningGame(): void {
     const game = this.#slots.get('game');
     if (!game) return;
+    this.#hideOverlayBootLogo(true);
+    const ov = this.#slots.get('overlay');
+    if (ov && !ov.stopRequested && !ov.exited) {
+      ov.emu._wasmnx_emu_set_logo_assets?.(0n, 0n, 0, 0n, 0);
+      ov.emu._wasmnx_emu_set_application_running?.(0n, 0);
+    }
     this.#destroySlot('game');
     const ql = this.#slots.get('qlaunch');
     if (ql && !ql.stopRequested && !ql.exited) {
@@ -3849,7 +4684,14 @@ export class EmulatorHost {
     slotId: ProcessSlotId,
     target:
       | { kind: 'nso'; name: string; nsoBytes: Uint8Array }
-      | { kind: 'nsp'; name: string; baseNsp: Blob; updateNsp: Blob | null }
+      | {
+          kind: 'nsp';
+          name: string;
+          baseNsp: Blob;
+          updateNsp: Blob | null;
+          preselectedAccountUid?: string | null;
+          fromQlaunchPreselected?: boolean;
+        }
       | {
           kind: 'applet';
           name: string;
@@ -3938,16 +4780,19 @@ export class EmulatorHost {
     if (!silent && this.#isBootCancelled(gen)) return;
     emu._ptView = ptView;
 
+    const lowEndRam = this.#settingsStore.getSnapshot().resolved.lowEndMode;
     const ramSize =
       slotId === 'overlay'
         ? GUEST_RAM_BYTES_OVERLAY
         : slotId === 'qlaunch'
           ? GUEST_RAM_BYTES_QLAUNCH
-          : slotId === 'applet'
+          : slotId === 'applet' || slotId === 'subapplet'
             ? GUEST_RAM_BYTES_APPLET
             : target.kind === 'nso'
               ? GUEST_RAM_BYTES_NSO
-              : GUEST_RAM_BYTES_NSP;
+              : lowEndRam
+                ? GUEST_RAM_BYTES_NSP_LOW_END
+                : GUEST_RAM_BYTES_NSP;
     const serviceProfile = target.kind === 'applet' ? 1 : 0;
 
     if (!silent) {
@@ -3967,7 +4812,7 @@ export class EmulatorHost {
     this.#pushSettingsToEmulator(emu);
 
     const hasFirmwareForLle = Boolean(this.#firmwareZipBytes && this.#prodKeysText);
-    if (slotId === 'qlaunch' || slotId === 'game') {
+    if (slotId === 'qlaunch' || slotId === 'game' || slotId === 'applet') {
       emu._wasmnx_emu_set_lle_library_applets_available?.(hasFirmwareForLle ? 1 : 0);
     }
     if (!silent) {
@@ -3979,6 +4824,14 @@ export class EmulatorHost {
       name: target.name,
       programId: target.kind === 'applet' ? target.programId : 0n,
       titleIdHex: '',
+      accountUid:
+        target.kind === 'nsp' && target.preselectedAccountUid
+          ? normalizeAccountUidHex(target.preselectedAccountUid)
+          : null,
+      saveStorageKey: '',
+      nacpStartupUserAccount: 1,
+      nacpLogoHandling: 0,
+      firstFramePresented: false,
       isApplication: target.kind !== 'applet',
       isOverlay: slotId === 'overlay',
       callerSlotId: target.kind === 'applet' ? (target.callerSlotId ?? null) : null,
@@ -4003,7 +4856,7 @@ export class EmulatorHost {
       saveDirtyPending: false,
       saveFlushTimer: 0,
       saveInFlight: false,
-      overlayVisible: true,
+      overlayVisible: slotId !== 'overlay',
       overlayWatchingHome: false,
       videoBridge: new NvdecWebCodecsBridge((level, msg) => {
         this.#appendLog('GPU', level, `[nvdec] ${msg}`);
@@ -4265,6 +5118,30 @@ export class EmulatorHost {
       await this.#importSaveDataForSlot(slot);
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
+      // Apply NACP StartupUserAccount (0x3025) & LogoHandling (0x30F1) flags, and if resident
+      // overlayDisp is alive, immediately start the authentic Nintendo Switch boot logo animation
+      // while the game's NSOs compile in parallel workers!
+      if (slotId === 'game' && target.kind === 'nsp') {
+        const nacpFlags = this.#extractNacpLaunchFlags(slot.titleIdHex);
+        slot.nacpStartupUserAccount = nacpFlags.startupUserAccount;
+        slot.nacpLogoHandling = nacpFlags.logoHandling;
+        emu._wasmnx_emu_set_nacp_launch_flags?.(
+          nacpFlags.startupUserAccount,
+          nacpFlags.logoHandling,
+          target.fromQlaunchPreselected ? 1 : 0,
+        );
+
+        const pngSz = emu._wasmnx_emu_loaded_logo_png_size?.() ?? 0;
+        const gifSz = emu._wasmnx_emu_loaded_logo_gif_size?.() ?? 0;
+        const pngPtr = pngSz > 0 ? Number(emu._wasmnx_emu_loaded_logo_png_ptr?.() ?? 0n) : 0;
+        const gifPtr = gifSz > 0 ? Number(emu._wasmnx_emu_loaded_logo_gif_ptr?.() ?? 0n) : 0;
+        if (pngPtr !== 0 && pngSz > 0 && gifPtr !== 0 && gifSz > 0) {
+          const pngBytes = new Uint8Array(emu.wasmMemory.buffer, pngPtr, pngSz).slice();
+          const gifBytes = new Uint8Array(emu.wasmMemory.buffer, gifPtr, gifSz).slice();
+          this.#showOverlayBootLogo(slot.programId, pngBytes, gifBytes);
+        }
+      }
+
       const modCount = emu._wasmnx_emu_module_count();
       if (!silent) {
         this.#appendLog('SYS', 'info', `Loaded ${modCount} NSO module(s) from ${target.name}.`);
@@ -4289,11 +5166,14 @@ export class EmulatorHost {
       ) as TrampolineMetadata;
 
       interface RawModTask {
-        index: number;
+        modIndex: number;
+        modName: string;
         name: string;
         baseVaHex: string;
         rawSz: number;
         rawCopy: ArrayBuffer;
+        shardIndex: number;
+        shardCount: number;
       }
 
       const tasks: RawModTask[] = [];
@@ -4302,6 +5182,12 @@ export class EmulatorHost {
         this.#devCaptureTitle = target.name;
         this.#devCapturedNsos = [];
       }
+
+      // Automatically shard large NSOs (> 16 MiB decompressed .text) across multiple WASM modules
+      // so giant AAA executables (e.g. Splatoon 3) never hit V8's 1 GiB single-module instantiate cap
+      // and compile/instantiate in parallel with lower peak worker RAM.
+      const NSO_SHARD_THRESHOLD_TEXT_BYTES = 16 * 1024 * 1024;
+      const NSO_TARGET_TEXT_PER_SHARD_BYTES = 14 * 1024 * 1024;
 
       for (let i = 0; i < modCount; i += 1) {
         const modName = emu.UTF8ToString(Number(emu._wasmnx_emu_module_name(i)));
@@ -4320,28 +5206,58 @@ export class EmulatorHost {
           });
         }
 
-        tasks.push({ index: i, name: modName, baseVaHex, rawSz, rawCopy });
-        moduleProgress.push({
-          name: modName,
-          baseVa: baseVaHex,
-          sizeBytes: rawSz,
-          stage: 'queued',
-          cacheHit: false,
-          elapsedMs: null,
-          funcCount: null,
-          wasmBytes: null,
-        });
+        const nsoHdr = parseNsoHeader(new Uint8Array(rawCopy, 0, Math.min(rawSz, 0x100)));
+        const textBytes = nsoHdr?.text.decompressedSize ?? 0;
+        const shardCount =
+          textBytes > NSO_SHARD_THRESHOLD_TEXT_BYTES
+            ? Math.min(8, Math.max(2, Math.ceil(textBytes / NSO_TARGET_TEXT_PER_SHARD_BYTES)))
+            : 1;
+        if (!silent && shardCount > 1) {
+          this.#appendLog(
+            'AOT',
+            'info',
+            `Splitting ${modName} (${(textBytes / (1024 * 1024)).toFixed(1)} MiB .text) into ${shardCount} WASM64 shards.`,
+          );
+        }
 
-        if (!silent) {
-          this.#upsertModule({
-            fileName: modName,
-            format: 'NSO0',
-            buildIdHex: baseVaHex,
-            sizeBytes: rawSz,
-            status: 'loading',
-            compileMs: null,
-            detail: 'Queued for parallel AArch64 to WASM64 AOT compilation.',
+        for (let s = 0; s < shardCount; s += 1) {
+          const taskName = shardCount > 1 ? `${modName} [${s + 1}/${shardCount}]` : modName;
+          const approxBytes = Math.max(1, Math.round(rawSz / shardCount));
+          tasks.push({
+            modIndex: i,
+            modName,
+            name: taskName,
+            baseVaHex,
+            rawSz: approxBytes,
+            rawCopy,
+            shardIndex: s,
+            shardCount,
           });
+          moduleProgress.push({
+            name: taskName,
+            baseVa: baseVaHex,
+            sizeBytes: approxBytes,
+            stage: 'queued',
+            cacheHit: false,
+            elapsedMs: null,
+            funcCount: null,
+            wasmBytes: null,
+          });
+
+          if (!silent) {
+            this.#upsertModule({
+              fileName: taskName,
+              format: 'NSO0',
+              buildIdHex: baseVaHex,
+              sizeBytes: approxBytes,
+              status: 'loading',
+              compileMs: null,
+              detail:
+                shardCount > 1
+                  ? `Shard ${s + 1}/${shardCount} queued for parallel AOT compilation.`
+                  : 'Queued for parallel AArch64 to WASM64 AOT compilation.',
+            });
+          }
         }
       }
 
@@ -4349,8 +5265,8 @@ export class EmulatorHost {
       // while smaller modules compile in parallel underneath them.
       const taskOrder = tasks
         .map((_, idx) => idx)
-        .sort((a, b) => tasks[b]!.rawSz - tasks[a]!.rawSz);
-      const maxNsoBytes = taskOrder.length > 0 ? tasks[taskOrder[0]!]!.rawSz : 0;
+        .sort((a, b) => tasks[b]!.rawCopy.byteLength - tasks[a]!.rawCopy.byteLength);
+      const maxNsoBytes = taskOrder.length > 0 ? tasks[taskOrder[0]!]!.rawCopy.byteLength : 0;
       const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
       const lowEnd = this.#settingsStore.getSnapshot().resolved.lowEndMode;
       const maxWorkers =
@@ -4371,12 +5287,14 @@ export class EmulatorHost {
 
       interface CompiledMod {
         index: number;
+        taskIdx: number;
+        shardIndex: number;
         name: string;
         wasmBytes: ArrayBuffer;
         meta: GuestModuleMeta;
       }
 
-      const compiledSlots: Array<CompiledMod | undefined> = new Array(modCount);
+      const compiledSlots: Array<CompiledMod | undefined> = new Array(tasks.length);
       const workers = silent
         ? [new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' })]
         : this.#ensureWorkerPool(poolSize);
@@ -4403,10 +5321,63 @@ export class EmulatorHost {
               this.#recomputeCompileProgress();
               this.#emitTelemetry();
             },
+            task.shardIndex,
+            task.shardCount,
           );
 
           if (result.cancelled || (!silent && this.#isBootCancelled(gen))) return;
           const resp = result.response;
+          // Reactive safety fallback: if an unsharded module still exceeded V8's safe WASM size cap,
+          // dynamically enqueue sub-shards and continue without failing the boot.
+          if (
+            resp &&
+            !resp.ok &&
+            resp.oversizedShardsNeeded &&
+            resp.oversizedShardsNeeded > task.shardCount &&
+            task.shardCount === 1
+          ) {
+            const splitCount = Math.min(16, resp.oversizedShardsNeeded);
+            this.#appendLog(
+              'AOT',
+              'warn',
+              `${task.modName} exceeded single-module WASM cap; automatically splitting into ${splitCount} shards.`,
+            );
+            moduleProgress[taskIdx] = { ...moduleProgress[taskIdx]!, stage: 'ready', funcCount: 0, wasmBytes: 0 };
+            for (let s = 0; s < splitCount; s += 1) {
+              const newTaskIdx = tasks.length;
+              const shardName = `${task.modName} [${s + 1}/${splitCount}]`;
+              const approxBytes = Math.max(1, Math.round(task.rawCopy.byteLength / splitCount));
+              tasks.push({
+                modIndex: task.modIndex,
+                modName: task.modName,
+                name: shardName,
+                baseVaHex: task.baseVaHex,
+                rawSz: approxBytes,
+                rawCopy: task.rawCopy,
+                shardIndex: s,
+                shardCount: splitCount,
+              });
+              moduleProgress.push({
+                name: shardName,
+                baseVa: task.baseVaHex,
+                sizeBytes: approxBytes,
+                stage: 'queued',
+                cacheHit: false,
+                elapsedMs: null,
+                funcCount: null,
+                wasmBytes: null,
+              });
+              compiledSlots.push(undefined);
+              taskOrder.push(newTaskIdx);
+            }
+            if (!silent) {
+              this.#bootProgress = { ...this.#bootProgress, modules: moduleProgress };
+              this.#recomputeCompileProgress();
+              this.#emitTelemetry();
+            }
+            continue;
+          }
+
           if (!resp || !resp.ok || !resp.wasmBytes || !resp.metadataJson) {
             const errMsg = resp?.error ?? `AOT recompilation failed for ${task.name}`;
             if (!silent) {
@@ -4429,8 +5400,10 @@ export class EmulatorHost {
 
           const meta = JSON.parse(resp.metadataJson) as GuestModuleMeta;
           const elapsedMs = Math.round(resp.elapsedMs);
-          compiledSlots[task.index] = {
-            index: task.index,
+          compiledSlots[taskIdx] = {
+            index: task.modIndex,
+            taskIdx,
+            shardIndex: task.shardIndex,
             name: task.name,
             wasmBytes: resp.wasmBytes,
             meta,
@@ -4644,12 +5617,14 @@ export class EmulatorHost {
 
       let instantiatedCount = 0;
       const guestInsts = await Promise.all(
-        compiledMods.map(async (cm, idx) => {
+        compiledMods.map(async (cm) => {
           const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
           cm.wasmBytes = new ArrayBuffer(0);
           instantiatedCount += 1;
           if (!silent && !this.#isBootCancelled(gen) && this.#slots.get(slotId) === slot) {
-            moduleProgress[idx] = { ...moduleProgress[idx]!, stage: 'ready' };
+            if (moduleProgress[cm.taskIdx]) {
+              moduleProgress[cm.taskIdx] = { ...moduleProgress[cm.taskIdx]!, stage: 'ready' };
+            }
             const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
             updateProgress({
               phase: 'instantiating',
@@ -4678,7 +5653,7 @@ export class EmulatorHost {
       for (let i = 0; i < compiledMods.length; i += 1) {
         const cm = compiledMods[i]!;
         const inst = guestInsts[i]!;
-        if (cm.index === 0) {
+        if (cm.index === 0 && !entryInst) {
           entryInst = inst;
         }
         for (const fn of cm.meta.functions) {
@@ -4718,9 +5693,16 @@ export class EmulatorHost {
       } else {
         const prevFg = this.#getForegroundSlot();
         if (prevFg && prevFg.id !== slotId) {
-          this.#suspendSlot(prevFg, slotId === 'game' || slotId === 'applet');
+          this.#suspendSlot(prevFg, slotId === 'game' || slotId === 'applet' || slotId === 'subapplet');
         }
         if (slotId === 'game') {
+          // If the user already has at least one profile and directly launches a game,
+          // mark Initial Setup as configured so pressing HOME later opens the HOME Menu
+          // instead of bouncing into starter.
+          const curSettings = this.#settingsStore.getSnapshot().resolved;
+          if (curSettings.accounts.length > 0 && (curSettings.initialLaunchFlags & 1) === 0) {
+            this.updateSystemSettings({ initialLaunchFlags: INITIAL_LAUNCH_COMPLETED_FLAGS });
+          }
           const ql = this.#slots.get('qlaunch');
           if (ql && !ql.stopRequested && slot.programId !== 0n) {
             void this.#registerVgcTitlesOnEmulator(ql.emu).finally(() => {
@@ -4734,6 +5716,11 @@ export class EmulatorHost {
                 ql.emu._wasmnx_emu_set_application_running?.(slot.programId, 1);
               }
             });
+          }
+        } else if (slotId === 'applet' && slot.programId === STARTER_PROGRAM_ID) {
+          const ql = this.#slots.get('qlaunch');
+          if (ql && !ql.stopRequested) {
+            ql.emu._wasmnx_emu_set_application_running?.(STARTER_PROGRAM_ID, 1);
           }
         }
         this.#foregroundSlotId = slotId;
@@ -4813,7 +5800,7 @@ export class EmulatorHost {
               void this.sendDevNsoCapture('auto-crash');
             }
 
-            if (slotId === 'applet' && stillOwned) {
+            if ((slotId === 'applet' || slotId === 'subapplet') && stillOwned) {
               this.#completeLibraryAppletExit(slot, crashMsg ? 1 : 0);
               return;
             }
@@ -4849,7 +5836,7 @@ export class EmulatorHost {
             if (this.#devMode && this.#devAutoSendNso) {
               void this.sendDevNsoCapture('auto-trap');
             }
-            if (slotId === 'applet' && slot.callerSlotId) {
+            if ((slotId === 'applet' || slotId === 'subapplet') && slot.callerSlotId) {
               this.#completeLibraryAppletExit(slot, 1);
               return;
             }
@@ -4885,6 +5872,21 @@ export class EmulatorHost {
         return;
       }
 
+      // Schedule safe fallback timeout to hide the boot logo once the game thread is running.
+      if (slotId === 'game' && this.#overlayLogoActive) {
+        const logoAppId = slot.programId;
+        const fallbackMs = slot.nacpLogoHandling === 1 ? 9000 : 1800;
+        window.setTimeout(() => {
+          if (
+            this.#overlayLogoActive &&
+            this.#overlayLogoAppId === logoAppId &&
+            !this.#overlayLogoHideSent
+          ) {
+            this.#hideOverlayBootLogo(false);
+          }
+        }, fallbackMs);
+      }
+
       // After Home Menu or a Game boots with firmware present, bring up resident overlayDisp
       // and (for Home Menu) pre-translate companion firmware applets in the background!
       const lowEndActive = this.#settingsStore.getSnapshot().resolved.lowEndMode;
@@ -4898,6 +5900,9 @@ export class EmulatorHost {
         void this.#bootOverlayResident(false);
       }
     } catch (err) {
+      if (slotId === 'game') {
+        this.#hideOverlayBootLogo(true);
+      }
       if (this.#slots.get(slotId) === slot) {
         this.#destroySlot(slotId);
       }
@@ -5031,13 +6036,30 @@ export class EmulatorHost {
       const mask = emu._wasmnx_emu_overlay_status();
       slot.overlayVisible = (mask & 1) !== 0;
       slot.overlayWatchingHome = (mask & 2) !== 0 || (mask & 4) !== 0;
+      const nextComposited = slot.overlayVisible;
       const nextOpen = slot.overlayVisible && slot.overlayWatchingHome;
+      let changed = false;
+      if (nextComposited !== this.#overlayComposited) {
+        this.#overlayComposited = nextComposited;
+        this.#gpu?.setOverlaySlot('overlay', nextComposited);
+        this.#gpu?.compositeNow();
+        changed = true;
+      }
       if (nextOpen !== this.#overlayOpen) {
         this.#overlayOpen = nextOpen;
-        this.#gpu?.setOverlaySlot('overlay', nextOpen);
-        this.#gpu?.compositeNow();
+        changed = true;
+      }
+      if (changed) {
         this.#emitTelemetry();
       }
+    }
+
+    const homeBlockState = this.#getHomeButtonBlockState();
+    const homeBlockMask =
+      (homeBlockState.shortBlocked ? 1 : 0) | (homeBlockState.longBlocked ? 2 : 0);
+    if (homeBlockMask !== this.#lastHomeBlockMask) {
+      this.#lastHomeBlockMask = homeBlockMask;
+      this.#emitTelemetry();
     }
 
     const gpuBytes = emu._wasmnx_emu_drain_gpu_cmds();
@@ -5049,6 +6071,12 @@ export class EmulatorHost {
         this.#gpu.setActiveSlot(slot.id);
         this.#gpu.executeStream(emu.wasmMemory.buffer, ramBytes, gpuPtr, gpuBytes);
         const presented = this.#gpu.getStats().frameCount - prevFrames;
+        if (presented > 0 && slot.id === 'game' && !slot.firstFramePresented) {
+          slot.firstFramePresented = true;
+          if (this.#overlayLogoActive && slot.nacpLogoHandling === 0) {
+            this.#hideOverlayBootLogo(false);
+          }
+        }
         if (slot.id === this.#foregroundSlotId) {
           for (let i = 0; i < presented; i += 1) {
             this.#countPresentedFrame();
@@ -5148,9 +6176,21 @@ export class EmulatorHost {
           this.#switchForegroundSlot('game', true);
         } else if (ev === 3 && this.#slots.has('game')) {
           this.closeRunningGame();
-        } else if (ev === 4 && this.#slots.has('applet')) {
-          const app = this.#slots.get('applet');
+        } else if (ev === 4 && (this.#slots.has('subapplet') || this.#slots.has('applet'))) {
+          const app = this.#slots.get('subapplet') ?? this.#slots.get('applet');
           if (app) this.#completeLibraryAppletExit(app, 0);
+        } else if (ev === 6) {
+          // HostWindowEvent::StartupLogoDisappeared from overlayDisp (cmd 71)
+          this.#clearOverlayLogoState();
+          const game = this.#slots.get('game');
+          if (game && !game.stopRequested && !game.exited) {
+            game.emu._wasmnx_emu_push_applet_message?.(95); // AppletMessage::StartupLogoDisappeared
+            this.#scheduleSlotPump(game);
+          }
+          this.#emitTelemetry();
+        } else if (ev === 7 && slot.id === 'game') {
+          // HostWindowEvent::ApplicationNotifyRunning from game (IApplicationFunctions::NotifyRunning)
+          this.#hideOverlayBootLogo(false);
         }
       }
     }
@@ -5164,18 +6204,33 @@ export class EmulatorHost {
       if (requestedTid !== 0n && requestedTid !== slot.pendingLaunchTitleId) {
         slot.pendingLaunchTitleId = requestedTid;
         emu._wasmnx_emu_clear_requested_launch_title_id?.();
+        let chosenUid: string | null = null;
+        if (typeof emu._wasmnx_emu_consume_requested_launch_user_uid === 'function') {
+          const uidPtr = Number(emu._wasmnx_emu_consume_requested_launch_user_uid());
+          if (uidPtr !== 0) {
+            chosenUid = normalizeAccountUidHex(emu.UTF8ToString(uidPtr));
+          }
+        }
+        if (chosenUid) {
+          this.#settingsStore.setActiveAccount(chosenUid);
+          this.#pushSettingsToAllSlots();
+        }
         const tidHex = requestedTid.toString(16).toUpperCase().padStart(16, '0');
-        this.#appendLog('SYS', 'info', `Home Menu requested launch for title ${tidHex}.`);
-        void this.#handleAppletRequestedLaunch(tidHex).finally(() => {
+        this.#appendLog(
+          'SYS',
+          'info',
+          `Home Menu requested launch for title ${tidHex}${chosenUid ? ` (profile ${chosenUid.slice(-6)})` : ''}.`,
+        );
+        void this.#handleAppletRequestedLaunch(tidHex, chosenUid).finally(() => {
           slot.pendingLaunchTitleId = 0n;
         });
       }
     }
 
-    // Handle caller (qlaunch OR game) launching an LLE Library Applet
+    // Handle caller (qlaunch, game, OR parent applet like My Page / starter) launching an LLE Library Applet
     if (
       !this.#pendingAppletSwitch &&
-      (slot.id === 'qlaunch' || slot.id === 'game') &&
+      (slot.id === 'qlaunch' || slot.id === 'game' || slot.id === 'applet') &&
       typeof emu._wasmnx_emu_pop_pending_applet === 'function'
     ) {
       const appletId = emu._wasmnx_emu_pop_pending_applet();
@@ -5196,12 +6251,16 @@ export class EmulatorHost {
             }
           }
         }
-        if (targetApplet && this.#firmwareZipBytes && this.#prodKeysText) {
+        if (
+          targetApplet &&
+          (isWebKitAppletProgramId(targetApplet.programId) ||
+            (this.#firmwareZipBytes && this.#prodKeysText))
+        ) {
           this.#pendingAppletSwitch = true;
           this.#appendLog(
             'SYS',
             'info',
-            `Launching library applet ${targetApplet.label} from ${slot.name} (id=0x${appletId.toString(16)}, ${inData.length} InData buffer${inData.length === 1 ? '' : 's'}).`,
+            `Launching library applet ${targetApplet.label} from ${slot.name} (id=0x${appletId.toString(16)}, ${this.#formatAppletBuffersSummary(inData, targetApplet.programId, 'InData')}).`,
           );
           void this.bootFirmwareApplet(targetApplet.programId, targetApplet.label, {
             callerInData: inData,
@@ -5224,7 +6283,7 @@ export class EmulatorHost {
 
     // Handle Library Applet requesting clean exit back to its suspended caller
     if (
-      slot.id === 'applet' &&
+      (slot.id === 'applet' || slot.id === 'subapplet') &&
       !slot.exited &&
       typeof emu._wasmnx_emu_applet_exit_requested === 'function' &&
       emu._wasmnx_emu_applet_exit_requested() === 1
@@ -5337,8 +6396,12 @@ export class EmulatorHost {
   stopGuestThreads(): void {
     this.#stopBackgroundPrewarm();
     this.#pendingAppletSwitch = false;
+    this.#activeWebApplet = null;
     this.#overlayOpen = false;
+    this.#overlayComposited = false;
     this.#overlayBooting = false;
+    this.#lastHomeBlockMask = 0;
+    this.#clearOverlayLogoState();
     for (const slotId of Array.from(this.#slots.keys())) {
       this.#destroySlot(slotId);
     }
@@ -5388,7 +6451,7 @@ export class EmulatorHost {
 
   #mixAndFlushAudio(fg: GuestProcessSlot | null, ov: GuestProcessSlot | null): void {
     const fgPcm = this.#drainSlotAudioPcm(fg, true);
-    const ovPcm = this.#drainSlotAudioPcm(ov, this.#overlayOpen);
+    const ovPcm = this.#drainSlotAudioPcm(ov, this.#overlayOpen || this.#overlayComposited);
 
     if (fgPcm && ovPcm) {
       const len = Math.max(fgPcm.length, ovPcm.length);

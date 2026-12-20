@@ -62,6 +62,7 @@ export interface ExportJksvOptions {
   titleId: string;
   titleName?: string;
   nickname?: string;
+  accountId?: Uint8Array | null;
   nacpBytes?: Uint8Array | null;
   now?: Date;
 }
@@ -72,6 +73,24 @@ export interface ExportJksvResult {
   fileCount: number;
   totalBytes: number;
   saveDataType: number;
+}
+
+export interface BulkSaveExportItem {
+  titleId: string;
+  titleName?: string;
+  nickname?: string;
+  accountId?: Uint8Array | null;
+  accountUidHex?: string | null;
+  nacpBytes?: Uint8Array | null;
+  wxSaveBytes: Uint8Array;
+}
+
+export interface BulkExportJksvResult {
+  fileName: string;
+  bytes: Uint8Array;
+  saveCount: number;
+  fileCount: number;
+  totalBytes: number;
 }
 
 export interface SaveImportEntry {
@@ -94,6 +113,17 @@ export interface ImportSaveResult {
   saveDataType: number;
   meta: NxSaveMeta | null;
   titleIdMismatchWarning: string | null;
+}
+
+export interface SaveImportPreview {
+  sourceName: string;
+  isJksv: boolean;
+  isRawWxSave: boolean;
+  detectedTitleId: string | null;
+  detectedAccountUid: string | null;
+  saveDataType: number;
+  fileCount: number;
+  totalBytes: number;
 }
 
 export class SaveImportTargetRequiredError extends Error {
@@ -130,7 +160,10 @@ export function normalizeBaseTitleId(raw: string | bigint): string {
     typeof raw === 'bigint'
       ? raw
       : BigInt(`0x${raw.trim().replace(/^0x/i, '')}`);
-  const base = value & ~0xfffn;
+  // Preserve exact 64-bit System Title / Applet IDs (010000000000xxxx); only strip
+  // update/DLC low 12 bits on application Title IDs.
+  const isSystemTitle = (value & 0xffffffffffff0000n) === 0x0100000000000000n;
+  const base = isSystemTitle ? value : value & ~0xfffn;
   return base.toString(16).toUpperCase().padStart(16, '0');
 }
 
@@ -326,6 +359,8 @@ export function buildNxSaveMeta(opts: {
   titleId: bigint;
   saveDataType: number;
   saveDataIndex?: number;
+  systemSaveId?: bigint;
+  accountId?: Uint8Array | null;
   payloadBytes: number;
   nacpBytes?: Uint8Array | null;
   timestampSeconds?: bigint;
@@ -333,7 +368,8 @@ export function buildNxSaveMeta(opts: {
   const buf = new Uint8Array(NX_SAVE_META_SIZE);
   const dv = new DataView(buf.buffer);
 
-  const baseAppId = opts.titleId & ~0xfffn;
+  const isSystemTitle = (opts.titleId & 0xffffffffffff0000n) === 0x0100000000000000n;
+  const baseAppId = isSystemTitle ? opts.titleId : opts.titleId & ~0xfffn;
   let ownerId = baseAppId;
   let nacpDataSize = 0n;
   let nacpJournalSize = 0n;
@@ -378,9 +414,13 @@ export function buildNxSaveMeta(opts: {
   dv.setUint8(0x04, 0x01);
   dv.setBigUint64(0x05, baseAppId, true);
   if (opts.saveDataType === FS_SAVE_TYPE_ACCOUNT) {
-    buf.set(DEFAULT_ACCOUNT_UID, 0x0d);
+    const uid =
+      opts.accountId && opts.accountId.byteLength === 16
+        ? opts.accountId
+        : DEFAULT_ACCOUNT_UID;
+    buf.set(uid, 0x0d);
   }
-  dv.setBigUint64(0x1d, 0n, true); // systemSaveID
+  dv.setBigUint64(0x1d, opts.systemSaveId ?? 0n, true); // systemSaveID
   dv.setUint8(0x25, opts.saveDataType & 0xff);
   dv.setUint8(0x26, 0x00); // Primary rank
   dv.setUint16(0x27, (opts.saveDataIndex ?? 0) & 0xffff, true);
@@ -399,8 +439,14 @@ function isInternalNamespacePath(normPath: string): boolean {
   return normPath.startsWith('/__');
 }
 
-function namespacePrefixForSaveType(saveDataType: number, saveDataIndex = 0): string {
+function namespacePrefixForSaveType(
+  saveDataType: number,
+  saveDataIndex = 0,
+  systemSaveId = 0n,
+): string {
   switch (saveDataType) {
+    case FS_SAVE_TYPE_SYSTEM:
+      return `/__sys_${systemSaveId.toString(16).toLowerCase().padStart(16, '0')}`;
     case FS_SAVE_TYPE_DEVICE:
       return '/__device';
     case FS_SAVE_TYPE_BCAT:
@@ -440,26 +486,50 @@ export function formatJksvBackupFileName(
   return `${safeTitle} - ${safeUser} - ${stamp}.zip`;
 }
 
-export async function exportWxSaveToJksvZip(
+function extractSaveExportPayload(
   wxSaveBytes: Uint8Array,
   opts: ExportJksvOptions,
-): Promise<ExportJksvResult> {
+  now: Date,
+): {
+  titleIdHex: string;
+  saveDataType: number;
+  metaBytes: Uint8Array;
+  sortedDirs: string[];
+  sortedFiles: Array<[string, Uint8Array]>;
+  payloadBytes: number;
+} {
   const titleIdHex = normalizeBaseTitleId(opts.titleId);
   const titleIdBig = BigInt(`0x${titleIdHex}`);
   const tree = decodeWxSave(wxSaveBytes);
 
-  // Detect whether this title uses Account root (/) or Device-only (/__device)
+  // Detect whether this title uses Account root (/), Device-only (/__device), or System (/__sys_*)
   const accountFiles: Array<[string, Uint8Array]> = [];
   const deviceFiles: Array<[string, Uint8Array]> = [];
+  const systemFiles: Array<{ prefix: string; sysIdHex: string; relPath: string; data: Uint8Array }> = [];
+  const otherInternalFiles: Array<[string, Uint8Array]> = [];
+
   for (const [path, data] of tree.files.entries()) {
     if (!isInternalNamespacePath(path)) {
       accountFiles.push([path, data]);
     } else if (path.startsWith('/__device/')) {
       deviceFiles.push([path.slice('/__device'.length), data]);
+    } else {
+      const sysMatch = path.match(/^\/(__sys_([0-9a-fA-F]{16}))(\/.*)$/);
+      if (sysMatch) {
+        systemFiles.push({
+          prefix: `/${sysMatch[1]!}`,
+          sysIdHex: sysMatch[2]!,
+          relPath: sysMatch[3]!,
+          data,
+        });
+      } else {
+        otherInternalFiles.push([path, data]);
+      }
     }
   }
 
   let saveDataType = FS_SAVE_TYPE_ACCOUNT;
+  let systemSaveId = 0n;
   let exportFiles = accountFiles;
   let exportDirs: string[] = [];
 
@@ -471,6 +541,27 @@ export async function exportWxSaveToJksvZip(
         exportDirs.push(dir.slice('/__device/'.length));
       }
     }
+  } else if (accountFiles.length === 0 && systemFiles.length > 0) {
+    saveDataType = FS_SAVE_TYPE_SYSTEM;
+    const distinctSysIds = new Set(systemFiles.map((f) => f.sysIdHex.toLowerCase()));
+    if (distinctSysIds.size === 1) {
+      const single = systemFiles[0]!;
+      systemSaveId = BigInt(`0x${single.sysIdHex}`);
+      exportFiles = systemFiles.map((f) => [f.relPath, f.data]);
+      const prefSlash = `${single.prefix}/`;
+      for (const dir of tree.dirs) {
+        if (dir.startsWith(prefSlash)) {
+          exportDirs.push(dir.slice(prefSlash.length));
+        }
+      }
+    } else {
+      // Multiple system save IDs inside one title save: keep <sysId>/ subpath so nothing collides.
+      systemSaveId = BigInt(`0x${systemFiles[0]!.sysIdHex}`);
+      exportFiles = systemFiles.map((f) => [`/${f.sysIdHex}${f.relPath}`, f.data]);
+    }
+  } else if (accountFiles.length === 0 && otherInternalFiles.length > 0) {
+    saveDataType = FS_SAVE_TYPE_SYSTEM;
+    exportFiles = otherInternalFiles;
   } else {
     for (const dir of tree.dirs) {
       if (dir !== '/' && !isInternalNamespacePath(dir)) {
@@ -484,27 +575,46 @@ export async function exportWxSaveToJksvZip(
     payloadBytes += data.byteLength;
   }
 
-  const now = opts.now ?? new Date();
   const metaBytes = buildNxSaveMeta({
     titleId: titleIdBig,
     saveDataType,
+    systemSaveId,
+    accountId: opts.accountId,
     payloadBytes,
     nacpBytes: opts.nacpBytes,
     timestampSeconds: BigInt(Math.floor(now.getTime() / 1000)),
   });
 
+  const sortedDirs = Array.from(new Set(exportDirs)).filter(Boolean).sort();
+  const sortedFiles = [...exportFiles].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  return {
+    titleIdHex,
+    saveDataType,
+    metaBytes,
+    sortedDirs,
+    sortedFiles,
+    payloadBytes,
+  };
+}
+
+export async function exportWxSaveToJksvZip(
+  wxSaveBytes: Uint8Array,
+  opts: ExportJksvOptions,
+): Promise<ExportJksvResult> {
+  const now = opts.now ?? new Date();
+  const extracted = extractSaveExportPayload(wxSaveBytes, opts, now);
+
   const zipEntries: ZipWriteEntry[] = [
-    { name: NX_SAVE_META_FILENAME, data: metaBytes, mtime: now },
+    { name: NX_SAVE_META_FILENAME, data: extracted.metaBytes, mtime: now },
   ];
 
   // Emit explicit directories (matching JKSV rewrite's MiniZip::add_directory)
-  const sortedDirs = Array.from(new Set(exportDirs)).filter(Boolean).sort();
-  for (const dir of sortedDirs) {
+  for (const dir of extracted.sortedDirs) {
     zipEntries.push({ name: `${dir}/`, isDirectory: true, mtime: now });
   }
 
-  const sortedFiles = [...exportFiles].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  for (const [vfsPath, data] of sortedFiles) {
+  for (const [vfsPath, data] of extracted.sortedFiles) {
     const rel = vfsPath.replace(/^\/+/, '');
     if (!rel || rel === NX_SAVE_META_FILENAME) continue;
     zipEntries.push({ name: rel, data, mtime: now });
@@ -512,11 +622,88 @@ export async function exportWxSaveToJksvZip(
 
   const bytes = await writeZipArchive(zipEntries);
   return {
-    fileName: formatJksvBackupFileName(opts.titleName, titleIdHex, opts.nickname, now),
+    fileName: formatJksvBackupFileName(opts.titleName, extracted.titleIdHex, opts.nickname, now),
     bytes,
-    fileCount: sortedFiles.length,
-    totalBytes: payloadBytes,
-    saveDataType,
+    fileCount: extracted.sortedFiles.length,
+    totalBytes: extracted.payloadBytes,
+    saveDataType: extracted.saveDataType,
+  };
+}
+
+export async function exportAllSavesToJksvZip(
+  items: readonly BulkSaveExportItem[],
+  now = new Date(),
+): Promise<BulkExportJksvResult> {
+  if (items.length === 0) {
+    throw new Error('No save data available to export.');
+  }
+
+  const zipEntries: ZipWriteEntry[] = [];
+  const emittedDirs = new Set<string>();
+  const usedRootPrefixes = new Set<string>();
+  let totalFiles = 0;
+  let totalBytes = 0;
+
+  const ensureDir = (dirPath: string): void => {
+    const clean = dirPath.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!clean) return;
+    const parts = clean.split('/');
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (!emittedDirs.has(cur)) {
+        emittedDirs.add(cur);
+        zipEntries.push({ name: `${cur}/`, isDirectory: true, mtime: now });
+      }
+    }
+  };
+
+  for (const item of items) {
+    const extracted = extractSaveExportPayload(item.wxSaveBytes, item, now);
+    const isSystem = extracted.titleIdHex.startsWith('010000000000');
+    const profileFolder = sanitizeJksvPathSegment(
+      isSystem ? 'System' : (item.nickname ?? (item.accountUidHex ? `User ${item.accountUidHex.slice(-6)}` : 'Shared')),
+      'Shared',
+    );
+    const titleLabel = sanitizeJksvPathSegment(item.titleName ?? '', extracted.titleIdHex);
+    let folderPrefix = `${profileFolder}/${titleLabel} [${extracted.titleIdHex}]`;
+    if (usedRootPrefixes.has(folderPrefix.toLowerCase())) {
+      const disambig = item.accountUidHex ? item.accountUidHex.slice(-6) : String(usedRootPrefixes.size + 1);
+      folderPrefix = `${profileFolder}/${titleLabel} [${extracted.titleIdHex}_${disambig}]`;
+    }
+    usedRootPrefixes.add(folderPrefix.toLowerCase());
+
+    ensureDir(folderPrefix);
+    zipEntries.push({
+      name: `${folderPrefix}/${NX_SAVE_META_FILENAME}`,
+      data: extracted.metaBytes,
+      mtime: now,
+    });
+    for (const dir of extracted.sortedDirs) {
+      ensureDir(`${folderPrefix}/${dir}`);
+    }
+    for (const [vfsPath, data] of extracted.sortedFiles) {
+      const rel = vfsPath.replace(/^\/+/, '');
+      if (!rel || rel === NX_SAVE_META_FILENAME) continue;
+      const slash = rel.lastIndexOf('/');
+      if (slash > 0) {
+        ensureDir(`${folderPrefix}/${rel.slice(0, slash)}`);
+      }
+      zipEntries.push({ name: `${folderPrefix}/${rel}`, data, mtime: now });
+      totalFiles += 1;
+      totalBytes += data.byteLength;
+    }
+  }
+
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  const bytes = await writeZipArchive(zipEntries);
+  return {
+    fileName: `WasmNX_AllSaves_${stamp}.zip`,
+    bytes,
+    saveCount: items.length,
+    fileCount: totalFiles,
+    totalBytes,
   };
 }
 
@@ -600,10 +787,54 @@ function stripWrapperDirectory(
   return { entries: unwrapped, wrapperName: sharedTop };
 }
 
-export function importSaveFromEntries(
+function accountIdBytesToHex(bytes: Uint8Array | null | undefined): string | null {
+  if (!bytes || bytes.byteLength < 16) return null;
+  let nonZero = false;
+  let hex = '';
+  for (let i = 0; i < 16; i += 1) {
+    const b = bytes[i]!;
+    if (b !== 0) nonZero = true;
+    hex += b.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return nonZero ? hex : null;
+}
+
+function inferWxSaveDataType(tree: SaveTree): number {
+  let hasAccount = false;
+  let hasDevice = false;
+  let hasInternal = false;
+  for (const path of tree.files.keys()) {
+    if (!isInternalNamespacePath(path)) {
+      hasAccount = true;
+      break;
+    }
+    if (path.startsWith('/__device/')) {
+      hasDevice = true;
+    } else {
+      hasInternal = true;
+    }
+  }
+  if (hasAccount) return FS_SAVE_TYPE_ACCOUNT;
+  if (hasDevice) return FS_SAVE_TYPE_DEVICE;
+  if (hasInternal) return FS_SAVE_TYPE_SYSTEM;
+  return FS_SAVE_TYPE_ACCOUNT;
+}
+
+interface ParsedSaveImportEntries {
+  contentEntries: SaveImportEntry[];
+  meta: NxSaveMeta | null;
+  metaTitleId: string | null;
+  detectedTitleId: string | null;
+  detectedAccountUid: string | null;
+  saveDataType: number;
+  fileCount: number;
+  totalBytes: number;
+}
+
+function parseSaveImportEntries(
   rawEntries: readonly SaveImportEntry[],
-  opts: ImportSaveOptions = {},
-): ImportSaveResult {
+  sourceName?: string,
+): ParsedSaveImportEntries {
   const cleaned: SaveImportEntry[] = [];
   for (const raw of rawEntries) {
     const path = raw.path.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -619,7 +850,7 @@ export function importSaveFromEntries(
     });
   }
 
-  const { entries, wrapperName } = stripWrapperDirectory(cleaned, opts.sourceName);
+  const { entries, wrapperName } = stripWrapperDirectory(cleaned, sourceName);
 
   // Locate and parse optional .nx_save_meta.bin at root
   let meta: NxSaveMeta | null = null;
@@ -639,13 +870,92 @@ export function importSaveFromEntries(
     throw new Error('Save archive contains no save files.');
   }
 
+  let fileCount = 0;
+  let totalBytes = 0;
+  for (const entry of contentEntries) {
+    const rel = entry.path.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!rel || entry.isDirectory) continue;
+    fileCount += 1;
+    totalBytes += entry.data?.byteLength ?? 0;
+  }
+
   const metaTitleId =
     meta && meta.applicationId !== 0n ? normalizeBaseTitleId(meta.applicationId) : null;
   const inferredFromName =
-    extractTitleIdFromName(wrapperName ?? undefined) ?? extractTitleIdFromName(opts.sourceName);
+    extractTitleIdFromName(wrapperName ?? undefined) ?? extractTitleIdFromName(sourceName);
+  const detectedTitleId = metaTitleId ?? inferredFromName;
+  const detectedAccountUid = accountIdBytesToHex(meta?.accountId);
+  const saveDataType = meta ? meta.saveDataType : FS_SAVE_TYPE_ACCOUNT;
+
+  return {
+    contentEntries,
+    meta,
+    metaTitleId,
+    detectedTitleId,
+    detectedAccountUid,
+    saveDataType,
+    fileCount,
+    totalBytes,
+  };
+}
+
+export function inspectSaveImportFromEntries(
+  rawEntries: readonly SaveImportEntry[],
+  sourceName = '',
+): SaveImportPreview {
+  const parsed = parseSaveImportEntries(rawEntries, sourceName || undefined);
+  return {
+    sourceName,
+    isJksv: parsed.meta !== null,
+    isRawWxSave: false,
+    detectedTitleId: parsed.detectedTitleId,
+    detectedAccountUid: parsed.detectedAccountUid,
+    saveDataType: parsed.saveDataType,
+    fileCount: parsed.fileCount,
+    totalBytes: parsed.totalBytes,
+  };
+}
+
+export async function inspectSaveImportFromZip(
+  zipBytes: Uint8Array,
+  sourceName = '',
+): Promise<SaveImportPreview> {
+  if (isWxSaveBytes(zipBytes)) {
+    const tree = decodeWxSave(zipBytes);
+    let totalBytes = 0;
+    for (const payload of tree.files.values()) totalBytes += payload.byteLength;
+    return {
+      sourceName,
+      isJksv: false,
+      isRawWxSave: true,
+      detectedTitleId: extractTitleIdFromName(sourceName || undefined),
+      detectedAccountUid: null,
+      saveDataType: inferWxSaveDataType(tree),
+      fileCount: tree.files.size,
+      totalBytes,
+    };
+  }
+
+  const zipEntries = await readZipEntries(zipBytes);
+  return inspectSaveImportFromEntries(
+    zipEntries.map((e) => ({
+      path: e.name,
+      data: e.data,
+      isDirectory: e.isDirectory,
+    })),
+    sourceName,
+  );
+}
+
+export function importSaveFromEntries(
+  rawEntries: readonly SaveImportEntry[],
+  opts: ImportSaveOptions = {},
+): ImportSaveResult {
+  const parsed = parseSaveImportEntries(rawEntries, opts.sourceName);
+  const { contentEntries, meta, metaTitleId, detectedTitleId, saveDataType } = parsed;
   const explicitTarget = opts.targetTitleId ? parseTitleIdHex(opts.targetTitleId) : null;
 
-  let resolvedTitleId: string | null = explicitTarget ?? metaTitleId ?? inferredFromName;
+  const resolvedTitleId: string | null = explicitTarget ?? detectedTitleId;
   if (!resolvedTitleId) {
     throw new SaveImportTargetRequiredError();
   }
@@ -655,9 +965,8 @@ export function importSaveFromEntries(
     titleIdMismatchWarning = `Backup metadata targets ${metaTitleId}, imported into ${explicitTarget}.`;
   }
 
-  const saveDataType = meta ? meta.saveDataType : FS_SAVE_TYPE_ACCOUNT;
   const saveDataIndex = meta ? meta.saveDataIndex : 0;
-  const nsPrefix = namespacePrefixForSaveType(saveDataType, saveDataIndex);
+  const nsPrefix = namespacePrefixForSaveType(saveDataType, saveDataIndex, meta?.systemSaveId ?? 0n);
 
   // Start from existing WXSAVE01 if provided, replacing only the target namespace
   const tree =
@@ -734,7 +1043,7 @@ export async function importSaveFromZip(
       wxSaveBytes: encodeWxSave(tree),
       fileCount: tree.files.size,
       totalBytes,
-      saveDataType: FS_SAVE_TYPE_ACCOUNT,
+      saveDataType: inferWxSaveDataType(tree),
       meta: null,
       titleIdMismatchWarning: null,
     };
