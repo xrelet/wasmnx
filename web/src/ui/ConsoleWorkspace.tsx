@@ -1850,9 +1850,78 @@ export function ConsoleWorkspace({
                   </div>
                   <div class="sys-field-row">
                     <span class="sys-field-label">License</span>
-                    <span class="mono-val">GNU LGPL v2 (LGPL-2.0-only)</span>
+                    <span class="mono-val">GNU GPL v3 (GPL-3.0-or-later)</span>
                   </div>
                 </div>
+              </div>
+
+              <div class="sys-card">
+                <h2 class="sys-heading">Credits &amp; Open-Source Projects</h2>
+                <div class="about-link-list">
+                  <a
+                    href="https://git.eden-emu.dev/eden-emu/eden"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-eden"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">Eden</span>
+                      <span class="about-link-url mono-val">
+                        https://git.eden-emu.dev/eden-emu/eden
+                      </span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+                  <a
+                    href="https://github.com/alula/Ryujinx"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-ryujinx-alula"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">Ryujinx (alula fork)</span>
+                      <span class="about-link-url mono-val">
+                        https://github.com/alula/Ryujinx
+                      </span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+                  <a
+                    href="https://archive.org/details/git.ryujinx.app_bundles_20260216"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-ryujinx-ryubing"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">Ryujinx (Ryubing Archive)</span>
+                      <span class="about-link-url mono-val">
+                        Archived mirror of https://git.ryujinx.app/projects/Ryubing
+                      </span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+                  <a
+                    href="https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-ryujinx-nextendo"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">Ryujinx (Nextendo Archive)</span>
+                      <span class="about-link-url mono-val">
+                        https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z
+                      </span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+                </div>
+                <p class="sys-note">
+                  Includes yuzu shader_recompiler (GPL-2.0-or-later), dynarmic (0BSD), and stb. Also credits Atmosphere, SwitchBrew, and JKSV. See THIRD_PARTY_NOTICES.md for details.
+                </p>
               </div>
             </div>
           )}
