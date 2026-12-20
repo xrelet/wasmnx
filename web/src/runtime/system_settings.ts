@@ -111,6 +111,7 @@ export interface UserAccountProfile {
   bgColorId: number;
   lastEditTimestamp: number;
   avatarJpegBase64?: string;
+  userDataBase64?: string;
 }
 
 export function normalizeAccountUidHex(raw: unknown): string | null {
@@ -479,6 +480,12 @@ function sanitizeAccountList(
         obj.avatarJpegBase64.length <= 512 * 1024
           ? obj.avatarJpegBase64
           : undefined;
+      const userDataBase64 =
+        typeof obj.userDataBase64 === 'string' &&
+        obj.userDataBase64.length > 0 &&
+        obj.userDataBase64.length <= 512
+          ? obj.userDataBase64
+          : undefined;
       out.push({
         uid,
         nickname: sanitizeNickname(obj.nickname, `Player ${out.length + 1}`),
@@ -486,6 +493,7 @@ function sanitizeAccountList(
         bgColorId: bgRaw,
         lastEditTimestamp: ts,
         ...(avatarJpegBase64 ? { avatarJpegBase64 } : {}),
+        ...(userDataBase64 ? { userDataBase64 } : {}),
       });
     }
   }
@@ -724,6 +732,7 @@ export class SystemSettingsStore {
         bgColorId: a.bgColorId,
         lastEditTimestamp: a.lastEditTimestamp,
         avatarJpegBase64: a.avatarJpegBase64 ?? '',
+        ...(a.userDataBase64 ? { userDataBase64: a.userDataBase64 } : {}),
       })),
     });
   }

@@ -4256,6 +4256,23 @@ export class EmulatorHost {
   #destroySlot(slotId: ProcessSlotId): void {
     const slot = this.#slots.get(slotId);
     if (!slot) return;
+    if (
+      typeof slot.emu._wasmnx_emu_settings_dirty === 'function' &&
+      typeof slot.emu._wasmnx_emu_get_settings_json === 'function' &&
+      slot.emu._wasmnx_emu_settings_dirty() === 1
+    ) {
+      try {
+        const jsonPtr = Number(slot.emu._wasmnx_emu_get_settings_json());
+        if (jsonPtr !== 0) {
+          const rawJson = slot.emu.UTF8ToString(jsonPtr);
+          if (this.#settingsStore.applyFromGuestJson(rawJson)) {
+            this.#pushSettingsToAllSlots(slot.id);
+          }
+        }
+      } catch {
+        // Ignore teardown faults when draining dirty settings.
+      }
+    }
     if (slot.saveDirtyPending || slot.emu._wasmnx_emu_savedata_dirty?.() === 1) {
       void this.#flushSlotSaveNow(slot);
     }

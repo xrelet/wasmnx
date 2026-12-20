@@ -2170,14 +2170,34 @@ struct AccountProfileBase {
 static_assert(sizeof(AccountProfileBase) == 0x38);
 
 struct AccountUserData {
-    u32 reserved_00 = 0;
+    u8 version = 1;       // FW 18+/23.6.0 requires byte 0 == 1 or rejects UserData
+    u8 has_mii = 0;
+    u8 extra_flags = 0;
+    u8 reserved_03 = 0;
     u32 icon_id = 1;
-    u8 bg_color_id = 1;
-    u8 reserved_09[7]{};
+    u32 bg_color_id = 1;
+    u32 reserved_0c = 0;
     std::array<u8, 16> mii_id{};
     u8 reserved_20[0x60]{};
 };
 static_assert(sizeof(AccountUserData) == 0x80);
+
+// Deterministic non-zero 16-byte hash for IProfile::GetImageId / GetLargeImageId / GetProfileDigest
+std::array<u8, 16> ComputeDigest16(const u8* data, std::size_t len, u64 seed_lo, u64 seed_hi) {
+    u64 h1 = 0xCBF29CE484222325ULL ^ seed_lo;
+    u64 h2 = 0x84222325CBF29CE4ULL ^ seed_hi;
+    for (std::size_t i = 0; i < len; ++i) {
+        h1 ^= static_cast<u64>(data[i]);
+        h1 *= 0x100000001B3ULL;
+        h2 ^= static_cast<u64>(data[i]) + (i * 0x9E3779B97F4A7C15ULL);
+        h2 *= 0x100000001B3ULL;
+    }
+    if (h1 == 0 && h2 == 0) h1 = 1;
+    std::array<u8, 16> out{};
+    std::memcpy(out.data() + 0, &h1, 8);
+    std::memcpy(out.data() + 8, &h2, 8);
+    return out;
+}
 
 AccountProfileBase MakeAccountProfileBaseFromRecord(const AccountProfileRecord& rec) {
     AccountProfileBase base{};
@@ -2191,6 +2211,12 @@ AccountProfileBase MakeAccountProfileBaseFromRecord(const AccountProfileRecord& 
 
 AccountUserData MakeAccountUserDataFromRecord(const AccountProfileRecord& rec) {
     AccountUserData ud{};
+    if (rec.has_raw_user_data) {
+        std::memcpy(&ud, rec.raw_user_data.data(), sizeof(ud));
+        if (ud.version == 0) ud.version = 1;
+        return ud;
+    }
+    ud.version = 1;
     ud.icon_id = rec.icon_id;
     ud.bg_color_id = rec.bg_color_id;
     ud.mii_id = rec.mii_id;
@@ -2283,7 +2309,8 @@ public:
                 ctx.resp.Push(base);
                 return svc_result::kSuccess;
             }
-            case 10: {  // GetImageSize -> u32
+            case 10:    // GetImageSize -> u32
+            case 20: {  // GetLargeImageSize (18.0+) -> u32
                 auto rec = services_.GetUserProfile(uid_);
                 if (!rec) return acc_result::kUserNotFound;
                 const std::size_t sz = rec->avatar_jpeg.empty()
@@ -2292,7 +2319,8 @@ public:
                 ctx.resp.Push<u32>(static_cast<u32>(sz));
                 return svc_result::kSuccess;
             }
-            case 11: {  // LoadImage -> u32
+            case 11:    // LoadImage -> u32
+            case 21: {  // LoadLargeImage (18.0+) -> u32
                 auto rec = services_.GetUserProfile(uid_);
                 if (!rec) return acc_result::kUserNotFound;
                 const u8* img_ptr = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.data() : rec->avatar_jpeg.data();
@@ -2305,8 +2333,23 @@ public:
                 ctx.resp.Push<u32>(static_cast<u32>(n));
                 return svc_result::kSuccess;
             }
+            case 30:    // GetImageId (18.0+) -> u8[16]
+            case 40: {  // GetLargeImageId (18.0+/20.0+) -> u8[16]
+                auto rec = services_.GetUserProfile(uid_);
+                if (!rec) return acc_result::kUserNotFound;
+                const u8* img_ptr = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.data() : rec->avatar_jpeg.data();
+                const std::size_t img_sz = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.size() : rec->avatar_jpeg.size();
+                u64 uid_lo = 0, uid_hi = 0;
+                std::memcpy(&uid_lo, uid_.data() + 0, 8);
+                std::memcpy(&uid_hi, uid_.data() + 8, 8);
+                const auto img_id = ComputeDigest16(
+                    img_ptr, img_sz, uid_lo ^ static_cast<u64>(ctx.req.command_id), uid_hi ^ static_cast<u64>(img_sz));
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), img_id.begin(), img_id.end());
+                return svc_result::kSuccess;
+            }
             case 100:    // IProfileEditor::Store(ProfileBase, InPointer UserData)
-            case 101: {  // IProfileEditor::StoreWithImage(ProfileBase, InPointer UserData, InAutoBuffer Image)
+            case 101:    // IProfileEditor::StoreWithImage(ProfileBase, InPointer UserData, InBuffer Image)
+            case 110: {  // IProfileEditor::StoreWithLargeImage(18.0+, identical wire layout to 101)
                 if (!editor_) return svc_result::kSuccess;
                 auto existing = services_.GetUserProfile(uid_);
                 if (!existing) return acc_result::kUserNotFound;
@@ -2324,9 +2367,10 @@ public:
                     }
                 }
 
+                const bool with_image = (ctx.req.command_id == 101 || ctx.req.command_id == 110);
                 std::vector<u8> ud_bytes;
                 std::vector<u8> img_bytes;
-                if (ctx.req.command_id == 100) {
+                if (!with_image) {
                     ud_bytes = ctx.ReadInPointer(0);
                     if (ud_bytes.empty()) ud_bytes = ctx.ReadInBuffer(0);
                 } else {
@@ -2348,17 +2392,23 @@ public:
                 u32 icon_id = existing->icon_id;
                 u8 bg_color_id = existing->bg_color_id;
                 std::array<u8, 16> mii_id = existing->mii_id;
+                std::array<u8, 0x80> raw_ud{};
+                const std::array<u8, 0x80>* raw_ud_ptr = nullptr;
                 if (ud_bytes.size() >= 0x20) {
+                    std::memcpy(raw_ud.data(), ud_bytes.data(), std::min(ud_bytes.size(), raw_ud.size()));
+                    if (raw_ud[0] == 0) raw_ud[0] = 1;
                     AccountUserData ud{};
-                    std::memcpy(&ud, ud_bytes.data(), std::min(ud_bytes.size(), sizeof(ud)));
+                    std::memcpy(&ud, raw_ud.data(), sizeof(ud));
                     icon_id = ud.icon_id;
-                    bg_color_id = ud.bg_color_id;
+                    bg_color_id = static_cast<u8>(ud.bg_color_id & 0xFFu);
                     mii_id = ud.mii_id;
+                    raw_ud_ptr = &raw_ud;
                 }
 
                 return services_.StoreUserProfile(
                     uid_, nick, ts, icon_id, bg_color_id, mii_id,
-                    (ctx.req.command_id == 101 && !img_bytes.empty()) ? &img_bytes : nullptr);
+                    (with_image && !img_bytes.empty()) ? &img_bytes : nullptr,
+                    raw_ud_ptr);
             }
             default:
                 return svc_result::kSuccess;
@@ -2501,10 +2551,20 @@ public:
             case 6: {  // GetProfileDigest(Uid) -> 16 bytes
                 std::array<u8, 16> q{};
                 ctx.req.ReadArg(0, q);
-                if (!services_.HasAnyUser(q)) {
+                auto rec = services_.GetUserProfile(q);
+                if (!rec) {
                     return acc_result::kUserNotFound;
                 }
-                ctx.resp.PushZero(16);
+                const AccountProfileBase base = MakeAccountProfileBaseFromRecord(*rec);
+                const AccountUserData ud = MakeAccountUserDataFromRecord(*rec);
+                const u8* img_ptr = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.data() : rec->avatar_jpeg.data();
+                const std::size_t img_sz = rec->avatar_jpeg.empty() ? kDefaultAvatarJpeg.size() : rec->avatar_jpeg.size();
+                std::vector<u8> combined(sizeof(base) + sizeof(ud) + img_sz);
+                std::memcpy(combined.data(), &base, sizeof(base));
+                std::memcpy(combined.data() + sizeof(base), &ud, sizeof(ud));
+                std::memcpy(combined.data() + sizeof(base) + sizeof(ud), img_ptr, img_sz);
+                const auto digest = ComputeDigest16(combined.data(), combined.size(), 0x50524F46ULL, rec->last_edit_timestamp);
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), digest.begin(), digest.end());
                 return svc_result::kSuccess;
             }
             case 50: {  // IsUserRegistrationRequestPermitted -> bool

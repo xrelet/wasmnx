@@ -170,6 +170,8 @@ struct AccountProfileRecord {
     u32 icon_id = 1;
     u8 bg_color_id = 1;
     std::array<u8, 16> mii_id{};
+    std::array<u8, 0x80> raw_user_data{};
+    bool has_raw_user_data = false;
     std::vector<u8> avatar_jpeg;  // defaults to kDefaultAvatarJpeg when empty
     bool is_pending = false;      // true between BeginUserRegistration and CompleteUserRegistration
 };
@@ -563,7 +565,8 @@ public:
                             u32 icon_id,
                             u8 bg_color_id,
                             const std::array<u8, 16>& mii_id,
-                            const std::vector<u8>* avatar_jpeg = nullptr);
+                            const std::vector<u8>* avatar_jpeg = nullptr,
+                            const std::array<u8, 0x80>* raw_user_data = nullptr);
     void RegisterAccountRegistrationNotifier(std::shared_ptr<KWritableEvent> ev);
     void RegisterAccountStateChangeNotifier(std::shared_ptr<KWritableEvent> ev);
     void RegisterAccountProfileUpdateNotifier(std::shared_ptr<KWritableEvent> ev);

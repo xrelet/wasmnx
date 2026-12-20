@@ -1280,7 +1280,8 @@ Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
                                          u32 icon_id,
                                          u8 bg_color_id,
                                          const std::array<u8, 16>& mii_id,
-                                         const std::vector<u8>* avatar_jpeg) {
+                                         const std::vector<u8>* avatar_jpeg,
+                                         const std::array<u8, 0x80>* raw_user_data) {
     if (IsZeroUid(uid)) return acc_result::kUserNotFound;
     {
         std::lock_guard lock(settings_mutex_);
@@ -1306,7 +1307,20 @@ Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
         target->icon_id = icon_id;
         target->bg_color_id = bg_color_id;
         target->mii_id = mii_id;
-        if (avatar_jpeg && !avatar_jpeg->empty()) {
+        if (raw_user_data) {
+            target->raw_user_data = *raw_user_data;
+            if (target->raw_user_data[0] == 0) {
+                target->raw_user_data[0] = 1;
+            }
+            target->has_raw_user_data = true;
+        } else if (target->has_raw_user_data) {
+            target->raw_user_data[0] = 1;
+            std::memcpy(target->raw_user_data.data() + 0x04, &icon_id, sizeof(icon_id));
+            const u32 bg32 = static_cast<u32>(bg_color_id);
+            std::memcpy(target->raw_user_data.data() + 0x08, &bg32, sizeof(bg32));
+            std::memcpy(target->raw_user_data.data() + 0x10, mii_id.data(), 16);
+        }
+        if (avatar_jpeg && !avatar_jpeg->empty() && avatar_jpeg->size() <= 256u * 1024u) {
             target->avatar_jpeg = *avatar_jpeg;
         }
     }
@@ -2133,11 +2147,22 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                                     has_avatar_field = true;
                                     if (!b64.empty() && b64.size() <= 512 * 1024) {
                                         auto decoded = Base64DecodeBytes(b64);
-                                        if (decoded.size() <= 0x20000u) {
+                                        if (decoded.size() <= 256u * 1024u) {
                                             rec.avatar_jpeg = std::move(decoded);
                                         }
                                     } else {
                                         rec.avatar_jpeg.clear();
+                                    }
+                                } else if (akey == "userDataBase64") {
+                                    std::string b64;
+                                    if (!parser.ParseString(b64)) return false;
+                                    if (!b64.empty() && b64.size() <= 512) {
+                                        auto decoded = Base64DecodeBytes(b64);
+                                        if (decoded.size() == 0x80u) {
+                                            std::memcpy(rec.raw_user_data.data(), decoded.data(), 0x80u);
+                                            if (rec.raw_user_data[0] == 0) rec.raw_user_data[0] = 1;
+                                            rec.has_raw_user_data = true;
+                                        }
                                     }
                                 } else {
                                     if (!parser.SkipValue()) return false;
@@ -2195,6 +2220,10 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                     if (prev.uid == rec.uid) {
                         if (!explicit_avatar && rec.avatar_jpeg.empty()) {
                             rec.avatar_jpeg = prev.avatar_jpeg;
+                        }
+                        if (!rec.has_raw_user_data && prev.has_raw_user_data) {
+                            rec.raw_user_data = prev.raw_user_data;
+                            rec.has_raw_user_data = true;
                         }
                         rec.mii_id = prev.mii_id;
                         break;
@@ -2319,6 +2348,11 @@ std::string HorizonServices::ExportSystemSettingsJson() const {
         if (!a.avatar_jpeg.empty() && a.avatar_jpeg.size() <= 256 * 1024) {
             out += ",\"avatarJpegBase64\":\"";
             out += Base64EncodeBytes(a.avatar_jpeg);
+            out.push_back('"');
+        }
+        if (a.has_raw_user_data) {
+            out += ",\"userDataBase64\":\"";
+            out += Base64EncodeBytes(a.raw_user_data);
             out.push_back('"');
         }
         out.push_back('}');
