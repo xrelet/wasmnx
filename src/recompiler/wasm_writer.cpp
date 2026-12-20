@@ -185,7 +185,30 @@ u32 ModuleWriter::ImportTable(std::string module, std::string name, ValType elem
 u32 ModuleWriter::AddFunction(u32 type_idx, std::vector<u8> body) {
     const u32 idx = num_imported_funcs_ + static_cast<u32>(func_type_indices_.size());
     func_type_indices_.push_back(type_idx);
-    func_bodies_.push_back(std::move(body));
+
+    u8 len_leb[8];
+    size_t len_n = 0;
+    u32 v = static_cast<u32>(body.size());
+    do {
+        u8 b = static_cast<u8>(v & 0x7Fu);
+        v >>= 7;
+        if (v != 0) b |= 0x80u;
+        len_leb[len_n++] = b;
+    } while (v != 0);
+
+    const size_t entry_bytes = len_n + body.size();
+    if (code_chunks_.empty() ||
+        code_chunks_.back().size() + entry_bytes > code_chunks_.back().capacity()) {
+        std::vector<u8> chunk;
+        chunk.reserve(std::max(kCodeChunkCapacity, entry_bytes));
+        code_chunks_.push_back(std::move(chunk));
+    }
+    auto& dst = code_chunks_.back();
+    dst.insert(dst.end(), len_leb, len_leb + len_n);
+    if (!body.empty()) {
+        dst.insert(dst.end(), body.begin(), body.end());
+    }
+    total_code_bytes_ += entry_bytes;
     return idx;
 }
 
@@ -202,122 +225,194 @@ void ModuleWriter::AddCustomSection(std::string name, std::vector<u8> payload) {
 }
 
 std::vector<u8> ModuleWriter::Finish() const {
-    ByteBuf out;
-    // WASM magic + version 1
-    static constexpr u8 kHeader[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
-    out.EmitBytes(kHeader, 8);
+    return const_cast<ModuleWriter*>(this)->FinishImpl(false);
+}
 
-    // Section 1: Type
-    if (!types_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(types_.size()));
-        for (const auto& t : types_) {
-            sec.EmitByte(0x60);
-            sec.EmitU32Leb(static_cast<u32>(t.params.size()));
-            for (ValType p : t.params) sec.EmitByte(static_cast<u8>(p));
-            sec.EmitU32Leb(static_cast<u32>(t.results.size()));
-            for (ValType r : t.results) sec.EmitByte(static_cast<u8>(r));
+std::vector<u8> ModuleWriter::TakeBinary() {
+    return FinishImpl(true);
+}
+
+std::vector<u8> ModuleWriter::FinishImpl(bool consume) {
+    auto uleb32_size = [](u32 v) -> size_t {
+        size_t n = 1;
+        while (v >= 0x80u) {
+            v >>= 7;
+            ++n;
         }
-        EmitSection(out, 1, sec);
+        return n;
+    };
+
+    // Build all small metadata sections first so we can pre-reserve the exact final buffer size
+    // without allocating a second copy of the Code section or triggering vector 2x doubling.
+    ByteBuf sec_type;
+    if (!types_.empty()) {
+        sec_type.EmitU32Leb(static_cast<u32>(types_.size()));
+        for (const auto& t : types_) {
+            sec_type.EmitByte(0x60);
+            sec_type.EmitU32Leb(static_cast<u32>(t.params.size()));
+            for (ValType p : t.params) sec_type.EmitByte(static_cast<u8>(p));
+            sec_type.EmitU32Leb(static_cast<u32>(t.results.size()));
+            for (ValType r : t.results) sec_type.EmitByte(static_cast<u8>(r));
+        }
     }
 
-    // Section 2: Import
+    ByteBuf sec_import;
     if (!imports_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(imports_.size()));
+        sec_import.EmitU32Leb(static_cast<u32>(imports_.size()));
         for (const auto& imp : imports_) {
-            sec.EmitStr(imp.module);
-            sec.EmitStr(imp.name);
-            sec.EmitByte(static_cast<u8>(imp.kind));
+            sec_import.EmitStr(imp.module);
+            sec_import.EmitStr(imp.name);
+            sec_import.EmitByte(static_cast<u8>(imp.kind));
             switch (imp.kind) {
             case ImportEntry::Kind::Func:
-                sec.EmitU32Leb(imp.type_idx);
+                sec_import.EmitU32Leb(imp.type_idx);
                 break;
             case ImportEntry::Kind::Table:
-                sec.EmitByte(static_cast<u8>(imp.table_elem));
-                sec.EmitByte(imp.table_flags);
-                sec.EmitU32Leb(imp.table_min);
+                sec_import.EmitByte(static_cast<u8>(imp.table_elem));
+                sec_import.EmitByte(imp.table_flags);
+                sec_import.EmitU32Leb(imp.table_min);
                 if (imp.table_flags & 0x01u) {
-                    sec.EmitU32Leb(imp.table_max);
+                    sec_import.EmitU32Leb(imp.table_max);
                 }
                 break;
             case ImportEntry::Kind::Memory:
-                sec.EmitByte(imp.mem_flags);
-                sec.EmitU64Leb(imp.mem_min);
+                sec_import.EmitByte(imp.mem_flags);
+                sec_import.EmitU64Leb(imp.mem_min);
                 if (imp.mem_flags & kMemFlagHasMax) {
-                    sec.EmitU64Leb(imp.mem_max);
+                    sec_import.EmitU64Leb(imp.mem_max);
                 }
                 break;
             }
         }
-        EmitSection(out, 2, sec);
     }
 
-    // Section 3: Function
-    if (!func_type_indices_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(func_type_indices_.size()));
+    const u32 func_count = static_cast<u32>(func_type_indices_.size());
+    ByteBuf sec_func;
+    if (func_count > 0) {
+        sec_func.Reserve(func_count + 8);
+        sec_func.EmitU32Leb(func_count);
         for (u32 ti : func_type_indices_) {
-            sec.EmitU32Leb(ti);
+            sec_func.EmitU32Leb(ti);
         }
-        EmitSection(out, 3, sec);
+        if (consume) {
+            func_type_indices_.clear();
+            func_type_indices_.shrink_to_fit();
+        }
     }
 
-    // Section 7: Export
+    ByteBuf sec_export;
     if (!exports_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(exports_.size()));
+        size_t est = 8;
+        for (const auto& ex : exports_) est += ex.name.size() + 8;
+        sec_export.Reserve(est);
+        sec_export.EmitU32Leb(static_cast<u32>(exports_.size()));
         for (const auto& ex : exports_) {
-            sec.EmitStr(ex.name);
-            sec.EmitByte(static_cast<u8>(ex.kind));
-            sec.EmitU32Leb(ex.index);
+            sec_export.EmitStr(ex.name);
+            sec_export.EmitByte(static_cast<u8>(ex.kind));
+            sec_export.EmitU32Leb(ex.index);
         }
-        EmitSection(out, 7, sec);
+        if (consume) {
+            exports_.clear();
+            exports_.shrink_to_fit();
+        }
     }
 
-    // Section 9: Element
+    ByteBuf sec_elem;
     if (!elem_segments_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(elem_segments_.size()));
+        sec_elem.EmitU32Leb(static_cast<u32>(elem_segments_.size()));
         for (const auto& seg : elem_segments_) {
             if (seg.table_idx == 0) {
-                sec.EmitByte(0x00);  // active, table 0, funcidx vec
+                sec_elem.EmitByte(0x00);
             } else {
-                sec.EmitByte(0x02);  // active, explicit tableidx, elemkind 0x00, funcidx vec
-                sec.EmitU32Leb(seg.table_idx);
+                sec_elem.EmitByte(0x02);
+                sec_elem.EmitU32Leb(seg.table_idx);
             }
-            // Constant offset expression: i32.const offset; end
-            sec.EmitByte(0x41);
-            sec.EmitS32Leb(static_cast<i32>(seg.offset));
-            sec.EmitByte(0x0B);
+            sec_elem.EmitByte(0x41);
+            sec_elem.EmitS32Leb(static_cast<i32>(seg.offset));
+            sec_elem.EmitByte(0x0B);
             if (seg.table_idx != 0) {
-                sec.EmitByte(0x00);  // elemkind = funcref
+                sec_elem.EmitByte(0x00);
             }
-            sec.EmitU32Leb(static_cast<u32>(seg.func_indices.size()));
+            sec_elem.EmitU32Leb(static_cast<u32>(seg.func_indices.size()));
             for (u32 fi : seg.func_indices) {
-                sec.EmitU32Leb(fi);
+                sec_elem.EmitU32Leb(fi);
             }
         }
-        EmitSection(out, 9, sec);
+        if (consume) {
+            elem_segments_.clear();
+            elem_segments_.shrink_to_fit();
+        }
     }
 
-    // Section 10: Code
-    if (!func_bodies_.empty()) {
-        ByteBuf sec;
-        sec.EmitU32Leb(static_cast<u32>(func_bodies_.size()));
-        for (const auto& body : func_bodies_) {
-            sec.EmitU32Leb(static_cast<u32>(body.size()));
-            sec.EmitBytes(body);
+    auto section_total_bytes = [&](const ByteBuf& sec) -> size_t {
+        if (sec.Empty()) return 0;
+        return 1 + uleb32_size(static_cast<u32>(sec.Size())) + sec.Size();
+    };
+
+    const u64 code_payload_size =
+        func_count > 0 ? (uleb32_size(func_count) + total_code_bytes_) : 0;
+    const size_t code_section_total =
+        func_count > 0
+            ? (1 + uleb32_size(static_cast<u32>(code_payload_size)) + static_cast<size_t>(code_payload_size))
+            : 0;
+
+    size_t custom_total = 0;
+    for (const auto& cs : custom_sections_) {
+        const size_t payload = uleb32_size(static_cast<u32>(cs.name.size())) + cs.name.size() + cs.payload.size();
+        custom_total += 1 + uleb32_size(static_cast<u32>(payload)) + payload;
+    }
+
+    const size_t exact_total = 8 + section_total_bytes(sec_type) + section_total_bytes(sec_import) +
+                               section_total_bytes(sec_func) + section_total_bytes(sec_export) +
+                               section_total_bytes(sec_elem) + code_section_total + custom_total;
+
+    ByteBuf out;
+    out.Reserve(exact_total);
+    static constexpr u8 kHeader[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+    out.EmitBytes(kHeader, 8);
+
+    EmitSection(out, 1, sec_type);
+    EmitSection(out, 2, sec_import);
+    EmitSection(out, 3, sec_func);
+    EmitSection(out, 7, sec_export);
+    EmitSection(out, 9, sec_elem);
+
+    // Section 10: Code (streamed straight from flat chunks into pre-reserved `out`!)
+    if (func_count > 0) {
+        out.EmitByte(10);
+        out.EmitU32Leb(static_cast<u32>(code_payload_size));
+        out.EmitU32Leb(func_count);
+        for (auto& chunk : code_chunks_) {
+            if (!chunk.empty()) {
+                out.EmitBytes(chunk);
+            }
+            if (consume) {
+                chunk.clear();
+                chunk.shrink_to_fit();
+            }
         }
-        EmitSection(out, 10, sec);
+        if (consume) {
+            code_chunks_.clear();
+            code_chunks_.shrink_to_fit();
+            total_code_bytes_ = 0;
+        }
     }
 
     // Section 0: Custom sections
-    for (const auto& cs : custom_sections_) {
-        ByteBuf sec;
-        sec.EmitStr(cs.name);
-        sec.EmitBytes(cs.payload);
-        EmitSection(out, 0, sec);
+    for (auto& cs : custom_sections_) {
+        const size_t payload = uleb32_size(static_cast<u32>(cs.name.size())) + cs.name.size() + cs.payload.size();
+        out.EmitByte(0);
+        out.EmitU32Leb(static_cast<u32>(payload));
+        out.EmitStr(cs.name);
+        out.EmitBytes(cs.payload);
+        if (consume) {
+            cs.payload.clear();
+            cs.payload.shrink_to_fit();
+        }
+    }
+    if (consume) {
+        custom_sections_.clear();
+        custom_sections_.shrink_to_fit();
     }
 
     return out.Take();

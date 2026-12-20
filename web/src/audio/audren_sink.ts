@@ -5,9 +5,9 @@
 const RING_HEADER_INTS = 4; // [readFrame, writeFrame, capacityFrames, underrunCount]
 const DEFAULT_SAMPLE_RATE = 48000;
 const DEFAULT_CAPACITY_FRAMES = 32768; // ~682 ms at 48 kHz stereo
-const INITIAL_PRIME_FRAMES = 1536; // ~32.0 ms initial jitter cushion before playback starts
-const REPRIME_FRAMES = 512; // ~10.7 ms fast recovery after any underrun
-const FADE_IN_FRAMES = 32;
+const INITIAL_PRIME_FRAMES = 3072; // ~64.0 ms initial jitter cushion before playback starts
+const REPRIME_FRAMES = 2560; // ~53.3 ms (>3 full 60 Hz frames) prevents underrun sawtooth
+const FADE_IN_FRAMES = 48;
 
 const WORKLET_PROCESSOR_SOURCE = `
 const INITIAL_PRIME_FRAMES = ${INITIAL_PRIME_FRAMES};
@@ -131,6 +131,9 @@ export class AudrenSink {
   #capacityFrames: number;
   #sharedRingActive: boolean;
   #volume = 0.8;
+  #resamplePhase = 0;
+  #resamplePrevL = 0;
+  #resamplePrevR = 0;
 
   constructor(capacityFrames = DEFAULT_CAPACITY_FRAMES) {
     // Power-of-two capacity allows cheap bitmask wrapping inside the AudioWorklet thread.
@@ -287,9 +290,42 @@ export class AudrenSink {
   }
 
   writeInterleavedPcm(stereoSamples: Float32Array): number {
-    const framesToWrite = Math.floor(stereoSamples.length / 2);
-    if (framesToWrite <= 0) {
+    const inFrames = Math.floor(stereoSamples.length / 2);
+    if (inFrames <= 0) {
       return 0;
+    }
+
+    const actualRate = this.#context?.sampleRate ?? DEFAULT_SAMPLE_RATE;
+    let src = stereoSamples;
+    let framesToWrite = inFrames;
+
+    // Resample 48 kHz Switch PCM cleanly when the host AudioContext runs at a different sample rate (e.g. 44.1 kHz / 96 kHz).
+    if (actualRate > 0 && actualRate !== DEFAULT_SAMPLE_RATE) {
+      const ratio = DEFAULT_SAMPLE_RATE / actualRate;
+      const maxOut = Math.ceil(inFrames / ratio) + 4;
+      const resampled = new Float32Array(maxOut * 2);
+      let outCount = 0;
+      let phase = this.#resamplePhase;
+      const prevL = this.#resamplePrevL;
+      const prevR = this.#resamplePrevR;
+      while (phase < inFrames && outCount < maxOut) {
+        const idx = Math.floor(phase);
+        const frac = phase - idx;
+        const l0 = idx < 0 ? prevL : stereoSamples[idx * 2]!;
+        const r0 = idx < 0 ? prevR : stereoSamples[idx * 2 + 1]!;
+        const i1 = Math.min(idx + 1, inFrames - 1);
+        const l1 = stereoSamples[i1 * 2]!;
+        const r1 = stereoSamples[i1 * 2 + 1]!;
+        resampled[outCount * 2] = l0 + (l1 - l0) * frac;
+        resampled[outCount * 2 + 1] = r0 + (r1 - r0) * frac;
+        outCount += 1;
+        phase += ratio;
+      }
+      this.#resamplePhase = phase - inFrames;
+      this.#resamplePrevL = stereoSamples[(inFrames - 1) * 2]!;
+      this.#resamplePrevR = stereoSamples[(inFrames - 1) * 2 + 1]!;
+      src = resampled;
+      framesToWrite = outCount;
     }
 
     const mask = this.#capacityFrames - 1;
@@ -305,8 +341,8 @@ export class AudrenSink {
 
     for (let i = 0; i < count; i += 1) {
       const slot = ((writeIdx + i) & mask) * 2;
-      this.#pcm[slot] = stereoSamples[i * 2]!;
-      this.#pcm[slot + 1] = stereoSamples[i * 2 + 1]!;
+      this.#pcm[slot] = src[i * 2]!;
+      this.#pcm[slot + 1] = src[i * 2 + 1]!;
     }
 
     writeIdx = (writeIdx + count) & mask;

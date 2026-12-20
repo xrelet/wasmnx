@@ -55,6 +55,10 @@ interface EmscriptenRecompilerModule {
       interposeNvn?: boolean;
       interposeLibc?: boolean;
       runOptimizations?: boolean;
+      exportSymbolNames?: boolean;
+      emitThinEntryWrappers?: boolean;
+      embedMetadataSection?: boolean;
+      compactMetadata?: boolean;
       extraEntryOffsets?: number[];
       includeImage?: boolean;
     },
@@ -128,6 +132,10 @@ function invokeRecompiler(
       interposeNvn: true,
       interposeLibc,
       runOptimizations: true,
+      exportSymbolNames: false,
+      emitThinEntryWrappers: false,
+      embedMetadataSection: false,
+      compactMetadata: true,
       extraEntryOffsets: [0],
       includeImage: false,
     });
@@ -179,8 +187,12 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const backend = await cache.init();
   const cached = await cache.get(cacheKeyHex, version);
   if (cached && cached.meta.metadataJson) {
-    const copy = new ArrayBuffer(cached.wasmBytes.byteLength);
-    new Uint8Array(copy).set(cached.wasmBytes);
+    const transferable =
+      cached.wasmBytes.buffer instanceof ArrayBuffer &&
+      cached.wasmBytes.byteOffset === 0 &&
+      cached.wasmBytes.byteLength === cached.wasmBytes.buffer.byteLength
+        ? cached.wasmBytes.buffer
+        : cached.wasmBytes.slice().buffer;
     const resp: RecompileNsoResponse = {
       type: 'recompile-result',
       id: req.id,
@@ -191,10 +203,10 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       elapsedMs: performance.now() - start,
       storageBackend: backend,
       header,
-      wasmBytes: copy,
+      wasmBytes: transferable,
       metadataJson: cached.meta.metadataJson,
     };
-    self.postMessage(resp, { transfer: [copy] });
+    self.postMessage(resp, { transfer: [transferable] });
     return;
   }
 

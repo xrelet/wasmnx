@@ -28,6 +28,9 @@ wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
 std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
 std::string g_firmware_applets_json;
+std::string g_firmware_display_title;
+std::string g_firmware_display_version;
+std::array<uint32_t, 21> g_exported_font_table{};
 std::vector<wasmnx::u8> g_last_savedata_archive;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
@@ -113,6 +116,8 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_pending_completion_out_data.clear();
     g_extracted_applet_nsos.clear();
     g_firmware_applets_json.clear();
+    g_firmware_display_title.clear();
+    g_firmware_display_version.clear();
     g_last_savedata_archive.clear();
     g_last_settings_json.clear();
     g_last_exception.clear();
@@ -317,10 +322,13 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint
     g_last_exception.clear();
     if (!g_emu || !zip_bytes || zip_len == 0) return 0;
     try {
-        return g_emu->LoadFirmwareZip({zip_bytes, static_cast<size_t>(zip_len)},
-                                      prod_keys ? prod_keys : "")
-                   ? 1
-                   : 0;
+        const bool ok = g_emu->LoadFirmwareZip({zip_bytes, static_cast<size_t>(zip_len)},
+                                               prod_keys ? prod_keys : "");
+        if (ok) {
+            g_firmware_display_title = g_emu->FirmwareDisplayTitle();
+            g_firmware_display_version = g_emu->FirmwareDisplayVersion();
+        }
+        return ok ? 1 : 0;
     } catch (const std::exception& e) {
         RecordException("wasmnx_emu_load_firmware", e);
         return 0;
@@ -328,6 +336,67 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint
         RecordUnknownException("wasmnx_emu_load_firmware");
         return 0;
     }
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_display_title() {
+    if (g_emu && g_firmware_display_title.empty()) {
+        g_firmware_display_title = g_emu->FirmwareDisplayTitle();
+    }
+    return g_firmware_display_title.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_display_version() {
+    if (g_emu && g_firmware_display_version.empty()) {
+        g_firmware_display_version = g_emu->FirmwareDisplayVersion();
+    }
+    return g_firmware_display_version.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_export_system_version_ptr() {
+    if (!g_emu || !g_emu->Firmware() || !g_emu->Firmware()->HasSystemVersion()) return nullptr;
+    return reinterpret_cast<const uint8_t*>(&g_emu->Firmware()->GetSystemVersion().raw);
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_export_shared_font_ptr() {
+    if (!g_emu || !g_emu->Firmware()) return nullptr;
+    const auto& mem = g_emu->Firmware()->SharedFonts().SharedMemory();
+    return mem.empty() ? nullptr : mem.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_export_shared_font_size() {
+    if (!g_emu || !g_emu->Firmware()) return 0;
+    return static_cast<uint32_t>(g_emu->Firmware()->SharedFonts().SharedMemory().size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint32_t* wasmnx_emu_export_shared_font_table_ptr() {
+    if (!g_emu || !g_emu->Firmware()) return nullptr;
+    const auto& packer = g_emu->Firmware()->SharedFonts();
+    for (uint32_t i = 0; i < 7; ++i) {
+        const auto& slot = packer.Entry(static_cast<wasmnx::firmware::SharedFontType>(i));
+        g_exported_font_table[i * 3 + 0] = slot.shared_memory_offset;
+        g_exported_font_table[i * 3 + 1] = slot.size;
+        g_exported_font_table[i * 3 + 2] = slot.loaded ? 1u : 0u;
+    }
+    return g_exported_font_table.data();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_attach_preloaded_firmware(const uint8_t* sv_ptr, uint32_t sv_len,
+                                                              const uint8_t* font_ptr, uint32_t font_len,
+                                                              const uint32_t* table_ptr) {
+    if (!g_emu || !table_ptr) return 0;
+    std::array<wasmnx::runtime::SharedFontEntryInfo, 7> entries{};
+    for (uint32_t i = 0; i < 7; ++i) {
+        entries[i].offset = table_ptr[i * 3 + 0];
+        entries[i].size = table_ptr[i * 3 + 1];
+        entries[i].loaded = table_ptr[i * 3 + 2] != 0u;
+    }
+    std::span<const wasmnx::u8> sv = (sv_ptr && sv_len > 0)
+        ? std::span<const wasmnx::u8>(sv_ptr, sv_len)
+        : std::span<const wasmnx::u8>{};
+    std::span<const wasmnx::u8> font = (font_ptr && font_len > 0)
+        ? std::span<const wasmnx::u8>(font_ptr, font_len)
+        : std::span<const wasmnx::u8>{};
+    return g_emu->AttachPreloadedFirmware(sv, font, entries) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_applet(uint64_t program_id,

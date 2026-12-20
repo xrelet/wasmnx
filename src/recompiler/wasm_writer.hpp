@@ -722,13 +722,16 @@ public:
     // Custom section (e.g. "wasmnx.meta")
     void AddCustomSection(std::string name, std::vector<u8> payload);
 
-    // Emit final WebAssembly binary module
+    // Emit final WebAssembly binary module (const view or consuming zero-copy path)
     std::vector<u8> Finish() const;
+    std::vector<u8> TakeBinary();
 
     u32 NumImportedFuncs() const { return num_imported_funcs_; }
     u32 NumDefinedFuncs() const { return static_cast<u32>(func_type_indices_.size()); }
 
 private:
+    static constexpr size_t kCodeChunkCapacity = 16ULL << 20;  // 16 MiB chunks (zero 2x realloc spikes)
+
     struct ImportEntry {
         enum class Kind : u8 { Func = 0, Table = 1, Memory = 2 };
         std::string module;
@@ -764,6 +767,8 @@ private:
         std::vector<u8> payload;
     };
 
+    std::vector<u8> FinishImpl(bool consume);
+
     std::vector<FuncType> types_;
     std::vector<ImportEntry> imports_;
     u32 num_imported_funcs_ = 0;
@@ -771,7 +776,8 @@ private:
     u32 num_imported_tables_ = 0;
 
     std::vector<u32> func_type_indices_;
-    std::vector<std::vector<u8>> func_bodies_;
+    std::vector<std::vector<u8>> code_chunks_;
+    u64 total_code_bytes_ = 0;
     std::vector<ExportEntry> exports_;
     std::vector<ActiveElemSegment> elem_segments_;
     std::vector<CustomSection> custom_sections_;

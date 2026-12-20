@@ -102,6 +102,7 @@ export interface HidInputSnapshot {
   samplingNumber: bigint;
   gamepadConnected: boolean;
   gamepadName: string;
+  homePressed: boolean;
 }
 
 const STICK_MAX = 32767;
@@ -130,6 +131,7 @@ export class HidDriver {
     samplingNumber: 0n,
     gamepadConnected: false,
     gamepadName: 'None',
+    homePressed: false,
   };
 
   #onKeyDown = (event: KeyboardEvent): void => {
@@ -235,6 +237,7 @@ export class HidDriver {
 
     let gamepadConnected = false;
     let gamepadName = 'None';
+    let homePressed = false;
     if (typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function') {
       const pads = navigator.getGamepads();
       for (const pad of pads) {
@@ -261,6 +264,7 @@ export class HidDriver {
         if (b[13]?.pressed) buttons |= HidButton.DpadDown;
         if (b[14]?.pressed) buttons |= HidButton.DpadLeft;
         if (b[15]?.pressed) buttons |= HidButton.DpadRight;
+        if (b[16]?.pressed) homePressed = true;
 
         const lx = axisToSwitchStick(pad.axes[0] ?? 0, false);
         const ly = axisToSwitchStick(pad.axes[1] ?? 0, true);
@@ -288,6 +292,7 @@ export class HidDriver {
       samplingNumber: this.#samplingNumber,
       gamepadConnected,
       gamepadName,
+      homePressed,
     };
     return this.#lastSnapshot;
   }

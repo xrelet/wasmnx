@@ -665,8 +665,8 @@ export function InspectorDrawer({
                   </div>
                 </div>
                 <div class="vault-card-summary">
-                  {vault.firmwarePersisted && vault.firmwareFileName
-                    ? `${vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
+                  {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
+                    ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
                     : 'Not loaded. Needed for system fonts and Home Menu.'}
                 </div>
               </div>

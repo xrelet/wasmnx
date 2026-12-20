@@ -238,7 +238,10 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   assert.equal(tk2.totalCount, 2);
 
   const fwPayload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]);
-  await vault.saveFirmware('Firmware.23.6.0.zip', fwPayload);
+  await vault.saveFirmware('Firmware.23.6.0.zip', fwPayload, {
+    displayTitle: 'NintendoSDK Firmware for NX 23.6.0-1.0',
+    displayVersion: '23.6.0',
+  });
 
   const hydrated = await vault.loadHydrated();
   assert.equal(hydrated.summary.keysPersisted, true);
@@ -247,11 +250,18 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   assert.equal(hydrated.summary.titleKeyCount, 2);
   assert.equal(hydrated.summary.firmwarePersisted, true);
   assert.equal(hydrated.summary.firmwareFileName, 'Firmware.23.6.0.zip');
+  assert.equal(hydrated.summary.firmwareDisplayTitle, 'NintendoSDK Firmware for NX 23.6.0-1.0');
+  assert.equal(hydrated.summary.firmwareDisplayVersion, '23.6.0');
   assert.equal(hydrated.summary.firmwareByteLength, fwPayload.byteLength);
   assert.deepEqual(hydrated.firmwareBytes, fwPayload);
   assert.equal(hydrated.prodKeysText, prodRes.compactedText);
   assert.equal(parseTitleKeysText(hydrated.titleKeysText).size, 2);
   assert.equal(parseTitleKeysText(hydrated.titleKeysText).get(rid1), fakeHex(16, 73));
+
+  await vault.updateFirmwareMetadata('NintendoSDK Firmware for NX 23.6.1-1.0', '23.6.1');
+  const updated = await vault.loadHydrated();
+  assert.equal(updated.summary.firmwareDisplayTitle, 'NintendoSDK Firmware for NX 23.6.1-1.0');
+  assert.equal(updated.summary.firmwareDisplayVersion, '23.6.1');
 
   // Verify summary never leaks raw hex values in rootKeyNames
   for (const name of hydrated.summary.rootKeyNames) {
@@ -267,5 +277,7 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   await vault.clearFirmware();
   const afterClearFw = await vault.loadHydrated();
   assert.equal(afterClearFw.summary.firmwarePersisted, false);
+  assert.equal(afterClearFw.summary.firmwareDisplayTitle, null);
+  assert.equal(afterClearFw.summary.firmwareDisplayVersion, null);
   assert.equal(afterClearFw.firmwareBytes, null);
 });

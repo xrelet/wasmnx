@@ -842,9 +842,34 @@ async function main() {
             assert.equal(vmMod0.call("nvnPrivate0", [100n]), 107n);
             assert.equal(vmMod0.call("f_38", [1n]), 100n);
             console.log("  [PASS] (emscripten-wasm64/MOD0) MOD0 + .dynamic + .eh_frame_hdr + nvnPrivate0 + nvnBootstrapLoader");
+
+            // Also verify compact browser worker options (no thin f_ wrappers, no embedded wasmnx.meta,
+            // compact metadata JSON, consuming pipeline with includeImage=false).
+            const compactRes = recomp.recompile_nso(mod0Nso, {
+                baseVaddr: 0x8000000n,
+                memoryMode: "pagetable",
+                includeImage: false,
+                exportSymbolNames: false,
+                emitThinEntryWrappers: false,
+                embedMetadataSection: false,
+                compactMetadata: true,
+            });
+            assert.equal(compactRes.ok, true, `Compact NSO recompile failed: ${compactRes.error}`);
+            assert.ok(compactRes.wasm.byteLength < mod0Res.wasm.byteLength, "Compact WASM should be smaller without f_ wrappers/meta");
+            const compactMod = new WebAssembly.Module(compactRes.wasm);
+            assert.equal(WebAssembly.Module.customSections(compactMod, "wasmnx.meta").length, 0);
+            const cExports = WebAssembly.Module.exports(compactMod).map(e => e.name);
+            assert.ok(cExports.includes("run") && cExports.includes("call_fn"));
+            assert.ok(cExports.some(n => n.startsWith("mv_")));
+            assert.ok(!cExports.some(n => n.startsWith("f_")), "Thin f_ wrappers must not be emitted");
+            const cMeta = JSON.parse(compactRes.metadataJson);
+            assert.equal(cMeta.functions.length, mMeta.functions.length);
+            assert.ok(cMeta.functions.length >= 3);
+            assert.ok(cMeta.functions.every(f => typeof f.vaddr === "string" && f.dispatch_export.startsWith("mv_") && f.name === undefined && f.export === undefined));
+            console.log("  [PASS] (emscripten-wasm64/compact) wrapper-free consuming pipeline + compact metadata");
         }
 
-        console.log(`\nALL ${p1 + p2 + p3 + 2} TESTS PASSED IN NODE 24 V8!`);
+        console.log(`\nALL ${p1 + p2 + p3 + 3} TESTS PASSED IN NODE 24 V8!`);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

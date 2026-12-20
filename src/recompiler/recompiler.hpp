@@ -21,8 +21,10 @@ struct RecompileOptions {
     std::vector<u64> extra_entry_offsets;
     i32 dispatch_base_slot = -1;
     bool export_symbol_names = true;
+    bool emit_thin_entry_wrappers = true;
     bool run_optimizations = true;
     bool embed_metadata_section = true;
+    bool compact_metadata = false;
 };
 
 struct RecompiledFunctionMeta {
@@ -66,6 +68,11 @@ struct RecompileResult {
 // Recompile a pre-loaded NSO/ELF/raw module into a WASM64 binary + metadata
 RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
                                       const RecompileOptions& opts = {});
+
+// Consuming variant: frees mod.image, mod.symbols, and lifted CFG before serializing WASM
+// to minimize peak memory on large AAA NSOs.
+RecompileResult RecompileLoadedModuleConsume(loader::LoadedModule&& mod,
+                                             const RecompileOptions& opts = {});
 
 // Parse & recompile a Nintendo Switch NSO0 binary
 RecompileResult RecompileNso(std::span<const u8> nso_bytes,

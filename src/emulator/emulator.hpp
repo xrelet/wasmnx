@@ -86,6 +86,12 @@ public:
 
     // Configure optional firmware ZIP (extracts SharedFonts -> pl:u, SystemVersion -> set:sys)
     bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
+    bool AttachPreloadedFirmware(std::span<const u8> system_version_raw,
+                                 std::span<const u8> shared_font_mem,
+                                 const std::array<runtime::SharedFontEntryInfo, 7>& entries);
+    const firmware::FirmwarePackage* Firmware() const { return firmware_.get(); }
+    std::string FirmwareDisplayTitle() const;
+    std::string FirmwareDisplayVersion() const;
 
     // Load any Switch System / Library Applet (e.g. qlaunch 0x0100000000001000, swkbd 0x1008, miiEdit 0x1009)
     // directly from an attached or provided Firmware.*.zip archive with auto-detected static NVN hooks.
@@ -258,6 +264,13 @@ private:
     std::vector<VAddr> nvn_private0_vas_;
 
     // Guest PC -> env.dispatch table slot (0 = fallback)
+    struct PcCacheEntry {
+        VAddr pc = ~VAddr{0};
+        i32 slot = 0;
+    };
+    static constexpr size_t kPcCacheSize = 16384;
+    static constexpr size_t kPcCacheMask = kPcCacheSize - 1;
+    mutable std::array<PcCacheEntry, kPcCacheSize> pc_cache_{};
     std::unordered_map<VAddr, u32> pc_to_slot_;
     // hook_id -> env.dispatch table slot
     std::unordered_map<u32, u32> hook_to_slot_;

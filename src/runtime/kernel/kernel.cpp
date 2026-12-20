@@ -27,7 +27,14 @@ u64 NsToTicks(i64 timeout_ns) {
 // IpcContext helpers
 // ============================================================================
 Result IpcContext::PushInterface(std::shared_ptr<IService> sub_svc) {
-    if (!sub_svc) return svc_result::kInvalidArgument;
+    if (!sub_svc) {
+        if (session.IsDomain()) {
+            resp.out_object_ids.push_back(0);
+        } else {
+            resp.move_handles.push_back(kInvalidHandle);
+        }
+        return svc_result::kSuccess;
+    }
     if (session.IsDomain()) {
         u32 oid = session.AddDomainObject(std::move(sub_svc));
         resp.out_object_ids.push_back(oid);

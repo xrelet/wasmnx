@@ -316,6 +316,28 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
     return true;
 }
 
+bool WasmNxEmulator::AttachPreloadedFirmware(std::span<const u8> system_version_raw,
+                                             std::span<const u8> shared_font_mem,
+                                             const std::array<runtime::SharedFontEntryInfo, 7>& entries) {
+    if (system_version_raw.size() >= sizeof(firmware::SystemVersionRaw)) {
+        services_.AttachSystemVersion(system_version_raw.subspan(0, sizeof(firmware::SystemVersionRaw)));
+    }
+    if (!shared_font_mem.empty()) {
+        services_.AttachSharedFont(shared_font_mem, entries);
+    }
+    return true;
+}
+
+std::string WasmNxEmulator::FirmwareDisplayTitle() const {
+    if (!firmware_ || !firmware_->HasSystemVersion()) return {};
+    return firmware_->GetSystemVersion().display_title;
+}
+
+std::string WasmNxEmulator::FirmwareDisplayVersion() const {
+    if (!firmware_ || !firmware_->HasSystemVersion()) return {};
+    return firmware_->GetSystemVersion().display_version;
+}
+
 bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
                                         std::span<const u8> zip_bytes,
                                         std::string_view prod_keys_text) {
@@ -1354,6 +1376,7 @@ TrampolineModule WasmNxEmulator::BuildInterposeTrampolines() {
         const VAddr synth_pc = gpu::NvnDispatcher::HookIdToGuestPc(hook_id);
         hook_to_slot_[hook_id] = slot;
         pc_to_slot_[synth_pc] = slot;
+        pc_cache_[(synth_pc >> 2) & kPcCacheMask] = {synth_pc, static_cast<i32>(slot)};
         out.entries.push_back(TrampolineEntry{slot, hook_id, synth_pc, name});
         ++slot;
     };
@@ -1479,6 +1502,7 @@ const LoadedRecompiledModule* WasmNxEmulator::RecompileModule(u32 module_index, 
 
 void WasmNxEmulator::RegisterDispatchSlot(VAddr guest_pc, u32 table_slot) {
     pc_to_slot_[guest_pc] = table_slot;
+    pc_cache_[(guest_pc >> 2) & kPcCacheMask] = {guest_pc, static_cast<i32>(table_slot)};
 }
 
 bool WasmNxEmulator::ApplySystemSettingsJson(std::string_view json) {
@@ -1526,16 +1550,24 @@ void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
 }
 
 i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
+    const auto& cached = pc_cache_[(pc >> 2) & kPcCacheMask];
+    if (__builtin_expect(cached.pc == pc, 1)) {
+        return cached.slot;
+    }
     auto it = pc_to_slot_.find(pc);
     if (it != pc_to_slot_.end()) {
-        return static_cast<i32>(it->second);
+        const i32 slot = static_cast<i32>(it->second);
+        pc_cache_[(pc >> 2) & kPcCacheMask] = {pc, slot};
+        return slot;
     }
     // Check synthetic interpose PC range directly
     const u32 hook_id = gpu::NvnDispatcher::GuestPcToHookId(pc);
     if (hook_id != 0) {
         auto hit = hook_to_slot_.find(hook_id);
         if (hit != hook_to_slot_.end()) {
-            return static_cast<i32>(hit->second);
+            const i32 slot = static_cast<i32>(hit->second);
+            pc_cache_[(pc >> 2) & kPcCacheMask] = {pc, slot};
+            return slot;
         }
     }
     return 0;  // Slot 0 = fallback_block

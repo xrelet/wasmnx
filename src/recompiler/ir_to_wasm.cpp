@@ -71,21 +71,24 @@ struct ModuleHelpers {
     u32 fn_pt_st128 = 0;
 };
 
-// Compact pure-WASM64 PageTable load helper (auto-inlined by V8 TurboFan on hot loops,
-// 10x smaller WASM bytecode on cold paths, tail-call slow path for 64/128-bit reads).
+// Compact pure-WASM64 PageTable load helper (used on cold paths and unaligned / cross-page fallback)
 std::vector<u8> BuildPtReadHelper(u32 bytesize) {
     // params: 0 = ctx (i64), 1 = va (i64)
     FuncBuilder fb(2);
     const u32 loc_pte = fb.AddLocal(ValType::I64);
+    const u32 loc_off = fb.AddLocal(ValType::I64);
 
     // Check va < kVaSize && (bytesize == 1 || (va & 0xFFF) <= (0x1000 - bytesize))
+    fb.LocalGet(1);
+    fb.I64ConstU(abi::kPageMask);
+    fb.I64And();
+    fb.LocalSet(loc_off);
+
     fb.LocalGet(1);
     fb.I64ConstU(abi::kVaSize);
     fb.I64LtU();
     if (bytesize > 1) {
-        fb.LocalGet(1);
-        fb.I64ConstU(abi::kPageMask);
-        fb.I64And();
+        fb.LocalGet(loc_off);
         fb.I64ConstU(abi::kPageSize - bytesize);
         fb.I64LeU();
         fb.I32And();
@@ -98,17 +101,16 @@ std::vector<u8> BuildPtReadHelper(u32 bytesize) {
         fb.I64Shl();
         fb.I64Load(3, 0, kMemPt);
         fb.LocalTee(loc_pte);
-        fb.I64ConstU(abi::kPteValid | abi::kPteRead);
-        fb.I64And();
-        fb.I64ConstU(abi::kPteValid | abi::kPteRead);
-        fb.I64Eq();
+        fb.I32WrapI64();
+        fb.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteRead));
+        fb.I32And();
+        fb.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteRead));
+        fb.I32Eq();
         fb.If(BlockType::Empty);
             fb.LocalGet(loc_pte);
             fb.I64ConstU(abi::kPteAddrMask);
             fb.I64And();
-            fb.LocalGet(1);
-            fb.I64ConstU(abi::kPageMask);
-            fb.I64And();
+            fb.LocalGet(loc_off);
             fb.I64Or();
             switch (bytesize) {
             case 1:  fb.I32Load8U(0, 0, kMemRam); break;
@@ -142,14 +144,18 @@ std::vector<u8> BuildPtWriteHelper(u32 bytesize) {
     // params: 0 = ctx (i64), 1 = va (i64), 2 = val (i32/i64/v128)
     FuncBuilder fb(3);
     const u32 loc_pte = fb.AddLocal(ValType::I64);
+    const u32 loc_off = fb.AddLocal(ValType::I64);
+
+    fb.LocalGet(1);
+    fb.I64ConstU(abi::kPageMask);
+    fb.I64And();
+    fb.LocalSet(loc_off);
 
     fb.LocalGet(1);
     fb.I64ConstU(abi::kVaSize);
     fb.I64LtU();
     if (bytesize > 1) {
-        fb.LocalGet(1);
-        fb.I64ConstU(abi::kPageMask);
-        fb.I64And();
+        fb.LocalGet(loc_off);
         fb.I64ConstU(abi::kPageSize - bytesize);
         fb.I64LeU();
         fb.I32And();
@@ -162,17 +168,16 @@ std::vector<u8> BuildPtWriteHelper(u32 bytesize) {
         fb.I64Shl();
         fb.I64Load(3, 0, kMemPt);
         fb.LocalTee(loc_pte);
-        fb.I64ConstU(abi::kPteValid | abi::kPteWrite);
-        fb.I64And();
-        fb.I64ConstU(abi::kPteValid | abi::kPteWrite);
-        fb.I64Eq();
+        fb.I32WrapI64();
+        fb.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteWrite));
+        fb.I32And();
+        fb.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteWrite));
+        fb.I32Eq();
         fb.If(BlockType::Empty);
             fb.LocalGet(loc_pte);
             fb.I64ConstU(abi::kPteAddrMask);
             fb.I64And();
-            fb.LocalGet(1);
-            fb.I64ConstU(abi::kPageMask);
-            fb.I64And();
+            fb.LocalGet(loc_off);
             fb.I64Or();
             fb.LocalGet(2);
             switch (bytesize) {
@@ -551,7 +556,8 @@ public:
                     const ModuleHelpers& helpers,
                     EmitStats* stats,
                     const SplitChunkContext* chunk_ctx = nullptr,
-                    u32 my_chunk_idx = 0)
+                    u32 my_chunk_idx = 0,
+                    bool inline_pt_fastpath = false)
         : mod_(mod),
           fn_(fn),
           opts_(opts),
@@ -559,6 +565,7 @@ public:
           stats_(stats),
           chunk_ctx_(chunk_ctx),
           my_chunk_idx_(my_chunk_idx),
+          inline_pt_fastpath_(inline_pt_fastpath),
           fb_(chunk_ctx ? (kNumMvParams + 1) : kNumMvParams) {
         loc_blk_idx_   = chunk_ctx ? kNumMvParams : fb_.AddLocal(ValType::I32);
         loc_check_bit_ = fb_.AddLocal(ValType::I32);
@@ -718,6 +725,7 @@ private:
     EmitStats* stats_;
     const SplitChunkContext* chunk_ctx_ = nullptr;
     u32 my_chunk_idx_ = 0;
+    bool inline_pt_fastpath_ = false;
     FuncBuilder fb_;
 
     u32 loc_blk_idx_ = 0;
@@ -1043,7 +1051,68 @@ private:
             return;
         }
 
-        // PageTable mode: compact call to pure-WASM64 PageTable helper (auto-inlined on hot loops by TurboFan)
+        if (inline_pt_fastpath_ && (bytesize == 1 || bytesize == 2 || bytesize == 4 || bytesize == 8 || bytesize == 16)) {
+            // Single-mask check: (va < kVaSize) AND naturally aligned (cannot cross 4 KiB page).
+            // Unaligned, unmapped, or out-of-range accesses fall back to the pure-WASM helper.
+            static_assert((abi::kVaSize & (abi::kVaSize - 1)) == 0, "kVaSize must be power of two");
+            const u64 align_bounds_mask = (~(abi::kVaSize - 1ULL)) | static_cast<u64>(bytesize - 1u);
+            const BlockType bt = (bytesize == 16) ? BlockType::V128
+                                 : (bytesize == 8) ? BlockType::I64
+                                                   : BlockType::I32;
+            const u32 helper_fn = (bytesize == 1) ? helpers_.fn_pt_ld8
+                                : (bytesize == 2) ? helpers_.fn_pt_ld16
+                                : (bytesize == 4) ? helpers_.fn_pt_ld32
+                                : (bytesize == 8) ? helpers_.fn_pt_ld64
+                                                  : helpers_.fn_pt_ld128;
+
+            EmitValI64(va_val);
+            fb_.LocalSet(loc_tmp64_a_);
+
+            fb_.Block(bt);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.I64ConstU(align_bounds_mask);
+                fb_.I64And();
+                fb_.I64Eqz();
+                fb_.If(BlockType::Empty);
+                    fb_.LocalGet(loc_tmp64_a_);
+                    fb_.I64Const(abi::kPageShift);
+                    fb_.I64ShrU();
+                    fb_.I64Const(3);
+                    fb_.I64Shl();
+                    fb_.I64Load(3, 0, kMemPt);
+                    fb_.LocalTee(loc_tmp64_b_);
+                    fb_.I32WrapI64();
+                    fb_.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteRead));
+                    fb_.I32And();
+                    fb_.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteRead));
+                    fb_.I32Eq();
+                    fb_.If(BlockType::Empty);
+                        fb_.LocalGet(loc_tmp64_b_);
+                        fb_.I64ConstU(abi::kPteAddrMask);
+                        fb_.I64And();
+                        fb_.LocalGet(loc_tmp64_a_);
+                        fb_.I64ConstU(abi::kPageMask);
+                        fb_.I64And();
+                        fb_.I64Or();
+                        switch (bytesize) {
+                        case 1:  fb_.I32Load8U(0, 0, kMemRam); break;
+                        case 2:  fb_.I32Load16U(1, 0, kMemRam); break;
+                        case 4:  fb_.I32Load(2, 0, kMemRam); break;
+                        case 8:  fb_.I64Load(3, 0, kMemRam); break;
+                        case 16: fb_.SimdMem(SimdOp::V128Load, 4, 0, kMemRam); break;
+                        }
+                        fb_.Br(2);
+                    fb_.End();
+                fb_.End();
+                fb_.LocalGet(kParamCtx);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.Call(helper_fn);
+            fb_.End();
+            fb_.LocalSet(dst_loc);
+            return;
+        }
+
+        // PageTable mode fallback: compact call to pure-WASM64 PageTable helper
         fb_.LocalGet(kParamCtx);
         EmitValI64(va_val);
         switch (bytesize) {
@@ -1067,6 +1136,86 @@ private:
             case 8:  EmitValI64(data_val); fb_.I64Store(0, 0, kMemRam); break;
             case 16: EmitValV128(data_val); fb_.SimdMem(SimdOp::V128Store, 0, 0, kMemRam); break;
             }
+            return;
+        }
+
+        if (inline_pt_fastpath_ && (bytesize == 1 || bytesize == 2 || bytesize == 4 || bytesize == 8 || bytesize == 16)) {
+            const u64 align_bounds_mask = (~(abi::kVaSize - 1ULL)) | static_cast<u64>(bytesize - 1u);
+            const u32 helper_fn = (bytesize == 1) ? helpers_.fn_pt_st8
+                                : (bytesize == 2) ? helpers_.fn_pt_st16
+                                : (bytesize == 4) ? helpers_.fn_pt_st32
+                                : (bytesize == 8) ? helpers_.fn_pt_st64
+                                                  : helpers_.fn_pt_st128;
+
+            EmitValI64(va_val);
+            fb_.LocalSet(loc_tmp64_a_);
+            if (bytesize == 16) {
+                EmitValV128(data_val);
+                fb_.LocalSet(loc_tmpv128_a_);
+            } else if (bytesize == 8) {
+                EmitValI64(data_val);
+                fb_.LocalSet(loc_tmp64_c_);
+            } else {
+                EmitValI32(data_val);
+                fb_.LocalSet(loc_tmp32_a_);
+            }
+
+            fb_.Block(BlockType::Empty);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.I64ConstU(align_bounds_mask);
+                fb_.I64And();
+                fb_.I64Eqz();
+                fb_.If(BlockType::Empty);
+                    fb_.LocalGet(loc_tmp64_a_);
+                    fb_.I64Const(abi::kPageShift);
+                    fb_.I64ShrU();
+                    fb_.I64Const(3);
+                    fb_.I64Shl();
+                    fb_.I64Load(3, 0, kMemPt);
+                    fb_.LocalTee(loc_tmp64_b_);
+                    fb_.I32WrapI64();
+                    fb_.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteWrite));
+                    fb_.I32And();
+                    fb_.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteWrite));
+                    fb_.I32Eq();
+                    fb_.If(BlockType::Empty);
+                        fb_.LocalGet(loc_tmp64_b_);
+                        fb_.I64ConstU(abi::kPteAddrMask);
+                        fb_.I64And();
+                        fb_.LocalGet(loc_tmp64_a_);
+                        fb_.I64ConstU(abi::kPageMask);
+                        fb_.I64And();
+                        fb_.I64Or();
+                        if (bytesize == 16) {
+                            fb_.LocalGet(loc_tmpv128_a_);
+                            fb_.SimdMem(SimdOp::V128Store, 4, 0, kMemRam);
+                        } else if (bytesize == 8) {
+                            fb_.LocalGet(loc_tmp64_c_);
+                            fb_.I64Store(3, 0, kMemRam);
+                        } else if (bytesize == 4) {
+                            fb_.LocalGet(loc_tmp32_a_);
+                            fb_.I32Store(2, 0, kMemRam);
+                        } else if (bytesize == 2) {
+                            fb_.LocalGet(loc_tmp32_a_);
+                            fb_.I32Store16(1, 0, kMemRam);
+                        } else {
+                            fb_.LocalGet(loc_tmp32_a_);
+                            fb_.I32Store8(0, 0, kMemRam);
+                        }
+                        fb_.Br(2);
+                    fb_.End();
+                fb_.End();
+                fb_.LocalGet(kParamCtx);
+                fb_.LocalGet(loc_tmp64_a_);
+                if (bytesize == 16) {
+                    fb_.LocalGet(loc_tmpv128_a_);
+                } else if (bytesize == 8) {
+                    fb_.LocalGet(loc_tmp64_c_);
+                } else {
+                    fb_.LocalGet(loc_tmp32_a_);
+                }
+                fb_.Call(helper_fn);
+            fb_.End();
             return;
         }
 
@@ -4944,7 +5093,8 @@ std::vector<u8> EmitSplitFunction(const LiftedModule& lifted,
                                   u32 ty_mv_chunk,
                                   u32& next_extra_func_idx,
                                   std::vector<ExtraWasmFunc>& extra_funcs,
-                                  EmitStats* stats) {
+                                  EmitStats* stats,
+                                  bool inline_pt_fastpath) {
     // Keep well below V8's hard 7,654,321-byte per-function limit (kV8MaxWasmFunctionSize)
     constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
     u32 target_max_blocks = 384;
@@ -5023,7 +5173,7 @@ std::vector<u8> EmitSplitFunction(const LiftedModule& lifted,
         chunk_funcs.reserve(num_chunks);
         size_t max_chunk_bytes = 0;
         for (u32 c = 0; c < num_chunks; ++c) {
-            FunctionEmitter emitter(lifted, fn, options, helpers, stats, &ctx, c);
+            FunctionEmitter emitter(lifted, fn, options, helpers, stats, &ctx, c, inline_pt_fastpath);
             std::vector<u8> chunk_body = emitter.Emit();
             max_chunk_bytes = std::max(max_chunk_bytes, chunk_body.size());
             chunk_funcs.push_back(ExtraWasmFunc{ty_mv_chunk, std::move(chunk_body)});
@@ -5174,20 +5324,23 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
             for (const auto& blk : fn.blocks) {
                 if (blk.ir_block) total_ir_insts += static_cast<u32>(blk.ir_block->size());
             }
+            const bool inline_pt =
+                options.memory_mode == abi::MemoryMode::PageTable &&
+                (num_guest_funcs <= 20000 || (fn.blocks.size() <= 16 && total_ir_insts <= 200));
             const bool eager_split = (fn.blocks.size() > kSplitBlockThreshold ||
                                       total_ir_insts > kSplitIrThreshold) &&
                                      fn.blocks.size() > 1;
             if (eager_split) {
                 body = EmitSplitFunction(lifted, fn, options, helpers, ty_mv_guest, ty_mv_chunk,
-                                         next_extra_func_idx, extra_funcs, stats);
+                                         next_extra_func_idx, extra_funcs, stats, inline_pt);
             } else {
                 const EmitStats pre_stats = stats ? *stats : EmitStats{};
-                FunctionEmitter emitter(lifted, fn, options, helpers, stats);
+                FunctionEmitter emitter(lifted, fn, options, helpers, stats, nullptr, 0, inline_pt);
                 body = emitter.Emit();
                 if (body.size() > kHardMaxWasmFuncBytes && fn.blocks.size() > 1) {
                     if (stats) *stats = pre_stats;
                     body = EmitSplitFunction(lifted, fn, options, helpers, ty_mv_guest, ty_mv_chunk,
-                                             next_extra_func_idx, extra_funcs, stats);
+                                             next_extra_func_idx, extra_funcs, stats, inline_pt);
                 }
             }
             fn.lifted_block_count = static_cast<u32>(fn.blocks.size());
@@ -5234,17 +5387,19 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     const u32 fn_call_fn = mod.AddFunction(ty_i64_i32_v, BuildCallFnTrampoline(ty_mv_guest));
     mod.AddExport("call_fn", ExportKind::Func, fn_call_fn);
 
-    // 7. Emit thin (ctx: i64) -> () entry wrappers for each guest function ("f_<hex>" + symbol name)
-    for (size_t i = 0; i < lifted.functions.size(); ++i) {
-        const auto& fn = lifted.functions[i];
-        const u32 mv_idx = guest_mv_wasm_indices[i];
-        const u32 wrap_idx = mod.AddFunction(ty_ctx_void, BuildThinDirectEntryWrapper(mv_idx));
-        if (used_export_names.insert(fn.export_name).second) {
-            mod.AddExport(fn.export_name, ExportKind::Func, wrap_idx);
-        }
-        if (options.export_symbol_names && !fn.symbol_name.empty()) {
-            if (used_export_names.insert(fn.symbol_name).second) {
-                mod.AddExport(fn.symbol_name, ExportKind::Func, wrap_idx);
+    // 7. Optional thin (ctx: i64) -> () entry wrappers for each guest function ("f_<hex>" + symbol name)
+    if (options.emit_thin_entry_wrappers) {
+        for (size_t i = 0; i < lifted.functions.size(); ++i) {
+            const auto& fn = lifted.functions[i];
+            const u32 mv_idx = guest_mv_wasm_indices[i];
+            const u32 wrap_idx = mod.AddFunction(ty_ctx_void, BuildThinDirectEntryWrapper(mv_idx));
+            if (used_export_names.insert(fn.export_name).second) {
+                mod.AddExport(fn.export_name, ExportKind::Func, wrap_idx);
+            }
+            if (options.export_symbol_names && !fn.symbol_name.empty()) {
+                if (used_export_names.insert(fn.symbol_name).second) {
+                    mod.AddExport(fn.symbol_name, ExportKind::Func, wrap_idx);
+                }
             }
         }
     }

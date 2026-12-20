@@ -56,6 +56,8 @@ export interface VaultSummary {
   titleKeysFileName: string | null;
   firmwarePersisted: boolean;
   firmwareFileName: string | null;
+  firmwareDisplayTitle: string | null;
+  firmwareDisplayVersion: string | null;
   firmwareByteLength: number;
 }
 
@@ -90,6 +92,8 @@ interface StoredTitleKeysRecord {
 
 interface StoredFirmwareMeta {
   fileName: string;
+  displayTitle?: string | null;
+  displayVersion?: string | null;
   byteLength: number;
   savedAtIso: string;
 }
@@ -584,10 +588,16 @@ export class KeyVault {
     };
   }
 
-  async saveFirmware(fileName: string, bytes: Uint8Array): Promise<void> {
+  async saveFirmware(
+    fileName: string,
+    bytes: Uint8Array,
+    info?: { displayTitle?: string | null; displayVersion?: string | null },
+  ): Promise<void> {
     await this.init();
     const meta: StoredFirmwareMeta = {
       fileName,
+      displayTitle: info?.displayTitle?.trim() || null,
+      displayVersion: info?.displayVersion?.trim() || null,
       byteLength: bytes.byteLength,
       savedAtIso: new Date().toISOString(),
     };
@@ -620,6 +630,40 @@ export class KeyVault {
     const memCopy = new Uint8Array(bytes.byteLength);
     memCopy.set(bytes);
     this.#memFirmware = { meta, bytes: memCopy };
+    this.#firmwareMeta = meta;
+  }
+
+  async updateFirmwareMetadata(
+    displayTitle: string | null,
+    displayVersion: string | null,
+  ): Promise<void> {
+    await this.init();
+    if (!this.#firmwareMeta) {
+      return;
+    }
+    const nextTitle = displayTitle?.trim() || null;
+    const nextVer = displayVersion?.trim() || null;
+    if (
+      this.#firmwareMeta.displayTitle === nextTitle &&
+      this.#firmwareMeta.displayVersion === nextVer
+    ) {
+      return;
+    }
+    const meta: StoredFirmwareMeta = {
+      ...this.#firmwareMeta,
+      displayTitle: nextTitle,
+      displayVersion: nextVer,
+    };
+    if (this.#firmwareBackend === 'opfs' && this.#opfsDir) {
+      const metaHandle = await this.#opfsDir.getFileHandle(OPFS_FW_META, { create: true });
+      const metaStream = await metaHandle.createWritable();
+      await metaStream.write(JSON.stringify(meta));
+      await metaStream.close();
+    } else if (this.#firmwareBackend === 'indexeddb' && this.#db) {
+      await this.#kvPut<StoredFirmwareMetaRecord>({ key: 'firmware-meta', ...meta });
+    } else if (this.#memFirmware) {
+      this.#memFirmware = { ...this.#memFirmware, meta };
+    }
     this.#firmwareMeta = meta;
   }
 
@@ -659,6 +703,8 @@ export class KeyVault {
         this.#firmwareMeta = metaRec
           ? {
               fileName: metaRec.fileName,
+              displayTitle: metaRec.displayTitle ?? null,
+              displayVersion: metaRec.displayVersion ?? null,
               byteLength: metaRec.byteLength,
               savedAtIso: metaRec.savedAtIso,
             }
@@ -741,6 +787,8 @@ export class KeyVault {
       titleKeysFileName: title?.fileName ?? null,
       firmwarePersisted: Boolean(fw && fw.byteLength > 0),
       firmwareFileName: fw?.fileName ?? null,
+      firmwareDisplayTitle: fw?.displayTitle ?? null,
+      firmwareDisplayVersion: fw?.displayVersion ?? null,
       firmwareByteLength: fw?.byteLength ?? 0,
     };
   }

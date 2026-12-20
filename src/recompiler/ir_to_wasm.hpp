@@ -40,6 +40,10 @@ struct EmitOptions {
     i32 dispatch_base_slot = -1;
     // Export symbol names (in addition to canonical "f_<hex_offset>" exports)
     bool export_symbol_names = true;
+    // Emit thin (ctx)->() entry wrappers ("f_<hex>") for every guest function.
+    // Browser AOT runtime only calls run/call_fn and mv_<hex>, so disabling this halves
+    // total WASM functions and exports (big RAM + instantiation speedup on huge NSOs).
+    bool emit_thin_entry_wrappers = true;
 };
 
 struct EmitStats {

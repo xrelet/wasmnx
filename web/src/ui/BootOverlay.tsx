@@ -73,7 +73,17 @@ export function BootOverlay({ progress, onCancel }: BootOverlayProps) {
     <div class="viewport-overlay" id="boot-overlay" role="status" aria-live="polite">
       <div class="boot-card">
         <div class="boot-head">
-          <h2 class="boot-title">{progress.title || 'Booting'}</h2>
+          <div class="boot-title-group">
+            {progress.iconUrl && (
+              <img class="boot-icon" src={progress.iconUrl} alt="" />
+            )}
+            <div class="boot-title-stack">
+              <h2 class="boot-title">{progress.title || 'Booting'}</h2>
+              {progress.subtitle && (
+                <span class="boot-subtitle">{progress.subtitle}</span>
+              )}
+            </div>
+          </div>
           <span class="boot-elapsed">{elapsedSec.toFixed(1)}s</span>
         </div>
 

@@ -1167,8 +1167,8 @@ public:
             case 111:  // AreAnyLibraryAppletsLeft -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
-            case 112:  // GetCurrentLibraryApplet
-                return am_result::kNoDataInChannel;
+            case 112:  // GetCurrentLibraryApplet -> Out<ILibraryAppletAccessor> (null when none active)
+                return ctx.PushInterface(nullptr);
             case 120: {  // GetApplicationId -> u64
                 ctx.resp.Push<u64>(title_id_);
                 return svc_result::kSuccess;

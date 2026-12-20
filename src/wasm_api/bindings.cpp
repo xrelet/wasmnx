@@ -66,6 +66,15 @@ recompiler::RecompileOptions ParseJsOptions(const val& js_opts) {
     if (js_opts.hasOwnProperty("exportSymbolNames")) {
         opts.export_symbol_names = js_opts["exportSymbolNames"].as<bool>();
     }
+    if (js_opts.hasOwnProperty("emitThinEntryWrappers")) {
+        opts.emit_thin_entry_wrappers = js_opts["emitThinEntryWrappers"].as<bool>();
+    }
+    if (js_opts.hasOwnProperty("embedMetadataSection")) {
+        opts.embed_metadata_section = js_opts["embedMetadataSection"].as<bool>();
+    }
+    if (js_opts.hasOwnProperty("compactMetadata")) {
+        opts.compact_metadata = js_opts["compactMetadata"].as<bool>();
+    }
     if (js_opts.hasOwnProperty("runOptimizations")) {
         opts.run_optimizations = js_opts["runOptimizations"].as<bool>();
     }
@@ -99,12 +108,16 @@ recompiler::RecompileOptions ParseJsOptions(const val& js_opts) {
     return opts;
 }
 
-val PackResult(const recompiler::RecompileResult& res, std::span<const u8> flat_image) {
+val PackResult(recompiler::RecompileResult&& res, std::span<const u8> flat_image) {
     val obj = val::object();
     obj.set("ok", res.ok);
     obj.set("error", res.error);
     obj.set("metadataJson", res.metadata_json);
+    res.metadata_json.clear();
+    res.metadata_json.shrink_to_fit();
     obj.set("wasm", BytesToJs(res.wasm_binary));
+    res.wasm_binary.clear();
+    res.wasm_binary.shrink_to_fit();
     obj.set("image", BytesToJs(flat_image));
     return obj;
 }
@@ -112,67 +125,72 @@ val PackResult(const recompiler::RecompileResult& res, std::span<const u8> flat_
 val JsRecompileNso(val nso_u8, val js_opts) {
     const char* stage = "copy_input";
     try {
-        const std::vector<u8> bytes = BytesFromJs(nso_u8);
         stage = "parse_options";
         const auto opts = ParseJsOptions(js_opts);
-        stage = "parse_nso";
-        loader::LoadedModule mod;
-        std::string err;
-        if (!loader::ParseNso(bytes, mod, &err)) {
-            recompiler::RecompileResult fail;
-            fail.ok = false;
-            fail.error = std::move(err);
-            return PackResult(fail, {});
-        }
-        stage = "recompile";
-        const auto res = recompiler::RecompileLoadedModule(mod, opts);
-        stage = "pack_result";
         const bool include_image = js_opts.isUndefined() || js_opts.isNull() ||
                                    !js_opts.hasOwnProperty("includeImage") ||
                                    js_opts["includeImage"].as<bool>();
-        if (!include_image) {
-            mod.image.clear();
-            mod.image.shrink_to_fit();
+        loader::LoadedModule mod;
+        {
+            stage = "copy_input";
+            std::vector<u8> bytes = BytesFromJs(nso_u8);
+            stage = "parse_nso";
+            std::string err;
+            if (!loader::ParseNso(bytes, mod, &err)) {
+                recompiler::RecompileResult fail;
+                fail.ok = false;
+                fail.error = std::move(err);
+                return PackResult(std::move(fail), {});
+            }
+            // `bytes` is freed immediately on scope exit before CFG discovery & WASM emission!
         }
-        return PackResult(res, include_image ? std::span<const u8>(mod.image) : std::span<const u8>{});
+        stage = "recompile";
+        recompiler::RecompileResult res = include_image
+            ? recompiler::RecompileLoadedModule(mod, opts)
+            : recompiler::RecompileLoadedModuleConsume(std::move(mod), opts);
+        stage = "pack_result";
+        return PackResult(std::move(res),
+                          include_image ? std::span<const u8>(mod.image) : std::span<const u8>{});
     } catch (const std::exception& e) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = std::string("C++ exception in recompile_nso [") + stage + "] (" +
                      typeid(e).name() + "): " + (e.what() ? e.what() : "(null)");
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     } catch (...) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = std::string("Unknown C++ exception in recompile_nso [") + stage + "]";
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     }
 }
 
 val JsRecompileElf(val elf_u8, val js_opts) {
     try {
-        const std::vector<u8> bytes = BytesFromJs(elf_u8);
         const auto opts = ParseJsOptions(js_opts);
         loader::LoadedModule mod;
-        std::string err;
-        if (!loader::ParseElf64(bytes, mod, &err)) {
-            recompiler::RecompileResult fail;
-            fail.ok = false;
-            fail.error = std::move(err);
-            return PackResult(fail, {});
+        {
+            std::vector<u8> bytes = BytesFromJs(elf_u8);
+            std::string err;
+            if (!loader::ParseElf64(bytes, mod, &err)) {
+                recompiler::RecompileResult fail;
+                fail.ok = false;
+                fail.error = std::move(err);
+                return PackResult(std::move(fail), {});
+            }
         }
-        const auto res = recompiler::RecompileLoadedModule(mod, opts);
-        return PackResult(res, mod.image);
+        auto res = recompiler::RecompileLoadedModule(mod, opts);
+        return PackResult(std::move(res), mod.image);
     } catch (const std::exception& e) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = std::string("C++ exception in recompile_elf: ") + e.what();
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     } catch (...) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = "Unknown C++ exception in recompile_elf";
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     }
 }
 
@@ -181,18 +199,18 @@ val JsRecompileRaw(val code_u8, val js_opts) {
         const std::vector<u8> bytes = BytesFromJs(code_u8);
         const auto opts = ParseJsOptions(js_opts);
         const loader::LoadedModule mod = loader::LoadRawCode(bytes, "raw");
-        const auto res = recompiler::RecompileLoadedModule(mod, opts);
-        return PackResult(res, mod.image);
+        auto res = recompiler::RecompileLoadedModule(mod, opts);
+        return PackResult(std::move(res), mod.image);
     } catch (const std::exception& e) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = std::string("C++ exception in recompile_raw: ") + e.what();
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     } catch (...) {
         recompiler::RecompileResult fail;
         fail.ok = false;
         fail.error = "Unknown C++ exception in recompile_raw";
-        return PackResult(fail, {});
+        return PackResult(std::move(fail), {});
     }
 }
 

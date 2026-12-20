@@ -212,6 +212,8 @@ export interface BootModuleProgress {
 export interface BootProgressState {
   active: boolean;
   title: string;
+  subtitle: string | null;
+  iconUrl: string | null;
   phase: BootPhase;
   detail: string;
   percent: number;
@@ -322,6 +324,19 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_blob_feed_chunk?(blobId: number, offset: bigint, actualSize: number): number;
   _wasmnx_emu_retry_pending_svc?(ctxPtr: bigint): number;
   _wasmnx_emu_load_firmware(zipPtr: bigint, zipSize: bigint, prodKeysPtr: bigint): number;
+  _wasmnx_emu_firmware_display_title?(): bigint;
+  _wasmnx_emu_firmware_display_version?(): bigint;
+  _wasmnx_emu_export_system_version_ptr?(): bigint;
+  _wasmnx_emu_export_shared_font_ptr?(): bigint;
+  _wasmnx_emu_export_shared_font_size?(): number;
+  _wasmnx_emu_export_shared_font_table_ptr?(): bigint;
+  _wasmnx_emu_attach_preloaded_firmware?(
+    svPtr: bigint,
+    svLen: number,
+    fontPtr: bigint,
+    fontLen: number,
+    tablePtr: bigint,
+  ): number;
   _wasmnx_emu_load_firmware_applet?(
     programId: bigint,
     zipPtr: bigint,
@@ -507,12 +522,44 @@ function createIdleBootProgress(): BootProgressState {
   return {
     active: false,
     title: '',
+    subtitle: null,
+    iconUrl: null,
     phase: 'reading',
     detail: '',
     percent: 0,
     startedAtMs: 0,
     modules: [],
   };
+}
+
+function formatVersionLabel(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^[0-9]/.test(trimmed)) {
+    return `v${trimmed}`;
+  }
+  return trimmed;
+}
+
+function formatGameSubtitle(
+  displayVersion: string | null | undefined,
+  author: string | null | undefined,
+  hasUpdate: boolean,
+): string | null {
+  const parts: string[] = [];
+  const ver = formatVersionLabel(displayVersion);
+  if (ver) {
+    parts.push(ver);
+  } else if (hasUpdate) {
+    parts.push('Base + Update');
+  }
+  const cleanAuthor = author?.trim();
+  if (cleanAuthor && cleanAuthor.toLowerCase() !== 'unknown') {
+    parts.push(cleanAuthor);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 function hasWasmJspi(): boolean {
@@ -664,11 +711,19 @@ export class EmulatorHost {
   #fpsFrameAccum = 0;
   #fpsWindowStart = 0;
   #lastFrameTime = 0;
+  #gamepadHomeDownAtMs: number | null = null;
+  #gamepadHomeLongFired = false;
 
   #prodKeysText = '';
   #titleKeysText = '';
   #keysFileName: string | null = null;
   #firmwareZipBytes: Uint8Array | null = null;
+  #preloadedFirmware: {
+    systemVersionRaw: Uint8Array;
+    sharedFontBytes: Uint8Array;
+    sharedFontTable: Uint8Array;
+  } | null = null;
+  #firmwareProbePromise: Promise<{ displayTitle: string | null; displayVersion: string | null }> | null = null;
   #aotCachedEntries: AotCacheEntryMeta[] = [];
   #loadedModules: LoadedModuleInfo[] = [];
   #logs: LogEntry[] = [];
@@ -995,6 +1050,13 @@ export class EmulatorHost {
         }
 
         this.#startVsyncLoop();
+        if (
+          this.#firmwareZipBytes &&
+          this.#prodKeysText &&
+          (!this.#vault.getSummary().firmwareDisplayTitle || !this.#preloadedFirmware)
+        ) {
+          void this.#probeAndPersistFirmwareMetadata();
+        }
       } finally {
         this.#initComplete = true;
         this.#initDetail = 'Ready';
@@ -1103,15 +1165,15 @@ export class EmulatorHost {
     }
     if (hydrated.firmwareBytes && hydrated.firmwareBytes.byteLength > 0) {
       this.#firmwareZipBytes = hydrated.firmwareBytes;
-      const fwName = s.firmwareFileName ?? 'firmware.zip';
+      const fwLabel = s.firmwareDisplayTitle ?? s.firmwareFileName ?? 'System Firmware';
       this.#upsertModule({
-        fileName: fwName,
+        fileName: fwLabel,
         format: 'FW',
-        buildIdHex: 'local-vault',
+        buildIdHex: s.firmwareDisplayVersion ?? 'local-vault',
         sizeBytes: hydrated.firmwareBytes.byteLength,
         status: 'ready',
         compileMs: null,
-        detail: `Restored ${(hydrated.firmwareBytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive from local vault.`,
+        detail: `Restored ${(hydrated.firmwareBytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
       });
     }
 
@@ -1126,8 +1188,11 @@ export class EmulatorHost {
     } else if (s.titleKeyCount > 0) {
       restoredParts.push(`${s.titleKeyCount} persisted title key(s)`);
     }
-    if (s.firmwarePersisted && s.firmwareFileName) {
-      restoredParts.push(s.firmwareFileName);
+    if (s.firmwarePersisted) {
+      const fwLabel = s.firmwareDisplayTitle ?? s.firmwareFileName;
+      if (fwLabel) {
+        restoredParts.push(fwLabel);
+      }
     }
     if (restoredParts.length > 0) {
       this.#appendLog('SYS', 'info', `Restored ${restoredParts.join(' and ')} from local vault.`);
@@ -1443,6 +1508,7 @@ export class EmulatorHost {
   async forgetFirmware(): Promise<void> {
     await this.#vault.clearFirmware();
     this.#firmwareZipBytes = null;
+    this.#preloadedFirmware = null;
     this.#loadedModules = this.#loadedModules.filter((m) => m.format !== 'FW');
     for (const listener of this.#moduleListeners) {
       listener(this.#loadedModules);
@@ -1614,6 +1680,13 @@ export class EmulatorHost {
         : `Merged ${file.name}: ${res.rootKeyCount} keys (${res.inputKeyCount} parsed${mkTag}${kpTag}).`,
     );
     this.#emitTelemetry();
+
+    if (
+      this.#firmwareZipBytes &&
+      (!this.#vault.getSummary().firmwareDisplayTitle || !this.#preloadedFirmware)
+    ) {
+      void this.#probeAndPersistFirmwareMetadata();
+    }
 
     if (
       this.#titleLibrary.getMountedFolderName() &&
@@ -1820,14 +1893,17 @@ export class EmulatorHost {
 
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
+    const fwSubtitle = this.#vault.getSummary().firmwareDisplayTitle ?? null;
     this.#errorMessage = null;
     this.#pendingAppletSwitch = false;
     this.#loadingMessage = `Booting ${label}...`;
     this.#bootProgress = {
       active: true,
       title: label,
+      subtitle: fwSubtitle,
+      iconUrl: null,
       phase: 'reading',
-      detail: `Preparing ${label} (0x${programId.toString(16).padStart(16, '0')})...`,
+      detail: `Preparing ${label}...`,
       percent: 8,
       startedAtMs,
       modules: [],
@@ -2130,14 +2206,133 @@ export class EmulatorHost {
     this.#emitTelemetry();
   }
 
+  #captureFirmwareMetadataFromEmu(emu: WasmNxEmulatorModule): {
+    displayTitle: string | null;
+    displayVersion: string | null;
+  } {
+    const titlePtr = Number(emu._wasmnx_emu_firmware_display_title?.() ?? 0n);
+    const verPtr = Number(emu._wasmnx_emu_firmware_display_version?.() ?? 0n);
+    const displayTitle = titlePtr !== 0 ? emu.UTF8ToString(titlePtr).trim() || null : null;
+    const displayVersion = verPtr !== 0 ? emu.UTF8ToString(verPtr).trim() || null : null;
+
+    // Cache pre-extracted SharedFonts + SystemVersion in JS memory so subsequent game boots
+    // attach SharedFonts in < 5 ms instead of copying & decrypting the 325 MiB firmware ZIP.
+    if (!this.#preloadedFirmware) {
+      const svPtr = Number(emu._wasmnx_emu_export_system_version_ptr?.() ?? 0n);
+      const fontPtr = Number(emu._wasmnx_emu_export_shared_font_ptr?.() ?? 0n);
+      const fontSz = emu._wasmnx_emu_export_shared_font_size?.() ?? 0;
+      const tblPtr = Number(emu._wasmnx_emu_export_shared_font_table_ptr?.() ?? 0n);
+      if (fontPtr !== 0 && fontSz > 0 && tblPtr !== 0) {
+        this.#preloadedFirmware = {
+          systemVersionRaw:
+            svPtr !== 0 ? new Uint8Array(emu.wasmMemory.buffer, svPtr, 0x100).slice() : new Uint8Array(0),
+          sharedFontBytes: new Uint8Array(emu.wasmMemory.buffer, fontPtr, fontSz).slice(),
+          sharedFontTable: new Uint8Array(emu.wasmMemory.buffer, tblPtr, 21 * 4).slice(),
+        };
+      }
+    }
+
+    if (displayTitle || displayVersion) {
+      void this.#vault.updateFirmwareMetadata(displayTitle, displayVersion).then(() => {
+        if (this.#bootProgress.active && !this.#bootProgress.iconUrl && !this.#bootProgress.subtitle && displayTitle) {
+          this.#bootProgress = { ...this.#bootProgress, subtitle: displayTitle };
+        }
+        this.#emitTelemetry();
+      });
+    }
+    return { displayTitle, displayVersion };
+  }
+
+  async #probeAndPersistFirmwareMetadata(
+    bytesOverride?: Uint8Array,
+  ): Promise<{ displayTitle: string | null; displayVersion: string | null }> {
+    if (!bytesOverride && this.#firmwareProbePromise) {
+      return this.#firmwareProbePromise;
+    }
+    const zipBytes = bytesOverride ?? this.#firmwareZipBytes;
+    if (!zipBytes || zipBytes.byteLength === 0 || !this.#prodKeysText) {
+      return { displayTitle: null, displayVersion: null };
+    }
+    const runProbe = async (): Promise<{ displayTitle: string | null; displayVersion: string | null }> => {
+      let emu: WasmNxEmulatorModule | null = null;
+      try {
+        emu = await this.#loadEmulatorModule();
+        if (emu._wasmnx_emu_create(16n * 1024n * 1024n, 0) !== 1) {
+          return { displayTitle: null, displayVersion: null };
+        }
+        const fwPtr = this.#allocBytes(emu, zipBytes);
+        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+        let ok = 0;
+        try {
+          ok = emu._wasmnx_emu_load_firmware(
+            BigInt(fwPtr),
+            BigInt(zipBytes.byteLength),
+            BigInt(pkPtr),
+          );
+        } finally {
+          emu._free(fwPtr);
+          emu._free(pkPtr);
+        }
+        if (ok !== 1) {
+          return { displayTitle: null, displayVersion: null };
+        }
+        const info = this.#captureFirmwareMetadataFromEmu(emu);
+        if (info.displayTitle || info.displayVersion) {
+          await this.#vault.updateFirmwareMetadata(info.displayTitle, info.displayVersion);
+          this.#emitTelemetry();
+        }
+        return info;
+      } catch {
+        return { displayTitle: null, displayVersion: null };
+      } finally {
+        try {
+          emu?._wasmnx_emu_destroy();
+        } catch {
+          // Ignore probe cleanup errors.
+        }
+      }
+    };
+
+    if (bytesOverride) {
+      return runProbe();
+    }
+    const promise = runProbe().finally(() => {
+      if (this.#firmwareProbePromise === promise) {
+        this.#firmwareProbePromise = null;
+      }
+    });
+    this.#firmwareProbePromise = promise;
+    return promise;
+  }
+
+  #resolveGameBootDisplay(
+    baseFile: File,
+    updateFile: File | null,
+    baseTid: string | null,
+    nameHint: string,
+    versionHint: number,
+  ): { title: string; subtitle: string | null; iconUrl: string | null } {
+    const cached = baseTid ? this.#titleLibrary.getTitle(baseTid) : null;
+    const title = cached?.name?.trim() || nameHint.trim() || baseFile.name.replace(/\.(nsp|xci)$/i, '');
+    const verRaw =
+      cached?.displayVersion?.trim() ||
+      (versionHint > 0 ? `v${(versionHint >>> 16) || versionHint}` : null);
+    const subtitle = formatGameSubtitle(verRaw, cached?.author ?? null, Boolean(updateFile));
+    const iconUrl = cached?.iconBase64 ? `data:image/jpeg;base64,${cached.iconBase64}` : null;
+    return { title, subtitle, iconUrl };
+  }
+
   async #loadFirmwareZipFile(file: File): Promise<void> {
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
     this.#errorMessage = null;
-    this.#loadingMessage = `Staging ${file.name}...`;
+    this.#preloadedFirmware = null;
+    this.#loadingMessage = 'Loading System Firmware...';
     this.#bootProgress = {
       active: true,
-      title: file.name,
+      title: 'System Firmware',
+      subtitle: null,
+      iconUrl: null,
       phase: 'reading',
       detail: `Reading firmware archive (${(file.size / (1024 * 1024)).toFixed(1)} MiB)...`,
       percent: 15,
@@ -2152,37 +2347,58 @@ export class EmulatorHost {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (this.#isBootCancelled(gen)) return;
 
+      let fwInfo: { displayTitle: string | null; displayVersion: string | null } = {
+        displayTitle: null,
+        displayVersion: null,
+      };
+      if (this.#prodKeysText) {
+        this.#bootProgress = {
+          ...this.#bootProgress,
+          phase: 'decrypting',
+          detail: 'Reading SystemVersion...',
+          percent: 45,
+        };
+        this.#emitTelemetry();
+        await this.#nextPaint();
+        if (this.#isBootCancelled(gen)) return;
+        fwInfo = await this.#probeAndPersistFirmwareMetadata(bytes);
+        if (this.#isBootCancelled(gen)) return;
+      }
+
+      const fwLabel = fwInfo.displayTitle ?? file.name;
       this.#bootProgress = {
         ...this.#bootProgress,
-        detail: 'Saving firmware archive locally...',
-        percent: 65,
+        title: fwInfo.displayTitle ?? 'System Firmware',
+        subtitle: fwInfo.displayVersion ? formatVersionLabel(fwInfo.displayVersion) : null,
+        detail: 'Saving firmware archive...',
+        percent: 75,
       };
       this.#emitTelemetry();
       await this.#nextPaint();
       if (this.#isBootCancelled(gen)) return;
 
-      await this.#vault.saveFirmware(file.name, bytes);
+      await this.#vault.saveFirmware(file.name, bytes, fwInfo);
       if (this.#isBootCancelled(gen)) return;
 
       this.#firmwareZipBytes = bytes;
       this.#upsertModule({
-        fileName: file.name,
+        fileName: fwLabel,
         format: 'FW',
-        buildIdHex: 'local-vault',
+        buildIdHex: fwInfo.displayVersion ?? 'local-vault',
         sizeBytes: bytes.byteLength,
         status: 'ready',
         compileMs: null,
-        detail: `Persisted ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive for SharedFonts and timezone data.`,
+        detail: `Saved ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
       });
       this.#appendLog(
         'SYS',
         'info',
-        `Persisted firmware package ${file.name} (${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB).`,
+        `Saved ${fwLabel} (${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB).`,
       );
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
         this.#errorMessage = this.#formatError(err);
-        this.#appendLog('SYS', 'error', `Failed to stage firmware ${file.name}: ${this.#errorMessage}`);
+        this.#appendLog('SYS', 'error', `Failed to load firmware: ${this.#errorMessage}`);
       }
     } finally {
       if (!this.#isBootCancelled(gen)) {
@@ -2196,13 +2412,16 @@ export class EmulatorHost {
   async loadProgramFile(file: File): Promise<void> {
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
+    const cleanedName = file.name.replace(/\.(nso|nsp|xci)$/i, '');
     this.#errorMessage = null;
-    this.#loadingMessage = `Reading ${file.name}...`;
+    this.#loadingMessage = `Loading ${cleanedName}...`;
     this.#bootProgress = {
       active: true,
-      title: file.name,
+      title: cleanedName,
+      subtitle: null,
+      iconUrl: null,
       phase: 'reading',
-      detail: `Reading ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MiB)...`,
+      detail: `Reading file (${(file.size / (1024 * 1024)).toFixed(1)} MiB)...`,
       percent: 6,
       startedAtMs,
       modules: [],
@@ -2244,13 +2463,44 @@ export class EmulatorHost {
           this.#appendLog('SYS', 'warn', this.#errorMessage);
           return;
         }
+        const inspected = await this.#titleLibrary.inspectSingleNspFile(file);
+        if (this.#isBootCancelled(gen)) return;
+        const display = this.#resolveGameBootDisplay(
+          file,
+          null,
+          inspected.baseTitleId,
+          inspected.nameHint,
+          inspected.version,
+        );
+        this.#bootProgress = {
+          ...this.#bootProgress,
+          title: display.title,
+          subtitle: display.subtitle,
+          iconUrl: display.iconUrl,
+          detail: `Preparing ${display.title} (${(file.size / (1024 * 1024)).toFixed(1)} MiB)...`,
+        };
+        this.#emitTelemetry();
         const isXci = file.name.toLowerCase().endsWith('.xci');
         this.#stagedNspPair = { baseFile: file, updateFile: null };
         void this.#withScanExtractor((extractor) =>
           this.#titleLibrary.registerSingleLoadedNsp(file, null, extractor),
-        ).then(() => this.#emitTelemetry());
+        ).then((rec) => {
+          if (rec && !this.#isBootCancelled(gen) && this.#bootProgress.active) {
+            this.#bootProgress = {
+              ...this.#bootProgress,
+              title: rec.name,
+              subtitle: formatGameSubtitle(rec.displayVersion, rec.author, false),
+              iconUrl: rec.iconBase64 ? `data:image/jpeg;base64,${rec.iconBase64}` : this.#bootProgress.iconUrl,
+            };
+          }
+          const gameSlot = this.#slots.get('game');
+          if (rec && gameSlot) {
+            gameSlot.name = rec.name;
+          }
+          this.#emitTelemetry();
+        });
         this.#upsertModule({
-          fileName: file.name,
+          fileName: display.title,
           format: 'NSP',
           buildIdHex: isXci ? 'Base XCI' : 'Base NSP',
           sizeBytes: file.size,
@@ -2262,7 +2512,7 @@ export class EmulatorHost {
           'game',
           {
             kind: 'nsp',
-            name: file.name,
+            name: display.title,
             baseNsp: file,
             updateNsp: null,
           },
@@ -2365,21 +2615,35 @@ export class EmulatorHost {
       return;
     }
 
+    const baseInspected =
+      inspected.find((item) => item.file === baseFile)?.info ??
+      (await this.#titleLibrary.inspectSingleNspFile(baseFile));
+    const updateInspected = updateFile
+      ? (inspected.find((item) => item.file === updateFile)?.info ??
+        (await this.#titleLibrary.inspectSingleNspFile(updateFile)))
+      : null;
+
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
-    const title = updateFile ? `${baseFile.name} + ${updateFile.name}` : baseFile.name;
+    const display = this.#resolveGameBootDisplay(
+      baseFile,
+      updateFile,
+      baseInspected.baseTitleId,
+      baseInspected.nameHint,
+      updateInspected?.version || baseInspected.version,
+    );
+    const totalMiB = ((baseFile.size + (updateFile?.size ?? 0)) / (1024 * 1024)).toFixed(1);
     this.#errorMessage = null;
-    this.#loadingMessage = `Streaming ${title}...`;
+    this.#loadingMessage = `Booting ${display.title}...`;
     this.#bootProgress = {
       active: true,
-      title,
+      title: display.title,
+      subtitle: display.subtitle,
+      iconUrl: display.iconUrl,
       phase: 'reading',
       detail: updateFile
-        ? `Preparing Base (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB) and Update (${(
-            updateFile.size /
-            (1024 * 1024)
-          ).toFixed(1)} MiB) for on-demand streaming...`
-        : `Preparing ${baseFile.name} (${(baseFile.size / (1024 * 1024)).toFixed(1)} MiB) for on-demand streaming...`,
+        ? `Preparing ${display.title} + Update (${totalMiB} MiB)...`
+        : `Preparing ${display.title} (${totalMiB} MiB)...`,
       percent: 6,
       startedAtMs,
       modules: [],
@@ -2389,21 +2653,41 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
 
     try {
+      const isXci = baseFile.name.toLowerCase().endsWith('.xci');
       this.#upsertModule({
-        fileName: baseFile.name,
+        fileName: display.title,
         format: 'NSP',
-        buildIdHex: updateFile ? 'Base + Update' : 'Base NSP',
+        buildIdHex: updateFile ? 'Base + Update' : isXci ? 'Base XCI' : 'Base NSP',
         sizeBytes: baseFile.size + (updateFile?.size ?? 0),
         status: 'loading',
         compileMs: null,
-        detail: updateFile ? `Streaming Base + ${updateFile.name}` : 'Streaming Base NSP on demand',
+        detail: updateFile ? 'Streaming Base + Update' : 'Streaming on demand',
+      });
+
+      this.#stagedNspPair = { baseFile, updateFile };
+      void this.#withScanExtractor((extractor) =>
+        this.#titleLibrary.registerSingleLoadedNsp(baseFile!, updateFile, extractor),
+      ).then((rec) => {
+        if (rec && !this.#isBootCancelled(gen) && this.#bootProgress.active) {
+          this.#bootProgress = {
+            ...this.#bootProgress,
+            title: rec.name,
+            subtitle: formatGameSubtitle(rec.displayVersion, rec.author, Boolean(updateFile)),
+            iconUrl: rec.iconBase64 ? `data:image/jpeg;base64,${rec.iconBase64}` : this.#bootProgress.iconUrl,
+          };
+        }
+        const gameSlot = this.#slots.get('game');
+        if (rec && gameSlot) {
+          gameSlot.name = rec.name;
+        }
+        this.#emitTelemetry();
       });
 
       await this.#bootSlot(
         'game',
         {
           kind: 'nsp',
-          name: baseFile.name,
+          name: display.title,
           baseNsp: baseFile,
           updateNsp: updateFile,
         },
@@ -2411,17 +2695,12 @@ export class EmulatorHost {
         startedAtMs,
         { keepExistingSlots: Boolean(options?.keepHomeMenuAlive && this.#slots.has('qlaunch')) },
       );
-
-      this.#stagedNspPair = { baseFile, updateFile };
-      void this.#withScanExtractor((extractor) =>
-        this.#titleLibrary.registerSingleLoadedNsp(baseFile!, updateFile, extractor),
-      ).then(() => this.#emitTelemetry());
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
         this.#errorMessage = this.#formatError(err);
-        this.#appendLog('SYS', 'error', `Failed to boot ${title}: ${this.#errorMessage}`);
+        this.#appendLog('SYS', 'error', `Failed to boot ${display.title}: ${this.#errorMessage}`);
         this.#upsertModule({
-          fileName: baseFile.name,
+          fileName: display.title,
           format: 'NSP',
           buildIdHex: updateFile ? 'Base + Update' : 'Base NSP',
           sizeBytes: baseFile.size + (updateFile?.size ?? 0),
@@ -3471,25 +3750,53 @@ export class EmulatorHost {
 
     try {
       if (target.kind !== 'applet' && this.#firmwareZipBytes && this.#prodKeysText) {
-        updateProgress({
-          phase: 'decrypting',
-          detail: 'Extracting Switch firmware SharedFonts...',
-          percent: 14,
-        });
-        if (!silent) await this.#nextPaint();
-        if (!silent && this.#isBootCancelled(gen)) return;
+        if (
+          this.#preloadedFirmware &&
+          typeof emu._wasmnx_emu_attach_preloaded_firmware === 'function'
+        ) {
+          const pre = this.#preloadedFirmware;
+          const svPtr = pre.systemVersionRaw.byteLength > 0 ? this.#allocBytes(emu, pre.systemVersionRaw) : 0;
+          const fontPtr = this.#allocBytes(emu, pre.sharedFontBytes);
+          const tblPtr = this.#allocBytes(emu, pre.sharedFontTable);
+          try {
+            emu._wasmnx_emu_attach_preloaded_firmware(
+              BigInt(svPtr),
+              pre.systemVersionRaw.byteLength,
+              BigInt(fontPtr),
+              pre.sharedFontBytes.byteLength,
+              BigInt(tblPtr),
+            );
+          } finally {
+            if (svPtr !== 0) emu._free(svPtr);
+            emu._free(fontPtr);
+            emu._free(tblPtr);
+          }
+        } else {
+          updateProgress({
+            phase: 'decrypting',
+            detail: 'Extracting Switch firmware SharedFonts...',
+            percent: 14,
+          });
+          if (!silent) await this.#nextPaint();
+          if (!silent && this.#isBootCancelled(gen)) return;
 
-        const fwPtr = this.#allocBytes(emu, this.#firmwareZipBytes);
-        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
-        const fwOk = emu._wasmnx_emu_load_firmware(
-          BigInt(fwPtr),
-          BigInt(this.#firmwareZipBytes.byteLength),
-          BigInt(pkPtr),
-        );
-        emu._free(fwPtr);
-        emu._free(pkPtr);
-        if (fwOk === 1) {
-          this.#appendLog('SYS', 'info', 'Attached Switch firmware SharedFonts to pl:u.');
+          const fwPtr = this.#allocBytes(emu, this.#firmwareZipBytes);
+          const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+          const fwOk = emu._wasmnx_emu_load_firmware(
+            BigInt(fwPtr),
+            BigInt(this.#firmwareZipBytes.byteLength),
+            BigInt(pkPtr),
+          );
+          emu._free(fwPtr);
+          emu._free(pkPtr);
+          if (fwOk === 1) {
+            const fwInfo = this.#captureFirmwareMetadataFromEmu(emu);
+            this.#appendLog(
+              'SYS',
+              'info',
+              `Attached ${fwInfo.displayTitle ?? 'Switch firmware'} SharedFonts to pl:u.`,
+            );
+          }
         }
       }
 
@@ -3547,6 +3854,10 @@ export class EmulatorHost {
         if (!silent) this.#recordPhaseTiming('load_applet', performance.now() - tLoad);
         if (ok !== 1) {
           throw new Error(this.#emuLastError(emu, `Failed to load firmware applet ${target.name}.`));
+        }
+        const fwInfo = this.#captureFirmwareMetadataFromEmu(emu);
+        if (!silent && fwInfo.displayTitle && !this.#bootProgress.subtitle) {
+          updateProgress({ subtitle: fwInfo.displayTitle });
         }
 
         if (target.callerAppletId !== undefined && target.callerProgramId !== undefined) {
@@ -3771,12 +4082,15 @@ export class EmulatorHost {
         }
       }
 
-      const poolSize = silent
-        ? 1
-        : Math.min(
-            Math.max(1, tasks.length),
-            Math.max(1, Math.min(4, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4)),
-          );
+      // Schedule largest NSOs first (LPT) so huge modules like `main` start immediately
+      // while smaller modules compile in parallel underneath them.
+      const taskOrder = tasks
+        .map((_, idx) => idx)
+        .sort((a, b) => tasks[b]!.rawSz - tasks[a]!.rawSz);
+      const maxNsoBytes = taskOrder.length > 0 ? tasks[taskOrder[0]!]!.rawSz : 0;
+      const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+      const maxWorkers = maxNsoBytes > 20 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(6, hwThreads);
+      const poolSize = silent ? 1 : Math.min(Math.max(1, tasks.length), Math.max(1, maxWorkers));
 
       updateProgress(
         {
@@ -3801,14 +4115,15 @@ export class EmulatorHost {
       const workers = silent
         ? [new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' })]
         : this.#ensureWorkerPool(poolSize);
-      let nextTaskIdx = 0;
+      let nextOrderPos = 0;
       let firstError: Error | null = null;
 
       const runWorkerLoop = async (worker: Worker): Promise<void> => {
         while (!firstError && (silent || !this.#isBootCancelled(gen))) {
-          const taskIdx = nextTaskIdx;
-          if (taskIdx >= tasks.length) return;
-          nextTaskIdx += 1;
+          const orderPos = nextOrderPos;
+          if (orderPos >= taskOrder.length) return;
+          nextOrderPos += 1;
+          const taskIdx = taskOrder[orderPos]!;
           const task = tasks[taskIdx]!;
 
           const result = await this.#runTaskOnWorker(
@@ -4062,24 +4377,26 @@ export class EmulatorHost {
       const trampRes = await WebAssembly.instantiate(trampBytes, { env: envImports });
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
-      const guestInsts: WebAssembly.Instance[] = [];
-      for (let idx = 0; idx < compiledMods.length; idx += 1) {
-        const cm = compiledMods[idx]!;
-        const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
-        cm.wasmBytes = new ArrayBuffer(0);
-        guestInsts.push(res.instance);
-        if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
-        if (!silent) {
-          moduleProgress[idx] = { ...moduleProgress[idx]!, stage: 'ready' };
-          const pct = 82 + Math.round((14 * (idx + 1)) / Math.max(1, compiledMods.length));
-          updateProgress({
-            phase: 'instantiating',
-            detail: `Instantiated ${idx + 1}/${compiledMods.length} WASM64 modules`,
-            percent: Math.min(96, pct),
-            modules: moduleProgress,
-          });
-        }
-      }
+      let instantiatedCount = 0;
+      const guestInsts = await Promise.all(
+        compiledMods.map(async (cm, idx) => {
+          const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
+          cm.wasmBytes = new ArrayBuffer(0);
+          instantiatedCount += 1;
+          if (!silent && !this.#isBootCancelled(gen) && this.#slots.get(slotId) === slot) {
+            moduleProgress[idx] = { ...moduleProgress[idx]!, stage: 'ready' };
+            const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
+            updateProgress({
+              phase: 'instantiating',
+              detail: `Instantiated ${instantiatedCount}/${compiledMods.length} WASM64 modules`,
+              percent: Math.min(96, pct),
+              modules: moduleProgress,
+            });
+          }
+          return res.instance;
+        }),
+      );
+      if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
       const trampInst = trampRes.instance;
       for (const entry of trampMeta.entries) {
@@ -4835,6 +5152,22 @@ export class EmulatorHost {
       this.#lastFrameTime = now;
 
       const pad = this.#hid.poll();
+      if (pad.homePressed) {
+        if (this.#gamepadHomeDownAtMs === null) {
+          this.#gamepadHomeDownAtMs = now;
+          this.#gamepadHomeLongFired = false;
+        } else if (!this.#gamepadHomeLongFired && now - this.#gamepadHomeDownAtMs >= 650) {
+          this.#gamepadHomeLongFired = true;
+          this.pressHomeLong();
+        }
+      } else if (this.#gamepadHomeDownAtMs !== null) {
+        const wasLong = this.#gamepadHomeLongFired;
+        this.#gamepadHomeDownAtMs = null;
+        this.#gamepadHomeLongFired = false;
+        if (!wasLong) {
+          this.pressHomeShort();
+        }
+      }
 
       if (this.#runMode === 'guest' && !this.#paused) {
         const fg = this.#getForegroundSlot();

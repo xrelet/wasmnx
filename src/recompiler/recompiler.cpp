@@ -56,77 +56,123 @@ std::string EscapeJson(std::string_view s) {
     return out;
 }
 
-std::string HexU64(u64 v) {
+void AppendU64Dec(std::string& out, u64 v) {
     char buf[24];
-    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
-    return buf;
+    int n = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v));
+    if (n > 0) out.append(buf, static_cast<size_t>(n));
 }
 
-std::string BuildMetadataJson(const loader::LoadedModule& mod,
-                              const RecompileOptions& opts,
-                              const RecompileResult& res) {
-    std::ostringstream os;
-    os << "{\"version\":1"
-       << ",\"calling_convention\":\"multivalue_x0_x3_sp\""
-       << ",\"module\":\"" << EscapeJson(mod.module_name) << "\""
-       << ",\"base_vaddr\":\"" << HexU64(opts.base_vaddr) << "\""
-       << ",\"memory_mode\":" << static_cast<u32>(opts.memory_mode)
-       << ",\"image_size\":" << (mod.virtual_size ? mod.virtual_size : mod.image.size())
-       << ",\"text_offset\":" << mod.text_offset
-       << ",\"text_size\":" << mod.text_size
-       << ",\"ro_offset\":" << mod.ro_offset
-       << ",\"ro_size\":" << mod.ro_size
-       << ",\"data_offset\":" << mod.data_offset
-       << ",\"data_size\":" << mod.data_size
-       << ",\"bss_offset\":" << mod.bss_offset
-       << ",\"bss_size\":" << mod.bss_size;
+void AppendHexU64(std::string& out, u64 v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    if (n > 0) out.append(buf, static_cast<size_t>(n));
+}
+
+std::string BuildMetadataJsonFromLifted(const loader::LoadedModule& mod,
+                                        const RecompileOptions& opts,
+                                        const LiftedModule& lifted,
+                                        const EmitStats& stats) {
+    const size_t fn_count = lifted.functions.size();
+    std::string out;
+    out.reserve(fn_count * (opts.compact_metadata ? 46 : 112) + 512);
+    out += "{\"version\":1,\"calling_convention\":\"multivalue_x0_x3_sp\",\"module\":\"";
+    out += EscapeJson(mod.module_name);
+    out += "\",\"base_vaddr\":\"";
+    AppendHexU64(out, opts.base_vaddr);
+    out += "\",\"memory_mode\":";
+    AppendU64Dec(out, static_cast<u32>(opts.memory_mode));
+    out += ",\"image_size\":";
+    AppendU64Dec(out, mod.virtual_size ? mod.virtual_size : mod.image.size());
+    out += ",\"text_offset\":";
+    AppendU64Dec(out, mod.text_offset);
+    out += ",\"text_size\":";
+    AppendU64Dec(out, mod.text_size);
+    out += ",\"ro_offset\":";
+    AppendU64Dec(out, mod.ro_offset);
+    out += ",\"ro_size\":";
+    AppendU64Dec(out, mod.ro_size);
+    out += ",\"data_offset\":";
+    AppendU64Dec(out, mod.data_offset);
+    out += ",\"data_size\":";
+    AppendU64Dec(out, mod.data_size);
+    out += ",\"bss_offset\":";
+    AppendU64Dec(out, mod.bss_offset);
+    out += ",\"bss_size\":";
+    AppendU64Dec(out, mod.bss_size);
 
     if (mod.nvn_bootstrap_loader_offset.has_value()) {
-        os << ",\"nvnBootstrapLoader\":\"" << HexU64(opts.base_vaddr + *mod.nvn_bootstrap_loader_offset) << "\"";
+        out += ",\"nvnBootstrapLoader\":\"";
+        AppendHexU64(out, opts.base_vaddr + *mod.nvn_bootstrap_loader_offset);
+        out += '"';
     }
     if (mod.static_nvn_detected) {
-        os << ",\"static_nvn_detected\":true";
+        out += ",\"static_nvn_detected\":true";
     }
     if (mod.nvn_private0_offset.has_value()) {
-        os << ",\"nvnPrivate0\":\"" << HexU64(opts.base_vaddr + *mod.nvn_private0_offset) << "\"";
+        out += ",\"nvnPrivate0\":\"";
+        AppendHexU64(out, opts.base_vaddr + *mod.nvn_private0_offset);
+        out += '"';
     }
 
-    os << ",\"stats\":{"
-       << "\"functions\":" << res.stats.total_functions
-       << ",\"interposed\":" << res.stats.interposed_functions
-       << ",\"blocks\":" << res.stats.total_blocks
-       << ",\"ir_insts\":" << res.stats.total_ir_insts
-       << ",\"fp_helper_calls\":" << res.stats.fp_helper_calls
-       << ",\"vec_helper_calls\":" << res.stats.vec_helper_calls
-       << "}";
+    out += ",\"stats\":{\"functions\":";
+    AppendU64Dec(out, stats.total_functions);
+    out += ",\"interposed\":";
+    AppendU64Dec(out, stats.interposed_functions);
+    out += ",\"blocks\":";
+    AppendU64Dec(out, stats.total_blocks);
+    out += ",\"ir_insts\":";
+    AppendU64Dec(out, stats.total_ir_insts);
+    out += ",\"fp_helper_calls\":";
+    AppendU64Dec(out, stats.fp_helper_calls);
+    out += ",\"vec_helper_calls\":";
+    AppendU64Dec(out, stats.vec_helper_calls);
+    out += "},\"functions\":[";
 
-    os << ",\"functions\":[";
-    for (size_t i = 0; i < res.functions.size(); ++i) {
-        const auto& f = res.functions[i];
-        if (i > 0) os << ',';
-        os << "{\"idx\":" << f.func_index
-           << ",\"wasm_idx\":" << f.wasm_func_index
-           << ",\"offset\":" << f.offset
-           << ",\"vaddr\":\"" << HexU64(f.vaddr) << "\""
-           << ",\"export\":\"" << EscapeJson(f.export_name) << "\""
-           << ",\"dispatch_export\":\"" << EscapeJson(f.dispatch_export) << "\"";
-        if (!f.symbol_name.empty()) {
-            os << ",\"symbol\":\"" << EscapeJson(f.symbol_name) << "\"";
+    for (size_t i = 0; i < fn_count; ++i) {
+        const auto& fn = lifted.functions[i];
+        if (i > 0) out.push_back(',');
+        if (opts.compact_metadata) {
+            out += "{\"vaddr\":\"";
+            AppendHexU64(out, fn.vaddr);
+            out += "\",\"dispatch_export\":\"";
+            out += fn.dispatch_export;
+            out += "\"}";
+        } else {
+            out += "{\"idx\":";
+            AppendU64Dec(out, fn.func_index);
+            out += ",\"wasm_idx\":";
+            AppendU64Dec(out, static_cast<u32>(abi::HostImport::Count) + fn.func_index);
+            out += ",\"offset\":";
+            AppendU64Dec(out, fn.offset);
+            out += ",\"vaddr\":\"";
+            AppendHexU64(out, fn.vaddr);
+            out += "\",\"export\":\"";
+            out += EscapeJson(fn.export_name);
+            out += "\",\"dispatch_export\":\"";
+            out += EscapeJson(fn.dispatch_export);
+            out += '"';
+            if (!fn.symbol_name.empty()) {
+                out += ",\"symbol\":\"";
+                out += EscapeJson(fn.symbol_name);
+                out += '"';
+            }
+            out += ",\"blocks\":";
+            AppendU64Dec(out, fn.lifted_block_count ? fn.lifted_block_count
+                                                    : static_cast<u32>(fn.blocks.size()));
+            if (fn.is_interposed) {
+                out += ",\"interposed\":true,\"hook_id\":";
+                AppendU64Dec(out, fn.hook_id);
+            }
+            out.push_back('}');
         }
-        os << ",\"blocks\":" << f.block_count;
-        if (f.is_interposed) {
-            os << ",\"interposed\":true,\"hook_id\":" << f.hook_id;
-        }
-        os << '}';
     }
-    os << "]}";
-    return os.str();
+    out += "]}";
+    return out;
 }
 
-}  // namespace
-
-RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
-                                      const RecompileOptions& opts) {
+RecompileResult RecompileLoadedModuleImpl(loader::LoadedModule& mod,
+                                          const RecompileOptions& opts,
+                                          bool consume_mod) {
     RecompileResult res;
     res.module_name = mod.module_name;
     res.image_size  = mod.virtual_size ? mod.virtual_size : mod.image.size();
@@ -206,38 +252,67 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
     emit_opts.memory_mode = opts.memory_mode;
     emit_opts.dispatch_base_slot = opts.dispatch_base_slot;
     emit_opts.export_symbol_names = opts.export_symbol_names;
+    emit_opts.emit_thin_entry_wrappers = opts.emit_thin_entry_wrappers;
 
     wasm::ModuleWriter writer = EmitWasmModuleWriterStreaming(
         lifted, emit_opts,
         [&](LiftedFunction& fn) { LiftSingleFunction(mod, lifted, fn, cfg_opts); },
         &res.stats);
 
-    res.functions.reserve(lifted.functions.size());
-    for (const auto& fn : lifted.functions) {
-        RecompiledFunctionMeta m;
-        m.func_index      = fn.func_index;
-        m.wasm_func_index = static_cast<u32>(abi::HostImport::Count) + fn.func_index;
-        m.offset          = fn.offset;
-        m.vaddr           = fn.vaddr;
-        m.export_name     = fn.export_name;
-        m.dispatch_export = fn.dispatch_export;
-        m.symbol_name     = fn.symbol_name;
-        m.block_count     = fn.lifted_block_count ? fn.lifted_block_count : static_cast<u32>(fn.blocks.size());
-        m.is_interposed   = fn.is_interposed;
-        m.hook_id         = fn.hook_id;
-        res.functions.push_back(std::move(m));
+    // Release the large decompressed NSO image and symbol table as soon as code emission finishes.
+    if (consume_mod) {
+        mod.image.clear();
+        mod.image.shrink_to_fit();
+        mod.symbols.clear();
+        mod.symbols.shrink_to_fit();
     }
 
-    res.metadata_json = BuildMetadataJson(mod, opts, res);
+    res.metadata_json = BuildMetadataJsonFromLifted(mod, opts, lifted, res.stats);
+
+    if (!opts.compact_metadata) {
+        res.functions.reserve(lifted.functions.size());
+        for (auto& fn : lifted.functions) {
+            RecompiledFunctionMeta m;
+            m.func_index      = fn.func_index;
+            m.wasm_func_index = static_cast<u32>(abi::HostImport::Count) + fn.func_index;
+            m.offset          = fn.offset;
+            m.vaddr           = fn.vaddr;
+            m.export_name     = std::move(fn.export_name);
+            m.dispatch_export = std::move(fn.dispatch_export);
+            m.symbol_name     = std::move(fn.symbol_name);
+            m.block_count     = fn.lifted_block_count ? fn.lifted_block_count
+                                                      : static_cast<u32>(fn.blocks.size());
+            m.is_interposed   = fn.is_interposed;
+            m.hook_id         = fn.hook_id;
+            res.functions.push_back(std::move(m));
+        }
+    }
+
+    // Free CFG structures before assembling the final contiguous WASM binary.
+    lifted.functions.clear();
+    lifted.functions.shrink_to_fit();
+    std::unordered_map<VAddr, u32>{}.swap(lifted.vaddr_to_func);
 
     if (opts.embed_metadata_section) {
         std::vector<u8> meta_bytes(res.metadata_json.begin(), res.metadata_json.end());
         writer.AddCustomSection("wasmnx.meta", std::move(meta_bytes));
     }
 
-    res.wasm_binary = writer.Finish();
+    res.wasm_binary = writer.TakeBinary();
     res.ok = true;
     return res;
+}
+
+}  // namespace
+
+RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
+                                      const RecompileOptions& opts) {
+    return RecompileLoadedModuleImpl(const_cast<loader::LoadedModule&>(mod), opts, false);
+}
+
+RecompileResult RecompileLoadedModuleConsume(loader::LoadedModule&& mod,
+                                             const RecompileOptions& opts) {
+    return RecompileLoadedModuleImpl(mod, opts, true);
 }
 
 RecompileResult RecompileNso(std::span<const u8> nso_bytes,

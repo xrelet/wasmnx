@@ -1,6 +1,6 @@
-const INITIAL_PRIME_FRAMES = 1536; // ~32.0 ms initial jitter cushion at 48 kHz
-const REPRIME_FRAMES = 512;        // ~10.7 ms fast recovery after any underrun
-const FADE_IN_FRAMES = 32;         // ~0.67 ms smooth fade-in prevents click after silence
+const INITIAL_PRIME_FRAMES = 3072; // ~64.0 ms initial jitter cushion at 48 kHz
+const REPRIME_FRAMES = 2560;       // ~53.3 ms (>3 full 60 Hz frames) prevents underrun sawtooth
+const FADE_IN_FRAMES = 48;         // ~1.0 ms smooth fade-in prevents click after silence
 
 class WasmnxAudrenProcessor extends AudioWorkletProcessor {
   #ctrl;

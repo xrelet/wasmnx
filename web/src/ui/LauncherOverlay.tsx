@@ -290,6 +290,13 @@ export function LauncherOverlay({
                       >
                         {record.status === 'inserted' ? 'Inserted' : 'Not Inserted'}
                       </span>
+                      {record.displayVersion && (
+                        <span class="vgc-ver-tag">
+                          {/^[0-9]/.test(record.displayVersion)
+                            ? `v${record.displayVersion}`
+                            : record.displayVersion}
+                        </span>
+                      )}
                       {record.updateFileName && (
                         <span class="vgc-update-tag">+ Update</span>
                       )}
@@ -339,8 +346,8 @@ export function LauncherOverlay({
                   vault.firmwarePersisted ? 'is-ready' : 'is-muted'
                 }`}
               >
-                {vault.firmwarePersisted && vault.firmwareFileName
-                  ? `${vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
+                {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
+                  ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
                   : 'Optional'}
               </span>
             </div>

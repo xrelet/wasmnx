@@ -353,30 +353,100 @@ export function expandUnormToSwizzledRgba8(
 ): Uint8Array {
   const out = new Uint8Array(width * height * 4);
   const [sr, sg, sb, sa] = swizzle;
+  const srcLen = src.byteLength;
+  const rowSpan = width * channels;
+
+  // Fast path for 4-channel RGBA/BGRA swizzles (e.g. RGBX/BGRX framebuffer uploads every frame)
+  if (channels === 4) {
+    // Common case: R/G/B pass-through (or B/G/R swap) with constant opaque alpha (sa === 1) or alpha pass-through (sa === 5)
+    const fastRgbaOpaque = !isBgra && sr === 2 && sg === 3 && sb === 4 && (sa === 1 || sa === 5);
+    const fastBgraOpaque = isBgra && sr === 2 && sg === 3 && sb === 4 && (sa === 1 || sa === 5);
+    if (fastRgbaOpaque || fastBgraOpaque) {
+      const forceAlpha = sa === 1;
+      for (let y = 0; y < height; y += 1) {
+        const rowOff = y * bytesPerRow;
+        if (rowOff + rowSpan > srcLen) break;
+        let s = rowOff;
+        let d = y * width * 4;
+        const dEnd = d + width * 4;
+        if (fastRgbaOpaque) {
+          if (forceAlpha) {
+            for (; d < dEnd; d += 4, s += 4) {
+              out[d] = src[s]!;
+              out[d + 1] = src[s + 1]!;
+              out[d + 2] = src[s + 2]!;
+              out[d + 3] = 255;
+            }
+          } else {
+            out.set(src.subarray(rowOff, rowOff + width * 4), d);
+          }
+        } else {
+          if (forceAlpha) {
+            for (; d < dEnd; d += 4, s += 4) {
+              out[d] = src[s + 2]!;
+              out[d + 1] = src[s + 1]!;
+              out[d + 2] = src[s]!;
+              out[d + 3] = 255;
+            }
+          } else {
+            for (; d < dEnd; d += 4, s += 4) {
+              out[d] = src[s + 2]!;
+              out[d + 1] = src[s + 1]!;
+              out[d + 2] = src[s]!;
+              out[d + 3] = src[s + 3]!;
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    // General 4-channel swizzle with pre-mapped channel indices (-1 = 0, -2 = 255, 0..3 = src offset)
+    const mapIdx = (sel: number): number => {
+      if (sel === 0) return -1;
+      if (sel === 1) return -2;
+      if (isBgra) {
+        if (sel === 2) return 2;
+        if (sel === 3) return 1;
+        if (sel === 4) return 0;
+        return 3;
+      }
+      return sel - 2;
+    };
+    const ir = mapIdx(sr);
+    const ig = mapIdx(sg);
+    const ib = mapIdx(sb);
+    const ia = mapIdx(sa);
+    for (let y = 0; y < height; y += 1) {
+      const rowOff = y * bytesPerRow;
+      if (rowOff + rowSpan > srcLen) break;
+      let s = rowOff;
+      let d = y * width * 4;
+      const dEnd = d + width * 4;
+      for (; d < dEnd; d += 4, s += 4) {
+        out[d] = ir >= 0 ? src[s + ir]! : ir === -2 ? 255 : 0;
+        out[d + 1] = ig >= 0 ? src[s + ig]! : ig === -2 ? 255 : 0;
+        out[d + 2] = ib >= 0 ? src[s + ib]! : ib === -2 ? 255 : 0;
+        out[d + 3] = ia >= 0 ? src[s + ia]! : ia === -2 ? 255 : 0;
+      }
+    }
+    return out;
+  }
+
   for (let y = 0; y < height; y += 1) {
     const rowOff = y * bytesPerRow;
     for (let x = 0; x < width; x += 1) {
       const s = rowOff + x * channels;
       let r = 0;
       let g = 0;
-      let b = 0;
-      let a = 255;
-      if (s + channels <= src.byteLength) {
+      const b = 0;
+      const a = 255;
+      if (s + channels <= srcLen) {
         if (channels === 1) {
           r = src[s]!;
-        } else if (channels === 2) {
-          r = src[s]!;
-          g = src[s + 1]!;
-        } else if (isBgra) {
-          b = src[s]!;
-          g = src[s + 1]!;
-          r = src[s + 2]!;
-          a = src[s + 3]!;
         } else {
           r = src[s]!;
           g = src[s + 1]!;
-          b = src[s + 2]!;
-          a = src[s + 3]!;
         }
       }
       const d = (y * width + x) * 4;

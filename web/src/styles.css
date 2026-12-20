@@ -681,6 +681,12 @@ body {
   color: var(--status-muted-text);
 }
 
+.vgc-ver-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
 .vgc-update-tag {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -827,9 +833,32 @@ body {
 
 .boot-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.boot-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.boot-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.boot-title-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .boot-title {
@@ -838,6 +867,14 @@ body {
   font-weight: 600;
   color: var(--text-primary);
   word-break: break-word;
+}
+
+.boot-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .boot-elapsed {

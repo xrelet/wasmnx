@@ -1,4 +1,4 @@
-export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v9';
+export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v11';
 
 export interface AotCacheEntryMeta {
   cacheKey: string;
