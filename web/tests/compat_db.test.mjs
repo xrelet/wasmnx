@@ -1,0 +1,38 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { lookupTitleCompat } from '../src/runtime/compat_db.ts';
+
+test('lookupTitleCompat classifies playable, glitches, broken, and untested title IDs', () => {
+  for (const tid of [
+    '01009AA000FAA000',
+    '0100554023408000',
+    '0100A55003B5C000',
+    '0100E3C016D4E000',
+  ]) {
+    const entry = lookupTitleCompat(tid);
+    assert.ok(entry, `expected playable entry for ${tid}`);
+    assert.equal(entry.status, 'playable');
+  }
+
+  const celeste = lookupTitleCompat('01002b30028f6000');
+  assert.ok(celeste);
+  assert.equal(celeste.status, 'glitches');
+
+  for (const tid of [
+    '010042D022AEA000',
+    '0100C2500FC20000',
+    '010003F003A34000',
+    '0100187003A36000',
+    '0100F43008C44000',
+  ]) {
+    const entry = lookupTitleCompat(`0x${tid.toLowerCase()}`);
+    assert.ok(entry, `expected broken entry for ${tid}`);
+    assert.equal(entry.status, 'broken');
+  }
+
+  assert.equal(lookupTitleCompat('0100000000001000'), null);
+  assert.equal(lookupTitleCompat('0100DEADBEEF0000'), null);
+  assert.equal(lookupTitleCompat(''), null);
+  assert.equal(lookupTitleCompat(null), null);
+});

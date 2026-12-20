@@ -3092,6 +3092,35 @@ body {
   font-weight: 600;
 }
 
+.sys-vgc-compat {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid rgba(18, 18, 18, 0.88);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+.sys-vgc-compat.is-playable {
+  background: #198045;
+  color: #ffffff;
+}
+
+.sys-vgc-compat.is-glitches {
+  background: #e6a117;
+  color: #161616;
+}
+
+.sys-vgc-compat.is-broken {
+  background: #d12c39;
+  color: #ffffff;
+}
+
 .sys-vgc-info {
   display: flex;
   flex-direction: column;

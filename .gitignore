@@ -6,6 +6,7 @@ build-*/
 *.js
 !web/public/audio/audren_worklet.js
 !web/public/sw.js
+!web/src/runtime/compat_list.js
 web/public/wasm/
 *.mjs.map
 node_modules/

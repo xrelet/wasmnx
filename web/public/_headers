@@ -4,9 +4,11 @@
   Cross-Origin-Resource-Policy: same-origin
 
 /og-banner.png
+  ! Cross-Origin-Resource-Policy
   Cross-Origin-Resource-Policy: cross-origin
 
 /icons/*
+  ! Cross-Origin-Resource-Policy
   Cross-Origin-Resource-Policy: cross-origin
 
 /sw.js

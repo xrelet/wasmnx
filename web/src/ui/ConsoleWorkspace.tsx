@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
+import { lookupTitleCompat, type CompatStatus } from '../runtime/compat_db';
 import {
   SYSTEM_APPLETS,
   type SystemSettingsPatch,
@@ -165,6 +166,45 @@ export interface ConsoleWorkspaceProps {
   onInstallPwa: () => void;
   onUpdateSettings: (patch: SystemSettingsPatch) => void;
   onResetSettings: () => void;
+}
+
+function CompatBadgeIcon({ status }: { status: CompatStatus }) {
+  if (status === 'playable') {
+    return (
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M3.2 8.4L6.4 11.6L12.8 4.8"
+          stroke="currentColor"
+          stroke-width="2.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (status === 'glitches') {
+    return (
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M8 3.6V9.2"
+          stroke="currentColor"
+          stroke-width="2.4"
+          stroke-linecap="round"
+        />
+        <circle cx="8" cy="12.3" r="1.35" fill="currentColor" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+        stroke="currentColor"
+        stroke-width="2.3"
+        stroke-linecap="round"
+      />
+    </svg>
+  );
 }
 
 export function ConsoleWorkspace({
@@ -646,6 +686,7 @@ export function ConsoleWorkspace({
 
                     {filteredTitles.map((record: VgcTitleRecord) => {
                       const playedLabel = formatRelativePlayed(record.lastPlayedMs);
+                      const compat = lookupTitleCompat(record.titleId);
                       const verLabel = record.displayVersion
                         ? /^[0-9]/.test(record.displayVersion)
                           ? `v${record.displayVersion}`
@@ -662,6 +703,10 @@ export function ConsoleWorkspace({
                       if (record.updateFileName) {
                         subParts.push('+ Update');
                       }
+                      const baseTitle =
+                        record.status === 'inserted'
+                          ? `Launch ${record.name}`
+                          : `${record.name} is not inserted. Remount Game Folder to launch.`;
                       return (
                         <button
                           key={record.titleId}
@@ -670,12 +715,9 @@ export function ConsoleWorkspace({
                           class={`sys-vgc-tile ${record.status === 'ejected' ? 'is-ejected' : ''}`.trim()}
                           data-title-id={record.titleId}
                           data-status={record.status}
+                          data-compat={compat?.status}
                           disabled={record.status !== 'inserted' || bootActive}
-                          title={
-                            record.status === 'inserted'
-                              ? `Launch ${record.name}`
-                              : `${record.name} is not inserted. Remount Game Folder to launch.`
-                          }
+                          title={compat ? `${baseTitle} (${compat.description})` : baseTitle}
                           onClick={() => {
                             closeIfModal();
                             onBootVgcTitle(record.titleId);
@@ -691,6 +733,15 @@ export function ConsoleWorkspace({
                             ) : (
                               <span class="sys-vgc-mono">
                                 {getTitleMonogram(record.name, record.titleId)}
+                              </span>
+                            )}
+                            {compat && (
+                              <span
+                                class={`sys-vgc-compat is-${compat.status}`}
+                                title={compat.description}
+                                aria-label={compat.description}
+                              >
+                                <CompatBadgeIcon status={compat.status} />
                               </span>
                             )}
                             {verLabel && <span class="sys-vgc-ver">{verLabel}</span>}
