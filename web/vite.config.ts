@@ -1,4 +1,5 @@
 import { defineConfig, type Plugin } from 'vite';
+import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
 
 function crossOriginIsolationPlugin(): Plugin {
   const applyHeaders = (
@@ -26,12 +27,15 @@ function crossOriginIsolationPlugin(): Plugin {
   };
 }
 
+const httpsOptions = loadOrCreateDevHttpsOptions();
+
 export default defineConfig({
   plugins: [crossOriginIsolationPlugin()],
   server: {
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
+    ...(httpsOptions ? { https: httpsOptions } : {}),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -41,6 +45,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 4173,
     strictPort: true,
+    ...(httpsOptions ? { https: httpsOptions } : {}),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',

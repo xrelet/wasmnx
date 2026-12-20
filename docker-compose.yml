@@ -5,6 +5,10 @@ services:
       dockerfile: Dockerfile
     ports:
       - "${WASMNX_DEV_BIND:-127.0.0.1}:5173:5173"
+    volumes:
+      - ./.certs:/workspace/.certs
     environment:
       NODE_ENV: development
+      WASMNX_CERT_DIR: /workspace/.certs
+      WASMNX_TLS_SANS: ${WASMNX_TLS_SANS:-}
     restart: unless-stopped
