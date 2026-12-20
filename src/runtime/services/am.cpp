@@ -1475,8 +1475,11 @@ public:
                 ctx.resp.Push<i32>(1);
                 return svc_result::kSuccess;
             }
-            case 18: {  // GetNextReturnDestinationAppletId -> u32
-                ctx.resp.Push<u32>(services_.CallerAppletId());
+            case 18: {  // GetNextReturnDestinationAppletId / AppletIdentityInfo (16B)
+                AppletIdentityInfo dest{};
+                dest.applet_id = services_.CallerAppletId();
+                dest.application_id = services_.CallerProgramId();
+                ctx.resp.Push(dest);
                 return svc_result::kSuccess;
             }
             case 19: {  // GetDesirableKeyboardLayout -> u32
@@ -1533,6 +1536,10 @@ public:
                 ctx.resp.Push<u8>(uids.empty() ? 0u : 1u);
                 ctx.resp.PushZero(3);
                 ctx.resp.Push<i32>(static_cast<i32>(n));
+                return svc_result::kSuccess;
+            }
+            case 160: {  // FW 19+ 8-byte applet self info query
+                ctx.resp.Push<u64>(0);
                 return svc_result::kSuccess;
             }
             default:

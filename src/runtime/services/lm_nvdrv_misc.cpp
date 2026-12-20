@@ -581,50 +581,112 @@ private:
     const char* name_;
 };
 
+class NifmNetworkProfileService final : public IService {
+public:
+    explicit NifmNetworkProfileService(std::array<u8, 16> uuid) : uuid_(uuid) {}
+    const char* Name() const override { return "nifm::INetworkProfile"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // Update(InPointer 0x17C) -> Uuid(16B)
+            case 1:  // PersistOld(Uuid) -> Uuid(16B)
+            case 2:  // Persist -> Uuid(16B)
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uuid_.begin(), uuid_.end());
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    std::array<u8, 16> uuid_{};
+};
+
 class NifmRequestService final : public IService {
 public:
-    NifmRequestService()
-        : event1_(KEventPair::Create(false)),
+    explicit NifmRequestService(u32 preset = 2u)
+        : preset_(preset),
+          event1_(KEventPair::Create(false)),
           event2_(KEventPair::Create(false)) {}
 
     const char* Name() const override { return "nifm::IRequest"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0: {  // GetRequestState -> u32 (1 = Error/Unaccepted, 3 = Accepted)
-                ctx.resp.Push<u32>(1);
+            case 0: {  // GetRequestState -> u32 (1 = Error/Unaccepted, 2 = OnHold, 3 = Accepted)
+                ctx.resp.Push<u32>(state_);
                 return svc_result::kSuccess;
             }
             case 1: {  // GetResult
-                return svc_result::kSuccess;
+                return result_;
             }
             case 2: {  // GetSystemEventReadableHandles -> (CopyHandle ev1, CopyHandle ev2)
                 Result r = ctx.PushCopyHandle(event1_.readable);
                 if (r.IsFailure()) return r;
                 return ctx.PushCopyHandle(event2_.readable);
             }
-            case 3:  // Cancel
-            case 4:  // Submit
-            case 5:  // SetRequirement
-            case 6:  // SetRequirementPreset
-            case 8:  // SetKeptInSleep
-            case 9:  // RegisterSocketDescriptor
-            case 10: // UnregisterSocketDescriptor
-            case 11: // SetConnectionConfirmationOption
-            case 12: // SetPersistent
-            case 13: // SetInstant
-            case 14: // SetSustainable
-            case 15: // SetRawPriority
-            case 16: // SetGreedy
-            case 17: // SetSharable
-            case 18: // SetRequirementByRevision
-            case 21: // SubmitAndWait
-                if (ctx.req.command_id == 4 || ctx.req.command_id == 21) {
-                    if (event1_.writable) event1_.writable->Signal();
-                }
+            case 3: {  // Cancel
+                state_ = 1u;
+                result_ = Result{110, 112};  // NifmResult::Canceled
+                if (event1_.writable) event1_.writable->Signal();
                 return svc_result::kSuccess;
-            case 20: {  // GetAppletInfo
+            }
+            case 4: {  // Submit
+                // Scan, local, and None presets succeed immediately so Wi-Fi scanning works;
+                // Internet presets fail immediately with NetworkNotFound (never stall in OnHold).
+                const bool is_internet_preset =
+                    (preset_ == 0u || preset_ == 1u || preset_ == 3u ||
+                     (preset_ >= 6u && preset_ <= 10u) || preset_ == 15u || preset_ == 16u);
+                if (!is_internet_preset) {
+                    state_ = 3u;  // Accepted
+                    result_ = svc_result::kSuccess;
+                } else {
+                    state_ = 1u;  // Error / Unaccepted
+                    result_ = Result{110, 1100};  // NifmResult::NetworkNotFound
+                }
+                if (event1_.writable) event1_.writable->Signal();
+                return svc_result::kSuccess;
+            }
+            case 6: {  // SetRequirementPreset(u32 preset)
+                preset_ = ctx.req.ReadArgOr<u32>(0, preset_);
+                return svc_result::kSuccess;
+            }
+            case 5:   // SetRequirement
+            case 8:   // SetPriority
+            case 9:   // SetNetworkProfileId
+            case 10:  // SetRejectable
+            case 11:  // SetConnectionConfirmationOption
+            case 12:  // SetPersistent
+            case 13:  // SetInstant
+            case 14:  // SetSustainable
+            case 15:  // SetRawPriority
+            case 16:  // SetGreedy
+            case 17:  // SetSharable
+            case 18:  // SetRequirementByRevision
+            case 23:  // SetKeptInSleep
+            case 24:  // RegisterSocketDescriptor
+            case 25:  // UnregisterSocketDescriptor
+                return svc_result::kSuccess;
+            case 20: {  // GetRevision -> u32
                 ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 21: {  // GetAppletInfo(u32 theme_color, OutMapAlias) -> ErrorHandlingFailure when offline
+                return Result{110, 180};  // NifmResult::ErrorHandlingFailure
+            }
+            case 22: {  // GetAdditionalInfo(OutAutoSelect 0x410B) -> u32 size
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 26: {  // GetNetworkAccessStatus (FW 21.0+) -> OutPointer 0x100B
+                std::array<u8, 0x100> status{};
+                if (ctx.OutPointerSize(0) > 0) {
+                    ctx.WriteOutPointer(status.data(),
+                                        std::min<std::size_t>(status.size(), static_cast<std::size_t>(ctx.OutPointerSize(0))), 0);
+                } else if (ctx.OutAutoBufferSize(0) > 0) {
+                    ctx.WriteOutAutoBuffer(status.data(),
+                                           std::min<std::size_t>(status.size(), static_cast<std::size_t>(ctx.OutAutoBufferSize(0))), 0);
+                }
                 return svc_result::kSuccess;
             }
             default:
@@ -633,6 +695,9 @@ public:
     }
 
 private:
+    u32 preset_ = 2u;
+    u32 state_ = 1u;  // 1 = NotSubmitted / Error
+    Result result_{110, 101};
     KEventPair event1_;
     KEventPair event2_;
 };
@@ -652,6 +717,7 @@ public:
                 return svc_result::kSuccess;
             case 2:  // GetResult
             case 4:  // SetChannels
+            case 5:  // Cancel
                 return svc_result::kSuccess;
             case 3:  // GetSystemEventReadableHandle -> CopyHandle (signaled)
                 return ctx.PushCopyHandle(done_event_.readable);
@@ -666,6 +732,7 @@ private:
 
 class NifmGeneralService final : public IService {
 public:
+    NifmGeneralService() : telemetry_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "nifm::IGeneralService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -683,55 +750,130 @@ public:
             }
             case 2:  // CreateScanRequest -> IScanRequest
                 return ctx.PushInterface(std::make_shared<NifmScanRequestService>());
-            case 4:  // CreateRequest -> IRequest
-                return ctx.PushInterface(std::make_shared<NifmRequestService>());
-            case 6: {  // EnumerateNetworkInterfaces -> (i32 count = 1, OutBuf NetworkInterface[0x3F0])
-                constexpr std::size_t kEntrySz = 0x3F0;
-                const u64 cap = ctx.OutAutoBufferSize(0);
-                if (cap > 0) {
-                    std::vector<u8> entry(kEntrySz, 0);
-                    const u32 iface_type = 1u;  // Wi-Fi
-                    const u32 iface_flags = 1u;
-                    std::memcpy(entry.data() + 0x00, &iface_type, sizeof(iface_type));
-                    std::memcpy(entry.data() + 0x04, &iface_flags, sizeof(iface_flags));
-                    static constexpr char kName[] = "wlan0";
-                    std::memcpy(entry.data() + 0x2E0, kName, sizeof(kName));
-                    ctx.WriteOutAutoBuffer(entry.data(),
-                                           std::min<std::size_t>(entry.size(), static_cast<std::size_t>(cap)), 0);
+            case 4: {  // CreateRequest(u32 preset) -> IRequest
+                const u32 preset = ctx.req.ReadArgOr<u32>(0, 2u);
+                return ctx.PushInterface(std::make_shared<NifmRequestService>(preset));
+            }
+            case 5:   // GetCurrentNetworkProfile -> NotConnected when offline
+            case 15:  // GetCurrentIpConfigInfo -> NotConnected when offline
+            case 36:  // GetCurrentAccessPoint -> NotConnected when offline
+                return Result{110, 106};  // NifmResult::NotConnected
+            case 6: {  // EnumerateNetworkInterfaces(u32 filter) -> (i32 count, OutAutoSelect 8B SfNetworkInterfaceInfo[])
+                const u32 filter = ctx.req.ReadArgOr<u32>(0, 0u);
+                if (filter == 2u) {
+                    // Ethernet only -> none available
+                    ctx.resp.Push<i32>(0);
+                    return svc_result::kSuccess;
                 }
-                ctx.resp.Push<i32>(1);
+                // FW 23.6.0 SfNetworkInterfaceInfo (8B): [0]=type(1=Wi-Fi), [1..6]=MAC, [7]=available(1)
+                const std::array<u8, 8> wifi_iface{1u, 0x02u, 0x57u, 0x4Eu, 0x58u, 0x00u, 0x01u, 1u};
+                const u64 cap = ctx.OutAutoBufferSize(0);
+                if (cap >= wifi_iface.size()) {
+                    ctx.WriteOutAutoBuffer(wifi_iface.data(), wifi_iface.size(), 0);
+                    ctx.resp.Push<i32>(1);
+                } else {
+                    ctx.resp.Push<i32>(0);
+                }
                 return svc_result::kSuccess;
             }
             case 7:   // EnumerateNetworkProfiles -> i32(0)
             case 11:  // GetScanData -> i32(0)
-            case 38:  // GetScanData2 -> i32(0)
+            case 35:  // GetScanData V2 -> i32(0)
+            case 38:  // GetAllowedChannels -> i32(0)
+            case 47:  // GetScanData V3 (FW 19.0+/23.6.0) -> i32(0)
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
-            case 12: // GetCurrentIpAddress -> 127.0.0.1
+            case 8: {  // GetNetworkProfile(Uuid 16B) -> OutPointer 0x17CB
+                return Result{110, 106};
+            }
+            case 9: {  // SetNetworkProfile(InPointer 0x17CB) -> Uuid(16B)
+                auto in = ctx.ReadInPointer(0);
+                if (in.empty()) in = ctx.ReadInAutoBuffer(0);
+                std::array<u8, 16> uuid = MakeProfileUuid(in);
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uuid.begin(), uuid.end());
+                return svc_result::kSuccess;
+            }
+            case 10:  // RemoveNetworkProfile(Uuid)
+            case 19:  // SetEthernetCommunicationEnabled(bool)
+            case 33:  // ConfirmSystemAvailability
+                return svc_result::kSuccess;
+            case 12:  // GetCurrentIpAddress -> 127.0.0.1
                 ctx.resp.Push<u32>(0x0100007Fu);
                 return svc_result::kSuccess;
-            case 16: // SetWirelessCommunicationEnabled(bool)
+            case 14: {  // CreateTemporaryNetworkProfile(InPointer 0x17CB) -> (Uuid 16B, INetworkProfile)
+                auto in = ctx.ReadInPointer(0);
+                if (in.empty()) in = ctx.ReadInAutoBuffer(0);
+                std::array<u8, 16> uuid = MakeProfileUuid(in);
+                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uuid.begin(), uuid.end());
+                return ctx.PushInterface(std::make_shared<NifmNetworkProfileService>(uuid));
+            }
+            case 16:  // SetWirelessCommunicationEnabled(bool)
                 wireless_enabled_ = (ctx.req.ReadArgOr<u8>(0, 1) != 0);
                 return svc_result::kSuccess;
-            case 17: // IsWirelessCommunicationEnabled -> bool (true = Airplane Mode OFF!)
+            case 17:  // IsWirelessCommunicationEnabled -> bool (true = Airplane Mode OFF!)
                 ctx.resp.Push<u8>(wireless_enabled_ ? 1u : 0u);
                 return svc_result::kSuccess;
-            case 18: { // GetInternetConnectionStatus -> offline state so starter offers "Set Up Later"
+            case 18: {  // GetInternetConnectionStatus -> offline state so starter offers "Set Up Later"
                 struct ConnStatus { u8 type; u8 bars; u8 state; u8 pad; };
                 ctx.resp.Push(ConnStatus{0u, 0u, 0u, 0u});
                 return svc_result::kSuccess;
             }
-            case 20: // IsEthernetCommunicationEnabled -> false
-            case 21: // IsAnyInternetRequestAccepted -> false
+            case 20:  // IsEthernetCommunicationEnabled -> false
+            case 21:  // IsAnyInternetRequestAccepted -> false
+            case 22:  // IsAnyForegroundRequestAccepted -> false
+            case 44:  // IsWiredConnectionAvailable -> false
+            case 45:  // IsNetworkEmulationFeatureEnabled -> false
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
+            case 25:  // GetSsidListVersion -> 16B
+                ctx.resp.PushZero(16);
+                return svc_result::kSuccess;
+            case 27: {  // GetDefaultIpSetting -> OutPointer 0xC2B
+                std::array<u8, 0xC2> def_ip{};
+                def_ip[0x00] = 1u;  // ip_setting.is_automatic
+                def_ip[0x0D] = 1u;  // dns_setting.is_automatic
+                const u16 mtu = 1500u;
+                std::memcpy(def_ip.data() + 0xC0, &mtu, sizeof(mtu));
+                if (ctx.OutPointerSize(0) > 0) {
+                    ctx.WriteOutPointer(def_ip.data(),
+                                        std::min<std::size_t>(def_ip.size(), static_cast<std::size_t>(ctx.OutPointerSize(0))), 0);
+                } else if (ctx.OutAutoBufferSize(0) > 0) {
+                    ctx.WriteOutAutoBuffer(def_ip.data(),
+                                           std::min<std::size_t>(def_ip.size(), static_cast<std::size_t>(ctx.OutAutoBufferSize(0))), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 31:  // GetTelemetrySystemEventReadableHandle -> CopyHandle
+                return ctx.PushCopyHandle(telemetry_event_.readable);
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
+    std::array<u8, 16> MakeProfileUuid(const std::vector<u8>& in) {
+        std::array<u8, 16> uuid{};
+        if (in.size() >= 0xD2) {
+            std::memcpy(uuid.data(), in.data() + 0xC2, 16);
+        }
+        bool non_zero = false;
+        for (u8 b : uuid) {
+            if (b != 0) {
+                non_zero = true;
+                break;
+            }
+        }
+        if (!non_zero) {
+            const u64 id = ++next_profile_id_;
+            std::memcpy(uuid.data(), &id, sizeof(id));
+            uuid[15] = 0x57u;
+        }
+        return uuid;
+    }
+
     bool wireless_enabled_ = true;
+    u64 next_profile_id_ = 1;
+    KEventPair telemetry_event_;
 };
 
 class NifmStaticService final : public IService {

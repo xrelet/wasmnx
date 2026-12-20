@@ -2865,6 +2865,9 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
     kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
     kernel.RegisterService("nsd:u",    [&services]() { return std::make_shared<NsdManagerService>(services); });
+    if (services.AllowSystemAppletServices()) {
+        kernel.RegisterService("nsd:a", [&services]() { return std::make_shared<NsdManagerService>(services); });
+    }
     kernel.RegisterService("stpl:u",   []() { return std::make_shared<StplService>("stpl:u", false); });
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
