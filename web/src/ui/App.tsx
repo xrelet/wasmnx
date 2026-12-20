@@ -1034,7 +1034,6 @@ export function App() {
           ref={inputFilesRef}
           type="file"
           id="input-files"
-          accept=".nso,.nsp,.xci,.wasm,.keys,.txt,.zip"
           multiple
           hidden
           onChange={(event) => handleFileInputChange(event.currentTarget)}
@@ -1043,7 +1042,6 @@ export function App() {
           ref={inputKeysRef}
           type="file"
           id="input-keys"
-          accept=".keys,.txt"
           multiple
           hidden
           onChange={(event) => handleFileInputChange(event.currentTarget)}
@@ -1052,7 +1050,7 @@ export function App() {
           ref={inputFirmwareRef}
           type="file"
           id="input-firmware"
-          accept=".zip"
+          accept=".zip,application/zip,application/x-zip-compressed"
           hidden
           onChange={(event) => handleFileInputChange(event.currentTarget)}
         />
@@ -1067,7 +1065,6 @@ export function App() {
           type="file"
           id="input-folder"
           multiple
-          accept=".nsp,.xci"
           hidden
           onChange={(event) => handleFolderInputChange(event.currentTarget)}
         />
@@ -1075,7 +1072,6 @@ export function App() {
           ref={inputSaveZipRef}
           type="file"
           id="input-save-zip"
-          accept=".zip,.bin"
           multiple
           hidden
           onChange={(event) => handleSaveZipInputChange(event.currentTarget)}
