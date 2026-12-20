@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#181A1F"/>
+  <!-- Switch x WebAssembly emblem scaled cleanly inside the PWA maskable safe zone -->
+  <g transform="translate(256 256) scale(0.675) translate(-256 -256)">
+    <path d="M112 16H186A70 70 0 0 0 240 84.147V486A10 10 0 0 1 230 496H112A96 96 0 0 1 16 400V112A96 96 0 0 1 112 16Z" fill="#E60012"/>
+    <path d="M326 16H400A96 96 0 0 1 496 112V400A96 96 0 0 1 400 496H282A10 10 0 0 1 272 486V84.147A70 70 0 0 0 326 16Z" fill="#654FF0"/>
+    <circle cx="128" cy="176" r="48" fill="#FFFFFF"/>
+    <path d="M295.13 304L312.95 304L321.65 358.36L335.24 304L354.74 304L368.33 358.36L377.03 304L394.85 304L379.49 400L360.6 400L344.99 337.57L329.38 400L310.49 400Z" fill="#FFFFFF"/>
+    <path fill-rule="evenodd" d="M422.11 304L442.11 304L471.87 400L453.45 400L447.79 381.76L416.43 381.76L410.78 400L392.35 400Z M432.11 331.18L421.49 365.44L442.73 365.44Z" fill="#FFFFFF"/>
+  </g>
+</svg>

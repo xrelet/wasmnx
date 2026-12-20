@@ -5,14 +5,14 @@ build-*/
 *.wasm
 *.js
 !web/public/audio/audren_worklet.js
-!web/public/wasm/
-!web/public/wasm/*.wasm
-!web/public/wasm/*.mjs
+!web/public/sw.js
+web/public/wasm/
 *.mjs.map
 node_modules/
 dist/
 .env
 .certs/
+.wrangler/
 dev_captures/
 /docs/
 *.keys
