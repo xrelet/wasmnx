@@ -7,6 +7,7 @@ services:
       - "${WASMNX_DEV_BIND:-127.0.0.1}:5173:5173"
     volumes:
       - ./.certs:/workspace/.certs
+      - ./dev_captures:/workspace/dev_captures
     environment:
       NODE_ENV: development
       WASMNX_CERT_DIR: /workspace/.certs

@@ -372,3 +372,59 @@ test('TitleLibrary discovers Title ID from PFS0 .tik / .cnmt entries when filena
   assert.equal(rec.status, 'inserted');
   assert.equal(rec.cnmtBase64, bytesToBase64(cnmt));
 });
+
+test('TitleLibrary rejects update-only and DLC-only NSPs from single registration and folder listing', async () => {
+  const lib = new TitleLibrary();
+  await lib.init();
+
+  const updTid = '0100A55003B5C800';
+  const dlcTid = '0100A55003B5C001';
+  const updFile = makeFakeFile(
+    `Cave Story+ [${updTid}][v65536][UPD].nsp`,
+    buildSyntheticPfs0([{ name: 'patch.cnmt', data: makeRawCnmt(updTid, 65536, 0x81) }]).bytes,
+  );
+  const dlcFile = makeFakeFile(
+    `Cave Story+ DLC [${dlcTid}][v0].nsp`,
+    buildSyntheticPfs0([{ name: 'dlc.cnmt', data: makeRawCnmt(dlcTid, 0, 0x82) }]).bytes,
+  );
+  // Update NSP whose filename has NO [UPD] / 800 hint, only detected by encrypted .cnmt extractor
+  const disguisedUpdFile = makeFakeFile(
+    'mystery_patch.nsp',
+    buildSyntheticPfs0([{ name: 'opaque.nca', data: new Uint8Array(16) }]).bytes,
+  );
+
+  const inspUpd = await lib.inspectSingleNspFile(updFile);
+  assert.equal(inspUpd.isUpdate, true);
+  assert.equal(inspUpd.isDlc, false);
+  assert.equal(inspUpd.baseTitleId, '0100A55003B5C000');
+
+  const inspDlc = await lib.inspectSingleNspFile(dlcFile);
+  assert.equal(inspDlc.isUpdate, false);
+  assert.equal(inspDlc.isDlc, true);
+
+  // registerSingleLoadedNsp must reject update-only & DLC-only NSPs
+  assert.equal(await lib.registerSingleLoadedNsp(updFile), null);
+  assert.equal(await lib.registerSingleLoadedNsp(dlcFile), null);
+  assert.equal(
+    await lib.registerSingleLoadedNsp(disguisedUpdFile, null, async () => ({
+      titleId: '0100A55003B5C000',
+      rawTitleId: updTid,
+      isUpdate: true,
+      isDlc: false,
+      version: 65536,
+    })),
+    null,
+  );
+  assert.equal(lib.getTitles().length, 0);
+
+  // Mounting a folder containing only update + DLC (including disguised update) produces 0 inserted VGCs
+  const res = await lib.mountFileList([updFile, dlcFile, disguisedUpdFile], 'UpdatesOnly', async () => ({
+    titleId: '0100A55003B5C000',
+    rawTitleId: updTid,
+    isUpdate: true,
+    isDlc: false,
+    version: 65536,
+  }));
+  assert.equal(res.insertedCount, 0);
+  assert.equal(lib.getTitles().length, 0);
+});

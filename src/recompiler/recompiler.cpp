@@ -3,10 +3,34 @@
 
 #include <cstdio>
 #include <sstream>
+#include <unordered_set>
 
 namespace wasmnx::recompiler {
 
 namespace {
+
+std::optional<u32> FindEglGlesHookWithAlias(std::string_view name) {
+    if (auto hook = interpose::FindEglGlesHookId(name)) {
+        return hook;
+    }
+    constexpr std::string_view kSuffixes[] = {"OES", "EXT", "ARB", "KHR", "NV", "ANGLE", "APPLE"};
+    for (auto suf : kSuffixes) {
+        if (name.size() > suf.size() + 3 && name.ends_with(suf)) {
+            if (auto hook = interpose::FindEglGlesHookId(name.substr(0, name.size() - suf.size()))) {
+                return hook;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool IsEglSymbolName(std::string_view name) {
+    return name.size() > 3 && name.starts_with("egl") && name[3] >= 'A' && name[3] <= 'Z';
+}
+
+bool IsGlSymbolName(std::string_view name) {
+    return name.size() > 2 && name.starts_with("gl") && name[2] >= 'A' && name[2] <= 'Z';
+}
 
 std::string EscapeJson(std::string_view s) {
     std::string out;
@@ -125,16 +149,43 @@ RecompileResult RecompileLoadedModule(const loader::LoadedModule& mod,
 
     InterposeConfig effective_interpose = opts.interpose;
     if (effective_interpose.interpose_nvn) {
+        std::unordered_set<u64> hooked_offsets;
+        for (const auto& [off, _] : effective_interpose.offset_hooks) {
+            hooked_offsets.insert(off);
+        }
         if (mod.nvn_bootstrap_loader_offset.has_value()) {
             effective_interpose.offset_hooks.try_emplace(
                 *mod.nvn_bootstrap_loader_offset, abi::kHookNvnBootstrapLoader);
+            hooked_offsets.insert(*mod.nvn_bootstrap_loader_offset);
         }
+        bool exports_known_egl_gles = false;
         for (const auto& sym : mod.symbols) {
             if (sym.name.empty()) continue;
-            if (auto hook = interpose::FindEglGlesHookId(sym.name)) {
+            if (auto hook = FindEglGlesHookWithAlias(sym.name)) {
                 effective_interpose.custom_hooks.try_emplace(sym.name, *hook);
+                if (sym.IsDefined()) {
+                    exports_known_egl_gles = true;
+                    hooked_offsets.insert(sym.offset);
+                }
             } else if (auto vhook = interpose::FindVulkanHookId(sym.name)) {
                 effective_interpose.custom_hooks.try_emplace(sym.name, *vhook);
+                if (sym.IsDefined()) {
+                    hooked_offsets.insert(sym.offset);
+                }
+            }
+        }
+        if (exports_known_egl_gles) {
+            for (const auto& sym : mod.symbols) {
+                if (sym.name.empty() || !sym.IsDefined()) continue;
+                if (effective_interpose.custom_hooks.contains(sym.name)) continue;
+                if (hooked_offsets.contains(sym.offset)) continue;
+                if (IsEglSymbolName(sym.name)) {
+                    effective_interpose.custom_hooks.try_emplace(
+                        sym.name, interpose::kEglGlesNoopEglHookId);
+                } else if (IsGlSymbolName(sym.name)) {
+                    effective_interpose.custom_hooks.try_emplace(
+                        sym.name, interpose::kEglGlesNoopGlHookId);
+                }
             }
         }
     }

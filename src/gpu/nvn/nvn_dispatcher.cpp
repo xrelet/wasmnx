@@ -442,6 +442,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferSetRenderTargets", CommandBufferSetRenderTargets);
     NVN_FN("nvnCommandBufferSetViewport", CommandBufferSetViewport);
     NVN_FN("nvnCommandBufferSetViewports", CommandBufferSetViewports);
+    NVN_FN("nvnCommandBufferSetViewportSwizzles", CommandBufferSetViewportSwizzles);
     NVN_FN("nvnCommandBufferSetScissor", CommandBufferSetScissor);
     NVN_FN("nvnCommandBufferSetScissors", CommandBufferSetScissors);
     NVN_FN("nvnCommandBufferSetDepthRange", CommandBufferSetDepthRange);

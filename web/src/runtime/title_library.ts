@@ -20,6 +20,9 @@ export interface VgcTitleRecord {
 
 export interface ExtractedTitleMeta {
   titleId?: string;
+  rawTitleId?: string;
+  isUpdate?: boolean;
+  isDlc?: boolean;
   version?: number;
   name?: string;
   author?: string;
@@ -27,6 +30,16 @@ export interface ExtractedTitleMeta {
   cnmtBytes?: Uint8Array | null;
   nacpBytes?: Uint8Array | null;
   iconBytes?: Uint8Array | null;
+}
+
+export interface InspectedNspFile {
+  fileName: string;
+  rawTitleId: string | null;
+  baseTitleId: string | null;
+  isUpdate: boolean;
+  isDlc: boolean;
+  version: number;
+  nameHint: string;
 }
 
 export type NspMetadataExtractor = (
@@ -497,6 +510,7 @@ function formatVersionFallback(version: number): string {
 export class TitleLibrary {
   #db: IDBDatabase | null = null;
   #initPromise: Promise<void> | null = null;
+  #hydrated = false;
   #memTitles = new Map<string, VgcTitleRecord>();
   #memHandles = new Map<string, StoredFolderHandleRecord>();
 
@@ -511,21 +525,7 @@ export class TitleLibrary {
     extractor?: NspMetadataExtractor,
     onProgress?: (progress: LibraryScanProgress) => void,
   ): Promise<void> {
-    if (!this.#initPromise) {
-      this.#initPromise = this.#initStorage();
-    }
-    await this.#initPromise;
-
-    const storedTitles = await this.#readAllStoredTitles();
-    this.#records.clear();
-    for (const rec of storedTitles) {
-      // Until a folder is mounted/verified in this session, cached titles start as ejected.
-      const hydrated: VgcTitleRecord = {
-        ...rec,
-        status: 'ejected',
-      };
-      this.#records.set(hydrated.titleId, hydrated);
-    }
+    await this.#ensureInit();
 
     const savedFolder = await this.#readSavedFolderHandle();
     if (savedFolder) {
@@ -533,7 +533,7 @@ export class TitleLibrary {
       this.#savedFolderName = savedFolder.name;
 
       // Silent permission probe only (no user gesture required).
-      if (typeof savedFolder.handle.queryPermission === 'function') {
+      if (!this.#mountedFolderName && typeof savedFolder.handle.queryPermission === 'function') {
         try {
           const perm = await savedFolder.handle.queryPermission({ mode: 'read' });
           if (perm === 'granted') {
@@ -724,6 +724,23 @@ export class TitleLibrary {
     }
   }
 
+  async inspectSingleNspFile(file: File): Promise<InspectedNspFile> {
+    const candidate = await this.#inspectNspSource({
+      kind: 'file',
+      file,
+      name: file.name,
+    });
+    return {
+      fileName: file.name,
+      rawTitleId: candidate.rawTitleId,
+      baseTitleId: candidate.baseTitleId,
+      isUpdate: candidate.isUpdate,
+      isDlc: candidate.isDlc,
+      version: candidate.version,
+      nameHint: candidate.nameHint,
+    };
+  }
+
   async registerSingleLoadedNsp(
     baseFile: File,
     updateFile: File | null = null,
@@ -735,6 +752,9 @@ export class TitleLibrary {
       file: baseFile,
       name: baseFile.name,
     });
+    if (baseCandidate.isUpdate || baseCandidate.isDlc) {
+      return null;
+    }
     const updateCandidate = updateFile
       ? await this.#inspectNspSource({
           kind: 'file',
@@ -746,6 +766,9 @@ export class TitleLibrary {
     let extracted: ExtractedTitleMeta | null = null;
     if (extractor) {
       extracted = await this.#extractFromCandidate(baseCandidate, extractor);
+      if (extracted?.isUpdate || extracted?.isDlc) {
+        return null;
+      }
     }
 
     const extractedTid = normalizeTitleId(extracted?.titleId);
@@ -874,12 +897,18 @@ export class TitleLibrary {
       // If filename + PFS0 header lacked a titleId, ask extractor if available.
       if (!titleId && extractor) {
         candidate.extractedMeta = await this.#extractFromCandidate(candidate, extractor);
-        const norm = normalizeTitleId(candidate.extractedMeta?.titleId);
-        if (norm) {
-          candidate.rawTitleId = norm;
-          candidate.isUpdate = isUpdateTitleId(norm);
-          candidate.isDlc = isDlcTitleId(norm);
-          candidate.baseTitleId = getBaseTitleId(norm);
+        const rawNorm = normalizeTitleId(candidate.extractedMeta?.rawTitleId ?? candidate.extractedMeta?.titleId);
+        if (rawNorm) {
+          candidate.rawTitleId = rawNorm;
+          candidate.isUpdate =
+            typeof candidate.extractedMeta?.isUpdate === 'boolean'
+              ? candidate.extractedMeta.isUpdate
+              : isUpdateTitleId(rawNorm);
+          candidate.isDlc =
+            typeof candidate.extractedMeta?.isDlc === 'boolean'
+              ? candidate.extractedMeta.isDlc
+              : isDlcTitleId(rawNorm);
+          candidate.baseTitleId = getBaseTitleId(rawNorm);
           titleId = candidate.baseTitleId;
         }
       }
@@ -921,9 +950,15 @@ export class TitleLibrary {
       });
 
       const prev = this.#records.get(baseTitleId) ?? null;
+      const prevHasCorruptName = Boolean(
+        prev &&
+          prev.nacpBase64 &&
+          (!prev.name || /[\x00-\x1f\x7f\ufffd]/.test(prev.name)),
+      );
       const needsExtract =
         Boolean(extractor) &&
         (!prev ||
+          prevHasCorruptName ||
           (!prev.nacpBase64 && !prev.iconBase64) ||
           prev.fileName !== group.base.source.name ||
           (group.update !== null && prev.updateFileName !== group.update.source.name));
@@ -939,6 +974,13 @@ export class TitleLibrary {
         });
         if (!baseExtracted) {
           baseExtracted = await this.#extractFromCandidate(group.base, extractor);
+        }
+        // Guard against an update/DLC NSP whose filename lacked [UPD]/[...800] tags
+        // and whose encrypted .cnmt.nca revealed it is actually a Patch or AddOnContent.
+        if (baseExtracted?.isUpdate || baseExtracted?.isDlc) {
+          insertedTitleIds.delete(baseTitleId);
+          this.#mountedTitleSources.delete(baseTitleId);
+          continue;
         }
         if (group.update && !updateExtracted) {
           updateExtracted = await this.#extractFromCandidate(group.update, extractor);
@@ -1205,7 +1247,19 @@ export class TitleLibrary {
 
   async #ensureInit(): Promise<void> {
     if (!this.#initPromise) {
-      this.#initPromise = this.#initStorage();
+      this.#initPromise = (async () => {
+        await this.#initStorage();
+        if (!this.#hydrated) {
+          this.#hydrated = true;
+          const storedTitles = await this.#readAllStoredTitles();
+          for (const rec of storedTitles) {
+            if (!this.#records.has(rec.titleId)) {
+              // Until a folder is mounted/verified in this session, cached titles start as ejected.
+              this.#records.set(rec.titleId, { ...rec, status: 'ejected' });
+            }
+          }
+        }
+      })();
     }
     await this.#initPromise;
   }

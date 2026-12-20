@@ -34,7 +34,14 @@ public:
                 if (offset < 0 || size < 0) return fs_result::kInvalidOffset;
                 u64 out_cap = ctx.OutBufferSize(0);
                 u64 to_read = std::min<u64>(static_cast<u64>(size), out_cap);
-                if (to_read > 0 && storage_ && !ctx.req.recv_buffers.empty()) {
+                if (to_read == 0) return svc_result::kSuccess;
+                if (!storage_) return fs_result::kInvalidOffset;
+                const u64 storage_size = storage_->GetSize();
+                if (storage_size == 0 || static_cast<u64>(offset) >= storage_size) {
+                    return fs_result::kInvalidOffset;
+                }
+                to_read = std::min<u64>(to_read, storage_size - static_cast<u64>(offset));
+                if (!ctx.req.recv_buffers.empty()) {
                     const VAddr out_va = ctx.req.recv_buffers[0].address;
                     if (out_va != 0) {
                         constexpr std::size_t kChunkSize = 1ULL << 20;  // 1 MiB
@@ -44,13 +51,20 @@ public:
                             const std::size_t chunk = static_cast<std::size_t>(
                                 std::min<u64>(to_read - done, tmp.size()));
                             std::fill_n(tmp.begin(), chunk, static_cast<u8>(0));
-                            storage_->Read(static_cast<u64>(offset) + done, tmp.data(), chunk);
+                            const std::size_t got = storage_->Read(
+                                static_cast<u64>(offset) + done, tmp.data(), chunk);
                             if (ctx.kernel.HasPendingBlobRead()) {
                                 ctx.kernel.SetCurrentPendingReadProgress(done);
                                 return svc_result::kSuccess;
                             }
-                            ctx.memory.WriteBytes(out_va + done, tmp.data(), chunk);
-                            done += chunk;
+                            if (got == 0) {
+                                return fs_result::kDataCorrupted;
+                            }
+                            ctx.memory.WriteBytes(out_va + done, tmp.data(), got);
+                            done += got;
+                            if (got < chunk) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -290,14 +304,17 @@ public:
                 if (n > 0) {
                     std::memcpy(data.data() + offset, in.data(), static_cast<std::size_t>(n));
                 }
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 2:  // Flush
+                vfs_->MarkDirty(true);
                 return svc_result::kSuccess;
             case 3: {  // SetSize
                 i64 sz = ctx.req.ReadArgOr<i64>(0);
                 if (sz < 0) return fs_result::kInvalidSize;
                 data.resize(static_cast<std::size_t>(sz), 0);
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 4: {  // GetSize
@@ -320,64 +337,128 @@ private:
 
 class VirtualFileSystemService final : public IService {
 public:
-    explicit VirtualFileSystemService(std::shared_ptr<VirtualFileSystem> vfs) : vfs_(std::move(vfs)) {}
+    explicit VirtualFileSystemService(std::shared_ptr<VirtualFileSystem> vfs,
+                                      std::string root_prefix = {})
+        : vfs_(std::move(vfs)),
+          root_prefix_(root_prefix.empty() ? std::string() : VirtualFileSystem::NormalizePath(root_prefix)) {
+        if (!root_prefix_.empty() && root_prefix_ != "/") {
+            std::lock_guard lock(vfs_->mutex);
+            vfs_->EnsureParentDirsLocked(root_prefix_);
+            vfs_->dirs[root_prefix_] = true;
+        }
+    }
     const char* Name() const override { return "IFileSystem(Virtual)"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         std::lock_guard lock(vfs_->mutex);
         switch (ctx.req.command_id) {
             case 0: {  // CreateFile(u32 option @ 0, pad, i64 size @ 8)
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 i64 size = ctx.req.ReadArgOr<i64>(8);
                 if (size < 0) return fs_result::kInvalidSize;
                 if (vfs_->files.count(path) || vfs_->dirs.count(path)) return fs_result::kPathAlreadyExists;
+                vfs_->EnsureParentDirsLocked(path);
                 vfs_->files[path] = std::vector<u8>(static_cast<std::size_t>(size), 0);
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 1: {  // DeleteFile
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
-                return vfs_->files.erase(path) ? svc_result::kSuccess : fs_result::kPathNotFound;
+                std::string path = ResolvePath(ctx.ReadInPath(0));
+                if (!vfs_->files.erase(path)) return fs_result::kPathNotFound;
+                vfs_->MarkDirty(false);
+                return svc_result::kSuccess;
             }
             case 2: {  // CreateDirectory
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 if (vfs_->dirs.count(path) || vfs_->files.count(path)) return fs_result::kPathAlreadyExists;
+                vfs_->EnsureParentDirsLocked(path);
                 vfs_->dirs[path] = true;
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 3:  // DeleteDirectory
             case 4: {  // DeleteDirectoryRecursively
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 if (!vfs_->dirs.count(path)) return fs_result::kPathNotFound;
+                const std::string protected_root = root_prefix_.empty() ? std::string("/") : root_prefix_;
                 std::string prefix = (path == "/") ? "/" : (path + "/");
                 for (auto it = vfs_->files.begin(); it != vfs_->files.end();) {
-                    if (it->first.rfind(prefix, 0) == 0) it = vfs_->files.erase(it);
-                    else ++it;
+                    if (it->first.rfind(prefix, 0) == 0 && !IsHiddenNamespaceEntry(path, it->first)) {
+                        it = vfs_->files.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
                 for (auto it = vfs_->dirs.begin(); it != vfs_->dirs.end();) {
-                    if (it->first != "/" && (it->first == path || it->first.rfind(prefix, 0) == 0)) it = vfs_->dirs.erase(it);
-                    else ++it;
+                    if (it->first != "/" && it->first != protected_root &&
+                        (it->first == path ||
+                         (it->first.rfind(prefix, 0) == 0 && !IsHiddenNamespaceEntry(path, it->first)))) {
+                        it = vfs_->dirs.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 5: {  // RenameFile
-                std::string src = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
-                std::string dst = VirtualFileSystem::NormalizePath(ctx.ReadInPath(1));
+                std::string src = ResolvePath(ctx.ReadInPath(0));
+                std::string dst = ResolvePath(ctx.ReadInPath(1));
                 auto it = vfs_->files.find(src);
                 if (it == vfs_->files.end()) return fs_result::kPathNotFound;
-                vfs_->files[dst] = std::move(it->second);
-                vfs_->files.erase(it);
+                if (src != dst) {
+                    vfs_->EnsureParentDirsLocked(dst);
+                    vfs_->files[dst] = std::move(it->second);
+                    vfs_->files.erase(it);
+                    vfs_->MarkDirty(false);
+                }
                 return svc_result::kSuccess;
             }
-            case 6: {  // RenameDirectory
-                std::string src = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
-                std::string dst = VirtualFileSystem::NormalizePath(ctx.ReadInPath(1));
+            case 6: {  // RenameDirectory (recursive move of directory + all children)
+                std::string src = ResolvePath(ctx.ReadInPath(0));
+                std::string dst = ResolvePath(ctx.ReadInPath(1));
                 if (!vfs_->dirs.count(src)) return fs_result::kPathNotFound;
-                vfs_->dirs.erase(src);
+                if (src == dst) return svc_result::kSuccess;
+                if (vfs_->dirs.count(dst) || vfs_->files.count(dst)) return fs_result::kPathAlreadyExists;
+                const std::string src_prefix = (src == "/") ? "/" : (src + "/");
+                if (dst.rfind(src_prefix, 0) == 0) return fs_result::kInvalidArgument;
+
+                std::vector<std::string> moved_dirs;
+                for (auto it = vfs_->dirs.begin(); it != vfs_->dirs.end();) {
+                    if (it->first == src || it->first.rfind(src_prefix, 0) == 0) {
+                        std::string suffix = it->first.substr(src.size());
+                        moved_dirs.push_back(VirtualFileSystem::NormalizePath(dst + suffix));
+                        it = vfs_->dirs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                std::vector<std::pair<std::string, std::vector<u8>>> moved_files;
+                for (auto it = vfs_->files.begin(); it != vfs_->files.end();) {
+                    if (it->first.rfind(src_prefix, 0) == 0) {
+                        std::string suffix = it->first.substr(src.size());
+                        moved_files.emplace_back(VirtualFileSystem::NormalizePath(dst + suffix),
+                                                 std::move(it->second));
+                        it = vfs_->files.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                vfs_->EnsureParentDirsLocked(dst);
                 vfs_->dirs[dst] = true;
+                for (auto& d : moved_dirs) {
+                    vfs_->EnsureParentDirsLocked(d);
+                    vfs_->dirs[std::move(d)] = true;
+                }
+                for (auto& [f, payload] : moved_files) {
+                    vfs_->EnsureParentDirsLocked(f);
+                    vfs_->files[std::move(f)] = std::move(payload);
+                }
+                vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
             }
             case 7: {  // GetEntryType -> u32 (0=dir, 1=file)
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 if (vfs_->dirs.count(path)) {
                     ctx.resp.Push<u32>(0);
                     return svc_result::kSuccess;
@@ -389,12 +470,12 @@ public:
                 return fs_result::kPathNotFound;
             }
             case 8: {  // OpenFile
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 if (!vfs_->files.count(path)) return fs_result::kPathNotFound;
                 return ctx.PushInterface(std::make_shared<VirtualFileService>(vfs_, path));
             }
             case 9: {  // OpenDirectory
-                std::string path = VirtualFileSystem::NormalizePath(ctx.ReadInPath(0));
+                std::string path = ResolvePath(ctx.ReadInPath(0));
                 u32 mode = ctx.req.ReadArgOr<u32>(0, 3);
                 if (!vfs_->dirs.count(path)) return fs_result::kPathNotFound;
                 std::string prefix = (path == "/") ? "/" : (path + "/");
@@ -402,6 +483,7 @@ public:
                 if (mode & 1u) {
                     for (const auto& [d, _] : vfs_->dirs) {
                         if (d == path || d.rfind(prefix, 0) != 0) continue;
+                        if (IsHiddenNamespaceEntry(path, d)) continue;
                         std::string rel = d.substr(prefix.size());
                         if (rel.find('/') != std::string::npos) continue;
                         FsDirectoryEntry e{};
@@ -413,6 +495,7 @@ public:
                 if (mode & 2u) {
                     for (const auto& [f, bytes] : vfs_->files) {
                         if (f.rfind(prefix, 0) != 0) continue;
+                        if (IsHiddenNamespaceEntry(path, f)) continue;
                         std::string rel = f.substr(prefix.size());
                         if (rel.find('/') != std::string::npos) continue;
                         FsDirectoryEntry e{};
@@ -425,6 +508,7 @@ public:
                 return ctx.PushInterface(std::make_shared<DirectoryService>(std::move(entries)));
             }
             case 10:  // Commit
+                vfs_->MarkDirty(true);
                 return svc_result::kSuccess;
             case 11:  // GetFreeSpaceSize (256 MiB)
                 ctx.resp.Push<i64>(256LL * 1024 * 1024);
@@ -432,10 +516,41 @@ public:
             case 12:  // GetTotalSpaceSize (512 MiB)
                 ctx.resp.Push<i64>(512LL * 1024 * 1024);
                 return svc_result::kSuccess;
-            case 13:  // CleanDirectoryRecursively
+            case 13: {  // CleanDirectoryRecursively (delete all children, keep target dir)
+                std::string path = ResolvePath(ctx.ReadInPath(0));
+                if (!vfs_->dirs.count(path)) return fs_result::kPathNotFound;
+                std::string prefix = (path == "/") ? "/" : (path + "/");
+                bool erased = false;
+                for (auto it = vfs_->files.begin(); it != vfs_->files.end();) {
+                    if (it->first.rfind(prefix, 0) == 0 && !IsHiddenNamespaceEntry(path, it->first)) {
+                        it = vfs_->files.erase(it);
+                        erased = true;
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = vfs_->dirs.begin(); it != vfs_->dirs.end();) {
+                    if (it->first != path && it->first != "/" &&
+                        it->first.rfind(prefix, 0) == 0 && !IsHiddenNamespaceEntry(path, it->first)) {
+                        it = vfs_->dirs.erase(it);
+                        erased = true;
+                    } else {
+                        ++it;
+                    }
+                }
+                if (erased) vfs_->MarkDirty(false);
                 return svc_result::kSuccess;
+            }
             case 14: {  // GetFileTimeStampRaw (0x20 bytes)
+                std::string path = ResolvePath(ctx.ReadInPath(0));
+                if (!vfs_->files.count(path) && !vfs_->dirs.count(path)) {
+                    return fs_result::kPathNotFound;
+                }
                 ctx.resp.PushZero(0x20);
+                return svc_result::kSuccess;
+            }
+            case 16: {  // GetFileSystemAttribute (0xC0 bytes)
+                ctx.resp.PushZero(0xC0);
                 return svc_result::kSuccess;
             }
             default:
@@ -444,28 +559,107 @@ public:
     }
 
 private:
+    std::string ResolvePath(std::string_view raw) const {
+        std::string norm = VirtualFileSystem::NormalizePath(raw);
+        if (root_prefix_.empty() || root_prefix_ == "/") {
+            return norm;
+        }
+        if (norm == "/") {
+            return root_prefix_;
+        }
+        return root_prefix_ + norm;
+    }
+
+    bool IsHiddenNamespaceEntry(const std::string& parent_dir, const std::string& entry) const {
+        if (!root_prefix_.empty() || parent_dir != "/") return false;
+        return entry.rfind("/__", 0) == 0;
+    }
+
     std::shared_ptr<VirtualFileSystem> vfs_;
+    std::string root_prefix_;
 };
 
 class MultiCommitManagerService final : public IService {
 public:
+    explicit MultiCommitManagerService(std::shared_ptr<VirtualFileSystem> save_fs)
+        : save_fs_(std::move(save_fs)) {}
     const char* Name() const override { return "IMultiCommitManager"; }
-    Result HandleCommand(IpcContext&) override { return svc_result::kSuccess; }
+    Result HandleCommand(IpcContext& ctx) override {
+        if (ctx.req.command_id == 1 && save_fs_) {  // Commit
+            save_fs_->MarkDirty(true);
+        }
+        return svc_result::kSuccess;
+    }
+
+private:
+    std::shared_ptr<VirtualFileSystem> save_fs_;
 };
+
+struct FsSaveDataInfo {
+    u64 save_id_unknown = 0;
+    u8 space = 1;  // User
+    u8 type = 1;   // Account
+    u8 pad0[6]{};
+    std::array<u8, 16> user_id{};
+    u64 save_id = 0;
+    u64 title_id = 0;
+    u64 save_image_size = 0;
+    u16 index = 0;
+    u8 rank = 0;
+    u8 pad1[0x25]{};
+};
+static_assert(sizeof(FsSaveDataInfo) == 0x60);
 
 class SaveDataInfoReaderService final : public IService {
 public:
+    SaveDataInfoReaderService(HorizonServices& services, u64 active_program_id) {
+        auto vfs = services.SaveDataFs();
+        if (vfs && active_program_id != 0) {
+            std::lock_guard lock(vfs->mutex);
+            u64 total_bytes = 0;
+            bool has_account_files = false;
+            for (const auto& [path, data] : vfs->files) {
+                if (path.rfind("/__", 0) == 0) continue;
+                has_account_files = true;
+                total_bytes += data.size();
+            }
+            if (has_account_files) {
+                FsSaveDataInfo info{};
+                info.save_id_unknown = 1;
+                info.space = 1;  // User
+                info.type = 1;   // Account
+                info.user_id = services.DefaultUserId();
+                info.save_id = 0;
+                info.title_id = active_program_id;
+                info.save_image_size = std::max<u64>(total_bytes, 0x4000ULL);
+                entries_.push_back(info);
+            }
+        }
+    }
     const char* Name() const override { return "ISaveDataInfoReader"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:  // ReadSaveDataInfo -> (i64 count, OutBuf SaveDataInfo[0x60])
-                ctx.resp.Push<i64>(0);
+            case 0: {  // ReadSaveDataInfo -> (i64 count, OutBuf SaveDataInfo[0x60])
+                u64 cap_bytes = ctx.OutBufferSize(0);
+                std::size_t max_entries = static_cast<std::size_t>(cap_bytes / sizeof(FsSaveDataInfo));
+                std::size_t avail = (cursor_ < entries_.size()) ? (entries_.size() - cursor_) : 0;
+                std::size_t count = std::min(max_entries, avail);
+                if (count > 0) {
+                    ctx.WriteOutBuffer(entries_.data() + cursor_, count * sizeof(FsSaveDataInfo), 0);
+                    cursor_ += count;
+                }
+                ctx.resp.Push<i64>(static_cast<i64>(count));
                 return svc_result::kSuccess;
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    std::vector<FsSaveDataInfo> entries_;
+    std::size_t cursor_ = 0;
 };
 
 // ============================================================================
@@ -496,16 +690,43 @@ public:
             case 35:  // CreateSaveDataFileSystemWithHashSalt
             case 37:  // CreateSaveDataFileSystemWithCreationInfo2
                 return svc_result::kSuccess;
-            case 51:  // OpenSaveDataFileSystem
+            case 51:  // OpenSaveDataFileSystem(u8 space_id @ 0, SaveDataAttribute attr @ 8)
             case 52:  // OpenSaveDataFileSystemBySystemSaveDataId
             case 53:  // OpenReadOnlySaveDataFileSystem
-            case 64:  // OpenSaveDataInternalStorageFileSystem
-                return ctx.PushInterface(std::make_shared<VirtualFileSystemService>(services_.SaveDataFs()));
+            case 64: {  // OpenSaveDataInternalStorageFileSystem
+                std::string ns_prefix;
+                if (ctx.req.raw_data.size() >= 0x48) {
+                    const u64 sys_save_id = ctx.req.ReadArgOr<u64>(8 + 0x18, 0);
+                    const u8 save_type = ctx.req.ReadArgOr<u8>(8 + 0x20, 1);
+                    const u16 save_index = ctx.req.ReadArgOr<u16>(8 + 0x22, 0);
+                    char buf[48];
+                    if (ctx.req.command_id == 52 || save_type == 0) {  // System
+                        std::snprintf(buf, sizeof(buf), "/__sys_%016llx",
+                                      static_cast<unsigned long long>(sys_save_id));
+                        ns_prefix = buf;
+                    } else if (save_type == 2) {  // Bcat
+                        ns_prefix = "/__bcat";
+                    } else if (save_type == 3) {  // Device
+                        ns_prefix = "/__device";
+                    } else if (save_type == 4) {  // Temporary
+                        ns_prefix = "/__temp";
+                    } else if (save_type == 5) {  // Cache
+                        std::snprintf(buf, sizeof(buf), "/__cache_%u", static_cast<unsigned>(save_index));
+                        ns_prefix = buf;
+                    } else if (save_type == 6) {  // SystemBcat
+                        ns_prefix = "/__sysbcat";
+                    }
+                    // save_type == 1 (Account) uses empty prefix (clean root `/`)
+                }
+                return ctx.PushInterface(std::make_shared<VirtualFileSystemService>(
+                    services_.SaveDataFs(), std::move(ns_prefix)));
+            }
             case 60:  // OpenSaveDataInfoReader
             case 61:  // OpenSaveDataInfoReaderBySaveDataSpaceId
             case 62:  // OpenSaveDataInfoReaderOnlyCacheStorage
             case 65:  // OpenSaveDataInfoReaderWithFilter
-                return ctx.PushInterface(std::make_shared<SaveDataInfoReaderService>());
+                return ctx.PushInterface(std::make_shared<SaveDataInfoReaderService>(
+                    services_, ctx.kernel.Process().ProgramId()));
             case 200:  // OpenDataStorageByCurrentProcess -> RomFS IStorage
             case 203:  // OpenPatchDataStorageByCurrentProcess
             case 205:  // OpenDataStorageWithProgramIndex
@@ -570,7 +791,7 @@ public:
                 ctx.resp.Push<i32>(1);
                 return svc_result::kSuccess;
             case 1200:  // OpenMultiCommitManager
-                return ctx.PushInterface(std::make_shared<MultiCommitManagerService>());
+                return ctx.PushInterface(std::make_shared<MultiCommitManagerService>(services_.SaveDataFs()));
             default:
                 return svc_result::kSuccess;
         }

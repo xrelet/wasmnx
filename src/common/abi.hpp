@@ -105,6 +105,12 @@ static_assert(offsetof(CpuContext, dczid_el0) == kOffDczid);
 static_assert(offsetof(CpuContext, v) == kOffV);
 static_assert(sizeof(CpuContext) == 0x350);
 
+// Per-thread runtime scratch area inside kCpuContextStride (0x350..0x3FF, outside CpuContext):
+//   0x350..0x37F: NEON VecHelper scratch slots (3 x v128: rd, rn, rm)
+//   0x380..0x383: Cooperative loop back-edge yield fuel counter (u32, PageTable mode)
+inline constexpr u32 kOffYieldFuel   = 0x380;
+static_assert(kOffYieldFuel >= sizeof(CpuContext) && kOffYieldFuel + sizeof(u32) <= kCpuContextStride);
+
 // Halt reason codes
 enum class HaltReason : u32 {
     None     = 0,

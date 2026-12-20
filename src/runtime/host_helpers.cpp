@@ -266,16 +266,20 @@ u64 FpHelper(abi::CpuContext* ctx, u32 op_raw, u64 a, u64 b, u64 c) {
 }
 
 void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm) {
-    if (!ctx || rd >= 32 || rn >= 32 || rm >= 32) return;
+    // Allow scratch slots 32..34 in kCpuContextStride (0x350..0x37F) used by EmitVecHelperFallback.
+    if (!ctx || rd >= 35 || rn >= 35 || rm >= 35) return;
     const auto op = static_cast<VecHelperOp>(op_raw);
 
+    auto reg_ptr = [&](u32 reg) -> u8* {
+        return reinterpret_cast<u8*>(ctx) + abi::kOffV + static_cast<std::size_t>(reg) * 16;
+    };
     auto load_state = [&](u32 reg) {
         Dynarmic::Common::Crypto::AES::State s{};
-        std::memcpy(s.data(), ctx->v[reg], 16);
+        std::memcpy(s.data(), reg_ptr(reg), 16);
         return s;
     };
     auto store_state = [&](u32 reg, const Dynarmic::Common::Crypto::AES::State& s) {
-        std::memcpy(ctx->v[reg], s.data(), 16);
+        std::memcpy(reg_ptr(reg), s.data(), 16);
     };
 
     switch (op) {
@@ -314,8 +318,8 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
         case VecHelperOp::Pmul64: {
             u64 a = 0, b = 0;
             const std::size_t lane = (imm & 1u) ? 8 : 0;
-            std::memcpy(&a, ctx->v[rn] + lane, 8);
-            std::memcpy(&b, ctx->v[rm] + lane, 8);
+            std::memcpy(&a, reg_ptr(rn) + lane, 8);
+            std::memcpy(&b, reg_ptr(rm) + lane, 8);
             u64 lo = 0, hi = 0;
             for (u32 bit = 0; bit < 64; ++bit) {
                 if ((b >> bit) & 1ULL) {
@@ -323,17 +327,17 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
                     if (bit > 0) hi ^= (a >> (64 - bit));
                 }
             }
-            std::memcpy(ctx->v[rd], &lo, 8);
-            std::memcpy(ctx->v[rd] + 8, &hi, 8);
+            std::memcpy(reg_ptr(rd), &lo, 8);
+            std::memcpy(reg_ptr(rd) + 8, &hi, 8);
             break;
         }
         case VecHelperOp::Sha256H:
         case VecHelperOp::Sha256H2: {
             u32 x[4], y[4], w[4];
             for (int i = 0; i < 4; ++i) {
-                x[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                y[i] = LoadU32LE(ctx->v[rn] + i * 4);
-                w[i] = LoadU32LE(ctx->v[rm] + i * 4);
+                x[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                y[i] = LoadU32LE(reg_ptr(rn) + i * 4);
+                w[i] = LoadU32LE(reg_ptr(rm) + i * 4);
             }
             const bool is_h = (op == VecHelperOp::Sha256H);
             for (int i = 0; i < 4; ++i) {
@@ -353,30 +357,30 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
                 x[0] = t2;
             }
             for (int i = 0; i < 4; ++i) {
-                StoreU32LE(ctx->v[rd] + i * 4, is_h ? x[i] : y[i]);
+                StoreU32LE(reg_ptr(rd) + i * 4, is_h ? x[i] : y[i]);
             }
             break;
         }
         case VecHelperOp::Sha256Su0: {
             u32 d[4], n[4], out[4];
             for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                n[i] = LoadU32LE(ctx->v[rn] + i * 4);
+                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
             }
             u32 elt[4] = {d[1], d[2], d[3], n[0]};
             for (int i = 0; i < 4; ++i) {
                 u32 sig0 = Ror32(elt[i], 7) ^ Ror32(elt[i], 18) ^ (elt[i] >> 3);
                 out[i] = d[i] + sig0;
-                StoreU32LE(ctx->v[rd] + i * 4, out[i]);
+                StoreU32LE(reg_ptr(rd) + i * 4, out[i]);
             }
             break;
         }
         case VecHelperOp::Sha256Su1: {
             u32 d[4], n[4], m[4];
             for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                n[i] = LoadU32LE(ctx->v[rn] + i * 4);
-                m[i] = LoadU32LE(ctx->v[rm] + i * 4);
+                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
+                m[i] = LoadU32LE(reg_ptr(rm) + i * 4);
             }
             u32 t0[4] = {n[1], n[2], n[3], m[0]};
             u32 t1[2] = {m[2], m[3]};
@@ -389,14 +393,14 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
                 d[i] += t0[i] + sig1;
             }
             for (int i = 0; i < 4; ++i) {
-                StoreU32LE(ctx->v[rd] + i * 4, d[i]);
+                StoreU32LE(reg_ptr(rd) + i * 4, d[i]);
             }
             break;
         }
         case VecHelperOp::Sha1H: {
-            u32 x = LoadU32LE(ctx->v[rn]);
-            std::memset(ctx->v[rd], 0, 16);
-            StoreU32LE(ctx->v[rd], Rol32(x, 30));
+            u32 x = LoadU32LE(reg_ptr(rn));
+            std::memset(reg_ptr(rd), 0, 16);
+            StoreU32LE(reg_ptr(rd), Rol32(x, 30));
             break;
         }
         case VecHelperOp::Sha1C:
@@ -404,10 +408,10 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
         case VecHelperOp::Sha1M: {
             u32 x[4], w[4];
             for (int i = 0; i < 4; ++i) {
-                x[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                w[i] = LoadU32LE(ctx->v[rm] + i * 4);
+                x[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                w[i] = LoadU32LE(reg_ptr(rm) + i * 4);
             }
-            u32 y = LoadU32LE(ctx->v[rn]);
+            u32 y = LoadU32LE(reg_ptr(rn));
             for (int i = 0; i < 4; ++i) {
                 u32 f = 0;
                 if (op == VecHelperOp::Sha1C) {
@@ -425,28 +429,28 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
                 x[0] = t;
             }
             for (int i = 0; i < 4; ++i) {
-                StoreU32LE(ctx->v[rd] + i * 4, x[i]);
+                StoreU32LE(reg_ptr(rd) + i * 4, x[i]);
             }
             break;
         }
         case VecHelperOp::Sha1Su0: {
             u32 d[4], n[4], m[4];
             for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                n[i] = LoadU32LE(ctx->v[rn] + i * 4);
-                m[i] = LoadU32LE(ctx->v[rm] + i * 4);
+                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
+                m[i] = LoadU32LE(reg_ptr(rm) + i * 4);
             }
             u32 t[4] = {d[2], d[3], n[0], n[1]};
             for (int i = 0; i < 4; ++i) {
-                StoreU32LE(ctx->v[rd] + i * 4, d[i] ^ t[i] ^ m[i]);
+                StoreU32LE(reg_ptr(rd) + i * 4, d[i] ^ t[i] ^ m[i]);
             }
             break;
         }
         case VecHelperOp::Sha1Su1: {
             u32 d[4], n[4];
             for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(ctx->v[rd] + i * 4);
-                n[i] = LoadU32LE(ctx->v[rn] + i * 4);
+                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
+                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
             }
             u32 t0 = d[0] ^ n[1];
             u32 t1 = d[1] ^ n[2];
@@ -455,10 +459,10 @@ void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm
             u32 r1 = Rol32(t1, 1);
             u32 r2 = Rol32(t2, 1);
             u32 r3 = Rol32(d[3] ^ r0, 1);
-            StoreU32LE(ctx->v[rd] + 0, r0);
-            StoreU32LE(ctx->v[rd] + 4, r1);
-            StoreU32LE(ctx->v[rd] + 8, r2);
-            StoreU32LE(ctx->v[rd] + 12, r3);
+            StoreU32LE(reg_ptr(rd) + 0, r0);
+            StoreU32LE(reg_ptr(rd) + 4, r1);
+            StoreU32LE(reg_ptr(rd) + 8, r2);
+            StoreU32LE(reg_ptr(rd) + 12, r3);
             break;
         }
         default:

@@ -15,8 +15,11 @@
 namespace wasmnx::interpose {
 
 // Reserved hook ID bases matching common/abi.hpp.
-inline constexpr u32 kHookEglGlesBase = abi::kHookEglGlesBase;  // 0x3000..0x3FFF
-inline constexpr u32 kHookVulkanBase  = abi::kHookVulkanBase;   // 0x4000..0x4FFF
+inline constexpr u32 kHookEglGlesBase        = abi::kHookEglGlesBase;  // 0x3000..0x3FFF
+inline constexpr u32 kEglGlesNoopEglHookId   = 0x3FFEu;  // Fallback no-op EGL hook (returns EGL_TRUE)
+inline constexpr u32 kEglGlesNoopGlHookId    = 0x3FFFu;  // Fallback no-op GL/GLES hook (returns 0)
+inline constexpr u32 kHookVulkanBase         = abi::kHookVulkanBase;   // 0x4000..0x4FFF
+inline constexpr u32 kCooperativeYieldHookId = 0xFFFFu;  // Cooperative loop back-edge yield hook
 
 // Deterministic synthetic guest PC sub-ranges inside abi::kInterposeRegionBase.
 inline constexpr VAddr kInterposeNvnPcBase     = abi::kInterposeRegionBase;               // +0x00000
@@ -28,11 +31,15 @@ inline constexpr u64   kInterposeStubStride    = 4;
 // Strictly ASCII-sorted canonical EGL 1.5 + OpenGL ES 3.x / Desktop GL symbol catalog.
 // Shared header-only so wasmnx_interpose, wasmnx_recompiler, and wasmnx_gpu (GlesRuntime)
 // all agree on the exact canonical hook ID (kHookEglGlesBase + index) for every symbol.
-inline constexpr std::array<std::string_view, 212> kEglGlesSymbolNames = {{
+inline constexpr std::array<std::string_view, 230> kEglGlesSymbolNames = {{
     "eglBindAPI",
+    "eglBindTexImage",
     "eglChooseConfig",
+    "eglCopyBuffers",
     "eglCreateContext",
+    "eglCreatePbufferFromClientBuffer",
     "eglCreatePbufferSurface",
+    "eglCreatePixmapSurface",
     "eglCreateWindowSurface",
     "eglDestroyContext",
     "eglDestroySurface",
@@ -46,9 +53,13 @@ inline constexpr std::array<std::string_view, 212> kEglGlesSymbolNames = {{
     "eglGetProcAddress",
     "eglInitialize",
     "eglMakeCurrent",
+    "eglQueryAPI",
     "eglQueryContext",
     "eglQueryString",
     "eglQuerySurface",
+    "eglReleaseTexImage",
+    "eglReleaseThread",
+    "eglSurfaceAttrib",
     "eglSwapBuffers",
     "eglSwapInterval",
     "eglTerminate",
@@ -97,6 +108,9 @@ inline constexpr std::array<std::string_view, 212> kEglGlesSymbolNames = {{
     "glCreateProgram",
     "glCreateShader",
     "glCullFace",
+    "glDebugMessageCallback",
+    "glDebugMessageControl",
+    "glDebugMessageInsert",
     "glDeleteBuffers",
     "glDeleteFramebuffers",
     "glDeleteProgram",
@@ -144,10 +158,13 @@ inline constexpr std::array<std::string_view, 212> kEglGlesSymbolNames = {{
     "glGetActiveUniformBlockiv",
     "glGetAttribLocation",
     "glGetBooleanv",
+    "glGetDebugMessageLog",
     "glGetError",
     "glGetFloatv",
     "glGetIntegeri_v",
     "glGetIntegerv",
+    "glGetObjectLabel",
+    "glGetObjectPtrLabel",
     "glGetProgramInfoLog",
     "glGetProgramiv",
     "glGetShaderInfoLog",
@@ -173,9 +190,13 @@ inline constexpr std::array<std::string_view, 212> kEglGlesSymbolNames = {{
     "glLinkProgram",
     "glMapBuffer",
     "glMapBufferRange",
+    "glObjectLabel",
+    "glObjectPtrLabel",
     "glPixelStorei",
     "glPolygonMode",
     "glPolygonOffset",
+    "glPopDebugGroup",
+    "glPushDebugGroup",
     "glReadBuffer",
     "glReadPixels",
     "glRenderbufferStorage",
@@ -370,6 +391,8 @@ constexpr std::optional<u32> FindSymbolIndex(const std::array<std::string_view, 
 
 static_assert(IsSortedSymbolNames(kEglGlesSymbolNames),
               "kEglGlesSymbolNames must be strictly ASCII-sorted");
+static_assert(kHookEglGlesBase + kEglGlesSymbolNames.size() <= kEglGlesNoopEglHookId,
+              "kEglGlesSymbolNames must not overlap kEglGlesNoopEglHookId");
 static_assert(IsSortedSymbolNames(kVulkanSymbolNames),
               "kVulkanSymbolNames must be strictly ASCII-sorted");
 }  // namespace detail

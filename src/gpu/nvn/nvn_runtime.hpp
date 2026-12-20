@@ -40,6 +40,7 @@ enum class RecordedOp : u16 {
     SetSamplerPool,
     SetRenderTargets,
     SetViewport,
+    SetViewportSwizzles,
     SetScissor,
     SetDepthRange,
     ClearColor,
@@ -118,10 +119,16 @@ struct NvnTextureInfo {
     u32 layer_size = 0;
     bool is_pitch = false;
     bool dirty_upload = false;
+    bool initial_pool_upload = false;
     bool dirty_from_uncached_bind = false;
     bool uploaded_once = false;
     u64 last_upload_hash = 0;
+    u8 swizzle[4] = {2, 3, 4, 5};
     bool host_video_owned = false;
+    bool gpu_rendered = false;
+    u32 base_tex_id = 0;
+    u32 view_min_layer = 0;
+    u32 registered_count = 0;
 };
 
 struct NvnSamplerInfo {
@@ -191,6 +198,7 @@ struct NvnQueueState {
     std::vector<GpuVertexStream> vertex_streams;
 
     f32 vp_x = 0.0f, vp_y = 0.0f, vp_w = 1280.0f, vp_h = 720.0f;
+    std::array<u32, 4> vp_swizzle = {0, 2, 4, 6};  // +X, +Y, +Z, +W
     f32 depth_near = 0.0f, depth_far = 1.0f;
     i32 sc_x = 0, sc_y = 0, sc_w = 16384, sc_h = 16384;
 
@@ -235,7 +243,10 @@ public:
     // Access serialized GpuCmdStream for WebGPU consumption
     GpuCmdWriter& CmdWriter() { return cmd_writer_; }
     const GpuCmdWriter& CmdWriter() const { return cmd_writer_; }
-    std::vector<u8> DrainCommands() { return cmd_writer_.Drain(); }
+    std::vector<u8> DrainCommands() {
+        upload_staging_cursor_ = 0;
+        return cmd_writer_.Drain();
+    }
 
     // Inspect compiled WGSL by shader_id (useful for diagnostics & tests)
     const CompiledWgslShader* GetCompiledShader(u32 shader_id) const;
@@ -481,6 +492,7 @@ public:
     void CommandBufferSetRenderTargets(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_colors, VAddr colors, VAddr color_views, VAddr depth, VAddr depth_view);
     void CommandBufferSetViewport(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 x, i32 y, i32 w, i32 h);
     void CommandBufferSetViewports(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr ranges);
+    void CommandBufferSetViewportSwizzles(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr swizzles);
     void CommandBufferSetScissor(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 x, i32 y, i32 w, i32 h);
     void CommandBufferSetScissors(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr rects);
     void CommandBufferSetDepthRange(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 near_v, f32 far_v);
@@ -576,10 +588,14 @@ private:
                                          u64& out_size, u64& out_align,
                                          u32& out_gob_y, u32& out_gob_z, u32& out_layer_size, bool& out_pitch) const;
     u32 CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> shader_bytes,
-                             const ComputeShaderInfo& compute_info);
+                             const ComputeShaderInfo& compute_info,
+                             std::span<const u8> cb1_bytes = {},
+                             std::optional<bool> flip_y_override = std::nullopt);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
+    void EmitCreateTextureForInfo(const NvnTextureInfo& info);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
-    PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset);
+    PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset,
+                                   bool force_snapshot = false);
     void FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo);
 
     GpuCmdWriter cmd_writer_;
@@ -607,6 +623,7 @@ private:
 
     std::unordered_map<u32, NvnPoolInfo> pools_;
     std::unordered_map<u32, NvnTextureInfo> textures_;
+    std::unordered_map<u64, u32> tex_view_aliases_;
     std::unordered_map<u32, NvnSamplerInfo> samplers_;
     std::unordered_map<u32, NvnDescriptorPool> tex_pools_;
     std::unordered_map<u32, NvnDescriptorPool> samp_pools_;
@@ -617,8 +634,14 @@ private:
     std::unordered_map<u32, NvnWindowHost> windows_;
 
     // Shader cache: hash -> shader_id, plus stored CompiledWgslShader
+    struct VertexShaderSource {
+        std::vector<u8> shader_bytes;
+        std::vector<u8> cb1_bytes;
+    };
     std::unordered_map<u64, u32> shader_hash_to_id_;
     std::unordered_map<u32, CompiledWgslShader> compiled_shaders_;
+    std::unordered_map<u32, VertexShaderSource> vs_sources_;
+    std::unordered_map<u32, u32> vs_neg_y_variants_;
 };
 
 }  // namespace wasmnx::gpu

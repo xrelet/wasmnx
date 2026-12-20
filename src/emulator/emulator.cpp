@@ -7,12 +7,86 @@
 #include <unordered_set>
 
 #include "common/nso_format.hpp"
+#include "firmware/zip_reader.hpp"
 #include "interpose/libc_hooks.hpp"
 #include "recompiler/wasm_writer.hpp"
 
 namespace wasmnx::emulator {
 
 namespace {
+
+bool LooksLikeCorruptTitleText(std::string_view text) {
+    if (text.empty()) return true;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const u8 c = static_cast<u8>(text[i]);
+        if (c < 0x20 || c == 0x7F) return true;
+        // UTF-8 U+FFFD replacement character (EF BF BD) from earlier raw-deflate decoding
+        if (c == 0xEF && i + 2 < text.size() &&
+            static_cast<u8>(text[i + 1]) == 0xBF &&
+            static_cast<u8>(text[i + 2]) == 0xBD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ExtractNacpLanguageFields(std::span<const u8> nacp_raw,
+                               std::string& out_name,
+                               std::string& out_author,
+                               std::string& out_display_version,
+                               bool overwrite_existing) {
+    if (nacp_raw.size() < 0x4000) return;
+    auto read_cstr = [](const u8* p, std::size_t max_len) {
+        std::size_t n = 0;
+        while (n < max_len && p[n] != '\0') ++n;
+        return std::string(reinterpret_cast<const char*>(p), n);
+    };
+
+    const bool compressed = nacp_raw[0x3215] == 1u;
+    const bool need_name = overwrite_existing || out_name.empty() ||
+                           (compressed && LooksLikeCorruptTitleText(out_name));
+    const bool need_author = overwrite_existing || out_author.empty() ||
+                             (compressed && LooksLikeCorruptTitleText(out_author));
+
+    if (need_name || need_author) {
+        std::vector<u8> inflated;
+        std::span<const u8> table_bytes;
+        std::size_t max_entries = 16;
+
+        if (compressed) {
+            u16 comp_sz = 0;
+            std::memcpy(&comp_sz, nacp_raw.data(), sizeof(comp_sz));
+            if (comp_sz > 0 && static_cast<std::size_t>(comp_sz) + 2u <= 0x3000u) {
+                if (firmware::InflateRaw(nacp_raw.subspan(2, comp_sz), inflated, 32u * 0x300u) &&
+                    inflated.size() >= 0x300u) {
+                    table_bytes = inflated;
+                    max_entries = std::min<std::size_t>(inflated.size() / 0x300u, 32u);
+                }
+            }
+        } else {
+            table_bytes = nacp_raw.first(0x3000u);
+            max_entries = 16u;
+        }
+
+        for (std::size_t i = 0; i < max_entries; ++i) {
+            const u8* entry_ptr = table_bytes.data() + i * 0x300u;
+            std::string cand = read_cstr(entry_ptr, 0x200u);
+            if (!cand.empty()) {
+                if (need_name) out_name = std::move(cand);
+                if (need_author) {
+                    std::string auth = read_cstr(entry_ptr + 0x200u, 0x100u);
+                    if (!auth.empty()) out_author = std::move(auth);
+                }
+                break;
+            }
+        }
+    }
+
+    if (overwrite_existing || out_display_version.empty()) {
+        std::string ver = read_cstr(nacp_raw.data() + 0x3060u, 0x10u);
+        if (!ver.empty()) out_display_version = std::move(ver);
+    }
+}
 
 bool GpuMemRead(void* user, VAddr va, void* dst, size_t size) {
     return static_cast<runtime::GuestMemory*>(user)->ReadBytes(va, dst, size);
@@ -42,6 +116,142 @@ u32 ParseMainNpdmStackSize(const runtime::fs::NspPackage& nsp) {
     u32 stack_sz = 0;
     std::memcpy(&stack_sz, hdr.data() + 0x1C, 4);
     return stack_sz;
+}
+
+void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
+                                std::vector<u8>& raw, u64& out_qlaunch_heap_sz) {
+    if (nso.name != "main") return;
+    bool patched = false;
+    u8 tag29 = 0;
+    u8 tag30 = 0;
+    u8 tag31 = 0;
+
+    // 1. qlaunch RootHeap relocation + +16 MiB headroom:
+    // On retail Switch hardware, qlaunch enables System Buffer Sharing and maps its 7.50 MiB
+    // display swapchain via private NVX nvmap extensions outside its fixed ~47.58 MiB static
+    // .bss RootHeap. Under standard ManagedDisplayLayer + NVN Window, relocate qlaunch's
+    // RootHeap slice to kHeapRegionBase + 4 GiB with +16 MiB headroom.
+    if (program_id == 0x0100000000001000ULL) {
+        for (size_t off = 0; off + 20 <= nso.text.size(); off += 4) {
+            u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+            std::memcpy(&w0, nso.text.data() + off + 0, 4);
+            std::memcpy(&w1, nso.text.data() + off + 4, 4);
+            std::memcpy(&w2, nso.text.data() + off + 8, 4);
+            std::memcpy(&w3, nso.text.data() + off + 12, 4);
+            std::memcpy(&w4, nso.text.data() + off + 16, 4);
+            if ((w0 & 0xFFC003FFu) == 0xF9400109u &&   // ldr  x9, [x8, #imm]
+                (w1 & 0xFFE0001Fu) == 0x5280000Au &&   // movz w10, #lo
+                (w2 & 0xFFE0001Fu) == 0x72A0000Au &&   // movk w10, #hi, lsl #16
+                (w3 & 0xFFC07FFFu) == 0xA9002BA9u &&   // stp  x9, x10, [x29, #simm]
+                w4 == 0x8B0A0129u) {                   // add  x9, x9, x10
+                const u32 lo = (w1 >> 5) & 0xFFFFu;
+                const u32 hi = (w2 >> 5) & 0xFFFFu;
+                const u64 orig_sz = (static_cast<u64>(hi) << 16) | lo;
+                if (orig_sz >= 0x2000000ULL && orig_sz <= 0x3600000ULL) {
+                    constexpr u32 kExtraHi = 0x100u;  // +16 MiB
+                    constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapRegionBase + 0x100000000ULL;
+                    static_assert((kQlaunchRelocHeapBase & 0xFFFFFFFFULL) == 0 &&
+                                  (kQlaunchRelocHeapBase >> 32) <= 0xFFFFULL);
+                    const u32 new_w0 = 0xD2C00009u |
+                        (static_cast<u32>((kQlaunchRelocHeapBase >> 32) & 0xFFFFu) << 5);
+                    const u32 new_w2 = 0x72A0000Au | (((hi + kExtraHi) & 0xFFFFu) << 5);
+                    std::memcpy(nso.text.data() + off + 0, &new_w0, 4);
+                    std::memcpy(nso.text.data() + off + 8, &new_w2, 4);
+                    tag30 ^= static_cast<u8>((kQlaunchRelocHeapBase >> 32) & 0xFFu);
+                    tag31 ^= static_cast<u8>(kExtraHi & 0xFFu);
+                    out_qlaunch_heap_sz = orig_sz + (static_cast<u64>(kExtraHi) << 16);
+                    patched = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Universal CaptureManager::AcquireCaptureImage copy-capture fallback:
+    // FW 20+/23.6.0 system applets (qlaunch, playerSelect, swkbd, myPage) hardcode
+    // use_copy_capture_mask = 0 and expect ISelfController::IsSystemBufferSharingEnabled (cmd=41)
+    // to succeed. When running on standard ManagedDisplayLayer + NVN Window (cmd=41 -> NotSupported),
+    // both use_copy_capture ([sp,#4]) and use_shared_buffer ([sp,#5]) become 0, causing CaptureImage::Load
+    // to return false and the caller to enter an infinite SleepThread(100s) loop.
+    // Rewrite `and wD, wA, #1` -> `eor wD, wE, #1` so copy-capture (IDisplayController cmd=5/6/7)
+    // activates whenever system buffer sharing is disabled.
+    for (size_t off = 0; off + 20 <= nso.text.size(); off += 4) {
+        u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+        std::memcpy(&w0, nso.text.data() + off + 0, 4);
+        std::memcpy(&w1, nso.text.data() + off + 4, 4);
+        std::memcpy(&w2, nso.text.data() + off + 8, 4);
+        std::memcpy(&w3, nso.text.data() + off + 12, 4);
+        std::memcpy(&w4, nso.text.data() + off + 16, 4);
+        if ((w0 & 0xFFE0FC00u) == 0x1AC02400u &&   // lsr  wA, wB, wC
+            (w1 & 0xFFC00000u) == 0x39400000u &&   // ldrb wE, [x?, #imm]
+            (w2 & 0xFFFFFC00u) == 0x12000000u) {   // and  wD, wA, #1
+            const u32 rd0 = w0 & 0x1Fu;
+            const u32 rn1 = (w1 >> 5) & 0x1Fu;
+            const u32 rd1 = w1 & 0x1Fu;
+            const u32 rn2 = (w2 >> 5) & 0x1Fu;
+            const u32 rd2 = w2 & 0x1Fu;
+            if (rn2 == rd0 &&
+                rn1 != rd2 && rd0 != rd1 && rd0 != rd2 &&
+                w3 == (0x390013E0u | rd2) &&       // strb wD, [sp, #4]
+                w4 == (0x390017E0u | rd1)) {       // strb wE, [sp, #5]
+                // Keep wD = 0 so CaptureManager's slot-matching loop (`cmp [slot+0x4c/0x6c/0x8c], wD`)
+                // continues to match all 3 slots (each initialized with flag=0), while storing
+                // `use_copy_capture = !is_system_buffer_sharing_enabled` (`wA = wE ^ 1`) to [sp, #4].
+                const u32 new_w0 = 0x2A1F03E0u | rd2;                  // mov  wD, wzr
+                const u32 new_w2 = 0x52000000u | (rd1 << 5) | rd0;     // eor  wA, wE, #1
+                const u32 new_w3 = 0x390013E0u | rd0;                  // strb wA, [sp, #4]
+                std::memcpy(nso.text.data() + off + 0,  &new_w0, 4);
+                std::memcpy(nso.text.data() + off + 8,  &new_w2, 4);
+                std::memcpy(nso.text.data() + off + 12, &new_w3, 4);
+                tag29 ^= 0xA6u;
+                patched = true;
+                break;
+            }
+        }
+    }
+
+    if (!patched) return;
+
+    // Rebuild uncompressed NSO0 and mutate build_id so both in-process RecompileModule and
+    // external wasmnx_recomp/AOT cache see the exact patched instructions cleanly.
+    NsoHeader hdr = nso.header;
+    hdr.flags &= ~0x3Fu;  // clear compressed + hash-check flags
+    hdr.build_id[29] ^= tag29;
+    hdr.build_id[30] ^= tag30;
+    hdr.build_id[31] ^= tag31;
+    size_t prefix_end = sizeof(NsoHeader);
+    if (hdr.module_name_size > 0 &&
+        hdr.module_name_offset >= sizeof(NsoHeader) &&
+        static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size <= raw.size()) {
+        prefix_end = static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size;
+    }
+    const size_t text_off = (prefix_end + 15u) & ~size_t(15u);
+    const size_t ro_off = text_off + nso.text.size();
+    const size_t data_off = ro_off + nso.ro.size();
+    const size_t total_sz = data_off + nso.data.size();
+
+    hdr.text.file_offset = static_cast<u32>(text_off);
+    hdr.text.decompressed_size = static_cast<u32>(nso.text.size());
+    hdr.text_compressed_size = static_cast<u32>(nso.text.size());
+    hdr.ro.file_offset = static_cast<u32>(ro_off);
+    hdr.ro.decompressed_size = static_cast<u32>(nso.ro.size());
+    hdr.ro_compressed_size = static_cast<u32>(nso.ro.size());
+    hdr.data.file_offset = static_cast<u32>(data_off);
+    hdr.data.decompressed_size = static_cast<u32>(nso.data.size());
+    hdr.data_compressed_size = static_cast<u32>(nso.data.size());
+
+    std::vector<u8> rebuilt(total_sz, 0);
+    std::memcpy(rebuilt.data(), &hdr, sizeof(hdr));
+    if (prefix_end > sizeof(NsoHeader)) {
+        std::memcpy(rebuilt.data() + sizeof(NsoHeader),
+                    raw.data() + sizeof(NsoHeader),
+                    prefix_end - sizeof(NsoHeader));
+    }
+    if (!nso.text.empty()) std::memcpy(rebuilt.data() + text_off, nso.text.data(), nso.text.size());
+    if (!nso.ro.empty())   std::memcpy(rebuilt.data() + ro_off, nso.ro.data(), nso.ro.size());
+    if (!nso.data.empty()) std::memcpy(rebuilt.data() + data_off, nso.data.data(), nso.data.size());
+    nso.header = hdr;
+    raw = std::move(rebuilt);
 }
 
 }  // namespace
@@ -90,8 +300,8 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
     }
     const auto& packer = fw->SharedFonts();
     if (packer.LoadedCount() > 0) {
-        std::array<runtime::SharedFontEntryInfo, 6> entries{};
-        for (u32 i = 0; i < 6; ++i) {
+        std::array<runtime::SharedFontEntryInfo, 7> entries{};
+        for (u32 i = 0; i < 7; ++i) {
             const auto& slot = packer.Entry(static_cast<firmware::SharedFontType>(i));
             entries[i].offset = slot.shared_memory_offset;
             entries[i].size = slot.size;
@@ -124,9 +334,9 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
     }
 
     // Map well-known Switch System / Library Applet Program IDs to Horizon AppletId
-    u32 applet_id = 0x0F;  // Default: qlaunch
+    u32 applet_id = 0x03;  // Default: qlaunch
     switch (program_id) {
-        case 0x0100000000001000ULL: applet_id = 0x0F; break;  // qlaunch (Home Menu)
+        case 0x0100000000001000ULL: applet_id = 0x03; break;  // qlaunch (Home Menu)
         case 0x0100000000001001ULL: applet_id = 0x0A; break;  // auth
         case 0x0100000000001002ULL: applet_id = 0x0B; break;  // cabinet
         case 0x0100000000001003ULL: applet_id = 0x0C; break;  // controller
@@ -136,9 +346,16 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         case 0x0100000000001007ULL: applet_id = 0x10; break;  // playerSelect
         case 0x0100000000001008ULL: applet_id = 0x11; break;  // swkbd
         case 0x0100000000001009ULL: applet_id = 0x12; break;  // miiEdit
-        case 0x010000000000100CULL: applet_id = 0x13; break;  // overlayDisp
-        case 0x010000000000100DULL: applet_id = 0x14; break;  // photoViewer
-        case 0x0100000000001013ULL: applet_id = 0x19; break;  // myPage
+        case 0x010000000000100AULL: applet_id = 0x13; break;  // web
+        case 0x010000000000100BULL: applet_id = 0x14; break;  // shop
+        case 0x010000000000100CULL: applet_id = 0x02; break;  // overlayDisp
+        case 0x010000000000100DULL: applet_id = 0x15; break;  // photoViewer
+        case 0x010000000000100EULL: applet_id = 0x16; break;  // settings
+        case 0x010000000000100FULL: applet_id = 0x17; break;  // offlineWeb
+        case 0x0100000000001010ULL: applet_id = 0x18; break;  // loginShare
+        case 0x0100000000001011ULL: applet_id = 0x19; break;  // webAuth
+        case 0x0100000000001012ULL: applet_id = 0x04; break;  // starter
+        case 0x0100000000001013ULL: applet_id = 0x1A; break;  // myPage
         default: break;
     }
     services_.SetSystemAppletKind(applet_id);
@@ -158,24 +375,52 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         services_.PushLibraryAppletInData(std::move(common_args));
     };
 
+    const u32 theme_color = services_.ColorSetId() ? 3u : 0u;
     if (program_id == 0x0100000000001000ULL) {  // qlaunch (Home Menu)
-        push_common_args(3, 0, 3);
+        push_common_args(3, 0, theme_color);
     } else if (program_id == 0x0100000000001008ULL) {  // swkbd (Software Keyboard)
-        push_common_args(1, 0x10007u, 0);
+        push_common_args(1, 0x0006000Bu, theme_color);
         std::vector<u8> swkbd_cfg(0x4D0, 0);
-        // SwkbdConfigNew: type=0 (Normal), string_length_max=32 @ 0x3AC, use_utf8=1 @ 0x3B8
+        // SwkbdConfigCommon: ok_text @ 0x04 (UTF-16 "OK"), string_length_max @ 0x3AC, use_utf8 @ 0x3BD
+        const u16 ok_utf16[3] = {u'O', u'K', 0};
+        std::memcpy(swkbd_cfg.data() + 0x04, ok_utf16, sizeof(ok_utf16));
         const u32 max_len = 32;
         std::memcpy(swkbd_cfg.data() + 0x3AC, &max_len, sizeof(max_len));
-        swkbd_cfg[0x3B8] = 1;
+        swkbd_cfg[0x3BD] = 1;  // use_utf8
+        swkbd_cfg[0x3BE] = 0;  // use_blur_background = false for standalone launch
         services_.PushLibraryAppletInData(std::move(swkbd_cfg));
+        services_.PushLibraryAppletInData(std::vector<u8>(0x1000, 0));  // work_buffer storage
     } else if (program_id == 0x0100000000001009ULL) {  // miiEdit (Mii Editor)
-        push_common_args(1, 0x1u, 0);
+        push_common_args(1, 0x1u, theme_color);
         std::vector<u8> mii_arg(0x100, 0);
         const u32 mii_ver = 3;
         const u32 mii_mode = 0;  // ShowMiiEdit
         std::memcpy(mii_arg.data() + 0x00, &mii_ver, sizeof(mii_ver));
         std::memcpy(mii_arg.data() + 0x04, &mii_mode, sizeof(mii_mode));
         services_.PushLibraryAppletInData(std::move(mii_arg));
+    } else if (program_id == 0x0100000000001013ULL) {  // myPage
+        push_common_args(1, 0x1u, theme_color);
+        std::vector<u8> mypage_arg(0x10A8, 0);
+        auto uid = services_.DefaultUserId();
+        std::memcpy(mypage_arg.data() + 0x08, uid.data(), uid.size());
+        services_.PushLibraryAppletInData(std::move(mypage_arg));
+    } else if (program_id == 0x0100000000001007ULL) {  // playerSelect
+        push_common_args(1, 0x1u, theme_color);
+        std::vector<u8> ps_arg(0xA0, 0);
+        services_.PushLibraryAppletInData(std::move(ps_arg));
+    } else if (program_id == 0x010000000000100DULL) {  // photoViewer
+        push_common_args(1, 0x1u, theme_color);
+        std::vector<u8> pv_arg(0x20, 0);
+        services_.PushLibraryAppletInData(std::move(pv_arg));
+    } else if (program_id == 0x0100000000001003ULL) {  // controller
+        push_common_args(1, 0x5u, theme_color);
+        std::vector<u8> ctrl_arg(0x88, 0);
+        ctrl_arg[0] = 1;  // player_count_min
+        ctrl_arg[1] = 4;  // player_count_max
+        services_.PushLibraryAppletInData(std::move(ctrl_arg));
+    } else if (program_id != 0x010000000000100CULL) {
+        // Generic library/system applet fallback CommonArguments (overlayDisp is OverlayApplet, no InData)
+        push_common_args(1, 0x1u, theme_color);
     }
 
     if (applet.romfs_storage) {
@@ -189,87 +434,8 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
     }
 
     u64 qlaunch_expanded_heap_sz = 0;
-    if (program_id == 0x0100000000001000ULL) {
-        // On retail Switch hardware, qlaunch enables System Buffer Sharing
-        // (ISelfController::IsSystemBufferSharingEnabled) and maps its 7.50 MiB display
-        // swapchain via private NVX nvmap extensions outside its fixed ~47.58 MiB static
-        // .bss RootHeap. Because WasmNX's public-NVN interpose uses standard
-        // ManagedDisplayLayer + NVN Window, qlaunch allocates that 7.50 MiB swapchain inside
-        // RootHeap, leaving RootScene ~1.22 MiB short when SceneResidentMenu and
-        // SceneEntrance/submenus coexist. Relocate qlaunch's RootHeap slice to
-        // kHeapRegionBase with +16 MiB headroom to restore the swapchain budget.
-        for (size_t i = 0; i < applet.nsos.size() && i < raws.size(); ++i) {
-            auto& nso = applet.nsos[i];
-            if (nso.name != "main") continue;
-            for (size_t off = 0; off + 20 <= nso.text.size(); off += 4) {
-                u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
-                std::memcpy(&w0, nso.text.data() + off + 0, 4);
-                std::memcpy(&w1, nso.text.data() + off + 4, 4);
-                std::memcpy(&w2, nso.text.data() + off + 8, 4);
-                std::memcpy(&w3, nso.text.data() + off + 12, 4);
-                std::memcpy(&w4, nso.text.data() + off + 16, 4);
-                if ((w0 & 0xFFC003FFu) == 0xF9400109u &&   // ldr  x9, [x8, #imm]
-                    (w1 & 0xFFE0001Fu) == 0x5280000Au &&   // movz w10, #lo
-                    (w2 & 0xFFE0001Fu) == 0x72A0000Au &&   // movk w10, #hi, lsl #16
-                    (w3 & 0xFFC07FFFu) == 0xA9002BA9u &&   // stp  x9, x10, [x29, #simm]
-                    w4 == 0x8B0A0129u) {                   // add  x9, x9, x10
-                    const u32 lo = (w1 >> 5) & 0xFFFFu;
-                    const u32 hi = (w2 >> 5) & 0xFFFFu;
-                    const u64 orig_sz = (static_cast<u64>(hi) << 16) | lo;
-                    if (orig_sz >= 0x2000000ULL && orig_sz <= 0x3600000ULL) {
-                        constexpr u32 kExtraHi = 0x100u;  // +16 MiB
-                        static_assert((abi::kHeapRegionBase & 0xFFFFFFFFULL) == 0 &&
-                                      (abi::kHeapRegionBase >> 32) <= 0xFFFFULL);
-                        const u32 new_w0 = 0xD2C00009u |
-                            (static_cast<u32>((abi::kHeapRegionBase >> 32) & 0xFFFFu) << 5);
-                        const u32 new_w2 = 0x72A0000Au | (((hi + kExtraHi) & 0xFFFFu) << 5);
-                        std::memcpy(nso.text.data() + off + 0, &new_w0, 4);
-                        std::memcpy(nso.text.data() + off + 8, &new_w2, 4);
-
-                        // Rebuild uncompressed NSO0 so both in-process RecompileModule and
-                        // external wasmnx_recomp see the relocated RootHeap cleanly.
-                        NsoHeader hdr = nso.header;
-                        hdr.flags &= ~0x3Fu;  // clear compressed + hash-check flags
-                        size_t prefix_end = sizeof(NsoHeader);
-                        if (hdr.module_name_size > 0 &&
-                            hdr.module_name_offset >= sizeof(NsoHeader) &&
-                            static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size <= raws[i].size()) {
-                            prefix_end = static_cast<size_t>(hdr.module_name_offset) + hdr.module_name_size;
-                        }
-                        const size_t text_off = (prefix_end + 15u) & ~size_t(15u);
-                        const size_t ro_off = text_off + nso.text.size();
-                        const size_t data_off = ro_off + nso.ro.size();
-                        const size_t total_sz = data_off + nso.data.size();
-
-                        hdr.text.file_offset = static_cast<u32>(text_off);
-                        hdr.text.decompressed_size = static_cast<u32>(nso.text.size());
-                        hdr.text_compressed_size = static_cast<u32>(nso.text.size());
-                        hdr.ro.file_offset = static_cast<u32>(ro_off);
-                        hdr.ro.decompressed_size = static_cast<u32>(nso.ro.size());
-                        hdr.ro_compressed_size = static_cast<u32>(nso.ro.size());
-                        hdr.data.file_offset = static_cast<u32>(data_off);
-                        hdr.data.decompressed_size = static_cast<u32>(nso.data.size());
-                        hdr.data_compressed_size = static_cast<u32>(nso.data.size());
-
-                        std::vector<u8> rebuilt(total_sz, 0);
-                        std::memcpy(rebuilt.data(), &hdr, sizeof(hdr));
-                        if (prefix_end > sizeof(NsoHeader)) {
-                            std::memcpy(rebuilt.data() + sizeof(NsoHeader),
-                                        raws[i].data() + sizeof(NsoHeader),
-                                        prefix_end - sizeof(NsoHeader));
-                        }
-                        if (!nso.text.empty()) std::memcpy(rebuilt.data() + text_off, nso.text.data(), nso.text.size());
-                        if (!nso.ro.empty())   std::memcpy(rebuilt.data() + ro_off, nso.ro.data(), nso.ro.size());
-                        if (!nso.data.empty()) std::memcpy(rebuilt.data() + data_off, nso.data.data(), nso.data.size());
-                        nso.header = hdr;
-                        raws[i] = std::move(rebuilt);
-                        qlaunch_expanded_heap_sz = orig_sz + (static_cast<u64>(kExtraHi) << 16);
-                        break;
-                    }
-                }
-            }
-            break;
-        }
+    for (size_t i = 0; i < applet.nsos.size() && i < raws.size(); ++i) {
+        PatchFirmwareAppletMainNso(program_id, applet.nsos[i], raws[i], qlaunch_expanded_heap_sz);
     }
 
     u64 stack_sz = 0x200000ULL;
@@ -284,18 +450,45 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
     }
 
     if (qlaunch_expanded_heap_sz > 0) {
+        constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapRegionBase + 0x100000000ULL;
         const u64 map_sz = (qlaunch_expanded_heap_sz + abi::kPageMask) & ~abi::kPageMask;
-        memory_.MapPages(abi::kHeapRegionBase, map_sz,
+        memory_.MapPages(kQlaunchRelocHeapBase, map_sz,
                          runtime::MemoryState::Normal,
                          runtime::MemoryPermission::ReadWrite);
         char logbuf[160];
         std::snprintf(logbuf, sizeof(logbuf),
                       "[qlaunch] Mapped relocated RootHeap @ 0x%llx (0x%llx B)",
-                      static_cast<unsigned long long>(abi::kHeapRegionBase),
+                      static_cast<unsigned long long>(kQlaunchRelocHeapBase),
                       static_cast<unsigned long long>(map_sz));
         kernel_.AppendLog(logbuf);
     }
     return true;
+}
+
+std::vector<firmware::FirmwareAppletInfo> WasmNxEmulator::ListFirmwareApplets() const {
+    if (!firmware_) return {};
+    return firmware_->Applets();
+}
+
+bool WasmNxEmulator::ExtractFirmwareAppletNsos(
+    u64 program_id,
+    std::vector<std::pair<std::string, std::vector<u8>>>& out_nsos) {
+    out_nsos.clear();
+    if (!firmware_) {
+        last_error_ = "Firmware ZIP is not loaded";
+        return false;
+    }
+    firmware::FirmwareAppletPackage applet;
+    if (!firmware_->LoadApplet(program_id, keys_, applet)) {
+        last_error_ = "Failed to extract firmware applet: " + firmware_->LastError();
+        return false;
+    }
+    u64 ignored_heap_sz = 0;
+    for (size_t i = 0; i < applet.nsos.size() && i < applet.raw_nsos.size(); ++i) {
+        PatchFirmwareAppletMainNso(program_id, applet.nsos[i], applet.raw_nsos[i].second, ignored_heap_sz);
+    }
+    out_nsos = std::move(applet.raw_nsos);
+    return !out_nsos.empty();
 }
 
 bool WasmNxEmulator::RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
@@ -319,27 +512,9 @@ bool WasmNxEmulator::RegisterVgcTitle(u64 title_id, u32 version, bool inserted,
 
     if (nacp_raw.size() >= 0x4000) {
         entry.nacp_raw.assign(nacp_raw.begin(), nacp_raw.begin() + 0x4000);
-        auto read_cstr = [](const u8* p, size_t max_len) {
-            size_t n = 0;
-            while (n < max_len && p[n] != '\0') ++n;
-            return std::string(reinterpret_cast<const char*>(p), n);
-        };
-        if (entry.name.empty()) {
-            for (size_t i = 0; i < 16; ++i) {
-                std::string cand = read_cstr(entry.nacp_raw.data() + i * 0x300, 0x200);
-                if (!cand.empty()) {
-                    entry.name = std::move(cand);
-                    if (entry.author.empty()) {
-                        entry.author = read_cstr(entry.nacp_raw.data() + i * 0x300 + 0x200, 0x100);
-                    }
-                    break;
-                }
-            }
-        }
-        if (display_version.empty()) {
-            std::string ver = read_cstr(entry.nacp_raw.data() + 0x3060, 0x10);
-            if (!ver.empty()) entry.display_version = std::move(ver);
-        }
+        std::string ver_hint = display_version.empty() ? std::string() : entry.display_version;
+        ExtractNacpLanguageFields(entry.nacp_raw, entry.name, entry.author, ver_hint, false);
+        if (!ver_hint.empty()) entry.display_version = std::move(ver_hint);
     } else {
         entry.nacp_raw = runtime::HorizonServices::BuildDefaultNacp(
             entry.name, entry.author, entry.display_version, title_id);
@@ -414,10 +589,16 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
             continue;
         }
 
-        if (nca.ContentType() == runtime::fs::NcaContentType::Program && out.title_id == 0) {
-            out.title_id = nca.ProgramId() & ~0xFFFULL;
-        } else if (nca.ContentType() == runtime::fs::NcaContentType::Control) {
+        if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
+            if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
             if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
+            if (nca.IsPatch()) out.is_update = true;
+            if (nca.IsDlc()) out.is_dlc = true;
+        } else if (nca.ContentType() == runtime::fs::NcaContentType::Control) {
+            if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
+            if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
+            if (nca.IsPatch()) out.is_update = true;
+            if (nca.IsDlc()) out.is_dlc = true;
             auto rfs_st = nca.OpenRomFsStorage(nullptr);
             if (rfs_st) {
                 runtime::fs::RomFs romfs;
@@ -460,35 +641,45 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
         }
     }
 
-    // Parse title_id & version from .cnmt header if available
+    // Parse title_id, version, and content_meta_type from .cnmt header if available
     if (out.cnmt_raw.size() >= 0x20) {
         u64 cnmt_tid = 0;
         u32 cnmt_ver = 0;
         std::memcpy(&cnmt_tid, out.cnmt_raw.data() + 0x00, sizeof(cnmt_tid));
         std::memcpy(&cnmt_ver, out.cnmt_raw.data() + 0x08, sizeof(cnmt_ver));
-        if (out.title_id == 0 && cnmt_tid != 0) {
-            out.title_id = cnmt_tid & ~0xFFFULL;
+        const u8 meta_type = out.cnmt_raw[0x0C];
+        out.content_meta_type = meta_type;
+        if (cnmt_tid != 0) {
+            out.raw_title_id = cnmt_tid;
+            if (out.title_id == 0) {
+                out.title_id = cnmt_tid & ~0xFFFULL;
+            }
         }
         out.version = cnmt_ver;
+        if (meta_type == 0x81) {
+            out.is_update = true;
+            out.is_dlc = false;
+        } else if (meta_type == 0x82) {
+            out.is_dlc = true;
+            out.is_update = false;
+        } else if (meta_type == 0x80) {
+            out.is_update = false;
+            out.is_dlc = false;
+        }
+    }
+    if (out.raw_title_id != 0) {
+        const u64 low12 = out.raw_title_id & 0xFFFULL;
+        if (low12 == 0x800ULL) {
+            out.is_update = true;
+        } else if (low12 != 0ULL) {
+            out.is_dlc = true;
+        }
     }
 
     if (out.title_id == 0) return false;
 
     if (out.nacp_raw.size() == 0x4000) {
-        auto read_cstr = [](const u8* p, size_t max_len) {
-            size_t n = 0;
-            while (n < max_len && p[n] != '\0') ++n;
-            return std::string(reinterpret_cast<const char*>(p), n);
-        };
-        for (size_t i = 0; i < 16; ++i) {
-            std::string cand = read_cstr(out.nacp_raw.data() + i * 0x300, 0x200);
-            if (!cand.empty()) {
-                out.name = std::move(cand);
-                out.author = read_cstr(out.nacp_raw.data() + i * 0x300 + 0x200, 0x100);
-                break;
-            }
-        }
-        out.display_version = read_cstr(out.nacp_raw.data() + 0x3060, 0x10);
+        ExtractNacpLanguageFields(out.nacp_raw, out.name, out.author, out.display_version, true);
     }
     if (out.name.empty()) out.name = "Switch Title";
     if (out.author.empty()) out.author = "Unknown";
@@ -513,6 +704,9 @@ bool WasmNxEmulator::RegisterTitleFromNspBuffer(std::span<const u8> nsp_bytes,
                                                 std::string_view prod_keys_text) {
     ExtractedNspMetadata meta;
     if (!ExtractNspMetadata(nsp_bytes, prod_keys_text, meta)) {
+        return false;
+    }
+    if (meta.is_update || meta.is_dlc) {
         return false;
     }
     runtime::InstalledTitleEntry entry;
@@ -542,6 +736,29 @@ bool WasmNxEmulator::LoadSingleNso(std::string_view name, std::span<const u8> ns
     return LoadLoadedNsosAndLink(nsos, raws, 0x0100000000010000ULL, stack_size);
 }
 
+static bool RejectNonBaseNsp(const runtime::fs::NspPackage& nsp, std::string& out_error) {
+    auto format_base_tid = [&](u64 raw_tid) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%016llX",
+                      static_cast<unsigned long long>(raw_tid & ~0xFFFULL));
+        return std::string(buf);
+    };
+    const u64 raw_tid = nsp.BaseMetaTitleId() ? nsp.BaseMetaTitleId() : nsp.ProgramId();
+    if (nsp.IsBaseUpdateOnly()) {
+        out_error = "Cannot boot an update-only NSP without its base game" +
+                    (raw_tid ? " (title " + format_base_tid(raw_tid) + ")" : std::string()) +
+                    ". Select the base game NSP together with this update, or mount a Game Folder containing the base game.";
+        return true;
+    }
+    if (nsp.IsBaseDlcOnly()) {
+        out_error = "Cannot boot a DLC (add-on content) NSP" +
+                    (raw_tid ? " for title " + format_base_tid(raw_tid) : std::string()) +
+                    ". Select a standalone base game NSP.";
+        return true;
+    }
+    return false;
+}
+
 bool WasmNxEmulator::LoadNspFiles(const std::string& base_nsp_path,
                                   const std::string& update_nsp_path,
                                   const std::string& prod_keys_path,
@@ -549,7 +766,12 @@ bool WasmNxEmulator::LoadNspFiles(const std::string& base_nsp_path,
     if (!prod_keys_path.empty()) keys_.LoadProdKeysFile(prod_keys_path);
     if (!title_keys_path.empty()) keys_.LoadTitleKeysFile(title_keys_path);
     if (!nsp_.OpenFile(base_nsp_path, keys_)) {
-        last_error_ = "Failed to open Base NSP";
+        if (!RejectNonBaseNsp(nsp_, last_error_)) {
+            last_error_ = "Failed to open Base NSP (no bootable base game program found)";
+        }
+        return false;
+    }
+    if (RejectNonBaseNsp(nsp_, last_error_)) {
         return false;
     }
     if (!update_nsp_path.empty() && !nsp_.ApplyUpdateFile(update_nsp_path, keys_)) {
@@ -602,7 +824,12 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
     auto base_st = std::make_shared<runtime::fs::MemoryStorage>(
         std::vector<u8>(base_nsp.begin(), base_nsp.end()));
     if (!nsp_.Open(base_st, keys_)) {
-        last_error_ = "Failed to open Base NSP buffer";
+        if (!RejectNonBaseNsp(nsp_, last_error_)) {
+            last_error_ = "Failed to open Base NSP buffer (no bootable base game program found)";
+        }
+        return false;
+    }
+    if (RejectNonBaseNsp(nsp_, last_error_)) {
         return false;
     }
     if (!update_nsp.empty()) {
@@ -718,7 +945,14 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
                 if (!ok) {
                     cleanup_temp();
                     streamed_stage_ = StreamedLoadStage::Idle;
-                    last_error_ = "Failed to open Base NSP (streamed)";
+                    if (!RejectNonBaseNsp(nsp_, last_error_)) {
+                        last_error_ = "Failed to open Base NSP (no bootable base game program found)";
+                    }
+                    return 0;
+                }
+                if (RejectNonBaseNsp(nsp_, last_error_)) {
+                    cleanup_temp();
+                    streamed_stage_ = StreamedLoadStage::Idle;
                     return 0;
                 }
                 streamed_stage_ = streamed_update_storage_
@@ -965,7 +1199,7 @@ void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
                 gpu_.Runtime().SetDeviceInfo(1, 300);  // NVN_DEVICE_INFO_API_MINOR_VERSION
             } else if (sdk_major >= 11) {
                 gpu_.Runtime().SetDeviceInfo(0, 55);
-                gpu_.Runtime().SetDeviceInfo(1, 13);
+                gpu_.Runtime().SetDeviceInfo(1, 16);
             }
         } else if (parsed_mods[i].nvn_api_major_hint.has_value()) {
             gpu_.Runtime().SetDeviceInfo(0, static_cast<i32>(*parsed_mods[i].nvn_api_major_hint));
@@ -1221,6 +1455,18 @@ void WasmNxEmulator::RegisterDispatchSlot(VAddr guest_pc, u32 table_slot) {
     pc_to_slot_[guest_pc] = table_slot;
 }
 
+bool WasmNxEmulator::ApplySystemSettingsJson(std::string_view json) {
+    return services_.ApplySystemSettingsJson(json);
+}
+
+std::string WasmNxEmulator::ExportSystemSettingsJson() const {
+    return services_.ExportSystemSettingsJson();
+}
+
+bool WasmNxEmulator::ConsumeSettingsDirty() {
+    return services_.ConsumeSettingsDirty();
+}
+
 abi::CpuContext* WasmNxEmulator::MainThreadContext() {
     if (!proc_info_.main_thread) return nullptr;
     return memory_.GetCpuContext(proc_info_.main_thread->Slot());
@@ -1271,6 +1517,7 @@ i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
 
 void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     if (!ctx) return;
+    if (hook_id == 0xFFFFu) return;  // Cooperative loop back-edge yield hook
     ++interpose_count_;
     // Simulate AArch64 RET (PC = X30) so tail calls & dispatch loops resume at caller's LR
     ctx->pc = ctx->x[30];

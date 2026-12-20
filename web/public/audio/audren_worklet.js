@@ -1,7 +1,16 @@
+const INITIAL_PRIME_FRAMES = 1536; // ~32.0 ms initial jitter cushion at 48 kHz
+const REPRIME_FRAMES = 512;        // ~10.7 ms fast recovery after any underrun
+const FADE_IN_FRAMES = 32;         // ~0.67 ms smooth fade-in prevents click after silence
+
 class WasmnxAudrenProcessor extends AudioWorkletProcessor {
   #ctrl;
   #pcm;
   #capacity;
+  #primed = false;
+  #everPrimed = false;
+  #fadeInRemaining = 0;
+  #lastL = 0;
+  #lastR = 0;
 
   constructor(options) {
     super();
@@ -33,24 +42,56 @@ class WasmnxAudrenProcessor extends AudioWorkletProcessor {
       available += this.#capacity;
     }
 
-    if (available < frames) {
-      Atomics.add(this.#ctrl, 3, 1);
+    if (!this.#primed) {
+      const target = this.#everPrimed ? REPRIME_FRAMES : INITIAL_PRIME_FRAMES;
+      if (available < Math.min(target, this.#capacity >> 1)) {
+        left.fill(0);
+        if (right) right.fill(0);
+        this.#lastL = 0;
+        this.#lastR = 0;
+        return true;
+      }
+      this.#primed = true;
+      this.#everPrimed = true;
+      this.#fadeInRemaining = FADE_IN_FRAMES;
     }
 
     const mask = this.#capacity - 1;
     const toRead = Math.min(available, frames);
     for (let i = 0; i < toRead; i += 1) {
       const slot = ((readIdx + i) & mask) * 2;
-      left[i] = this.#pcm[slot];
-      if (right) {
-        right[i] = this.#pcm[slot + 1];
+      let l = this.#pcm[slot];
+      let r = this.#pcm[slot + 1];
+      if (this.#fadeInRemaining > 0) {
+        const gain = (FADE_IN_FRAMES - this.#fadeInRemaining + 1) / FADE_IN_FRAMES;
+        l *= gain;
+        r *= gain;
+        this.#fadeInRemaining -= 1;
       }
+      left[i] = l;
+      if (right) {
+        right[i] = r;
+      }
+      this.#lastL = l;
+      this.#lastR = r;
     }
-    for (let i = toRead; i < frames; i += 1) {
-      left[i] = 0;
-      if (right) {
-        right[i] = 0;
+
+    if (toRead < frames) {
+      Atomics.add(this.#ctrl, 3, 1);
+      // Soft exponential fade-out to silence eliminates hard step clicks on underrun.
+      let l = this.#lastL;
+      let r = this.#lastR;
+      for (let i = toRead; i < frames; i += 1) {
+        l *= 0.92;
+        r *= 0.92;
+        left[i] = l;
+        if (right) {
+          right[i] = r;
+        }
       }
+      this.#lastL = 0;
+      this.#lastR = 0;
+      this.#primed = false;
     }
 
     Atomics.store(this.#ctrl, 0, (readIdx + toRead) & mask);

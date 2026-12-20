@@ -1,4 +1,5 @@
 #include "recompiler/ir_to_wasm.hpp"
+#include "interpose/interpose_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -652,7 +653,9 @@ public:
             fb_.End();  // Close shared BR dispatch slot
             base_dispatch_depth_ = 0;
             extra_depth_ = 0;
+            in_shared_br_dispatch_ = true;
             EmitInlineBrDispatch();
+            in_shared_br_dispatch_ = false;
         }
 
         fb_.End();  // Close loop $dispatch
@@ -733,6 +736,8 @@ private:
 
     std::vector<std::pair<VAddr, u32>> sorted_blocks_;
     bool use_shared_br_block_ = false;
+    bool in_shared_br_dispatch_ = false;
+    VAddr current_block_pc_ = 0;
     u32 shared_br_slot_ = 0;
     u32 base_dispatch_depth_ = 0;
     u32 extra_depth_ = 0;
@@ -745,7 +750,41 @@ private:
     void PushBlock(BlockType bt = BlockType::Empty) { fb_.Block(bt); ++extra_depth_; }
     void PopEnd() { fb_.End(); --extra_depth_; }
 
+    // Lightweight cooperative yield check on backward branches (PageTable mode only).
+    // Counts up modulo 65536 from zero-initialized [ctx + kOffYieldFuel], calling
+    // Interpose(ctx, kCooperativeYieldHookId) every 65536 back-edges so pure-Wasm
+    // infinite loops yield to the browser and unwind immediately when halt_reason != 0.
+    void EmitCooperativeYieldCheck() {
+        if (opts_.memory_mode != abi::MemoryMode::PageTable) {
+            return;
+        }
+        fb_.LocalGet(kParamCtx);
+        fb_.LocalGet(kParamCtx);
+        fb_.I32Load(2, abi::kOffYieldFuel, kMemRam);
+        fb_.I32Const(1);
+        fb_.I32Add();
+        fb_.I32ConstU(0x3FFFFu);
+        fb_.I32And();
+        fb_.LocalTee(loc_tmp32_a_);
+        fb_.I32Store(2, abi::kOffYieldFuel, kMemRam);
+        fb_.LocalGet(loc_tmp32_a_);
+        fb_.I32Eqz();
+        PushIf();
+            fb_.LocalGet(kParamCtx);
+            fb_.I32ConstU(interpose::kCooperativeYieldHookId);
+            fb_.Call(HostFn(HostImport::Interpose));
+            fb_.LocalGet(kParamCtx);
+            fb_.I32Load(2, abi::kOffHaltReason, kMemRam);
+            PushIf();
+                EmitReturnHotRegs();
+            PopEnd();
+        PopEnd();
+    }
+
     void JumpToBlock(u32 global_blk_idx) {
+        if (!in_shared_br_dispatch_ && fn_.blocks[global_blk_idx].pc <= current_block_pc_) {
+            EmitCooperativeYieldCheck();
+        }
         if (chunk_ctx_) {
             const auto& loc = chunk_ctx_->block_loc[global_blk_idx];
             if (loc.chunk_idx == my_chunk_idx_) {
@@ -768,6 +807,10 @@ private:
         fb_.LocalGet(kParamCtx);
         fb_.I64Load(3, abi::kOffPc, kMemRam);
         fb_.LocalSet(loc_tmp64_a_);
+
+        if (in_shared_br_dispatch_) {
+            EmitCooperativeYieldCheck();
+        }
 
         if (sorted_blocks_.size() > 1) {
             fb_.LocalGet(loc_tmp64_a_);
@@ -1053,7 +1096,7 @@ private:
         fb_.LocalSet(dst_loc);
     }
 
-    // Route an exotic vector IR opcode cleanly to HostImport::VecHelper via thread-local scratch slots 32..35
+    // Route an exotic vector IR opcode cleanly to HostImport::VecHelper via thread-local scratch slots 32..34
     void EmitVecHelperFallback(IRInst& inst) {
         if (stats_) {
             stats_->vec_helper_calls++;
@@ -1064,7 +1107,7 @@ private:
         for (size_t i = 0; i < inst.NumArgs(); ++i) {
             const IRValue arg = inst.GetArg(i);
             if (arg.GetType() == IRType::U128) {
-                if (vec_arg_slot < 3) {
+                if (vec_arg_slot < 2) {
                     const u32 slot_reg = kScratchVecRn + vec_arg_slot;
                     fb_.LocalGet(kParamCtx);
                     EmitValV128(arg);
@@ -1215,6 +1258,7 @@ private:
     }
 
     void EmitBlock(const LiftedBlock& lb) {
+        current_block_pc_ = lb.pc;
         used_i32_ = 0;
         used_i64_ = 0;
         used_v128_ = 0;
@@ -3425,7 +3469,7 @@ private:
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
-        // Vector Saturated Add/Sub/Narrow/Abs/Neg
+        // Vector Saturated Add/Sub/Narrow/Abs/Neg/DoublingMulHigh/ShiftLeft
         case IROp::VectorSignedSaturatedAdd8:    EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.Simd(SimdOp::I8x16AddSatS); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedAdd16:   EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.Simd(SimdOp::I16x8AddSatS); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedSub8:    EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.Simd(SimdOp::I8x16SubSatS); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
@@ -3435,18 +3479,438 @@ private:
         case IROp::VectorUnsignedSaturatedSub8:  EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.Simd(SimdOp::I8x16SubSatU); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorUnsignedSaturatedSub16: EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.Simd(SimdOp::I16x8SubSatU); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
 
+        case IROp::VectorSignedSaturatedAdd32:
+        case IROp::VectorSignedSaturatedSub32: {
+            const bool is_sub = (op == IROp::VectorSignedSaturatedSub32);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+            fb_.Simd(is_sub ? SimdOp::I32x4Sub : SimdOp::I32x4Add);
+            fb_.LocalSet(loc_tmpv128_c_);
+            // sat = (a >>s 31) ^ 0x7FFFFFFF (0x7FFFFFFF if a >= 0, 0x80000000 if a < 0)
+            fb_.LocalGet(loc_tmpv128_a_); fb_.I32Const(31); fb_.Simd(SimdOp::I32x4ShrS);
+            fb_.I32Const(0x7FFFFFFF); fb_.Simd(SimdOp::I32x4Splat);
+            fb_.Simd(SimdOp::V128Xor);
+            // res_nosat = sum/diff
+            fb_.LocalGet(loc_tmpv128_c_);
+            // ovf_mask = ((is_sub ? (a ^ b) : ~(a ^ b)) & (a ^ res)) >>s 31
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_); fb_.Simd(SimdOp::V128Xor);
+            if (!is_sub) fb_.Simd(SimdOp::V128Not);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_c_); fb_.Simd(SimdOp::V128Xor);
+            fb_.Simd(SimdOp::V128And);
+            fb_.I32Const(31); fb_.Simd(SimdOp::I32x4ShrS);
+            fb_.Simd(SimdOp::V128Bitselect);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorUnsignedSaturatedAdd32: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_); fb_.Simd(SimdOp::I32x4Add);
+            fb_.LocalTee(loc_tmpv128_c_);
+            fb_.LocalGet(loc_tmpv128_c_); fb_.LocalGet(loc_tmpv128_a_); fb_.Simd(SimdOp::I32x4LtU);
+            fb_.Simd(SimdOp::V128Or);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorUnsignedSaturatedSub32: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_); fb_.Simd(SimdOp::I32x4Sub);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_); fb_.Simd(SimdOp::I32x4GeU);
+            fb_.Simd(SimdOp::V128And);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorSignedSaturatedAdd64:
+        case IROp::VectorSignedSaturatedSub64: {
+            const bool is_sub = (op == IROp::VectorSignedSaturatedSub64);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmpv128_b_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_b_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_b_);
+                if (is_sub) fb_.I64Sub(); else fb_.I64Add();
+                fb_.LocalSet(loc_tmp64_c_);
+                // sat = (a >>s 63) ^ 0x7FFFFFFFFFFFFFFF
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(63); fb_.I64ShrS();
+                fb_.I64ConstU(0x7FFFFFFFFFFFFFFFULL); fb_.I64Xor();
+                fb_.LocalGet(loc_tmp64_c_);
+                // ovf = ((is_sub ? (a ^ b) : ~(a ^ b)) & (a ^ res)) <s 0
+                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_b_); fb_.I64Xor();
+                if (!is_sub) { fb_.I64Const(-1); fb_.I64Xor(); }
+                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_c_); fb_.I64Xor();
+                fb_.I64And(); fb_.I64Const(0); fb_.I64LtS();
+                fb_.Select();
+                fb_.SimdLane(SimdOp::I64x2ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorUnsignedSaturatedAdd64:
+        case IROp::VectorUnsignedSaturatedSub64: {
+            const bool is_sub = (op == IROp::VectorUnsignedSaturatedSub64);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmpv128_b_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_b_);
+                if (is_sub) {
+                    fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_b_); fb_.I64Sub();
+                    fb_.I64Const(0);
+                    fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_b_); fb_.I64GeU();
+                    fb_.Select();
+                } else {
+                    fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp64_b_); fb_.I64Add(); fb_.LocalSet(loc_tmp64_c_);
+                    fb_.I64Const(-1);
+                    fb_.LocalGet(loc_tmp64_c_);
+                    fb_.LocalGet(loc_tmp64_c_); fb_.LocalGet(loc_tmp64_a_); fb_.I64LtU();
+                    fb_.Select();
+                }
+                fb_.SimdLane(SimdOp::I64x2ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
         case IROp::VectorSignedSaturatedNarrowToSigned16:
             EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I8x16NarrowI16x8S);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToSigned32:
             EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I16x8NarrowI32x4S);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
+        case IROp::VectorSignedSaturatedNarrowToSigned64: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
+                fb_.I64Const(0x7FFFFFFFLL);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0x7FFFFFFFLL); fb_.I64GtS();
+                fb_.Select();
+                fb_.LocalSet(loc_tmp64_a_);
+                fb_.I64Const(-0x80000000LL);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(-0x80000000LL); fb_.I64LtS();
+                fb_.Select();
+                fb_.I32WrapI64();
+                fb_.SimdLane(SimdOp::I32x4ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
         case IROp::VectorSignedSaturatedNarrowToUnsigned16:
             EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I8x16NarrowI16x8U);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToUnsigned32:
             EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I16x8NarrowI32x4U);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
+        case IROp::VectorSignedSaturatedNarrowToUnsigned64: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
+                fb_.I64Const(0);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0); fb_.I64LtS();
+                fb_.Select();
+                fb_.LocalSet(loc_tmp64_a_);
+                fb_.I64ConstU(0xFFFFFFFFULL);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64ConstU(0xFFFFFFFFULL); fb_.I64GtS();
+                fb_.Select();
+                fb_.I32WrapI64();
+                fb_.SimdLane(SimdOp::I32x4ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorUnsignedSaturatedNarrow16:
+            EmitValV128(inst.GetArg(0));
+            fb_.I32Const(0xFF); fb_.Simd(SimdOp::I16x8Splat);
+            fb_.Simd(SimdOp::I16x8MinU);
+            fb_.V128ConstZero();
+            fb_.I8x16Shuffle({0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16});
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        case IROp::VectorUnsignedSaturatedNarrow32:
+            EmitValV128(inst.GetArg(0));
+            fb_.I32Const(0xFFFF); fb_.Simd(SimdOp::I32x4Splat);
+            fb_.Simd(SimdOp::I32x4MinU);
+            fb_.V128ConstZero();
+            fb_.I8x16Shuffle({0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16});
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        case IROp::VectorUnsignedSaturatedNarrow64: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
+                fb_.I64ConstU(0xFFFFFFFFULL);
+                fb_.LocalGet(loc_tmp64_a_);
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64ConstU(0xFFFFFFFFULL); fb_.I64GtU();
+                fb_.Select();
+                fb_.I32WrapI64();
+                fb_.SimdLane(SimdOp::I32x4ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
+        case IROp::VectorSignedSaturatedDoublingMultiplyHighRounding16:
+            EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1));
+            fb_.Simd(SimdOp::I16x8Q15MulrSatS);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        case IROp::VectorSignedSaturatedDoublingMultiplyHigh16: {
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+            fb_.Simd(SimdOp::I32x4ExtMulLowI16x8S);
+            fb_.I32Const(15); fb_.Simd(SimdOp::I32x4ShrS);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+            fb_.Simd(SimdOp::I32x4ExtMulHighI16x8S);
+            fb_.I32Const(15); fb_.Simd(SimdOp::I32x4ShrS);
+            fb_.Simd(SimdOp::I16x8NarrowI32x4S);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+        case IROp::VectorSignedSaturatedDoublingMultiplyHigh32:
+        case IROp::VectorSignedSaturatedDoublingMultiplyHighRounding32: {
+            const bool rounding = (op == IROp::VectorSignedSaturatedDoublingMultiplyHighRounding32);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            // hi = ((i64)a_hi * (i64)b_hi + (rounding ? 2^30 : 0)) >>s 31
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+            fb_.Simd(SimdOp::I64x2ExtMulHighI32x4S);
+            if (rounding) { fb_.I64Const(0x40000000LL); fb_.Simd(SimdOp::I64x2Splat); fb_.Simd(SimdOp::I64x2Add); }
+            fb_.I32Const(31); fb_.Simd(SimdOp::I64x2ShrS);
+            fb_.LocalSet(loc_tmpv128_c_);
+            // bitselect(INT32_MAX, pack(lo, hi), a == INT32_MIN && b == INT32_MIN)
+            fb_.I32Const(0x7FFFFFFF); fb_.Simd(SimdOp::I32x4Splat);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+            fb_.Simd(SimdOp::I64x2ExtMulLowI32x4S);
+            if (rounding) { fb_.I64Const(0x40000000LL); fb_.Simd(SimdOp::I64x2Splat); fb_.Simd(SimdOp::I64x2Add); }
+            fb_.I32Const(31); fb_.Simd(SimdOp::I64x2ShrS);
+            fb_.LocalGet(loc_tmpv128_c_);
+            fb_.I8x16Shuffle({0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27});
+            fb_.LocalGet(loc_tmpv128_a_); fb_.I32ConstU(0x80000000u); fb_.Simd(SimdOp::I32x4Splat); fb_.Simd(SimdOp::I32x4Eq);
+            fb_.LocalGet(loc_tmpv128_b_); fb_.I32ConstU(0x80000000u); fb_.Simd(SimdOp::I32x4Splat); fb_.Simd(SimdOp::I32x4Eq);
+            fb_.Simd(SimdOp::V128And);
+            fb_.Simd(SimdOp::V128Bitselect);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
+        case IROp::VectorSignedSaturatedShiftLeft8:
+        case IROp::VectorSignedSaturatedShiftLeft16:
+        case IROp::VectorSignedSaturatedShiftLeft32:
+        case IROp::VectorSignedSaturatedShiftLeft64: {
+            const u32 esize = (op == IROp::VectorSignedSaturatedShiftLeft8) ? 8
+                            : (op == IROp::VectorSignedSaturatedShiftLeft16) ? 16
+                            : (op == IROp::VectorSignedSaturatedShiftLeft32) ? 32 : 64;
+            const u32 lanes = 128 / esize;
+            const i64 min_e = (esize == 64) ? INT64_MIN : -(1LL << (esize - 1));
+            const i64 max_e = (esize == 64) ? INT64_MAX : ((1LL << (esize - 1)) - 1);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < lanes; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_);
+                if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneS, l); fb_.I64ExtendI32S(); }
+                else if (esize == 16) { fb_.SimdLane(SimdOp::I16x8ExtractLaneS, l); fb_.I64ExtendI32S(); }
+                else if (esize == 32) { fb_.SimdLane(SimdOp::I32x4ExtractLane, l);  fb_.I64ExtendI32S(); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ExtractLane, l); }
+                fb_.LocalSet(loc_tmp64_a_);
+
+                // Extract signed 8-bit shift count from low byte of lane l of b
+                fb_.LocalGet(loc_tmpv128_b_);
+                fb_.SimdLane(SimdOp::I8x16ExtractLaneS, static_cast<u8>(l * (esize / 8)));
+                fb_.LocalSet(loc_tmp32_a_);
+
+                fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(0); fb_.I32LtS();
+                PushIf(BlockType::I64);
+                    // Right arithmetic shift by (-shift)
+                    fb_.I32Const(0); fb_.LocalGet(loc_tmp32_a_); fb_.I32Sub(); fb_.LocalSet(loc_tmp32_b_);
+                    fb_.LocalGet(loc_tmp32_b_); fb_.I32Const(static_cast<i32>(esize)); fb_.I32GeS();
+                    PushIf(BlockType::I64);
+                        fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(63); fb_.I64ShrS();
+                    PushElse();
+                        fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_b_); fb_.I64ExtendI32U(); fb_.I64ShrS();
+                    PopEnd();
+                PushElse();
+                    // Left saturating shift by shift >= 0
+                    fb_.LocalGet(loc_tmp64_a_); fb_.I64Eqz();
+                    PushIf(BlockType::I64);
+                        fb_.I64Const(0);
+                    PushElse();
+                        fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(static_cast<i32>(esize)); fb_.I32GeS();
+                        PushIf(BlockType::I64);
+                            fb_.I64Const(min_e); fb_.I64Const(max_e);
+                            fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0); fb_.I64LtS();
+                            fb_.Select();
+                        PushElse();
+                            if (esize < 64) {
+                                // Fits in i64 with zero overflow: clamp (v << shift) to [min_e, max_e]
+                                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64Shl();
+                                fb_.LocalSet(loc_tmp64_b_);
+                                fb_.I64Const(max_e); fb_.LocalGet(loc_tmp64_b_);
+                                fb_.LocalGet(loc_tmp64_b_); fb_.I64Const(max_e); fb_.I64GtS();
+                                fb_.Select();
+                                fb_.LocalSet(loc_tmp64_b_);
+                                fb_.I64Const(min_e); fb_.LocalGet(loc_tmp64_b_);
+                                fb_.LocalGet(loc_tmp64_b_); fb_.I64Const(min_e); fb_.I64LtS();
+                                fb_.Select();
+                            } else {
+                                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64Shl();
+                                fb_.LocalSet(loc_tmp64_b_);
+                                // Saturated iff (shifted >>s shift) != v
+                                fb_.I64Const(min_e); fb_.I64Const(max_e);
+                                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0); fb_.I64LtS();
+                                fb_.Select();
+                                fb_.LocalGet(loc_tmp64_b_);
+                                fb_.LocalGet(loc_tmp64_b_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64ShrS();
+                                fb_.LocalGet(loc_tmp64_a_); fb_.I64Ne();
+                                fb_.Select();
+                            }
+                        PopEnd();
+                    PopEnd();
+                PopEnd();
+
+                if (esize == 8)       { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I8x16ReplaceLane, l); }
+                else if (esize == 16) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I16x8ReplaceLane, l); }
+                else if (esize == 32) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I32x4ReplaceLane, l); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ReplaceLane, l); }
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
+        case IROp::VectorUnsignedSaturatedShiftLeft8:
+        case IROp::VectorUnsignedSaturatedShiftLeft16:
+        case IROp::VectorUnsignedSaturatedShiftLeft32:
+        case IROp::VectorUnsignedSaturatedShiftLeft64: {
+            const u32 esize = (op == IROp::VectorUnsignedSaturatedShiftLeft8) ? 8
+                            : (op == IROp::VectorUnsignedSaturatedShiftLeft16) ? 16
+                            : (op == IROp::VectorUnsignedSaturatedShiftLeft32) ? 32 : 64;
+            const u32 lanes = 128 / esize;
+            const u64 umax_e = (esize == 64) ? UINT64_MAX : ((1ULL << esize) - 1ULL);
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < lanes; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_);
+                if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneU, l); fb_.I64ExtendI32U(); }
+                else if (esize == 16) { fb_.SimdLane(SimdOp::I16x8ExtractLaneU, l); fb_.I64ExtendI32U(); }
+                else if (esize == 32) { fb_.SimdLane(SimdOp::I32x4ExtractLane, l);  fb_.I64ExtendI32U(); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ExtractLane, l); }
+                fb_.LocalSet(loc_tmp64_a_);
+
+                fb_.LocalGet(loc_tmpv128_b_);
+                fb_.SimdLane(SimdOp::I8x16ExtractLaneS, static_cast<u8>(l * (esize / 8)));
+                fb_.LocalSet(loc_tmp32_a_);
+
+                fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(0); fb_.I32LtS();
+                PushIf(BlockType::I64);
+                    fb_.I32Const(0); fb_.LocalGet(loc_tmp32_a_); fb_.I32Sub(); fb_.LocalSet(loc_tmp32_b_);
+                    fb_.LocalGet(loc_tmp32_b_); fb_.I32Const(static_cast<i32>(esize)); fb_.I32GeS();
+                    PushIf(BlockType::I64);
+                        fb_.I64Const(0);
+                    PushElse();
+                        fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_b_); fb_.I64ExtendI32U(); fb_.I64ShrU();
+                    PopEnd();
+                PushElse();
+                    fb_.LocalGet(loc_tmp64_a_); fb_.I64Eqz();
+                    PushIf(BlockType::I64);
+                        fb_.I64Const(0);
+                    PushElse();
+                        fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(static_cast<i32>(esize)); fb_.I32GeS();
+                        PushIf(BlockType::I64);
+                            fb_.I64ConstU(umax_e);
+                        PushElse();
+                            if (esize < 64) {
+                                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64Shl();
+                                fb_.LocalSet(loc_tmp64_b_);
+                                fb_.I64ConstU(umax_e); fb_.LocalGet(loc_tmp64_b_);
+                                fb_.LocalGet(loc_tmp64_b_); fb_.I64ConstU(umax_e); fb_.I64GtU();
+                                fb_.Select();
+                            } else {
+                                fb_.LocalGet(loc_tmp64_a_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64Shl();
+                                fb_.LocalSet(loc_tmp64_b_);
+                                fb_.I64ConstU(umax_e); fb_.LocalGet(loc_tmp64_b_);
+                                fb_.LocalGet(loc_tmp64_b_); fb_.LocalGet(loc_tmp32_a_); fb_.I64ExtendI32U(); fb_.I64ShrU();
+                                fb_.LocalGet(loc_tmp64_a_); fb_.I64Ne();
+                                fb_.Select();
+                            }
+                        PopEnd();
+                    PopEnd();
+                PopEnd();
+
+                if (esize == 8)       { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I8x16ReplaceLane, l); }
+                else if (esize == 16) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I16x8ReplaceLane, l); }
+                else if (esize == 32) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I32x4ReplaceLane, l); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ReplaceLane, l); }
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
+        case IROp::VectorSignedSaturatedShiftLeftUnsigned8:
+        case IROp::VectorSignedSaturatedShiftLeftUnsigned16:
+        case IROp::VectorSignedSaturatedShiftLeftUnsigned32:
+        case IROp::VectorSignedSaturatedShiftLeftUnsigned64: {
+            const u32 esize = (op == IROp::VectorSignedSaturatedShiftLeftUnsigned8) ? 8
+                            : (op == IROp::VectorSignedSaturatedShiftLeftUnsigned16) ? 16
+                            : (op == IROp::VectorSignedSaturatedShiftLeftUnsigned32) ? 32 : 64;
+            const u32 lanes = 128 / esize;
+            const u64 umax_e = (esize == 64) ? UINT64_MAX : ((1ULL << esize) - 1ULL);
+            const u8 shift = inst.GetArg(1).GetU8();
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < lanes; ++l) {
+                fb_.LocalGet(loc_tmpv128_a_);
+                if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneS, l); fb_.I64ExtendI32S(); }
+                else if (esize == 16) { fb_.SimdLane(SimdOp::I16x8ExtractLaneS, l); fb_.I64ExtendI32S(); }
+                else if (esize == 32) { fb_.SimdLane(SimdOp::I32x4ExtractLane, l);  fb_.I64ExtendI32S(); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ExtractLane, l); }
+                fb_.LocalSet(loc_tmp64_a_);
+
+                fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0); fb_.I64LtS();
+                PushIf(BlockType::I64);
+                    fb_.I64Const(0);
+                PushElse();
+                    if (shift == 0) {
+                        fb_.LocalGet(loc_tmp64_a_);
+                    } else if (shift >= esize) {
+                        fb_.I64Const(0); fb_.I64ConstU(umax_e);
+                        fb_.LocalGet(loc_tmp64_a_); fb_.I64Eqz();
+                        fb_.Select();
+                    } else if (esize < 64) {
+                        fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(shift); fb_.I64Shl();
+                        fb_.LocalSet(loc_tmp64_b_);
+                        fb_.I64ConstU(umax_e); fb_.LocalGet(loc_tmp64_b_);
+                        fb_.LocalGet(loc_tmp64_b_); fb_.I64ConstU(umax_e); fb_.I64GtU();
+                        fb_.Select();
+                    } else {
+                        fb_.I64ConstU(umax_e);
+                        fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(shift); fb_.I64Shl();
+                        fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(64 - shift); fb_.I64ShrU();
+                        fb_.I64Const(0); fb_.I64Ne();
+                        fb_.Select();
+                    }
+                PopEnd();
+
+                if (esize == 8)       { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I8x16ReplaceLane, l); }
+                else if (esize == 16) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I16x8ReplaceLane, l); }
+                else if (esize == 32) { fb_.I32WrapI64(); fb_.SimdLane(SimdOp::I32x4ReplaceLane, l); }
+                else                  { fb_.SimdLane(SimdOp::I64x2ReplaceLane, l); }
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
 
         case IROp::VectorSignedSaturatedAbs8:
             // max_s(x, 0x81) then abs -> clamps -128 to +127!
@@ -3465,6 +3929,14 @@ private:
         case IROp::VectorSignedSaturatedNeg16:
             fb_.V128ConstZero(); EmitValV128(inst.GetArg(0)); fb_.Simd(SimdOp::I16x8SubSatS);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
+        case IROp::VectorSignedSaturatedNeg32:
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.I32Const(0x7FFFFFFF); fb_.Simd(SimdOp::I32x4Splat);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.Simd(SimdOp::I32x4Neg);
+            fb_.LocalGet(loc_tmpv128_a_); fb_.I32ConstU(0x80000000u); fb_.Simd(SimdOp::I32x4Splat); fb_.Simd(SimdOp::I32x4Eq);
+            fb_.Simd(SimdOp::V128Bitselect);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
 
         // Vector Permutes (Interleave / Deinterleave / Transpose / Extract / Rotate / Reverse)
         case IROp::VectorInterleaveLower8:  EmitValV128(inst.GetArg(0)); EmitValV128(inst.GetArg(1)); fb_.I8x16Shuffle(MakeInterleaveShuffle(1, false)); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
@@ -4015,6 +4487,47 @@ private:
             break;
         }
 
+        case IROp::FPVectorRecipEstimate32:
+        case IROp::FPVectorRSqrtEstimate32: {
+            const auto fp_op = (op == IROp::FPVectorRecipEstimate32)
+                ? FpHelperOp::F32RecipEstimate
+                : FpHelperOp::F32RSqrtEstimate;
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 4; ++l) {
+                fb_.LocalGet(kParamCtx);
+                fb_.I32ConstU(static_cast<u32>(fp_op));
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I32x4ExtractLane, l); fb_.I64ExtendI32U();
+                fb_.I64Const(0);
+                fb_.I64Const(0);
+                fb_.Call(HostFn(HostImport::FpHelper));
+                fb_.I32WrapI64();
+                fb_.SimdLane(SimdOp::I32x4ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
+        case IROp::FPVectorRecipEstimate64:
+        case IROp::FPVectorRSqrtEstimate64: {
+            const auto fp_op = (op == IROp::FPVectorRecipEstimate64)
+                ? FpHelperOp::F64RecipEstimate
+                : FpHelperOp::F64RSqrtEstimate;
+            EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+            fb_.V128ConstZero();
+            for (u8 l = 0; l < 2; ++l) {
+                fb_.LocalGet(kParamCtx);
+                fb_.I32ConstU(static_cast<u32>(fp_op));
+                fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l);
+                fb_.I64Const(0);
+                fb_.I64Const(0);
+                fb_.Call(HostFn(HostImport::FpHelper));
+                fb_.SimdLane(SimdOp::I64x2ReplaceLane, l);
+            }
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+        }
+
         case IROp::FPVectorRecipStepFused32:
             EmitValV128(inst.GetArg(0));
             EmitValV128(inst.GetArg(1));
@@ -4176,6 +4689,9 @@ private:
                         if (blk_it != fn_.pc_to_block.end()) {
                             JumpToBlock(blk_it->second);
                         } else {
+                            if (target <= lb.pc) {
+                                EmitCooperativeYieldCheck();
+                            }
                             auto fn_it = mod_.vaddr_to_func.find(target);
                             if (fn_it != mod_.vaddr_to_func.end()) {
                                 EmitPushCallArgs();
@@ -4279,10 +4795,42 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
                              const SplitChunkContext& chunk_ctx,
                              size_t lo, size_t hi,
                              bool is_root,
+                             abi::MemoryMode memory_mode,
                              u32 ty_mv_guest,
                              u32& next_extra_func_idx,
                              std::vector<ExtraWasmFunc>& out_funcs) {
     constexpr size_t kMaxLeavesPerDispatchFn = 512;
+
+    auto emit_yield_check = [&](FuncBuilder& fb) {
+        if (memory_mode != abi::MemoryMode::PageTable) return;
+        const u32 loc_fuel = fb.AddLocal(ValType::I32);
+        fb.LocalGet(kParamCtx);
+        fb.LocalGet(kParamCtx);
+        fb.I32Load(2, abi::kOffYieldFuel, kMemRam);
+        fb.I32Const(1);
+        fb.I32Add();
+        fb.I32ConstU(0x3FFFFu);
+        fb.I32And();
+        fb.LocalTee(loc_fuel);
+        fb.I32Store(2, abi::kOffYieldFuel, kMemRam);
+        fb.LocalGet(loc_fuel);
+        fb.I32Eqz();
+        fb.If(BlockType::Empty);
+            fb.LocalGet(kParamCtx);
+            fb.I32ConstU(interpose::kCooperativeYieldHookId);
+            fb.Call(static_cast<u32>(HostImport::Interpose));
+            fb.LocalGet(kParamCtx);
+            fb.I32Load(2, abi::kOffHaltReason, kMemRam);
+            fb.If(BlockType::Empty);
+                fb.LocalGet(kParamX0);
+                fb.LocalGet(kParamX1);
+                fb.LocalGet(kParamX2);
+                fb.LocalGet(kParamX3);
+                fb.LocalGet(kParamSp);
+                fb.Return();
+            fb.End();
+        fb.End();
+    };
 
     auto emit_fallback = [&](FuncBuilder& fb, u32 loc_pc) {
         for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
@@ -4294,9 +4842,9 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
     if (hi - lo > kMaxLeavesPerDispatchFn) {
         const size_t mid = lo + (hi - lo) / 2;
         const u32 left_fn = BuildSplitBrDispatchNode(
-            sorted_blocks, chunk_ctx, lo, mid, false, ty_mv_guest, next_extra_func_idx, out_funcs);
+            sorted_blocks, chunk_ctx, lo, mid, false, memory_mode, ty_mv_guest, next_extra_func_idx, out_funcs);
         const u32 right_fn = BuildSplitBrDispatchNode(
-            sorted_blocks, chunk_ctx, mid, hi, false, ty_mv_guest, next_extra_func_idx, out_funcs);
+            sorted_blocks, chunk_ctx, mid, hi, false, memory_mode, ty_mv_guest, next_extra_func_idx, out_funcs);
 
         FuncBuilder fb(kNumMvParams);
         const u32 loc_pc = fb.AddLocal(ValType::I64);
@@ -4305,6 +4853,7 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
         fb.LocalSet(loc_pc);
 
         if (is_root) {
+            emit_yield_check(fb);
             fb.LocalGet(loc_pc);
             fb.I64ConstU(sorted_blocks.front().first);
             fb.I64LtU();
@@ -4341,6 +4890,7 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
     fb.LocalSet(loc_pc);
 
     if (is_root) {
+        emit_yield_check(fb);
         fb.LocalGet(loc_pc);
         fb.I64ConstU(sorted_blocks.front().first);
         fb.I64LtU();
@@ -4466,7 +5016,7 @@ std::vector<u8> EmitSplitFunction(const LiftedModule& lifted,
         if (has_br && num_blocks > 1) {
             ctx.has_br_dispatch = true;
             ctx.br_dispatch_wasm_idx = BuildSplitBrDispatchNode(
-                sorted_all, ctx, 0, sorted_all.size(), true, ty_mv_guest, local_next_idx, br_funcs);
+                sorted_all, ctx, 0, sorted_all.size(), true, options.memory_mode, ty_mv_guest, local_next_idx, br_funcs);
         }
 
         std::vector<ExtraWasmFunc> chunk_funcs;

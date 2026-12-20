@@ -161,3 +161,230 @@ export function convert16BitToRgba8(
 
   return out;
 }
+
+export type NvnSwizzleQuad = readonly [number, number, number, number];
+
+// Unpack NVN texture swizzle packed into GpuCmdCreateTexture.flags:
+// bit 31 = has non-identity swizzle; bits 16..18=R, 19..21=G, 22..24=B, 25..27=A
+// Values: 0=Zero, 1=One, 2=R, 3=G, 4=B, 5=A.
+export function unpackNvnSwizzle(flags: number): NvnSwizzleQuad | null {
+  if (((flags >>> 31) & 1) === 0) {
+    return null;
+  }
+  const r = (flags >>> 16) & 7;
+  const g = (flags >>> 19) & 7;
+  const b = (flags >>> 22) & 7;
+  const a = (flags >>> 25) & 7;
+  if (r === 2 && g === 3 && b === 4 && a === 5) {
+    return null;
+  }
+  return [r, g, b, a];
+}
+
+function pickSwizzleByte(code: number, r: number, g: number, b: number, a: number): number {
+  switch (code) {
+    case 0:
+      return 0;
+    case 1:
+      return 255;
+    case 2:
+      return r;
+    case 3:
+      return g;
+    case 4:
+      return b;
+    case 5:
+      return a;
+    default:
+      return 0;
+  }
+}
+
+export function decodeBc4ToRgba8(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  swizzle: NvnSwizzleQuad | null,
+): Uint8Array {
+  const out = new Uint8Array(width * height * 4);
+  const blocksX = Math.ceil(width / 4);
+  const blocksY = Math.ceil(height / 4);
+  const pal = new Uint8Array(8);
+  const sr = swizzle ? swizzle[0] : 2;
+  const sg = swizzle ? swizzle[1] : 3;
+  const sb = swizzle ? swizzle[2] : 4;
+  const sa = swizzle ? swizzle[3] : 5;
+
+  for (let by = 0; by < blocksY; by += 1) {
+    for (let bx = 0; bx < blocksX; bx += 1) {
+      const off = (by * blocksX + bx) * 8;
+      if (off + 8 > src.byteLength) {
+        continue;
+      }
+      const r0 = src[off]!;
+      const r1 = src[off + 1]!;
+      pal[0] = r0;
+      pal[1] = r1;
+      if (r0 > r1) {
+        pal[2] = Math.round((6 * r0 + 1 * r1) / 7);
+        pal[3] = Math.round((5 * r0 + 2 * r1) / 7);
+        pal[4] = Math.round((4 * r0 + 3 * r1) / 7);
+        pal[5] = Math.round((3 * r0 + 4 * r1) / 7);
+        pal[6] = Math.round((2 * r0 + 5 * r1) / 7);
+        pal[7] = Math.round((1 * r0 + 6 * r1) / 7);
+      } else {
+        pal[2] = Math.round((4 * r0 + 1 * r1) / 5);
+        pal[3] = Math.round((3 * r0 + 2 * r1) / 5);
+        pal[4] = Math.round((2 * r0 + 3 * r1) / 5);
+        pal[5] = Math.round((1 * r0 + 4 * r1) / 5);
+        pal[6] = 0;
+        pal[7] = 255;
+      }
+      const bitsLo =
+        src[off + 2]! | (src[off + 3]! << 8) | (src[off + 4]! << 16);
+      const bitsHi =
+        src[off + 5]! | (src[off + 6]! << 8) | (src[off + 7]! << 16);
+
+      for (let py = 0; py < 4; py += 1) {
+        const y = by * 4 + py;
+        if (y >= height) break;
+        for (let px = 0; px < 4; px += 1) {
+          const x = bx * 4 + px;
+          if (x >= width) break;
+          const idx = py * 4 + px;
+          const sel =
+            idx < 8
+              ? (bitsLo >>> (idx * 3)) & 7
+              : (bitsHi >>> ((idx - 8) * 3)) & 7;
+          const rv = pal[sel]!;
+          const d = (y * width + x) * 4;
+          out[d] = pickSwizzleByte(sr, rv, 0, 0, 255);
+          out[d + 1] = pickSwizzleByte(sg, rv, 0, 0, 255);
+          out[d + 2] = pickSwizzleByte(sb, rv, 0, 0, 255);
+          out[d + 3] = pickSwizzleByte(sa, rv, 0, 0, 255);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function decodeBc4ChannelPalette(r0: number, r1: number, pal: Uint8Array): void {
+  pal[0] = r0;
+  pal[1] = r1;
+  if (r0 > r1) {
+    pal[2] = Math.round((6 * r0 + 1 * r1) / 7);
+    pal[3] = Math.round((5 * r0 + 2 * r1) / 7);
+    pal[4] = Math.round((4 * r0 + 3 * r1) / 7);
+    pal[5] = Math.round((3 * r0 + 4 * r1) / 7);
+    pal[6] = Math.round((2 * r0 + 5 * r1) / 7);
+    pal[7] = Math.round((1 * r0 + 6 * r1) / 7);
+  } else {
+    pal[2] = Math.round((4 * r0 + 1 * r1) / 5);
+    pal[3] = Math.round((3 * r0 + 2 * r1) / 5);
+    pal[4] = Math.round((2 * r0 + 3 * r1) / 5);
+    pal[5] = Math.round((1 * r0 + 4 * r1) / 5);
+    pal[6] = 0;
+    pal[7] = 255;
+  }
+}
+
+export function decodeBc5ToRgba8(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  swizzle: NvnSwizzleQuad | null,
+): Uint8Array {
+  const out = new Uint8Array(width * height * 4);
+  const blocksX = Math.ceil(width / 4);
+  const blocksY = Math.ceil(height / 4);
+  const palR = new Uint8Array(8);
+  const palG = new Uint8Array(8);
+  const sr = swizzle ? swizzle[0] : 2;
+  const sg = swizzle ? swizzle[1] : 3;
+  const sb = swizzle ? swizzle[2] : 4;
+  const sa = swizzle ? swizzle[3] : 5;
+
+  for (let by = 0; by < blocksY; by += 1) {
+    for (let bx = 0; bx < blocksX; bx += 1) {
+      const off = (by * blocksX + bx) * 16;
+      if (off + 16 > src.byteLength) {
+        continue;
+      }
+      decodeBc4ChannelPalette(src[off]!, src[off + 1]!, palR);
+      const rLo = src[off + 2]! | (src[off + 3]! << 8) | (src[off + 4]! << 16);
+      const rHi = src[off + 5]! | (src[off + 6]! << 8) | (src[off + 7]! << 16);
+
+      decodeBc4ChannelPalette(src[off + 8]!, src[off + 9]!, palG);
+      const gLo = src[off + 10]! | (src[off + 11]! << 8) | (src[off + 12]! << 16);
+      const gHi = src[off + 13]! | (src[off + 14]! << 8) | (src[off + 15]! << 16);
+
+      for (let py = 0; py < 4; py += 1) {
+        const y = by * 4 + py;
+        if (y >= height) break;
+        for (let px = 0; px < 4; px += 1) {
+          const x = bx * 4 + px;
+          if (x >= width) break;
+          const idx = py * 4 + px;
+          const rSel = idx < 8 ? (rLo >>> (idx * 3)) & 7 : (rHi >>> ((idx - 8) * 3)) & 7;
+          const gSel = idx < 8 ? (gLo >>> (idx * 3)) & 7 : (gHi >>> ((idx - 8) * 3)) & 7;
+          const rv = palR[rSel]!;
+          const gv = palG[gSel]!;
+          const d = (y * width + x) * 4;
+          out[d] = pickSwizzleByte(sr, rv, gv, 0, 255);
+          out[d + 1] = pickSwizzleByte(sg, rv, gv, 0, 255);
+          out[d + 2] = pickSwizzleByte(sb, rv, gv, 0, 255);
+          out[d + 3] = pickSwizzleByte(sa, rv, gv, 0, 255);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function expandUnormToSwizzledRgba8(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number,
+  channels: 1 | 2 | 4,
+  isBgra: boolean,
+  swizzle: NvnSwizzleQuad,
+): Uint8Array {
+  const out = new Uint8Array(width * height * 4);
+  const [sr, sg, sb, sa] = swizzle;
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * bytesPerRow;
+    for (let x = 0; x < width; x += 1) {
+      const s = rowOff + x * channels;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 255;
+      if (s + channels <= src.byteLength) {
+        if (channels === 1) {
+          r = src[s]!;
+        } else if (channels === 2) {
+          r = src[s]!;
+          g = src[s + 1]!;
+        } else if (isBgra) {
+          b = src[s]!;
+          g = src[s + 1]!;
+          r = src[s + 2]!;
+          a = src[s + 3]!;
+        } else {
+          r = src[s]!;
+          g = src[s + 1]!;
+          b = src[s + 2]!;
+          a = src[s + 3]!;
+        }
+      }
+      const d = (y * width + x) * 4;
+      out[d] = pickSwizzleByte(sr, r, g, b, a);
+      out[d + 1] = pickSwizzleByte(sg, r, g, b, a);
+      out[d + 2] = pickSwizzleByte(sb, r, g, b, a);
+      out[d + 3] = pickSwizzleByte(sa, r, g, b, a);
+    }
+  }
+  return out;
+}

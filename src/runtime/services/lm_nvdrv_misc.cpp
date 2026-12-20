@@ -230,42 +230,132 @@ private:
 };
 
 // ============================================================================
-// pctl:a (Parental Controls stub)
+// pctl / pctl:a / pctl:s / pctl:r (Parental Controls, Eden FW 20+ layout)
 // ============================================================================
 class PctlSessionService final : public IService {
 public:
     PctlSessionService()
-        : play_timer_event_(KEventPair::Create(false)),
-          unlinked_event_(KEventPair::Create(false)) {}
+        : sync_event_(KEventPair::Create(false)),
+          play_timer_event_(KEventPair::Create(false)),
+          unlinked_event_(KEventPair::Create(false)),
+          ext_play_timer_event_(KEventPair::Create(false)),
+          error_ctx_event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IParentalControlService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 1:     // Initialize
-            case 1001:  // CheckFreeCommunicationPermission
-            case 1002:  // ConfirmLaunchApplicationPermission
-            case 1003:  // ConfirmResumeApplicationPermission
-            case 1004:  // ConfirmSnsPostPermission
-            case 1005:  // ConfirmSystemSettingsPermission
-            case 1064:  // NotifyWrongPinCodeInputManyTimes
-            case 1065:  // CancelNetworkRequest
-            case 1067:  // ClearUnlinkedEvent
-            case 1452:  // SetPlayTimerSettings
+            case 1:      // Initialize
+            case 1001:   // CheckFreeCommunicationPermission
+            case 1002:   // ConfirmLaunchApplicationPermission
+            case 1003:   // ConfirmResumeApplicationPermission
+            case 1004:   // ConfirmSnsPostPermission
+            case 1005:   // ConfirmSystemSettingsPermission
+            case 1007:   // RevertRestrictionTemporaryUnlocked
+            case 1008:   // EnterRestrictedSystemSettings
+            case 1009:   // LeaveRestrictedSystemSettings
+            case 1011:   // RevertRestrictedSystemSettingsEntered
+            case 1013:   // ConfirmStereoVisionPermission
+            case 1014:   // ConfirmPlayableApplicationVideoOld
+            case 1015:   // ConfirmPlayableApplicationVideo
+            case 1016:   // ConfirmShowNewsPermission
+            case 1017:   // EndFreeCommunication
+            case 1018:   // IsFreeCommunicationAvailable (returns Result only)
+            case 1019:   // ConfirmLaunchApplicationPermission (v2)
+            case 1020:   // ConfirmLaunchSharedApplicationPermission (20.0.0+)
+            case 1021:   // TryBeginFreeCommunicationForStreamPlay (21.0.0+)
+            case 1022:   // EndFreeCommunicationForStreamPlay (21.0.0+)
+            case 1033:   // SetSafetyLevel
+            case 1036:   // SetCustomSafetyLevelSettings
+            case 1038:   // SetDefaultRatingOrganization
+            case 1042:   // AddToFreeCommunicationApplicationList
+            case 1043:   // DeleteSettings
+            case 1045:   // UpdateFreeCommunicationApplicationList
+            case 1046:   // DisableFeaturesForReset
+            case 1047:   // NotifyApplicationDownloadStarted
+            case 1048:   // NotifyNetworkProfileCreated
+            case 1049:   // ResetFreeCommunicationApplicationList
+            case 1050:   // AddToFreeCommunicationApplicationList (20.0.0+)
+            case 1051:   // NotifyApplicationDownloadStarted (20.0.0+)
+            case 1063:   // SetStereoVisionRestriction
+            case 1064:   // ResetConfirmedStereoVisionPermission
+            case 1451:   // StartPlayTimer
+            case 1452:   // StopPlayTimer
+            case 1471:   // NotifyWrongPinCodeInputManyTimes
+            case 1472:   // CancelNetworkRequest
+            case 1474:   // ClearUnlinkedEvent
+            case 1601:   // DisableAllFeatures
+            case 1602:   // PostEnableAllFeatures
+            case 1941:   // DeletePairing
+            case 1951:   // SetPlayTimerSettingsForDebug
+            case 1953:   // SetPlayTimerAlarmDisabledForDebug
+            case 195101: // SetPlayTimerSettings (18.0.0+)
+            case 2024:   // RollbackCopyPairing
                 return svc_result::kSuccess;
-            case 1006:  // IsRestrictionTemporaryUnlocked
-            case 1018:  // IsFreeCommunicationDefaultOnFeatureSupported
-            case 1063:  // IsPlayTimerAlarmDisabled
-            case 1454:  // IsPlayTimerAlarmDisabled (v2)
+
+            // Boolean queries that MUST return false (0) when parental controls are off
+            case 1006:   // IsRestrictionTemporaryUnlocked -> bool(false)
+            case 1010:   // IsRestrictedSystemSettingsEntered -> bool(false)
+            case 1031:   // IsRestrictionEnabled -> bool(false)
+            case 1062:   // GetStereoVisionRestriction -> bool(false)
+            case 1403:   // IsPairingActive -> bool(false)
+            case 1453:   // IsPlayTimerEnabled -> bool(false)
+            case 1455:   // IsRestrictedByPlayTimer -> bool(false)
+            case 1458:   // IsPlayTimerAlarmDisabled -> bool(false)
+            case 1603:   // IsAllFeaturesDisabled -> bool(false)
+            case 1954:   // IsBedtimeAlarmEnabled -> bool(false)
+            case 2023:   // IsFromPairingActiveDevice -> bool(false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+
+            case 1061:   // ConfirmStereoVisionRestrictionConfigurable -> ResultNoRestrictionEnabled (142, 181)
+                return Result(142, 181);
+
+            case 1065:   // IsStereoVisionPermitted -> bool(true)
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
-            case 1007:  // RevertRestrictionTemporaryUnlocked
-            case 1031:  // IsRestrictionEnabled -> false
-            case 1032:  // GetSafetyLevel -> 0
-            case 1471:  // IsPlayTimerEnabled -> false
+
+            case 1012:   // GetRestrictedFeatures -> u32(0)
+            case 1032:   // GetSafetyLevel -> u32(0)
+            case 1037:   // GetDefaultRatingOrganization -> u32(0)
+            case 1039:   // GetFreeCommunicationApplicationListCount -> s32(0)
+            case 1206:   // GetPinCodeLength -> s32(0)
+            case 1424:   // GetAccountState -> u32(0)
+            case 1956:   // GetBedtimeAlarmTimeHour -> u32(0)
+            case 1957:   // GetBedtimeAlarmTimeMinute -> u32(0)
                 ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
-            case 1061:  // GetPlayTimerSettings -> PlayTimerSettings (0x44 bytes)
-            case 1451: {  // GetPlayTimerSettings (FW 18+/20+ -> 0x44 bytes)
+
+            case 1035: { // GetCurrentSettings -> RestrictionSettings (3 bytes, all 0)
+                ctx.resp.Push<u8>(0);  // rating_age
+                ctx.resp.Push<u8>(0);  // sns_post_restriction
+                ctx.resp.Push<u8>(0);  // free_communication_restriction
+                return svc_result::kSuccess;
+            }
+
+            case 1406:   // GetSettingsLastUpdated -> i64(0)
+            case 1426:   // GetPostEventInterval -> i64(0)
+            case 1955:   // GetBedtimeAlarmTime -> (u32 hour, u32 minute)
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+
+            case 1432:   // GetSynchronizationEvent -> CopyHandle
+                return ctx.PushCopyHandle(sync_event_.readable);
+
+            case 1454:   // GetPlayTimerRemainingTime -> s32(INT32_MAX)
+                ctx.resp.Push<i32>(0x7FFFFFFF);
+                return svc_result::kSuccess;
+
+            case 1456: { // GetPlayTimerSettingsOld -> PlayTimerSettingsOld (0x34 bytes)
+                std::array<u8, 0x34> settings{};
+                if (ctx.OutAutoBufferSize(0) >= settings.size()) {
+                    ctx.WriteOutAutoBuffer(settings.data(), settings.size(), 0);
+                } else {
+                    ctx.resp.PushZero(settings.size());
+                }
+                return svc_result::kSuccess;
+            }
+
+            case 145601: { // GetPlayTimerSettings (18.0.0+/21.0.0+) -> PlayTimerSettings (0x44 bytes)
                 std::array<u8, 0x44> settings{};
                 if (ctx.OutAutoBufferSize(0) >= settings.size()) {
                     ctx.WriteOutAutoBuffer(settings.data(), settings.size(), 0);
@@ -274,19 +364,104 @@ public:
                 }
                 return svc_result::kSuccess;
             }
-            case 1062:  // GetPlayTimerEventToRequestSuspension -> CopyHandle
-            case 1453:  // GetPlayTimerEventToRequestSuspension (v2)
-            case 1457:  // GetPlayTimerEventToRequestSuspension (FW 18+/20+)
+
+            case 1457:   // GetPlayTimerEventToRequestSuspension -> CopyHandle
                 return ctx.PushCopyHandle(play_timer_event_.readable);
-            case 1066:  // GetUnlinkedEvent -> CopyHandle
+
+            case 1459:   // GetPlayTimerRemainingTimeDisplayInfo (0x18 bytes, state = 7 NotConfigured!)
+            case 1460: { // Unknown1460 (0x18 bytes, state = 7 NotConfigured!)
+                // CRITICAL: PlayTimerDisplayState::TimesUp == 0, NotConfigured == 7.
+                // Returning 0 triggers a spurious "Time's Up" popup on Home Menu boot!
+                ctx.resp.Push<u64>(7u);  // byte 0 = PlayTimerDisplayState::NotConfigured (7), 7 bytes pad
+                ctx.resp.Push<u64>(0);   // unknown_08
+                ctx.resp.Push<u64>(0);   // remaining_time
+                return svc_result::kSuccess;
+            }
+
+            case 1473:   // GetUnlinkedEvent -> CopyHandle
                 return ctx.PushCopyHandle(unlinked_event_.readable);
-            case 1403: {  // GetRestrictionSettings -> 0x34 bytes
-                std::array<u8, 0x34> restr{};
-                if (ctx.OutAutoBufferSize(0) >= restr.size()) {
-                    ctx.WriteOutAutoBuffer(restr.data(), restr.size(), 0);
-                } else {
-                    ctx.resp.PushZero(restr.size());
+
+            case 1475:   // GetExtendedPlayTimerEvent (18.0.0+) -> CopyHandle
+                return ctx.PushCopyHandle(ext_play_timer_event_.readable);
+
+            case 3001:   // GetErrorContextChangedEvent (20.0.0+) -> CopyHandle
+                return ctx.PushCopyHandle(error_ctx_event_.readable);
+
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair sync_event_;
+    KEventPair play_timer_event_;
+    KEventPair unlinked_event_;
+    KEventPair ext_play_timer_event_;
+    KEventPair error_ctx_event_;
+};
+
+// ============================================================================
+// mm:u (nn::mm::detail::IManager - Multimedia clock rate manager)
+// ============================================================================
+class MmNvService final : public IService {
+public:
+    const char* Name() const override { return "mm:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // InitializeOld(u32 module, u32 fgm_priority, u32 auto_clear_event)
+                u32 mod = ctx.req.ReadArgOr<u32>(0, 0);
+                module_clocks_.try_emplace(mod, 0u);
+                return svc_result::kSuccess;
+            }
+            case 1: {  // FinalizeOld(u32 module)
+                u32 mod = ctx.req.ReadArgOr<u32>(0, 0);
+                module_clocks_.erase(mod);
+                return svc_result::kSuccess;
+            }
+            case 2: {  // SetAndWaitOld(u32 module, u32 clock_rate_min, u32 timeout)
+                u32 mod = ctx.req.ReadArgOr<u32>(0, 0);
+                u32 rate = ctx.req.ReadArgOr<u32>(4, 0);
+                module_clocks_[mod] = rate;
+                return svc_result::kSuccess;
+            }
+            case 3: {  // GetOld(u32 module) -> out u32 clock_rate_actual
+                u32 mod = ctx.req.ReadArgOr<u32>(0, 0);
+                u32 rate = 0;
+                if (auto it = module_clocks_.find(mod); it != module_clocks_.end()) {
+                    rate = it->second;
                 }
+                ctx.resp.Push<u32>(rate);
+                return svc_result::kSuccess;
+            }
+            case 4: {  // Initialize(u32 module, u32 fgm_priority, u32 auto_clear_event) -> out u32 request_id
+                u32 mod = ctx.req.ReadArgOr<u32>(0, 0);
+                u32 id = next_id_++;
+                sessions_[id] = {mod, 0u};
+                ctx.resp.Push<u32>(id);
+                return svc_result::kSuccess;
+            }
+            case 5: {  // Finalize(u32 request_id)
+                u32 id = ctx.req.ReadArgOr<u32>(0, 0);
+                sessions_.erase(id);
+                return svc_result::kSuccess;
+            }
+            case 6: {  // SetAndWait(u32 request_id, u32 clock_rate_min, u32 timeout)
+                u32 id = ctx.req.ReadArgOr<u32>(0, 0);
+                u32 rate = ctx.req.ReadArgOr<u32>(4, 0);
+                if (auto it = sessions_.find(id); it != sessions_.end()) {
+                    it->second.second = rate;
+                    module_clocks_[it->second.first] = rate;
+                }
+                return svc_result::kSuccess;
+            }
+            case 7: {  // Get(u32 request_id) -> out u32 clock_rate_actual
+                u32 id = ctx.req.ReadArgOr<u32>(0, 0);
+                u32 rate = 0;
+                if (auto it = sessions_.find(id); it != sessions_.end()) {
+                    rate = it->second.second;
+                }
+                ctx.resp.Push<u32>(rate);
                 return svc_result::kSuccess;
             }
             default:
@@ -295,8 +470,9 @@ public:
     }
 
 private:
-    KEventPair play_timer_event_;
-    KEventPair unlinked_event_;
+    u32 next_id_ = 1;
+    std::unordered_map<u32, u32> module_clocks_;
+    std::unordered_map<u32, std::pair<u32, u32>> sessions_;
 };
 
 class PctlFactoryService final : public IService {
@@ -325,6 +501,7 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetCompletionEvent
+                if (event_.writable) event_.writable->Signal();
                 return ctx.PushCopyHandle(event_.readable);
             case 10100:  // GetFriendListIds -> out i32 count = 0
             case 10101:  // GetFriendList -> out i32 count = 0
@@ -402,17 +579,88 @@ private:
     const char* name_;
 };
 
+class NifmRequestService final : public IService {
+public:
+    NifmRequestService()
+        : event1_(KEventPair::Create(false)),
+          event2_(KEventPair::Create(false)) {}
+
+    const char* Name() const override { return "nifm::IRequest"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0: {  // GetRequestState -> u32 (1 = Error/Unaccepted, 3 = Accepted)
+                ctx.resp.Push<u32>(1);
+                return svc_result::kSuccess;
+            }
+            case 1: {  // GetResult
+                return svc_result::kSuccess;
+            }
+            case 2: {  // GetSystemEventReadableHandles -> (CopyHandle ev1, CopyHandle ev2)
+                Result r = ctx.PushCopyHandle(event1_.readable);
+                if (r.IsFailure()) return r;
+                return ctx.PushCopyHandle(event2_.readable);
+            }
+            case 3:  // Cancel
+            case 4:  // Submit
+            case 5:  // SetRequirement
+            case 6:  // SetRequirementPreset
+            case 8:  // SetKeptInSleep
+            case 9:  // RegisterSocketDescriptor
+            case 10: // UnregisterSocketDescriptor
+            case 11: // SetConnectionConfirmationOption
+            case 12: // SetPersistent
+            case 13: // SetInstant
+            case 14: // SetSustainable
+            case 15: // SetRawPriority
+            case 16: // SetGreedy
+            case 17: // SetSharable
+            case 18: // SetRequirementByRevision
+            case 21: // SubmitAndWait
+                if (ctx.req.command_id == 4 || ctx.req.command_id == 21) {
+                    if (event1_.writable) event1_.writable->Signal();
+                }
+                return svc_result::kSuccess;
+            case 20: {  // GetAppletInfo
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event1_;
+    KEventPair event2_;
+};
+
 class NifmGeneralService final : public IService {
 public:
     const char* Name() const override { return "nifm::IGeneralService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
+            case 1:  // GetClientId -> u64 (non-zero client id)
+                ctx.resp.Push<u64>(1);
+                return svc_result::kSuccess;
             case 4:  // CreateRequest
-                return ctx.PushInterface(std::make_shared<GenericStubService>("nifm::IRequest"));
+                return ctx.PushInterface(std::make_shared<NifmRequestService>());
             case 12: // GetCurrentIpAddress -> 127.0.0.1
                 ctx.resp.Push<u32>(0x0100007Fu);
                 return svc_result::kSuccess;
+            case 16: // SetWirelessCommunicationEnabled(bool)
+                wireless_enabled_ = (ctx.req.ReadArgOr<u8>(0, 1) != 0);
+                return svc_result::kSuccess;
+            case 17: // IsWirelessCommunicationEnabled -> bool (true = Airplane Mode OFF!)
+                ctx.resp.Push<u8>(wireless_enabled_ ? 1u : 0u);
+                return svc_result::kSuccess;
+            case 18: { // GetInternetConnectionStatus -> {u8 type=1 Wi-Fi, u8 bars=0, u8 state=1}
+                struct ConnStatus { u8 type; u8 bars; u8 state; u8 pad; };
+                ctx.resp.Push(ConnStatus{1u, 0u, 1u, 0u});
+                return svc_result::kSuccess;
+            }
+            case 20: // IsEthernetCommunicationEnabled -> false
             case 21: // IsAnyInternetRequestAccepted -> false
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -420,6 +668,9 @@ public:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    bool wireless_enabled_ = true;
 };
 
 class NifmStaticService final : public IService {
@@ -453,13 +704,13 @@ public:
             }
             case 2: {  // GetSize(font_type) -> u32
                 const u32 type = ctx.req.ReadArgOr<u32>(0, 0);
-                const u32 sz = (type < 6) ? services_.SharedFontEntries()[type].size : 0;
+                const u32 sz = (type < 7) ? services_.SharedFontEntries()[type].size : 0;
                 ctx.resp.Push<u32>(sz);
                 return svc_result::kSuccess;
             }
             case 3: {  // GetSharedMemoryAddressOffset(font_type) -> u32
                 const u32 type = ctx.req.ReadArgOr<u32>(0, 0);
-                const u32 off = (type < 6) ? services_.SharedFontEntries()[type].offset : 0;
+                const u32 off = (type < 7) ? services_.SharedFontEntries()[type].offset : 0;
                 ctx.resp.Push<u32>(off);
                 return svc_result::kSuccess;
             }
@@ -469,7 +720,7 @@ public:
             }
             case 5: {  // GetSharedFontInOrderOfPriority(language_code)
                 const auto& entries = services_.SharedFontEntries();
-                // Priority order: NintendoExtension (5) first, then Standard (0), then CJK fallbacks.
+                // Application priority order: NintendoExtension (5) first, then Standard (0), then CJK fallbacks.
                 static constexpr u32 kOrder[6] = {5, 0, 2, 1, 3, 4};
                 u32 types[6]{};
                 u32 offsets[6]{};
@@ -500,25 +751,29 @@ public:
                 std::memcpy(lang_buf, &lang_raw, 8);
                 std::string_view lang(lang_buf);
 
-                // Select only the shared fonts needed for the active system language so system
-                // applets (qlaunch's fixed 47.58 MiB BSS heap) do not waste ~1 MiB of FontHeap
-                // on unused CJK FreeType work buffers when running in Latin/Japanese locales.
+                // System applets (qlaunch FW 19+/23.6.0) use SharedFontTypeForSystem::NintendoExtension2 (6)
+                // for Switch controller glyphs ((A), (+), HOME, Joy-Con icons); fall back to 5 on older FW.
+                const u32 ext_slot = (entries[6].loaded && entries[6].size > 0) ? 6u : 5u;
                 std::vector<u32> order;
                 if (lang == "zh-Hans" || lang == "zh-CN") {
-                    order = {5, 2, 1, 0};
+                    order = {ext_slot, 2, 1, 0};
                 } else if (lang == "zh-Hant" || lang == "zh-TW") {
-                    order = {5, 3, 0};
+                    order = {ext_slot, 3, 0};
                 } else if (lang == "ko") {
-                    order = {5, 4, 0};
+                    order = {ext_slot, 4, 0};
                 } else {
-                    order = {5, 0};
+                    order = {ext_slot, 0};
                 }
-                u32 types[6]{};
-                u32 offsets[6]{};
-                u32 sizes[6]{};
+                // Include NintendoExtension (5) after NintendoExtension2 (6) if both exist and fit.
+                if (ext_slot == 6u && entries[5].loaded && entries[5].size > 0) {
+                    order.insert(order.begin() + 1, 5u);
+                }
+                u32 types[7]{};
+                u32 offsets[7]{};
+                u32 sizes[7]{};
                 u32 count = 0;
                 for (u32 idx : order) {
-                    if (idx < 6 && entries[idx].loaded && entries[idx].size > 0) {
+                    if (idx < 7 && entries[idx].loaded && entries[idx].size > 0) {
                         types[count] = idx;
                         offsets[count] = entries[idx].offset;
                         sizes[count] = entries[idx].size;
@@ -544,6 +799,31 @@ private:
     HorizonServices& services_;
 };
 
+class BcatUserProgressService final : public IService {
+public:
+    BcatUserProgressService() : event_(KEventPair::Create(true)) {}
+    const char* Name() const override { return "IDeliveryCacheProgressService"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 1: {  // GetImpl -> 0x200 bytes (status = 9 Done)
+                std::array<u8, 0x200> impl{};
+                const i32 status_done = 9;
+                std::memcpy(impl.data(), &status_done, sizeof(status_done));
+                ctx.WriteOutAutoBuffer(impl.data(), impl.size(), 0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
 class BcatSubService final : public IService {
 public:
     explicit BcatSubService(const char* name) : name_(name) {}
@@ -564,6 +844,13 @@ public:
             case 10:  // EnumerateDeliveryCacheDirectory -> i32 count = 0
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
+            case 10100:  // RequestSyncDeliveryCache
+            case 10101:  // RequestSyncDeliveryCacheWithDirectoryName
+            case 20100:  // RequestSyncDeliveryCacheWithApplicationId
+            case 20101:  // RequestSyncDeliveryCacheWithApplicationIdAndDirectoryName
+            case 20300:  // GetDeliveryCacheStorageUpdateNotifier
+            case 20301:  // RequestSuspendDeliveryTask
+                return ctx.PushInterface(std::make_shared<BcatUserProgressService>());
             default:
                 return svc_result::kSuccess;
         }
@@ -625,6 +912,74 @@ private:
     const char* name_;
 };
 
+class SslConnectionService final : public IService {
+public:
+    const char* Name() const override { return "ISslConnection"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 2:   // DoHandshake -> offline network failure
+            case 10:  // Read
+            case 11:  // Write
+                return Result{0x0000047bu};  // SSL::WouldBlock / offline
+            case 12:  // Pending -> s32(0)
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
+class SslContextService final : public IService {
+public:
+    const char* Name() const override { return "ISslContext"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 2:  // CreateConnection -> ISslConnection
+                return ctx.PushInterface(std::make_shared<SslConnectionService>());
+            case 3:  // GetConnectionCount -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 4:  // ImportServerPki -> u64(1)
+            case 5:  // ImportClientPki -> u64(1)
+                ctx.resp.Push<u64>(1);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
+class SslService final : public IService {
+public:
+    explicit SslService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // CreateContext -> ISslContext
+                return ctx.PushInterface(std::make_shared<SslContextService>());
+            case 1:  // GetContextCount -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 2:  // GetCertificates -> u32(0)
+            case 3:  // GetCertificateBufSize -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 5:  // SetInterfaceVersion
+            case 6:  // FlushSessionCache
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+};
+
 class BcatUserCreatorService final : public IService {
 public:
     const char* Name() const override { return "bcat:u"; }
@@ -653,7 +1008,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("friend:u", []() { return std::make_shared<FriendFactoryService>(); });
     kernel.RegisterService("prepo:u",  []() { return std::make_shared<GenericStubService>("prepo:u"); });
     kernel.RegisterService("nifm:u",   []() { return std::make_shared<NifmStaticService>(); });
-    kernel.RegisterService("ssl",      []() { return std::make_shared<GenericStubService>("ssl"); });
+    kernel.RegisterService("ssl",      []() { return std::make_shared<SslService>("ssl"); });
     kernel.RegisterService("bsd:u",    []() { return std::make_shared<GenericStubService>("bsd:u"); });
     kernel.RegisterService("pl:u",     [&services]() { return std::make_shared<SharedFontService>(services); });
     kernel.RegisterService("bcat:u",   []() { return std::make_shared<BcatUserCreatorService>(); });
@@ -661,6 +1016,11 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("csrng",    []() { return std::make_shared<GenericStubService>("csrng"); });
     kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
     kernel.RegisterService("ectx:aw",  []() { return std::make_shared<EctxWriterService>("ectx:aw"); });
+    kernel.RegisterService("mm:u",     []() { return std::make_shared<MmNvService>(); });
+    kernel.RegisterService("audrec:u", []() { return std::make_shared<GenericStubService>("audrec:u"); });
+    kernel.RegisterService("codecctl", []() { return std::make_shared<GenericStubService>("codecctl"); });
+    kernel.RegisterService("bt",       []() { return std::make_shared<GenericStubService>("bt"); });
+    kernel.RegisterService("ro:1",     []() { return std::make_shared<GenericStubService>("ro:1"); });
 
     if (services.AllowSystemAppletServices()) {
         kernel.RegisterService("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });
@@ -676,8 +1036,13 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
         kernel.RegisterService("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
         kernel.RegisterService("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });
         kernel.RegisterService("nifm:s",   []() { return std::make_shared<NifmStaticService>(); });
+        kernel.RegisterService("ssl:s",    []() { return std::make_shared<SslService>("ssl:s"); });
         kernel.RegisterService("bsd:a",    []() { return std::make_shared<GenericStubService>("bsd:a"); });
+        kernel.RegisterService("bsd:s",    []() { return std::make_shared<GenericStubService>("bsd:s"); });
         kernel.RegisterService("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
+        kernel.RegisterService("caps:ss",  []() { return std::make_shared<GenericStubService>("caps:ss"); });
+        kernel.RegisterService("caps:sc",  []() { return std::make_shared<GenericStubService>("caps:sc"); });
+        kernel.RegisterService("caps:c",   []() { return std::make_shared<GenericStubService>("caps:c"); });
         kernel.RegisterService("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
         kernel.RegisterService("ectx:w",   []() { return std::make_shared<EctxWriterService>("ectx:w"); });
         kernel.RegisterService("ectx:r",   []() { return std::make_shared<GenericStubService>("ectx:r"); });

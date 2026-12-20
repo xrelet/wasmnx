@@ -70,6 +70,11 @@ struct BiquadFilterParameter {
     i16 numerator[3], denominator[2];  // signed Q14
 };
 
+struct BiquadFilterParameter2 {
+    u8 enabled, reserved[3];
+    float numerator[3], denominator[2];
+};
+
 struct AdpcmContext {
     i16 predictor_scale, history0, history1;
 };
@@ -102,6 +107,26 @@ struct Voice {
     u8 reset_drop, flush;
     u16 padding, decoding_flags;
     u8 quality, reserved2[17];
+};
+
+struct VoiceV2 {
+    u32 id, node;
+    u8 is_new, used;
+    Play play;
+    Format format;
+    u32 sample_rate, priority, sorting_order, channels;
+    float pitch, volume;
+    std::array<BiquadFilterParameter2, 2> filters;
+    u32 wave_count, wave_index, reserved;
+    VAddr coefficients;
+    u64 coefficient_size;
+    u32 mix, splitter;
+    std::array<WaveBuffer, WaveCount> waves;
+    std::array<u32, MaxChannels> resources;
+    u8 reset_drop, flush;
+    u16 padding;
+    u8 decoding_flags, reserved3, quality, reserved4;
+    u32 external_context, external_context_size, reserved5, reserved6;
 };
 
 struct VoiceStatus {
@@ -203,9 +228,12 @@ struct Circular {
 };
 
 static_assert(sizeof(Behavior) == 0x10 && sizeof(MemoryPool) == 0x20);
-static_assert(sizeof(ChannelResource) == 0x70 && sizeof(BiquadFilterParameter) == 0xc);
+static_assert(sizeof(ChannelResource) == 0x70 && sizeof(BiquadFilterParameter) == 0xc &&
+              sizeof(BiquadFilterParameter2) == 0x18);
 static_assert(sizeof(AdpcmContext) == 6 && sizeof(WaveBuffer) == 0x38);
 static_assert(sizeof(Voice) == 0x170 && offsetof(Voice, waves) == 0x60);
+static_assert(sizeof(VoiceV2) == 0x188 && offsetof(VoiceV2, waves) == 0x78 &&
+              offsetof(VoiceV2, decoding_flags) == 0x174);
 static_assert(offsetof(Voice, decoding_flags) == 0x15c && sizeof(VoiceStatus) == 0x10);
 static_assert(sizeof(Mix) == 0x930 && offsetof(Mix, gains) == 0x24);
 static_assert(sizeof(SplitterDestination) == 0x6c);

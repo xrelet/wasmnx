@@ -110,56 +110,68 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
     };
 
     // Seed const_reg with loop-invariant ADR/ADRP+ADD/MOV/LDR bases hoisted into the function prologue/preheader
-    const VAddr pre_start = (block_start_va > func_start_va && (block_start_va - func_start_va) <= 4096)
-                                ? func_start_va
-                                : (block_start_va > 4096 ? block_start_va - 4096 : func_start_va);
-    for (VAddr pc = pre_start; pc < block_start_va; pc += 4) {
-        if (pc < base_vaddr) break;
-        u32 insn = 0;
-        if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
-        const u32 rd = insn & 0x1Fu;
-        const u32 rn = (insn >> 5) & 0x1Fu;
-        if (rd == 31) continue;
-        if ((insn & 0x1F000000u) == 0x10000000u) {
-            const bool is_adrp = (insn >> 31) != 0;
-            const u64 immlo = (insn >> 29) & 0x3u;
-            const u64 immhi = (insn >> 5) & 0x7FFFFu;
-            const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
-            const_reg[rd] = is_adrp ? ((pc & ~0xFFFULL) + static_cast<u64>(imm << 12))
-                                    : (pc + static_cast<u64>(imm));
-        } else if ((insn & 0xFF800000u) == 0x91000000u) {
-            const u64 imm12 = (insn >> 10) & 0xFFFu;
-            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (rn != 31 && const_reg[rn].has_value()) {
-                const_reg[rd] = *const_reg[rn] + (imm12 << shift);
-            }
-        } else if ((insn & 0xFF800000u) == 0xD1000000u) {
-            const u64 imm12 = (insn >> 10) & 0xFFFu;
-            const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
-            if (rn != 31 && const_reg[rn].has_value()) {
-                const_reg[rd] = *const_reg[rn] - (imm12 << shift);
-            }
-        } else if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
-            // MOV Xd, Xm (ORR Xd, XZR, Xm)
-            const u32 rm = (insn >> 16) & 0x1Fu;
-            if (rm != 31 && const_reg[rm].has_value()) {
-                const_reg[rd] = const_reg[rm];
-            }
-        } else if ((insn & 0xFF000000u) == 0x58000000u) {
-            // LDR Xd, label (64-bit PC-relative literal load)
-            const i64 imm = SignExtendBits((insn >> 5) & 0x7FFFFu, 19) * 4;
-            if (auto v = read_ro_const_addr(pc + static_cast<u64>(imm))) {
-                const_reg[rd] = *v;
-            }
-        } else if ((insn & 0xFFC00000u) == 0xF9400000u) {
-            // LDR Xd, [Xn, #pimm] (64-bit unsigned immediate load from read-only table)
-            const u64 imm12 = (insn >> 10) & 0xFFFu;
-            if (rn != 31 && const_reg[rn].has_value()) {
-                if (auto v = read_ro_const_addr(*const_reg[rn] + (imm12 << 3))) {
+    auto scan_const_range = [&](VAddr range_start, VAddr range_end) {
+        for (VAddr pc = range_start; pc < range_end; pc += 4) {
+            if (pc < base_vaddr) break;
+            u32 insn = 0;
+            if (!ReadU32Image(mod, pc - base_vaddr, insn)) break;
+            const u32 rd = insn & 0x1Fu;
+            const u32 rn = (insn >> 5) & 0x1Fu;
+            if (rd == 31) continue;
+            if ((insn & 0x1F000000u) == 0x10000000u) {
+                const bool is_adrp = (insn >> 31) != 0;
+                const u64 immlo = (insn >> 29) & 0x3u;
+                const u64 immhi = (insn >> 5) & 0x7FFFFu;
+                const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
+                const_reg[rd] = is_adrp ? ((pc & ~0xFFFULL) + static_cast<u64>(imm << 12))
+                                        : (pc + static_cast<u64>(imm));
+            } else if ((insn & 0xFF800000u) == 0x91000000u) {
+                const u64 imm12 = (insn >> 10) & 0xFFFu;
+                const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    const_reg[rd] = *const_reg[rn] + (imm12 << shift);
+                }
+            } else if ((insn & 0xFF800000u) == 0xD1000000u) {
+                const u64 imm12 = (insn >> 10) & 0xFFFu;
+                const u64 shift = ((insn >> 22) & 1u) ? 12 : 0;
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    const_reg[rd] = *const_reg[rn] - (imm12 << shift);
+                }
+            } else if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
+                // MOV Xd, Xm (ORR Xd, XZR, Xm)
+                const u32 rm = (insn >> 16) & 0x1Fu;
+                if (rm != 31 && const_reg[rm].has_value()) {
+                    const_reg[rd] = const_reg[rm];
+                }
+            } else if ((insn & 0xFF000000u) == 0x58000000u) {
+                // LDR Xd, label (64-bit PC-relative literal load)
+                const i64 imm = SignExtendBits((insn >> 5) & 0x7FFFFu, 19) * 4;
+                if (auto v = read_ro_const_addr(pc + static_cast<u64>(imm))) {
                     const_reg[rd] = *v;
+                }
+            } else if ((insn & 0xFFC00000u) == 0xF9400000u) {
+                // LDR Xd, [Xn, #pimm] (64-bit unsigned immediate load from read-only table)
+                const u64 imm12 = (insn >> 10) & 0xFFFu;
+                if (rn != 31 && const_reg[rn].has_value()) {
+                    if (auto v = read_ro_const_addr(*const_reg[rn] + (imm12 << 3))) {
+                        const_reg[rd] = *v;
+                    }
                 }
             }
         }
+    };
+
+    constexpr u64 kLookbackBytes = 32768;
+    constexpr u64 kPrologueBytes = 1024;
+    if (block_start_va > func_start_va) {
+        const VAddr pre_start = (block_start_va - func_start_va <= kLookbackBytes)
+                                    ? func_start_va
+                                    : (block_start_va - kLookbackBytes);
+        if (pre_start > func_start_va) {
+            const VAddr prologue_end = std::min(pre_start, func_start_va + kPrologueBytes);
+            scan_const_range(func_start_va, prologue_end);
+        }
+        scan_const_range(pre_start, block_start_va);
     }
 
     for (VAddr pc = block_start_va; pc < block_end_va; pc += 4) {
@@ -483,8 +495,15 @@ std::optional<u32> ExtractSwitchCmpBound(const loader::LoadedModule& mod, VAddr 
             const u32 sh = (insn >> 22) & 1u;
             const u32 imm12 = (insn >> 10) & 0xFFFu;
             const u32 val = imm12 << (sh ? 12 : 0);
-            if (val <= 1024) {
+            if (val >= 1 && val <= 1024) {
                 bound = val + 1;
+            }
+        }
+        // CCMP Wn/Xn, #imm5, #nzcv, cond: sf(31) 11 11010010 imm5(20:16) cond(15:12) 10 Rn(9:5) 0 nzcv(3:0)
+        if ((insn & 0x7FE00C10u) == 0x7A400800u) {
+            const u32 imm5 = (insn >> 16) & 0x1Fu;
+            if (imm5 >= 1) {
+                bound = imm5 + 1;
             }
         }
     }
@@ -621,6 +640,105 @@ LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
                     if (pic_target >= 0 && is_valid_code_off(static_cast<u64>(pic_target))) {
                         add_entry(static_cast<u64>(pic_target), 0, {});
                     }
+                }
+            }
+        }
+    }
+
+    // 5b. Leaf callback functions referenced by ADR or ADRP+ADD into .text (outside FDE interiors
+    //     and immediately preceded by a function terminator or alignment pad). Recovers stripped
+    //     leaf callbacks (e.g. snprintf/vsnprintf emitters) that have no .eh_frame FDE and no BL.
+    {
+        struct FdeInterval { u64 start; u64 end; };
+        std::vector<FdeInterval> fde_intervals;
+        fde_intervals.reserve(mod.eh_fdes.size());
+        for (const auto& fde : mod.eh_fdes) {
+            if (fde.size > 0) {
+                fde_intervals.push_back({fde.start_offset, fde.start_offset + fde.size});
+            }
+        }
+        std::sort(fde_intervals.begin(), fde_intervals.end(),
+                  [](const FdeInterval& a, const FdeInterval& b) { return a.start < b.start; });
+
+        auto inside_fde_interior = [&](u64 off) -> bool {
+            auto it = std::upper_bound(fde_intervals.begin(), fde_intervals.end(), off,
+                                       [](u64 v, const FdeInterval& iv) { return v < iv.start; });
+            if (it == fde_intervals.begin()) return false;
+            --it;
+            return off > it->start && off < it->end;
+        };
+
+        auto is_terminator_or_pad = [](u32 insn) -> bool {
+            if (insn == 0xD65F03C0u) return true;                 // RET
+            if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u) return true; // RET Xn
+            if (insn == 0xD65F0BFFu || insn == 0xD65F0FFFu) return true;  // RETAA / RETAB
+            if ((insn & 0xFC000000u) == 0x14000000u) return true; // B imm26
+            // Note: deliberately exclude BR Xn (0xD61F0000) because LLVM switch jump tables emit
+            // `ADR Xd, #16; LDRB/LDRH; ADD Xd, Xd, ..., LSL #2; BR Xd; <case 0>` right before case 0.
+            if ((insn & 0xFFE0001Fu) == 0xD4200000u) return true; // BRK
+            if (insn == 0xD503201Fu || (insn & 0xFFFF0000u) == 0x00000000u) return true;  // NOP / UDF
+            return false;
+        };
+
+        auto try_add_adr_leaf = [&](u64 target_off) {
+            if (!is_valid_code_off(target_off)) return;
+            if (entries.contains(target_off)) return;
+            if (inside_fde_interior(target_off)) return;
+            if (target_off >= text_start + 4) {
+                u32 prev = 0;
+                if (!ReadU32Image(mod, target_off - 4, prev) || !is_terminator_or_pad(prev)) {
+                    return;
+                }
+            }
+            add_entry(target_off, 0, {});
+        };
+
+        for (u64 off = text_start; off + 4 <= text_end; off += 4) {
+            u32 insn = 0;
+            if (!ReadU32Image(mod, off, insn)) break;
+            if ((insn & 0x9F000000u) == 0x10000000u) {
+                // ADR Xd, label
+                const u64 immlo = (insn >> 29) & 0x3u;
+                const u64 immhi = (insn >> 5) & 0x7FFFFu;
+                const i64 imm = SignExtendBits((immhi << 2) | immlo, 21);
+                const i64 target = static_cast<i64>(off) + imm;
+                if (target >= 0) {
+                    // Skip short forward ADR into switch jump table targets preceded by BR Xn
+                    bool is_switch_base = false;
+                    if (imm > 0 && imm <= 32) {
+                        for (u64 scan = off + 4; scan < static_cast<u64>(target) && scan + 4 <= text_end; scan += 4) {
+                            u32 s = 0;
+                            if (ReadU32Image(mod, scan, s) && (s & 0xFFFFFC1Fu) == 0xD61F0000u) {
+                                is_switch_base = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!is_switch_base) {
+                        try_add_adr_leaf(static_cast<u64>(target));
+                    }
+                }
+            } else if ((insn & 0x9F000000u) == 0x90000000u) {
+                // ADRP Xd, page + nearby ADD Xm, Xd, #imm12
+                const u32 rd = insn & 0x1Fu;
+                if (rd == 31) continue;
+                const u64 immlo = (insn >> 29) & 0x3u;
+                const u64 immhi = (insn >> 5) & 0x7FFFFu;
+                const i64 imm = SignExtendBits((immhi << 2) | immlo, 21) << 12;
+                const u64 page = (off & ~0xFFFULL) + static_cast<u64>(imm);
+                for (u64 k = 1; k <= 6 && off + k * 4 < text_end; ++k) {
+                    u32 insn2 = 0;
+                    if (!ReadU32Image(mod, off + k * 4, insn2)) break;
+                    if ((insn2 & 0xFF800000u) == 0x91000000u) {
+                        const u32 rn = (insn2 >> 5) & 0x1Fu;
+                        if (rn == rd) {
+                            const u64 imm12 = (insn2 >> 10) & 0xFFFu;
+                            const u64 shift = ((insn2 >> 22) & 1u) ? 12 : 0;
+                            try_add_adr_leaf(page + (imm12 << shift));
+                            break;
+                        }
+                    }
+                    if ((insn2 & 0x1Fu) == rd) break;
                 }
             }
         }

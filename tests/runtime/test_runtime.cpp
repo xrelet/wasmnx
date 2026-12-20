@@ -26,6 +26,8 @@
 #include "runtime/kernel/kernel.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/process_loader.hpp"
+#include "runtime/services/default_avatar_jpeg.hpp"
+#include "runtime/services/icon_resize.hpp"
 #include "runtime/services/services.hpp"
 
 using namespace wasmnx;
@@ -204,6 +206,22 @@ void TestGuestMemoryAndAliasing() {
     kernel.DispatchSvc(ctx, 0x05);
     CHECK(ctx->x[0] == 0);
     CHECK(mem.ReadOr<u32>(stack_src) == 0x99887766u);
+
+    // 36-bit ASLR/AliasCode stack aliasing (SDK 1.x-3.x titles such as Cave Story+)
+    VAddr aslr_dst = abi::kCodeRegionBase + 0x20000000ULL;
+    ctx->x[0] = aslr_dst;
+    ctx->x[1] = stack_src;
+    ctx->x[2] = 0x2000;
+    kernel.DispatchSvc(ctx, 0x04);
+    CHECK(ctx->x[0] == 0);
+    CHECK(mem.ReadOr<u32>(aslr_dst) == 0x99887766u);
+    CHECK(mem.Write<u32>(aslr_dst, 0x11223344u));
+    ctx->x[0] = aslr_dst;
+    ctx->x[1] = stack_src;
+    ctx->x[2] = 0x2000;
+    kernel.DispatchSvc(ctx, 0x05);
+    CHECK(ctx->x[0] == 0);
+    CHECK(mem.ReadOr<u32>(stack_src) == 0x11223344u);
 
     // Exclusive monitor (LDXR / STXR)
     VAddr atom_va = heap_base + 0x5000;
@@ -455,6 +473,41 @@ void TestKernelAndServices() {
         CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(9), resp));  // GetCurrentFocusState
         u8 focus = 0;
         CHECK(resp.ReadOut(0, focus) && focus == 1);
+        // Verify initial ChangeIntoForeground (1), FocusStateChanged (15), and StartupLogoDisappeared (95)
+        u32 msg = 0;
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, msg) && msg == 0x01u);
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, msg) && msg == 0x0Fu);
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(130), resp));  // EnableStartupLogoDisappearedMessage
+        CHECK(resp.result.IsSuccess());
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, msg) && msg == 95u);
+
+        // Verify TIPC sm: GetService error always includes 1 null move handle so Result sits at word 4
+        {
+            u8 tipc_buf[0x40]{};
+            u32 w0 = 17u;  // TipcMethodIdOffset (16) + cmd 1 (GetService)
+            u32 w1 = 2u;   // 2 data words (8-byte service name)
+            std::memcpy(tipc_buf + 0, &w0, 4);
+            std::memcpy(tipc_buf + 4, &w1, 4);
+            std::memcpy(tipc_buf + 8, "vi:m", 4);
+            CHECK(mem.WriteBytes(ctx->tpidrro_el0, tipc_buf, sizeof(tipc_buf)));
+            ctx->x[0] = sm_h;
+            kernel.DispatchSvc(ctx, 0x21);
+            CHECK(ctx->x[0] == 0);
+            u8 reply[0x20]{};
+            CHECK(mem.ReadBytes(ctx->tpidrro_el0, reply, sizeof(reply)));
+            u32 rw1 = 0, rspec = 0, rhandle = 0xFFFFFFFFu, rres = 0;
+            std::memcpy(&rw1, reply + 4, 4);
+            std::memcpy(&rspec, reply + 8, 4);
+            std::memcpy(&rhandle, reply + 12, 4);
+            std::memcpy(&rres, reply + 16, 4);
+            CHECK((rw1 & (1u << 31)) != 0);
+            CHECK(((rspec >> 5) & 0xFu) == 1u);
+            CHECK(rhandle == 0u);
+            CHECK(rres == sm_result::kNotAllowed.raw);
+        }
 
         // ApplicationFunctions (cmd 20) -> PopLaunchParameter(2 = PreselectedUser) -> IStorage -> Open -> Read AccountPreselectedUser
         CHECK(SendIpc(kernel, ctx, proxy_h, IpcRequestBuilder().SetCommand(20), resp));
@@ -1206,8 +1259,8 @@ void TestSystemAppletServices() {
 
         Handle sm_h = ConnectSm(kernel, ctx);
         static constexpr const char* kMustDenyInApp[] = {
-            "vi:m", "vi:s", "acc:su", "acc:u1", "nvdrv:a", "pctl:s",
-            "appletAE", "set:sys", "ns:am2", "ns:su", "mii:e", "hid:sys", "psm", "lbl"
+            "vi:m", "vi:s", "acc:su", "nvdrv:a", "pctl:s",
+            "appletAE", "set:sys", "ns:am2", "ns:su", "mii:e", "hid:sys", "lbl"
         };
         for (const char* name : kMustDenyInApp) {
             ParsedIpcResponse resp{};
@@ -1319,7 +1372,8 @@ void TestSystemAppletServices() {
         u32 actual_sz2 = 0;
         CHECK(resp.ReadOut(0, actual_sz2) && actual_sz2 == 0x4000u + fake_jpeg.size());
 
-        // GetApplicationView (cmd 1701)
+        // GetApplicationView (cmd 1701) & GetApplicationViewWithPromotionInfo / V20 (cmd 2002)
+        // Verify VGC Inserted flags (0x0E401F17) + VGC Ejected flags (0x0C001F17)
         VAddr tid_in_va = abi::kHeapRegionBase + 0x21000;
         VAddr view_out_va = abi::kHeapRegionBase + 0x22000;
         CHECK(mem.Write<u64>(tid_in_va, kSonicTid));
@@ -1328,7 +1382,40 @@ void TestSystemAppletServices() {
                       resp));
         CHECK(resp.result.IsSuccess());
         CHECK(mem.ReadOr<u64>(view_out_va + 0x00) == kSonicTid);
-        CHECK(mem.ReadOr<u32>(view_out_va + 0x0C) == 0x401f17u);
+        CHECK(mem.ReadOr<u32>(view_out_va + 0x0C) == 0x0E401F17u);
+
+        // Register an ejected Virtual Game Card title and verify V20 (0x58B) ejected flags (0x0C001F17)
+        constexpr u64 kEjectedTid = 0x0100E3C016D4E000ULL;
+        InstalledTitleEntry ejected{};
+        ejected.title_id = kEjectedTid;
+        ejected.version = 0x10000;
+        ejected.vgc_inserted = false;
+        ejected.name = "Ejected Title";
+        ejected.author = "WasmNX";
+        ejected.display_version = "1.0.0";
+        services.RegisterTitle(ejected);
+        CHECK(mem.Write<u64>(tid_in_va, kEjectedTid));
+        CHECK(SendIpc(kernel, ctx, app_man_h,
+                      IpcRequestBuilder().SetCommand(1706).AddSendBuffer(tid_in_va, 8).AddRecvBuffer(view_out_va, 0x58),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.ReadOr<u64>(view_out_va + 0x00) == kEjectedTid);
+        CHECK(mem.ReadOr<u32>(view_out_va + 0x0C) == 0x0C001F17u);
+        CHECK(mem.ReadOr<u8>(view_out_va + 0x50) == 0u);  // control_data_revision @ 0x50
+
+        // Restore original single-title state so CountApplicationContentMeta / subsequent checks stay exact
+        services.ClearTitles();
+        {
+            InstalledTitleEntry sonic{};
+            sonic.title_id = kSonicTid;
+            sonic.version = 0x20000;
+            sonic.vgc_inserted = true;
+            sonic.name = "Sonic Mania";
+            sonic.author = "SEGA";
+            sonic.display_version = "1.04";
+            sonic.icon_jpeg = fake_jpeg;
+            services.RegisterTitle(sonic);
+        }
 
         // IsAnyApplicationEntityInstalled (cmd 1300), CountApplicationContentMeta (600), Total/FreeSpace (47/48), Event (2)
         CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(1300).Push<u64>(kSonicTid), resp));
@@ -1962,19 +2049,19 @@ void TestVgcAndQlaunchRuntime() {
         CHECK(resp.result.IsSuccess());
         CHECK(mem.ReadOr<u64>(v20_va + 0x00) == kTidInserted);
         CHECK(mem.ReadOr<u32>(v20_va + 0x08) == 0x70000u);
-        CHECK(mem.ReadOr<u32>(v20_va + 0x0C) == 0x401f17u);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x0C) == 0x0E401F17u);
         CHECK(mem.ReadOr<u64>(v20_va + 0x58 + 0x00) == kTidEjected);
         CHECK(mem.ReadOr<u32>(v20_va + 0x58 + 0x08) == 0x50000u);
-        CHECK(mem.ReadOr<u32>(v20_va + 0x58 + 0x0C) == 0x001f07u);
+        CHECK(mem.ReadOr<u32>(v20_va + 0x58 + 0x0C) == 0x0C001F17u);
 
         CHECK(SendIpc(kernel, ctx, app_man_h,
                       IpcRequestBuilder().SetCommand(1704).AddSendBuffer(tids_va, 16).AddRecvBuffer(v20p_va, 0x78 * 2),
                       resp));
         CHECK(resp.result.IsSuccess());
         CHECK(mem.ReadOr<u64>(v20p_va + 0x00) == kTidInserted);
-        CHECK(mem.ReadOr<u32>(v20p_va + 0x0C) == 0x401f17u);
+        CHECK(mem.ReadOr<u32>(v20p_va + 0x0C) == 0x0E401F17u);
         CHECK(mem.ReadOr<u64>(v20p_va + 0x78 + 0x00) == kTidEjected);
-        CHECK(mem.ReadOr<u32>(v20p_va + 0x78 + 0x0C) == 0x001f07u);
+        CHECK(mem.ReadOr<u32>(v20p_va + 0x78 + 0x0C) == 0x0C001F17u);
 
         // FW 20-23.5 VGC cmds (4022, 4088, 4023, 4042, 3250, 3251, 3261)
         CHECK(SendIpc(kernel, ctx, app_man_h, IpcRequestBuilder().SetCommand(4022), resp));
@@ -2123,7 +2210,7 @@ void TestVgcAndQlaunchRuntime() {
         HorizonServices services(kernel, ServiceProfile::Application);
         CHECK(!services.AllowSystemAppletServices());
         CHECK(!kernel.HasService("ns:vm"));
-        CHECK(!kernel.HasService("stpl:u"));
+        CHECK(!kernel.HasService("stpl:sys"));
         CHECK(!kernel.HasService("news:p"));
         CHECK(!kernel.HasService("appletAE"));
         CHECK(kernel.HasService("appletOE"));
@@ -2301,6 +2388,829 @@ void TestPersonalizedTicketRsaOaep() {
     std::printf("  PASS\n");
 }
 
+// ============================================================================
+// Test 10: Mutable System Settings (set / set:sys), RTC / TimeZone (time:s),
+//          TimeSharedMemory live sync, and JSON persistence round-trip
+// ============================================================================
+void TestSystemSettingsAndRtcTimeZone() {
+    std::printf("[Test 10] Mutable System Settings (set/set:sys) + RTC/TimeZone (time:s) + JSON Bridge...\n");
+
+    GuestMemory mem(32ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100000000001000ULL);
+    HorizonServices services(kernel, ServiceProfile::SystemApplet);
+
+    CHECK(mem.MapPages(abi::kHeapRegionBase, 0x200000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+    Handle main_h = kInvalidHandle;
+    std::shared_ptr<KThread> main_t;
+    CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h, &main_t).IsSuccess());
+    main_t->SetState(ThreadState::Running);
+    abi::CpuContext* ctx = mem.GetCpuContext(main_t->Slot());
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    Handle set_h = GetService(kernel, ctx, sm_h, "set");
+    Handle setsys_h = GetService(kernel, ctx, sm_h, "set:sys");
+    Handle times_h = GetService(kernel, ctx, sm_h, "time:s");
+    CHECK(set_h != kInvalidHandle && setsys_h != kInvalidHandle && times_h != kInvalidHandle);
+
+    ParsedIpcResponse resp{};
+    VAddr scratch = abi::kHeapRegionBase + 0x20000;
+
+    // 1. Verify initial defaults & clean dirty flag
+    CHECK(!services.IsSettingsDirty());
+    CHECK(!services.ConsumeSettingsDirty());
+    {
+        u64 lang = 0;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, lang));
+        CHECK(std::memcmp(&lang, "en-US", 5) == 0);
+
+        i32 reg = -1;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(4), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, reg) && reg == 1);
+
+        i32 cnt1 = 0, cnt2 = 0;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(3), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, cnt1) && cnt1 == 15);
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(6), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, cnt2) && cnt2 == 20);
+
+        VAddr langs_va = scratch + 0x0000;
+        CHECK(SendIpc(kernel, ctx, set_h,
+                      IpcRequestBuilder().SetCommand(5).AddRecvBuffer(langs_va, 20 * 8), resp));
+        i32 got_cnt = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_cnt) && got_cnt == 20);
+        u64 lang0 = mem.ReadOr<u64>(langs_va + 0);
+        u64 lang17 = mem.ReadOr<u64>(langs_va + 17 * 8);
+        CHECK(std::memcmp(&lang0, "ja", 2) == 0);
+        CHECK(std::memcmp(&lang17, "pt-BR", 5) == 0);
+
+        u64 made_zh = 0;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(2).Push<i32>(15), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, made_zh));
+        CHECK(std::memcmp(&made_zh, "zh-Hans", 7) == 0);
+    }
+
+    // 2. Mutable set:sys commands + dirty flag triggering
+    {
+        // ColorSetId (cmd 24 -> cmd 23)
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(24).Push<u32>(0), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+        CHECK(!services.ConsumeSettingsDirty());
+        u32 color_set = 99;
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(23), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, color_set) && color_set == 0);
+
+        // SetLanguageCode (cmd 0) -> visible via set::GetLanguageCode
+        u64 ja_code = HorizonServices::PackLanguageCode("ja");
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(0).Push<u64>(ja_code), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+        u64 got_lang = 0;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_lang) && got_lang == ja_code);
+
+        // SetRegionCode (cmd 57) -> visible via set::GetRegionCode
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(57).Push<i32>(2), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+        i32 got_reg = -1;
+        CHECK(SendIpc(kernel, ctx, set_h, IpcRequestBuilder().SetCommand(4), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_reg) && got_reg == 2);
+
+        // SetDeviceNickName (cmd 78, 0x80B InBuf) -> GetDeviceNickName (cmd 77) & set::cmd 11
+        VAddr nick_in_va = scratch + 0x1000;
+        VAddr nick_out_va = scratch + 0x1100;
+        std::array<char, 0x80> new_nick{};
+        std::strcpy(new_nick.data(), "WasmNX Deck \"Pro\"");
+        CHECK(mem.WriteBytes(nick_in_va, new_nick.data(), new_nick.size()));
+        CHECK(SendIpc(kernel, ctx, setsys_h,
+                      IpcRequestBuilder().SetCommand(78).AddSendBuffer(nick_in_va, 0x80), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+
+        CHECK(SendIpc(kernel, ctx, setsys_h,
+                      IpcRequestBuilder().SetCommand(77).AddRecvBuffer(nick_out_va, 0x80), resp));
+        CHECK(resp.result.IsSuccess());
+        char got_nick[0x80]{};
+        CHECK(mem.ReadBytes(nick_out_va, got_nick, sizeof(got_nick)));
+        CHECK(std::strcmp(got_nick, "WasmNX Deck \"Pro\"") == 0);
+
+        // SetDeviceTimeZoneLocationName (cmd 54, 0x24B raw_data) -> GetDeviceTimeZoneLocationName (cmd 53)
+        std::array<char, 0x24> tz_in{};
+        std::strcpy(tz_in.data(), "Asia/Tokyo");
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(54).Push(tz_in), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+        CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(53), resp));
+        CHECK(resp.result.IsSuccess() && resp.raw_data.size() >= 0x24);
+        CHECK(std::strcmp(reinterpret_cast<const char*>(resp.raw_data.data()), "Asia/Tokyo") == 0);
+        CHECK(services.UtcOffsetSeconds() == 9 * 3600);
+
+        // BatteryPercentageFlag (cmd 100 / 99), WirelessLan (74 / 73), Bluetooth (89 / 88),
+        // Nfc (70 / 69), AutoUpdate (96 / 95), AutoTimeCorrection (61 / 60)
+        auto test_bool_pair = [&](u32 set_cmd, u32 get_cmd, u8 new_val) {
+            CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(set_cmd).Push<u8>(new_val), resp));
+            CHECK(resp.result.IsSuccess());
+            CHECK(services.ConsumeSettingsDirty());
+            u8 got = 0xFF;
+            CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(get_cmd), resp));
+            CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got) && got == new_val);
+        };
+        test_bool_pair(100, 99, 0);
+        test_bool_pair(74, 73, 0);
+        test_bool_pair(89, 88, 0);
+        test_bool_pair(70, 69, 0);
+        test_bool_pair(96, 95, 1);
+        test_bool_pair(61, 60, 0);
+
+        // GetSettingsItemValueSize (37) + GetSettingsItemValue (38)
+        VAddr cat_va = scratch + 0x1200;
+        VAddr key_va = scratch + 0x1280;
+        VAddr val_va = scratch + 0x1300;
+        std::array<char, 0x48> cat{};
+        std::array<char, 0x48> key{};
+        std::strcpy(cat.data(), "time");
+        std::strcpy(key.data(), "standard_user_clock_initial_year");
+        CHECK(mem.WriteBytes(cat_va, cat.data(), cat.size()));
+        CHECK(mem.WriteBytes(key_va, key.data(), key.size()));
+        CHECK(SendIpc(kernel, ctx, setsys_h,
+                      IpcRequestBuilder().SetCommand(37)
+                          .AddSendStatic(cat_va, 0x48, 0)
+                          .AddSendStatic(key_va, 0x48, 1),
+                      resp));
+        u64 item_sz = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, item_sz) && item_sz == 4);
+        CHECK(SendIpc(kernel, ctx, setsys_h,
+                      IpcRequestBuilder().SetCommand(38)
+                          .AddSendStatic(cat_va, 0x48, 0)
+                          .AddSendStatic(key_va, 0x48, 1)
+                          .AddRecvBuffer(val_va, 8),
+                      resp));
+        u64 got_sz = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_sz) && got_sz == 4);
+        CHECK(mem.ReadOr<i32>(val_va) == 2023);
+    }
+
+    // 3. time:s SharedMemory + ISystemClock (GetCurrentTime / SetCurrentTime)
+    VAddr time_shmem_va = abi::kAliasRegionBase + 0x300000;
+    {
+        CHECK(SendIpc(kernel, ctx, times_h, IpcRequestBuilder().SetCommand(20), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+        Handle tshm_h = resp.copy_handles[0];
+
+        ctx->x[0] = tshm_h;
+        ctx->x[1] = time_shmem_va;
+        ctx->x[2] = 0x1000;
+        ctx->x[3] = static_cast<u32>(MemoryPermission::Read);
+        kernel.DispatchSvc(ctx, 0x13);  // svcMapSharedMemory
+        CHECK(ctx->x[0] == 0);
+
+        // Verify TimeSharedMemory offsets & nanosecond steady base + continuous adjustment
+        const u32 c_steady = mem.ReadOr<u32>(time_shmem_va + 0x00);
+        const i64 steady_boot_ns = mem.ReadOr<i64>(time_shmem_va + 0x08);
+        const u32 c_local = mem.ReadOr<u32>(time_shmem_va + 0x38);
+        const u32 c_cont = mem.ReadOr<u32>(time_shmem_va + 0xD0);
+        const i64 cont_lower = mem.ReadOr<i64>(time_shmem_va + 0xD8 + 0x18);
+        const i64 cont_upper = mem.ReadOr<i64>(time_shmem_va + 0xD8 + 0x20);
+        CHECK(c_steady >= 2 && (c_steady % 2) == 0);
+        CHECK(c_local == c_steady && c_cont == c_steady);
+        CHECK(steady_boot_ns > 1500000000000000000LL);  // in nanoseconds (~1.7e18)
+        CHECK(cont_lower == steady_boot_ns && cont_upper == steady_boot_ns);
+        // Verify clock_source_id matches across steady_time_points, local_ctx, network_ctx, continuous_adjustment
+        std::array<u8, 16> id_steady{}, id_local{}, id_net{}, id_cont{};
+        CHECK(mem.ReadBytes(time_shmem_va + 0x08 + 0x08, id_steady.data(), 16));
+        CHECK(mem.ReadBytes(time_shmem_va + 0x40 + 0x10, id_local.data(), 16));
+        CHECK(mem.ReadBytes(time_shmem_va + 0x88 + 0x10, id_net.data(), 16));
+        CHECK(mem.ReadBytes(time_shmem_va + 0xD8 + 0x28, id_cont.data(), 16));
+        CHECK(id_steady == id_local && id_steady == id_net && id_steady == id_cont);
+        // Auto-correction was set to false above
+        CHECK(mem.ReadOr<u8>(time_shmem_va + 0xCC) == 0);
+
+        // GetStandardUserSystemClock (cmd 0) -> GetCurrentTime (0) & SetCurrentTime (1)
+        CHECK(SendIpc(kernel, ctx, times_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle clk_h = resp.move_handles[0];
+
+        i64 before_posix = 0;
+        CHECK(SendIpc(kernel, ctx, clk_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, before_posix));
+        CHECK(before_posix > 1700000000LL);
+
+        const i64 target_posix = before_posix + 7200;
+        CHECK(SendIpc(kernel, ctx, clk_h, IpcRequestBuilder().SetCommand(1).Push<i64>(target_posix), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.ConsumeSettingsDirty());
+        CHECK(std::abs(services.RtcOffsetSeconds() - 7200) <= 2);
+
+        i64 after_posix = 0;
+        CHECK(SendIpc(kernel, ctx, clk_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, after_posix));
+        CHECK(std::abs(after_posix - target_posix) <= 2);
+
+        // SharedMemory must have been updated live with counter += 2!
+        const u32 c_local_after = mem.ReadOr<u32>(time_shmem_va + 0x38);
+        CHECK(c_local_after == c_local + 2);
+        const i64 ctx_offset = mem.ReadOr<i64>(time_shmem_va + 0x40);
+        const i64 steady_s = services.CurrentSteadySeconds();
+        CHECK(std::abs((ctx_offset + steady_s) - target_posix) <= 2);
+    }
+
+    // 4. JSON Apply + Export round-trip + live TimeSharedMemory sync (must NOT mark dirty!)
+    {
+        const u32 c_before = mem.ReadOr<u32>(time_shmem_va + 0x38);
+        const std::string input_json =
+            "{"
+            "\"language\":\"fr-CA\","
+            "\"colorSetId\":0,"
+            "\"regionCode\":3,"
+            "\"nickname\":\"Cafe \\\"Switch\\\"\","
+            "\"timezone\":\"America/New_York\","
+            "\"utcOffsetSeconds\":-18000,"
+            "\"rtcOffsetSeconds\":-3600,"
+            "\"autoTimeCorrection\":true,"
+            "\"batteryPercent\":true,"
+            "\"wirelessLan\":true,"
+            "\"bluetooth\":false,"
+            "\"nfc\":false,"
+            "\"autoUpdate\":true"
+            "}";
+        CHECK(services.ApplySystemSettingsJson(input_json));
+        CHECK(!services.ConsumeSettingsDirty());
+
+        // Live TimeSharedMemory updated by ApplySystemSettingsJson!
+        CHECK(mem.ReadOr<u32>(time_shmem_va + 0x38) == c_before + 2);
+        CHECK(mem.ReadOr<u8>(time_shmem_va + 0xCC) == 1);
+
+        // Verify ExportSystemSettingsJson round-trips identically into a fresh HorizonServices
+        const std::string exported = services.ExportSystemSettingsJson();
+        CHECK(exported.find("\"language\":\"fr-CA\"") != std::string::npos);
+        CHECK(exported.find("\"utcOffsetSeconds\":-18000") != std::string::npos);
+        CHECK(exported.find("\"rtcOffsetSeconds\":-3600") != std::string::npos);
+        CHECK(exported.find("\"bluetooth\":false") != std::string::npos);
+        CHECK(exported.find("\"autoUpdate\":true") != std::string::npos);
+
+        GuestMemory mem2(4ULL * 1024 * 1024);
+        HorizonKernel kernel2(mem2);
+        HorizonServices services2(kernel2);
+        CHECK(services2.ApplySystemSettingsJson(exported));
+        CHECK(services2.ExportSystemSettingsJson() == exported);
+        CHECK(services2.DeviceNickname() == "Cafe \"Switch\"");
+        CHECK(services2.RegionCode() == 3);
+        CHECK(services2.TimeZoneName() == "America/New_York");
+        CHECK(services2.UtcOffsetSeconds() == -18000);
+        CHECK(services2.RtcOffsetSeconds() == -3600);
+    }
+
+    // 5. ITimeZoneService: ToCalendarTimeWithMyRule, ToPosixTimeWithMyRule, LoadTimeZoneRule, ToCalendarTime, GetClockSnapshot
+    {
+        CHECK(SendIpc(kernel, ctx, times_h, IpcRequestBuilder().SetCommand(3), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle tz_h = resp.move_handles[0];
+
+        // 2024-01-01 00:00:00 UTC with utcOffsetSeconds = -18000 (UTC-5) => 2023-12-31 19:00:00 (Sunday, yday=364)
+        CHECK(SendIpc(kernel, ctx, tz_h, IpcRequestBuilder().SetCommand(101).Push<i64>(1704067200LL), resp));
+        CHECK(resp.result.IsSuccess() && resp.raw_data.size() >= 0x20);
+        i16 year = 0;
+        i8 month = 0, day = 0, hour = 0, minute = 0, second = 0;
+        i32 dow = -1, doy = -1, is_dst = -1, utoff = 0;
+        CHECK(resp.ReadOut(0, year) && year == 2023);
+        CHECK(resp.ReadOut(2, month) && month == 12);
+        CHECK(resp.ReadOut(3, day) && day == 31);
+        CHECK(resp.ReadOut(4, hour) && hour == 19);
+        CHECK(resp.ReadOut(5, minute) && minute == 0);
+        CHECK(resp.ReadOut(6, second) && second == 0);
+        CHECK(resp.ReadOut(8, dow) && dow == 0);      // Sunday
+        CHECK(resp.ReadOut(12, doy) && doy == 364);   // Dec 31 of non-leap 2023
+        CHECK(resp.ReadOut(24, is_dst) && is_dst == 0);
+        CHECK(resp.ReadOut(28, utoff) && utoff == -18000);
+
+        // Inverse: ToPosixTimeWithMyRule (cmd 202) -> back to 1704067200LL!
+        VAddr posix_out_va = scratch + 0x2000;
+        struct CalT { i16 y; i8 m, d, h, min, s, pad; } ct{2023, 12, 31, 19, 0, 0, 0};
+        CHECK(SendIpc(kernel, ctx, tz_h,
+                      IpcRequestBuilder().SetCommand(202).Push(ct).AddRecvStatic(posix_out_va, 16),
+                      resp));
+        u32 pcnt = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, pcnt) && pcnt == 1);
+        CHECK(mem.ReadOr<i64>(posix_out_va) == 1704067200LL);
+
+        // LoadTimeZoneRule (cmd 4) -> 0x4000-byte valid Horizon TimeZoneRule struct!
+        VAddr rule_va = scratch + 0x10000;
+        std::array<char, 0x24> loc{};
+        std::strcpy(loc.data(), "America/New_York");
+        CHECK(SendIpc(kernel, ctx, tz_h,
+                      IpcRequestBuilder().SetCommand(4).Push(loc).AddRecvBuffer(rule_va, 0x4000),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.ReadOr<i32>(rule_va + 0x0000) == 0);       // timecnt
+        CHECK(mem.ReadOr<i32>(rule_va + 0x0004) == 1);       // typecnt
+        CHECK(mem.ReadOr<i32>(rule_va + 0x0008) == 4);       // charcnt ("-05\0")
+        CHECK(mem.ReadOr<i32>(rule_va + 0x2338) == -18000);  // ttis[0].tt_utoff
+        CHECK(mem.ReadOr<i32>(rule_va + 0x2340) == 0);       // ttis[0].tt_desigidx
+        CHECK(mem.ReadOr<i32>(rule_va + 0x2D38) == 0);       // defaulttype
+        char abbr[8]{};
+        CHECK(mem.ReadBytes(rule_va + 0x2B38, abbr, sizeof(abbr)));
+        CHECK(std::strcmp(abbr, "-05") == 0);
+
+        // ToCalendarTime (cmd 100) using the loaded 0x4000-byte rule buffer!
+        CHECK(SendIpc(kernel, ctx, tz_h,
+                      IpcRequestBuilder().SetCommand(100).Push<i64>(1704067200LL).AddSendBuffer(rule_va, 0x4000),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(resp.ReadOut(0, year) && year == 2023);
+        CHECK(resp.ReadOut(4, hour) && hour == 19);
+        CHECK(resp.ReadOut(28, utoff) && utoff == -18000);
+
+        // Positive offset check (+3600 = UTC+1 on 2024-01-01 00:00:00 UTC => 2024-01-01 01:00:00)
+        CHECK(services.ApplySystemSettingsJson("{\"timezone\":\"Europe/Berlin\",\"utcOffsetSeconds\":3600}"));
+        CHECK(SendIpc(kernel, ctx, tz_h, IpcRequestBuilder().SetCommand(101).Push<i64>(1704067200LL), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(resp.ReadOut(0, year) && year == 2024);
+        CHECK(resp.ReadOut(2, month) && month == 1);
+        CHECK(resp.ReadOut(3, day) && day == 1);
+        CHECK(resp.ReadOut(4, hour) && hour == 1);
+        CHECK(resp.ReadOut(28, utoff) && utoff == 3600);
+
+        // GetTotalLocationNameCount (cmd 2) & LoadLocationNameList (cmd 3)
+        u32 total_tz = 0;
+        CHECK(SendIpc(kernel, ctx, tz_h, IpcRequestBuilder().SetCommand(2), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, total_tz) && total_tz >= 10);
+        VAddr tzlist_va = scratch + 0x3000;
+        CHECK(SendIpc(kernel, ctx, tz_h,
+                      IpcRequestBuilder().SetCommand(3).Push<u32>(0).AddRecvBuffer(tzlist_va, 0x24 * 4),
+                      resp));
+        u32 listed = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, listed) && listed == 4);
+        char first_tz[0x24]{};
+        CHECK(mem.ReadBytes(tzlist_va, first_tz, sizeof(first_tz)));
+        CHECK(std::strcmp(first_tz, "UTC") == 0);
+
+        // GetClockSnapshot (time:s cmd 400 -> 0xD0B OutPointer)
+        VAddr snap_va = scratch + 0x4000;
+        CHECK(SendIpc(kernel, ctx, times_h,
+                      IpcRequestBuilder().SetCommand(400).Push<u8>(0).AddRecvStatic(snap_va, 0xD0),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        const i64 snap_user_time = mem.ReadOr<i64>(snap_va + 0x40);
+        const i16 snap_year = mem.ReadOr<i16>(snap_va + 0x50);
+        const i32 snap_utoff = mem.ReadOr<i32>(snap_va + 0x60 + 20);
+        char snap_loc[0x24]{};
+        CHECK(mem.ReadBytes(snap_va + 0xA8, snap_loc, sizeof(snap_loc)));
+        CHECK(snap_user_time > 1700000000LL);
+        CHECK(snap_year >= 2024);
+        CHECK(snap_utoff == 3600);
+        CHECK(std::strcmp(snap_loc, "Europe/Berlin") == 0);
+    }
+
+    std::printf("  PASS\n");
+}
+
+// ============================================================================
+// Test 11: Persistent SaveData Serialization & Multi-Process AM/Overlay Bridge
+// ============================================================================
+void TestSaveDataPersistenceAndMultiProcessAm() {
+    std::printf("[Test 11] Persistent SaveData serialization & Multi-Process AM/Overlay...\n");
+
+    GuestMemory mem(16ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100A55003B5C000ULL);
+    HorizonServices services(kernel, ServiceProfile::SystemApplet);
+
+    CHECK(mem.MapPages(abi::kHeapRegionBase, 0x200000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+    Handle main_h = kInvalidHandle;
+    std::shared_ptr<KThread> main_t;
+    CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h, &main_t).IsSuccess());
+    main_t->SetState(ThreadState::Running);
+    abi::CpuContext* ctx = mem.GetCpuContext(main_t->Slot());
+    VAddr scratch = abi::kHeapRegionBase + 0x20000;
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    ParsedIpcResponse resp{};
+
+    // 1. fsp-srv SaveData: CreateFile, Write, RenameDirectory recursive, CleanDirectoryRecursively,
+    //    SaveDataType namespacing, Commit dirty flag, Serialize/Deserialize round-trip
+    {
+        Handle fsp_h = GetService(kernel, ctx, sm_h, "fsp-srv");
+        CHECK(fsp_h != kInvalidHandle);
+
+        // Open Account SaveData (type=1 @ offset 8+0x20)
+        std::array<u8, 0x48> attr_acc{};
+        attr_acc[0] = 1;           // User space
+        attr_acc[8 + 0x20] = 1;    // SaveDataType::Account
+        CHECK(SendIpc(kernel, ctx, fsp_h, IpcRequestBuilder().SetCommand(51).Push(attr_acc), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle acc_fs = resp.move_handles[0];
+
+        // Open Device SaveData (type=3) - must not collide with Account SaveData!
+        std::array<u8, 0x48> attr_dev{};
+        attr_dev[0] = 1;
+        attr_dev[8 + 0x20] = 3;    // SaveDataType::Device
+        CHECK(SendIpc(kernel, ctx, fsp_h, IpcRequestBuilder().SetCommand(51).Push(attr_dev), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle dev_fs = resp.move_handles[0];
+
+        auto write_path = [&](VAddr va, const char* s) {
+            std::vector<u8> buf(0x301, 0);
+            std::memcpy(buf.data(), s, std::strlen(s));
+            CHECK(mem.WriteBytes(va, buf.data(), buf.size()));
+            return buf.size();
+        };
+
+        // Create /slot0/Profile.dat in Account SaveData
+        VAddr p1 = scratch + 0x0000;
+        VAddr p2 = scratch + 0x0400;
+        write_path(p1, "/slot0/Profile.dat");
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(0).Push<u32>(0).Push<u32>(0).Push<i64>(16).AddSendStatic(p1, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.SaveDataFs()->ConsumeDirty());
+
+        // Write payload into /slot0/Profile.dat
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(8).Push<u32>(3).AddSendStatic(p1, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle f_h = resp.move_handles[0];
+
+        const char payload[16] = "CAVE_STORY_SAVE";
+        CHECK(mem.WriteBytes(scratch + 0x1000, payload, 16));
+        CHECK(SendIpc(kernel, ctx, f_h,
+                      IpcRequestBuilder().SetCommand(1).Push<u32>(0).Push<u32>(0).Push<i64>(0).Push<i64>(16).AddSendBuffer(scratch + 0x1000, 16),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(SendIpc(kernel, ctx, acc_fs, IpcRequestBuilder().SetCommand(10), resp));  // Commit
+        CHECK(resp.result.IsSuccess());
+        CHECK(services.SaveDataFs()->ConsumeDirty());
+
+        // Create /Profile.dat in Device SaveData with different bytes
+        write_path(p2, "/Profile.dat");
+        CHECK(SendIpc(kernel, ctx, dev_fs,
+                      IpcRequestBuilder().SetCommand(0).Push<u32>(0).Push<u32>(0).Push<i64>(4).AddSendStatic(p2, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+
+        // RenameDirectory /slot0 -> /slot1 recursively (must move /slot0/Profile.dat -> /slot1/Profile.dat!)
+        write_path(p1, "/slot0");
+        write_path(p2, "/slot1");
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(6).AddSendStatic(p1, 0x301).AddSendStatic(p2, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        write_path(p1, "/slot1/Profile.dat");
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(7).AddSendStatic(p1, 0x301),
+                      resp));
+        u32 etype = 99;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, etype) && etype == 1);
+
+        // Serialize & Deserialize into fresh VirtualFileSystem
+        auto archive = services.SaveDataFs()->Serialize();
+        CHECK(archive.size() >= 16 && std::memcmp(archive.data(), "WXSAVE01", 8) == 0);
+        VirtualFileSystem restored;
+        CHECK(restored.Deserialize(archive));
+        CHECK(!restored.IsDirty());
+        CHECK(restored.files.count("/slot1/Profile.dat") == 1);
+        CHECK(restored.files["/slot1/Profile.dat"].size() == 16);
+        CHECK(std::memcmp(restored.files["/slot1/Profile.dat"].data(), payload, 16) == 0);
+        CHECK(restored.files.count("/__device/Profile.dat") == 1);
+
+        // CleanDirectoryRecursively on /slot1 must remove children but keep /slot1
+        write_path(p1, "/slot1");
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(13).AddSendStatic(p1, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(7).AddSendStatic(p1, 0x301),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, etype) && etype == 0);
+        write_path(p2, "/slot1/Profile.dat");
+        CHECK(SendIpc(kernel, ctx, acc_fs,
+                      IpcRequestBuilder().SetCommand(7).AddSendStatic(p2, 0x301),
+                      resp));
+        CHECK(resp.result == fs_result::kPathNotFound);
+    }
+
+    // 2. Multi-process AM: LLE LibraryAppletAccessor waits until host calls CompleteActiveLibraryApplet
+    {
+        services.SetLleLibraryAppletsAvailable(true);
+        Handle ae_h = GetService(kernel, ctx, sm_h, "appletAE");
+        CHECK(ae_h != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(100).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle sys_proxy = resp.move_handles[0];
+
+        // Get CommonStateGetter (cmd 0) & LibraryAppletCreator (cmd 11)
+        CHECK(SendIpc(kernel, ctx, sys_proxy, IpcRequestBuilder().SetCommand(0), resp));
+        Handle csg_h = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sys_proxy, IpcRequestBuilder().SetCommand(11), resp));
+        Handle lac_h = resp.move_handles[0];
+
+        // CreateLibraryApplet(0x1A = MyPage, mode=0)
+        CHECK(SendIpc(kernel, ctx, lac_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0x1Au).Push<u32>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle acc_h = resp.move_handles[0];
+
+        // Start() -> should NOT be completed yet when LLE library applets are enabled!
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(10), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(1), resp));
+        u8 done = 1;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, done) && done == 0);
+
+        auto pending = services.PopPendingLibraryAppletRequest();
+        CHECK(pending.has_value() && pending->applet_id == 0x1Au);
+
+        // Host completes child applet with OutData
+        services.CompleteActiveLibraryApplet(0, {std::vector<u8>{0xDE, 0xAD, 0xBE, 0xEF}});
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, done) && done == 1);
+
+        // PopOutData returns exact bytes
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(101), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle out_st = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, out_st, IpcRequestBuilder().SetCommand(0), resp));
+        Handle out_acc = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, out_acc, IpcRequestBuilder().SetCommand(0), resp));
+        i64 out_sz = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, out_sz) && out_sz == 4);
+
+        // PushAppletMessage updates FocusState & delivers message via ReceiveMessage
+        services.PushAppletMessage(0x02u);  // ChangeIntoBackground
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(9), resp));
+        u8 focus = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, focus) && focus == 2);
+        // Drain initial ChangeIntoForeground (1), then receive ChangeIntoBackground (2)
+        u32 msg = 0;
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, msg) && msg == 1);
+        CHECK(SendIpc(kernel, ctx, csg_h, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, msg) && msg == 2);
+
+        // OverlayAppletProxy -> IOverlayFunctions (BeginToWatchShortHomeButtonMessage / End) + WindowVisibility
+        CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(300).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle ov_proxy = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, ov_proxy, IpcRequestBuilder().SetCommand(20), resp));
+        Handle ov_fn = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, ov_proxy, IpcRequestBuilder().SetCommand(2), resp));
+        Handle ov_win = resp.move_handles[0];
+
+        CHECK(services.OverlayStatusMask() == 1u);  // visible=1, watching=0
+        CHECK(SendIpc(kernel, ctx, ov_fn, IpcRequestBuilder().SetCommand(0), resp));  // BeginToWatch
+        CHECK(services.OverlayStatusMask() == 3u);  // visible=1, watching=1
+        CHECK(SendIpc(kernel, ctx, ov_fn, IpcRequestBuilder().SetCommand(1), resp));  // EndToWatch
+        CHECK(services.OverlayStatusMask() == 1u);
+        CHECK(SendIpc(kernel, ctx, ov_fn, IpcRequestBuilder().SetCommand(20).Push<u8>(1), resp));  // SetHandlingHomeButtonShortPressedEnabled(true)
+        CHECK(services.OverlayStatusMask() == 3u);
+        CHECK(SendIpc(kernel, ctx, ov_win, IpcRequestBuilder().SetCommand(20).Push<u8>(0), resp));  // invisible
+        CHECK(services.OverlayStatusMask() == 2u);
+
+        // svcWaitSynchronization(num_handles=0, infinite timeout) woken by svcCancelSynchronization
+        VAddr child_stack = abi::kStackRegionBase + 0x100000;
+        CHECK(mem.MapPages(child_stack, 0x10000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+        ctx->x[1] = 0x8001000ULL;
+        ctx->x[2] = 0;
+        ctx->x[3] = child_stack + 0x10000;
+        ctx->x[4] = 44;
+        ctx->x[5] = 0;
+        kernel.DispatchSvc(ctx, 0x08);  // svcCreateThread
+        CHECK(ctx->x[0] == 0);
+        const Handle child_h = static_cast<Handle>(ctx->x[1]);
+        ctx->x[0] = child_h;
+        kernel.DispatchSvc(ctx, 0x09);  // svcStartThread
+        CHECK(ctx->x[0] == 0);
+
+        auto child_thread = kernel.Process().Handles().Get<KThread>(child_h);
+        CHECK(child_thread != nullptr);
+        abi::CpuContext* child_ctx = mem.GetCpuContext(child_thread->Slot());
+        child_ctx->x[1] = 0;
+        child_ctx->x[2] = 0;  // num_handles = 0
+        child_ctx->x[3] = ~0ULL;  // infinite timeout
+        kernel.DispatchSvc(child_ctx, 0x18);  // svcWaitSynchronization
+        CHECK(child_thread->State() == ThreadState::Waiting);
+        CHECK(child_thread->IsWaitingSync());
+        CHECK(child_ctx->halt_reason == static_cast<u32>(abi::HaltReason::Yield));
+
+        ctx->x[0] = child_h;
+        kernel.DispatchSvc(ctx, 0x19);  // svcCancelSynchronization
+        CHECK(ctx->x[0] == 0);
+        CHECK(child_thread->State() == ThreadState::Running);
+        CHECK(!child_thread->IsWaitingSync());
+        CHECK(child_ctx->x[0] == svc_result::kCancelled.raw);
+        ctx->x[0] = child_h;
+        kernel.DispatchSvc(ctx, 0x16);  // svcCloseHandle
+
+        // AccountSettings defaults to skip account selection ON (bit 0 = 1), round-trips via JSON
+        Handle set_sys_h = GetService(kernel, ctx, sm_h, "set:sys");
+        CHECK(set_sys_h != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, set_sys_h, IpcRequestBuilder().SetCommand(17), resp));
+        u32 acc_flags = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, acc_flags) && (acc_flags & 1u) == 1u);
+        CHECK(services.ExportSystemSettingsJson().find("\"skipAccountSelection\":true") != std::string::npos);
+        CHECK(services.ApplySystemSettingsJson("{\"skipAccountSelection\":false}"));
+        CHECK(SendIpc(kernel, ctx, set_sys_h, IpcRequestBuilder().SetCommand(17), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, acc_flags) && (acc_flags & 1u) == 0u);
+        CHECK(services.ExportSystemSettingsJson().find("\"skipAccountSelection\":false") != std::string::npos);
+
+        // ResizeIconJpegTo174 produces valid 174x174 JPEG, and ns:am2 cmd=19 flag1==1 returns it
+        auto parse_jpeg_dims = [](std::span<const u8> jpg, u16& out_w, u16& out_h) -> bool {
+            out_w = 0;
+            out_h = 0;
+            if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) return false;
+            std::size_t p = 2;
+            while (p + 4 < jpg.size()) {
+                if (jpg[p] != 0xFF) return false;
+                while (p < jpg.size() && jpg[p] == 0xFF) ++p;
+                if (p >= jpg.size()) break;
+                const u8 marker = jpg[p++];
+                if (marker == 0xD9 || marker == 0xDA) break;
+                if (p + 2 > jpg.size()) break;
+                const u16 seg_len = static_cast<u16>((jpg[p] << 8) | jpg[p + 1]);
+                if (seg_len < 2 || p + seg_len > jpg.size()) break;
+                if (marker == 0xC0 || marker == 0xC2) {
+                    if (seg_len >= 7) {
+                        out_h = static_cast<u16>((jpg[p + 3] << 8) | jpg[p + 4]);
+                        out_w = static_cast<u16>((jpg[p + 5] << 8) | jpg[p + 6]);
+                        return true;
+                    }
+                }
+                p += seg_len;
+            }
+            return false;
+        };
+
+        std::vector<u8> jpg174 = ResizeIconJpegTo174(kDefaultAvatarJpeg);
+        u16 w174 = 0, h174 = 0;
+        CHECK(parse_jpeg_dims(jpg174, w174, h174) && w174 == 174 && h174 == 174);
+
+        InstalledTitleEntry ico_entry;
+        ico_entry.title_id = 0x0100123456789000ULL;
+        ico_entry.name = "Icon Resize Test";
+        ico_entry.vgc_inserted = true;
+        ico_entry.icon_jpeg.assign(kDefaultAvatarJpeg.begin(), kDefaultAvatarJpeg.end());
+        services.RegisterTitle(std::move(ico_entry));
+
+        Handle ns_h = GetService(kernel, ctx, sm_h, "ns:am2");
+        CHECK(ns_h != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, ns_h, IpcRequestBuilder().SetCommand(7989), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle ro_ctrl = resp.move_handles[0];
+
+        VAddr ctrl_buf = abi::kHeapRegionBase + 0x400000;
+        CHECK(mem.MapPages(ctrl_buf, 0x30000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+        // flag1 = 0 -> full 256x256 icon
+        CHECK(SendIpc(kernel, ctx, ro_ctrl,
+                      IpcRequestBuilder()
+                          .SetCommand(19)
+                          .Push<u8>(1)
+                          .Push<u8>(0)
+                          .Push<u8>(0)
+                          .Push<u8>(0)
+                          .Push<u32>(0)
+                          .Push<u64>(0x0100123456789000ULL)
+                          .AddRecvBuffer(ctrl_buf, 0x24000),
+                      resp));
+        u32 flags_a = 0, flags_b = 0, actual_sz = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, flags_a) && resp.ReadOut(4, flags_b) &&
+              resp.ReadOut(8, actual_sz));
+        CHECK(flags_a == 0x10001u && flags_b == 0u && actual_sz == 0x4000u + kDefaultAvatarJpeg.size());
+
+        // flag1 = 1 -> resized 174x174 icon for All Software grid
+        CHECK(SendIpc(kernel, ctx, ro_ctrl,
+                      IpcRequestBuilder()
+                          .SetCommand(19)
+                          .Push<u8>(1)
+                          .Push<u8>(1)
+                          .Push<u8>(0)
+                          .Push<u8>(0)
+                          .Push<u32>(0)
+                          .Push<u64>(0x0100123456789000ULL)
+                          .AddRecvBuffer(ctrl_buf, 0x24000),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, flags_a) && resp.ReadOut(4, flags_b) &&
+              resp.ReadOut(8, actual_sz));
+        CHECK(flags_a == 0x10001u && flags_b == 0x10001u && actual_sz > 0x4000u);
+        std::vector<u8> returned_ico(actual_sz - 0x4000u);
+        CHECK(mem.ReadBytes(ctrl_buf + 0x4000u, returned_ico.data(), returned_ico.size()));
+        u16 rw = 0, rh = 0;
+        CHECK(parse_jpeg_dims(returned_ico, rw, rh) && rw == 174 && rh == 174);
+
+        // bcat:m -> IBcatService cmd=20301 (RequestSuspendDeliveryTask) -> IDeliveryCacheProgressService
+        Handle bcat_m = GetService(kernel, ctx, sm_h, "bcat:m");
+        CHECK(bcat_m != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, bcat_m, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle bcat_svc = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, bcat_svc, IpcRequestBuilder().SetCommand(20301).Push<u64>(0x010000000000105BULL), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle bcat_prog = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, bcat_prog, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+        auto bcat_ev = kernel.Process().Handles().Get<KReadableEvent>(resp.copy_handles[0]);
+        CHECK(bcat_ev && bcat_ev->IsSignaled());
+        VAddr prog_buf = ctrl_buf + 0x28000;
+        CHECK(SendIpc(kernel, ctx, bcat_prog,
+                      IpcRequestBuilder().SetCommand(1).AddRecvBuffer(prog_buf, 0x200), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.ReadOr<i32>(prog_buf) == 9);  // DeliveryCacheProgressStatus::Done
+
+        // ns:am2 ListApplicationTitle (cmd=13) with FW 21.0.0+ compressed NACP (0x3215 == 1)
+        InstalledTitleEntry comp_entry;
+        comp_entry.title_id = 0x0100554023408000ULL;
+        comp_entry.name = "Pokemon FireRed Version";
+        comp_entry.author = "Nintendo";
+        comp_entry.vgc_inserted = true;
+        comp_entry.nacp_raw.assign(0x4000, 0xCC);
+        comp_entry.nacp_raw[0x3215] = 1u;  // TitleDataFormat::Compressed
+        services.RegisterTitle(std::move(comp_entry));
+
+        VAddr tid_in_va = ctrl_buf + 0x28400;
+        VAddr tmem_va = ctrl_buf + 0x29000;
+        CHECK(mem.Write<u64>(tid_in_va, 0x0100554023408000ULL));
+        PAddr tmem_pa = 0;
+        CHECK(mem.Translate(tmem_va, tmem_pa, abi::kPteValid));
+        auto tmem_obj = std::make_shared<KTransferMemory>(
+            mem, tmem_va, 0x1000, MemoryPermission::ReadWrite, std::vector<PAddr>{tmem_pa});
+        Handle tmem_h = kInvalidHandle;
+        CHECK(kernel.Process().Handles().Add(tmem_obj, tmem_h).IsSuccess());
+        CHECK(SendIpc(kernel, ctx, ro_ctrl,
+                      IpcRequestBuilder()
+                          .SetCommand(13)
+                          .AddSendBuffer(tid_in_va, sizeof(u64))
+                          .AddCopyHandle(tmem_h),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1 && resp.move_handles.size() == 1);
+        char title_out[64]{};
+        char author_out[64]{};
+        CHECK(mem.ReadBytes(tmem_va, title_out, sizeof(title_out)));
+        CHECK(mem.ReadBytes(tmem_va + 0x200, author_out, sizeof(author_out)));
+        CHECK(std::string(title_out) == "Pokemon FireRed Version");
+        CHECK(std::string(author_out) == "Nintendo");
+
+        // AM FloatingApplicationDetected (60) + PopFloatingApplicationForDevelopment (cmd=100)
+        // + RequestToGetForeground (cmd=10) re-delivery after ChangeIntoBackground (2)
+        Handle ae_h2 = GetService(kernel, ctx, sm_h, "appletAE");
+        CHECK(ae_h2 != kInvalidHandle);
+        CHECK(SendIpc(kernel, ctx, ae_h2, IpcRequestBuilder().SetCommand(101).SetSendPid(true).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle sys_proxy2 = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sys_proxy2, IpcRequestBuilder().SetCommand(0), resp));
+        Handle csg = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sys_proxy2, IpcRequestBuilder().SetCommand(20), resp));
+        Handle hmf = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sys_proxy2, IpcRequestBuilder().SetCommand(22), resp));
+        Handle app_creator = resp.move_handles[0];
+
+        // Drain initial ChangeIntoForeground (1)
+        u32 am_msg = 0;
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 1u);
+
+        // Background -> RequestToGetForeground must re-deliver ChangeIntoForeground (1)
+        services.PushAppletMessage(2u);  // ChangeIntoBackground
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 2u);
+        CHECK(SendIpc(kernel, ctx, hmf, IpcRequestBuilder().SetCommand(10), resp));  // RequestToGetForeground
+        CHECK(resp.result.IsSuccess());
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 1u);
+
+        // External game launch -> SetRunningApplication -> FloatingApplicationDetected (60) -> cmd=100
+        services.SetRunningApplication(0x0100554023408000ULL, true);
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 60u);
+        CHECK(SendIpc(kernel, ctx, app_creator, IpcRequestBuilder().SetCommand(100), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle floating_acc = resp.move_handles[0];
+        u64 acc_tid = 0;
+        CHECK(SendIpc(kernel, ctx, floating_acc, IpcRequestBuilder().SetCommand(120), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, acc_tid) && acc_tid == 0x0100554023408000ULL);
+
+        // acc:su cmd=52 (TrySelectUserWithoutInteraction, FW 19.0.0+) obeys SkipAccountSelection
+        // while cmd=4 (GetLastOpenedUser) always returns the active user UUID.
+        Handle acc_su = GetService(kernel, ctx, sm_h, "acc:su");
+        CHECK(acc_su != kInvalidHandle);
+        u64 uid_lo = 0, uid_hi = 0;
+        // Earlier in Test 11 skipAccountSelection was toggled to false.
+        CHECK(SendIpc(kernel, ctx, acc_su, IpcRequestBuilder().SetCommand(52).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, uid_lo) && resp.ReadOut(8, uid_hi));
+        CHECK(uid_lo == 0ULL && uid_hi == 0ULL);  // Disabled -> InvalidUUID (0)
+        CHECK(SendIpc(kernel, ctx, acc_su, IpcRequestBuilder().SetCommand(4), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, uid_lo) && resp.ReadOut(8, uid_hi));
+        CHECK((uid_lo | uid_hi) != 0ULL);  // GetLastOpenedUser always returns active user
+
+        services.MutateSystemSettings([](SystemSettingsState& s) { s.account_settings_flags = 1u; });
+        CHECK(SendIpc(kernel, ctx, acc_su, IpcRequestBuilder().SetCommand(52).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, uid_lo) && resp.ReadOut(8, uid_hi));
+        CHECK((uid_lo | uid_hi) != 0ULL);  // Enabled -> active user UUID
+    }
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2313,6 +3223,8 @@ int main() {
     TestSystemAppletServices();
     TestVgcAndQlaunchRuntime();
     TestPersonalizedTicketRsaOaep();
+    TestSystemSettingsAndRtcTimeZone();
+    TestSaveDataPersistenceAndMultiProcessAm();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

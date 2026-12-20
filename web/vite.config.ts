@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
+import { createDevNsoCapturePlugin } from './dev_nso_capture.mjs';
 
 function crossOriginIsolationPlugin(): Plugin {
   const applyHeaders = (
@@ -27,37 +28,47 @@ function crossOriginIsolationPlugin(): Plugin {
   };
 }
 
-const httpsOptions = loadOrCreateDevHttpsOptions();
+export default defineConfig(({ command }) => {
+  const isServe = command === 'serve';
+  const httpsOptions = isServe ? loadOrCreateDevHttpsOptions() : null;
 
-export default defineConfig({
-  plugins: [crossOriginIsolationPlugin()],
-  server: {
-    host: '127.0.0.1',
-    port: 5173,
-    strictPort: true,
-    ...(httpsOptions ? { https: httpsOptions } : {}),
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
+  return {
+    plugins: [
+      crossOriginIsolationPlugin(),
+      ...(isServe ? [createDevNsoCapturePlugin()] : []),
+    ],
+    esbuild: {
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
     },
-  },
-  preview: {
-    host: '127.0.0.1',
-    port: 4173,
-    strictPort: true,
-    ...(httpsOptions ? { https: httpsOptions } : {}),
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
+    server: {
+      host: '127.0.0.1',
+      port: 5173,
+      strictPort: true,
+      ...(httpsOptions ? { https: httpsOptions } : {}),
+      headers: {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+      },
     },
-  },
-  worker: {
-    format: 'es',
-  },
-  build: {
-    target: 'es2023',
-    sourcemap: true,
-    outDir: 'dist',
-    emptyOutDir: true,
-  },
+    preview: {
+      host: '127.0.0.1',
+      port: 4173,
+      strictPort: true,
+      ...(httpsOptions ? { https: httpsOptions } : {}),
+      headers: {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+      },
+    },
+    worker: {
+      format: 'es',
+    },
+    build: {
+      target: 'es2023',
+      sourcemap: true,
+      outDir: 'dist',
+      emptyOutDir: true,
+    },
+  };
 });

@@ -408,7 +408,7 @@ void InvalidPackets() {
     auto& v = f.Source(0, Format::PcmInt16, Base, sizeof(pcm), pcm.size());
     const auto memory = GuestMemory::Bind(f.memory);
     CHECK(f.dsp.Initialize(Bytes(f.config).first(0x33), memory) == InvalidUpdate);
-    for (u32 invalid : {Revision(0), Revision(13), 0x31000000u}) {
+    for (u32 invalid : {Revision(0), Revision(16), 0x31000000u}) {
         auto config = f.config;
         config.revision = invalid;
         CHECK(f.dsp.Initialize(Bytes(config), memory) == NotSupported);

@@ -21,6 +21,7 @@ struct MaxwellShaderOptions {
     u32 compute_local_memory_size{};
     bool flip_y{};
     bool depth_minus_one_to_one{true};
+    std::span<const u8> cb1_data{}; // Compiler constant buffer (cb1) for BRX jump tables
 };
 
 // gpu_cmd stages 0 (vertex) and 1 (fragment) include the 80-byte Maxwell SPH.

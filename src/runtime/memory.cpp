@@ -593,7 +593,10 @@ Result GuestMemory::MapMemory(VAddr dst, VAddr src, u64 size) {
 
     const bool in_stack = InRange(dst, size, abi::kStackRegionBase, abi::kStackRegionSize);
     const bool in_alias = InRange(dst, size, abi::kAliasRegionBase, abi::kAliasRegionSize);
-    if (!in_stack && !in_alias) {
+    // Horizon 36-bit AddressSpace64BitOld (SDK 1.x-3.x titles such as Cave Story+) maps thread stacks
+    // into free gaps inside the ASLR/AliasCode region [kCodeRegionBase, kCodeRegionBase + kCodeRegionSize).
+    const bool in_aslr = InRange(dst, size, abi::kCodeRegionBase, abi::kCodeRegionSize);
+    if (!in_stack && !in_alias && !in_aslr) {
         return svc_result::kInvalidMemoryRegion;
     }
     if (!IsRangeFreeLocked(dst, size)) {
@@ -636,16 +639,17 @@ Result GuestMemory::MapMemory(VAddr dst, VAddr src, u64 size) {
     }
 
     // Map identical physical pages into dst (true physical aliasing!)
-    MemoryState dst_state = in_stack ? MemoryState::Stack : MemoryState::Alias;
+    const bool is_stack_map = in_stack || in_aslr;
+    MemoryState dst_state = is_stack_map ? MemoryState::Stack : MemoryState::Alias;
     Result r = MapPhysicalPages(dst, src_pages, dst_state, MemoryPermission::ReadWrite, MemoryAttribute::None);
     if (r.IsFailure()) return r;
 
     // Update source metadata:
-    // - For Stack region (standard Horizon svcMapMemory for thread stacks): lock source and unmap user perms.
+    // - For Stack/ASLR region (standard Horizon svcMapMemory for thread stacks): lock source and unmap user perms.
     // - For Alias region: mark source Locked while preserving live RW mapping so both VAs observe writes.
     MappedRegion src_upd{};
     src_upd.attribute = MemoryAttribute::Locked;
-    if (in_stack) {
+    if (is_stack_map) {
         src_upd.permission = MemoryPermission::None;
         for (u64 i = 0; i < num_pages; ++i) {
             // Keep physical address in PTE bits [63:12] while clearing valid/R/W/X

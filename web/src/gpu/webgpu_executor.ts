@@ -15,34 +15,32 @@ import {
   gpuTopologyToWebGpu,
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
-import { convert16BitToRgba8, deswizzleTegraBlockLinear } from './tegra_swizzle.ts';
+import {
+  type GpuBackendKind,
+  type GpuErrorCallback,
+  type GpuExecutor,
+  type GpuExecutorStats,
+  type GpuSyncCallback,
+  type VideoCropRect,
+} from './gpu_executor.ts';
+import {
+  convert16BitToRgba8,
+  decodeBc4ToRgba8,
+  decodeBc5ToRgba8,
+  deswizzleTegraBlockLinear,
+  expandUnormToSwizzledRgba8,
+  type NvnSwizzleQuad,
+  unpackNvnSwizzle,
+} from './tegra_swizzle.ts';
 
-export interface GpuExecutorStats {
-  initialized: boolean;
-  adapterDescription: string;
-  canvasFormat: string;
-  supportsBc: boolean;
-  supportsAstc: boolean;
-  frameCount: number;
-  drawsLastFrame: number;
-  totalDraws: number;
-  packetsLastStream: number;
-  bufferPools: number;
-  textures: number;
-  samplers: number;
-  shaders: number;
-  renderPipelines: number;
-  computePipelines: number;
-  lastError: string | null;
-}
-
-export interface GpuSyncCallback {
-  (syncId: number, value: bigint): void;
-}
-
-export interface GpuErrorCallback {
-  (message: string): void;
-}
+export type {
+  GpuBackendKind,
+  GpuErrorCallback,
+  GpuExecutor,
+  GpuExecutorStats,
+  GpuSyncCallback,
+  VideoCropRect,
+};
 
 export type WgslBindingKind =
   | 'uniform'
@@ -380,16 +378,25 @@ function parseWgslVertexOutputs(wgsl: string): {
   return { returnStructName: null, outputs: [] };
 }
 
-function patchVertexShaderForMissingOutputs(
+function normalizeWgslInterpolateAttr(attr: string): string {
+  const trimmed = attr.replace(/\s+/g, '');
+  if (!trimmed || trimmed === '@interpolate(perspective)' || trimmed === '@interpolate(perspective,center)') {
+    return '';
+  }
+  return trimmed;
+}
+
+export function patchVertexShaderForFragmentInputs(
   wgsl: string,
   returnStructName: string,
   missing: readonly WgslStageLocationInfo[],
+  interpUpdates: readonly { location: number; interpolateAttr: string }[],
 ): string | null {
-  if (missing.length === 0) {
+  if (missing.length === 0 && interpUpdates.length === 0) {
     return null;
   }
   const stripped = stripWgslComments(wgsl);
-  if (new RegExp(`\\b${returnStructName}\\s*\\(`).test(stripped)) {
+  if (missing.length > 0 && new RegExp(`\\b${returnStructName}\\s*\\(`).test(stripped)) {
     return null;
   }
   const structRe = new RegExp(`\\bstruct\\s+${returnStructName}\\s*\\{`);
@@ -416,24 +423,45 @@ function patchVertexShaderForMissingOutputs(
     return null;
   }
 
-  const bodyBeforeClose = stripWgslComments(wgsl.slice(openBrace + 1, closeBrace)).trimEnd();
-  const needsLeadingComma = bodyBeforeClose.length > 0 && !bodyBeforeClose.endsWith(',');
-  const extraLines = missing.map((item) => {
-    const interp =
-      item.interpolateAttr ||
-      (isWgslIntegerType(item.wgslType) ? '@interpolate(flat)' : '');
-    const interpPrefix = interp ? `${interp} ` : '';
-    return `  @location(${item.location}) ${interpPrefix}wasmnx_pad_out_${item.location}: ${item.wgslType},`;
-  });
-  const insertion = `${needsLeadingComma ? ',' : ''}\n${extraLines.join('\n')}\n`;
-  return `${wgsl.slice(0, closeBrace)}${insertion}${wgsl.slice(closeBrace)}`;
+  let structBody = wgsl.slice(openBrace + 1, closeBrace);
+  for (const upd of interpUpdates) {
+    // Match the field declaration containing @location(N) and normalize @interpolate(...)
+    // whether it appeared before or after @location(N).
+    const fieldRe = new RegExp(
+      `([^,;}]*@location\\(\\s*${upd.location}\\s*\\)[^,;}]*)`,
+    );
+    structBody = structBody.replace(fieldRe, (fieldDecl: string) => {
+      const withoutInterp = fieldDecl.replace(/@interpolate\([^)]*\)\s*/g, '');
+      const interpPrefix = upd.interpolateAttr ? ` ${upd.interpolateAttr}` : '';
+      return withoutInterp.replace(
+        new RegExp(`(@location\\(\\s*${upd.location}\\s*\\))`),
+        `$1${interpPrefix}`,
+      );
+    });
+  }
+
+  if (missing.length > 0) {
+    const bodyBeforeClose = stripWgslComments(structBody).trimEnd();
+    const needsLeadingComma = bodyBeforeClose.length > 0 && !bodyBeforeClose.endsWith(',');
+    const extraLines = missing.map((item) => {
+      const interp =
+        item.interpolateAttr ||
+        (isWgslIntegerType(item.wgslType) ? '@interpolate(flat)' : '');
+      const interpPrefix = interp ? `${interp} ` : '';
+      return `  @location(${item.location}) ${interpPrefix}wasmnx_pad_out_${item.location}: ${item.wgslType},`;
+    });
+    structBody = `${structBody}${needsLeadingComma ? ',' : ''}\n${extraLines.join('\n')}\n`;
+  }
+
+  return `${wgsl.slice(0, openBrace + 1)}${structBody}${wgsl.slice(closeBrace)}`;
 }
 
 export function parseWgslBindings(wgsl: string): WgslBindingInfo[] {
   const stripped = stripWgslComments(wgsl);
+  const hasFunction = /\bfn\s+/.test(stripped);
 
   const declRe =
-    /(?:@group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var(?:\s*<\s*([^>]+)\s*>)?\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*([^;]+);/g;
+    /(?:@group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var(?:\s*<\s*([^>]+)\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;]+);/g;
 
   const byKey = new Map<string, WgslBindingInfo>();
   let match: RegExpExecArray | null;
@@ -442,7 +470,16 @@ export function parseWgslBindings(wgsl: string): WgslBindingInfo[] {
     const group = Number(match[1] ?? match[4]);
     const binding = Number(match[2] ?? match[3]);
     const addrSpace = (match[5] ?? '').trim();
-    const typeStr = (match[6] ?? '').trim();
+    const varName = (match[6] ?? '').trim();
+    const typeStr = (match[7] ?? '').trim();
+
+    if (hasFunction && varName.length > 0) {
+      const rest = `${stripped.slice(0, match.index)} ${stripped.slice(match.index + match[0].length)}`;
+      const refRe = new RegExp(`\\b${varName}\\b`);
+      if (!refRe.test(rest)) {
+        continue;
+      }
+    }
 
     let info: WgslBindingInfo | null = null;
 
@@ -506,13 +543,6 @@ export function parseWgslBindings(wgsl: string): WgslBindingInfo[] {
   return Array.from(byKey.values()).sort((a, b) => a.group - b.group || a.binding - b.binding);
 }
 
-export interface VideoCropRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
 interface PoolEntry {
   id: number;
   buffer: GPUBuffer | null;
@@ -524,10 +554,20 @@ interface PoolEntry {
   needsInitialUpload: boolean;
 }
 
+interface DepthProxyEntry {
+  texture: GPUTexture;
+  attachmentView: GPUTextureView;
+  width: number;
+  height: number;
+  syncedDepthClearGen: number;
+  syncedStencilClearGen: number;
+}
+
 interface TextureEntry {
   id: number;
   texture: GPUTexture;
   view: GPUTextureView;
+  view2dArray: GPUTextureView | null;
   attachmentView: GPUTextureView | null;
   width: number;
   height: number;
@@ -540,6 +580,15 @@ interface TextureEntry {
   isDepth: boolean;
   isStencil: boolean;
   isFallbackCompressed: boolean;
+  swizzle: NvnSwizzleQuad | null;
+  swizzleToRgba8: boolean;
+  depthClearGen: number;
+  stencilClearGen: number;
+  syncedDepthClearGen: number;
+  syncedStencilClearGen: number;
+  lastDepthClearValue: number;
+  lastStencilClearValue: number;
+  depthProxies: Map<string, DepthProxyEntry> | null;
 }
 
 interface SamplerEntry {
@@ -578,6 +627,7 @@ interface ResolvedAttachments {
 }
 
 interface MergedBinding extends WgslBindingInfo {
+  guestBinding: number;
   stages: GpuShaderStage[];
 }
 
@@ -650,6 +700,34 @@ interface PendingClearDepth {
   depth: number;
   stencil: number;
   mask: number;
+}
+
+interface ProcessGpuSlot {
+  id: string;
+  pools: Map<number, PoolEntry>;
+  textures: Map<number, TextureEntry>;
+  samplers: Map<number, SamplerEntry>;
+  shaders: Map<number, ShaderEntry>;
+  bindGroupCache: Map<string, GPUBindGroup>;
+  vertexAttribs: VertexAttribDesc[];
+  vertexStreams: VertexStreamDesc[];
+  vertexBuffers: Map<number, BufferBinding>;
+  indexBuffer: (BufferBinding & { indexType: GpuIndexType }) | null;
+  uniformBuffers: Map<number, BufferBinding>;
+  storageBuffers: Map<number, BufferBinding>;
+  textureSamplers: Map<number, TextureSamplerBinding>;
+  rtState: RenderTargetState;
+  viewport: { x: number; y: number; w: number; h: number; zNear: number; zFar: number };
+  scissor: { x: number; y: number; w: number; h: number; active: boolean };
+  pipelineState: PipelineStateSnapshot;
+  pendingColorClears: Map<number, PendingClearColor>;
+  pendingDepthClear: PendingClearDepth | null;
+  lastPresentedTexId: number;
+  lastPresentedFlipY: boolean;
+  lastPresentedCropX: number;
+  lastPresentedCropY: number;
+  lastPresentedCropW: number;
+  lastPresentedCropH: number;
 }
 
 const BLIT_WGSL = /* wgsl */ `
@@ -828,6 +906,58 @@ function alignUp256(value: number): number {
   return (value + 255) & ~255;
 }
 
+const FS_GROUP0_COLLISION_OFFSET = 64;
+const FS_GROUP1_COLLISION_OFFSET = 128;
+
+function computeStageBindingCollisions(
+  vs: ShaderEntry | undefined,
+  fs: ShaderEntry | undefined,
+): { group0: Set<number>; group1: Set<number> } {
+  const group0 = new Set<number>();
+  const group1 = new Set<number>();
+  if (!vs || !fs) {
+    return { group0, group1 };
+  }
+  const vsG0 = new Set<number>();
+  const vsG1 = new Set<number>();
+  for (const b of vs.bindings) {
+    if (b.group === 0) vsG0.add(b.binding);
+    else if (b.group === 1) vsG1.add(b.binding);
+  }
+  for (const b of fs.bindings) {
+    if (b.group === 0 && vsG0.has(b.binding)) {
+      group0.add(b.binding);
+    } else if (b.group === 1 && vsG1.has(b.binding)) {
+      group1.add(b.binding);
+    }
+  }
+  return { group0, group1 };
+}
+
+function remapFragmentShaderCollisions(
+  wgsl: string,
+  group0Collisions: ReadonlySet<number>,
+  group1Collisions: ReadonlySet<number>,
+): string {
+  if (group0Collisions.size === 0 && group1Collisions.size === 0) {
+    return wgsl;
+  }
+  return wgsl.replace(
+    /(@group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\))|(@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))/g,
+    (full, _gb, g1, b1, _bg, b2, g2) => {
+      const group = Number(g1 ?? g2);
+      const binding = Number(b1 ?? b2);
+      if (group === 0 && group0Collisions.has(binding)) {
+        return `@group(0) @binding(${binding + FS_GROUP0_COLLISION_OFFSET})`;
+      }
+      if (group === 1 && group1Collisions.has(binding)) {
+        return `@group(1) @binding(${binding + FS_GROUP1_COLLISION_OFFSET})`;
+      }
+      return full;
+    },
+  );
+}
+
 const DUMMY_UNIFORM_BYTES = 65536;
 const INITIAL_UNIFORM_STAGING_BYTES = 262144;
 const MAX_UNIFORM_BINDING_BYTES = 65536;
@@ -862,7 +992,8 @@ function textureTargetToViewDimension(target: GpuTextureTarget): WgslTextureDime
   }
 }
 
-export class WebGpuExecutor {
+export class WebGpuExecutor implements GpuExecutor {
+  readonly backend: GpuBackendKind = 'webgpu';
   #canvas: HTMLCanvasElement;
   #context: GPUCanvasContext | null = null;
   #device: GPUDevice | null = null;
@@ -885,12 +1016,18 @@ export class WebGpuExecutor {
   #currentGuestRam: Uint8Array | null = null;
   #lastError: string | null = null;
 
+  #slots = new Map<string, ProcessGpuSlot>();
+  #activeSlotId = 'default';
+  #foregroundSlotId = 'default';
+  #overlaySlotId: string | null = null;
+  #overlayVisible = false;
+
   #pools = new Map<number, PoolEntry>();
   #textures = new Map<number, TextureEntry>();
   #samplers = new Map<number, SamplerEntry>();
   #shaders = new Map<number, ShaderEntry>();
   #renderPipelines = new Map<string, RenderPipelineEntry>();
-  #computePipelines = new Map<number, GPUComputePipeline>();
+  #computePipelines = new Map<string, GPUComputePipeline>();
   #bindGroupCache = new Map<string, GPUBindGroup>();
 
   #defaultSampler: GPUSampler | null = null;
@@ -899,20 +1036,28 @@ export class WebGpuExecutor {
   #uniformStagingBuffer: GPUBuffer | null = null;
   #uniformStagingCapacity = 0;
   #uniformStagingCursor = 0;
+  #bufferUploadStaging: GPUBuffer | null = null;
+  #bufferUploadStagingCapacity = 0;
+  #bufferUploadStagingCursor = 0;
   #dummyTexture2D: GPUTexture | null = null;
   #dummyTexture2DView: GPUTextureView | null = null;
   #dummyExtraTextures: GPUTexture[] = [];
   #dummyTextureViews = new Map<string, GPUTextureView>();
   #blitPipeline: GPURenderPipeline | null = null;
+  #blitAlphaPipeline: GPURenderPipeline | null = null;
   #blitUniformBuffer: GPUBuffer | null = null;
+  #overlayBlitUniformBuffer: GPUBuffer | null = null;
   #blitSampler: GPUSampler | null = null;
   #blitParamsScratch = new Float32Array(4);
+  #overlayBlitParamsScratch = new Float32Array(4);
   #videoBlitModule: GPUShaderModule | null = null;
   #videoBlitUniformBuffer: GPUBuffer | null = null;
   #videoBlitPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
   #videoBlitParamsScratch = new Float32Array(4);
   #uploadScratch = new Uint8Array(0);
   #texUploadScratch = new Uint8Array(0);
+  #deferredDestroyTextures: GPUTexture[] = [];
+  #deferredDestroyBuffers: GPUBuffer[] = [];
   #inFlightSubmits = 0;
   #textDecoder = new TextDecoder('utf-8');
 
@@ -978,6 +1123,9 @@ export class WebGpuExecutor {
     this.#canvas = canvas;
     this.#syncCallback = onSync ?? null;
     this.#errorCallback = onError ?? null;
+    const defaultSlot = this.#createEmptySlot('default');
+    this.#slots.set('default', defaultSlot);
+    this.#loadSlot(defaultSlot);
   }
 
   setErrorCallback(onError: GpuErrorCallback | null): void {
@@ -1144,6 +1292,14 @@ export class WebGpuExecutor {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
+    this.#bufferUploadStagingCapacity = 8 * 1024 * 1024;
+    this.#bufferUploadStagingCursor = 0;
+    this.#bufferUploadStaging = device.createBuffer({
+      label: 'wasmnx-buffer-upload-staging',
+      size: this.#bufferUploadStagingCapacity,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+
     this.#dummyTexture2D = device.createTexture({
       label: 'wasmnx-dummy-tex2d',
       size: { width: 1, height: 1, depthOrArrayLayers: 1 },
@@ -1168,6 +1324,12 @@ export class WebGpuExecutor {
 
     this.#blitUniformBuffer = device.createBuffer({
       label: 'wasmnx-blit-params',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.#overlayBlitUniformBuffer = device.createBuffer({
+      label: 'wasmnx-overlay-blit-params',
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
@@ -1204,6 +1366,39 @@ export class WebGpuExecutor {
         topology: 'triangle-list',
       },
     });
+
+    this.#blitAlphaPipeline = device.createRenderPipeline({
+      label: 'wasmnx-present-blit-alpha-pipeline',
+      layout: 'auto',
+      vertex: {
+        module: blitModule,
+        entryPoint: 'vs_main',
+      },
+      fragment: {
+        module: blitModule,
+        entryPoint: 'fs_main',
+        targets: [
+          {
+            format: this.#canvasFormat,
+            blend: {
+              color: {
+                srcFactor: 'src-alpha',
+                dstFactor: 'one-minus-src-alpha',
+                operation: 'add',
+              },
+              alpha: {
+                srcFactor: 'one',
+                dstFactor: 'one-minus-src-alpha',
+                operation: 'add',
+              },
+            },
+          },
+        ],
+      },
+      primitive: {
+        topology: 'triangle-list',
+      },
+    });
   }
 
   get isReady(): boolean {
@@ -1226,41 +1421,298 @@ export class WebGpuExecutor {
     }
   }
 
-  resetGuestResources(): void {
-    this.#endActiveRenderPass();
-    for (const pool of this.#pools.values()) {
+  #slotLabel(base: string): string {
+    return this.#activeSlotId === 'default' ? base : `${this.#activeSlotId}:${base}`;
+  }
+
+  #createEmptySlot(id: string): ProcessGpuSlot {
+    return {
+      id,
+      pools: new Map(),
+      textures: new Map(),
+      samplers: new Map(),
+      shaders: new Map(),
+      bindGroupCache: new Map(),
+      vertexAttribs: [],
+      vertexStreams: [],
+      vertexBuffers: new Map(),
+      indexBuffer: null,
+      uniformBuffers: new Map(),
+      storageBuffers: new Map(),
+      textureSamplers: new Map(),
+      rtState: {
+        colorCount: 0,
+        colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+        depthTexId: 0,
+        width: 1280,
+        height: 720,
+      },
+      viewport: { x: 0, y: 0, w: 1280, h: 720, zNear: 0, zFar: 1 },
+      scissor: { x: 0, y: 0, w: 1280, h: 720, active: false },
+      pipelineState: {
+        vsId: 0,
+        fsId: 0,
+        topology: GpuTopology.TriangleList,
+        cullMode: 0,
+        frontFace: 0,
+        depthTest: 0,
+        depthWrite: 0,
+        depthFunc: 1,
+        blendEnable: 0,
+        blendSrcRgb: 1,
+        blendDstRgb: 0,
+        blendOpRgb: 0,
+        blendSrcA: 1,
+        blendDstA: 0,
+        blendOpA: 0,
+        colorWriteMask: 0xf,
+      },
+      pendingColorClears: new Map(),
+      pendingDepthClear: null,
+      lastPresentedTexId: 0,
+      lastPresentedFlipY: false,
+      lastPresentedCropX: 0,
+      lastPresentedCropY: 0,
+      lastPresentedCropW: 0,
+      lastPresentedCropH: 0,
+    };
+  }
+
+  #saveActiveSlot(): void {
+    const slot = this.#slots.get(this.#activeSlotId);
+    if (!slot) {
+      return;
+    }
+    slot.pools = this.#pools;
+    slot.textures = this.#textures;
+    slot.samplers = this.#samplers;
+    slot.shaders = this.#shaders;
+    slot.bindGroupCache = this.#bindGroupCache;
+    slot.vertexAttribs = this.#vertexAttribs;
+    slot.vertexStreams = this.#vertexStreams;
+    slot.vertexBuffers = this.#vertexBuffers;
+    slot.indexBuffer = this.#indexBuffer;
+    slot.uniformBuffers = this.#uniformBuffers;
+    slot.storageBuffers = this.#storageBuffers;
+    slot.textureSamplers = this.#textureSamplers;
+    slot.rtState = this.#rtState;
+    slot.viewport = this.#viewport;
+    slot.scissor = this.#scissor;
+    slot.pipelineState = this.#pipelineState;
+    slot.pendingColorClears = this.#pendingColorClears;
+    slot.pendingDepthClear = this.#pendingDepthClear;
+  }
+
+  #loadSlot(slot: ProcessGpuSlot): void {
+    this.#activeSlotId = slot.id;
+    this.#pools = slot.pools;
+    this.#textures = slot.textures;
+    this.#samplers = slot.samplers;
+    this.#shaders = slot.shaders;
+    this.#bindGroupCache = slot.bindGroupCache;
+    this.#vertexAttribs = slot.vertexAttribs;
+    this.#vertexStreams = slot.vertexStreams;
+    this.#vertexBuffers = slot.vertexBuffers;
+    this.#indexBuffer = slot.indexBuffer;
+    this.#uniformBuffers = slot.uniformBuffers;
+    this.#storageBuffers = slot.storageBuffers;
+    this.#textureSamplers = slot.textureSamplers;
+    this.#rtState = slot.rtState;
+    this.#viewport = slot.viewport;
+    this.#scissor = slot.scissor;
+    this.#pipelineState = slot.pipelineState;
+    this.#pendingColorClears = slot.pendingColorClears;
+    this.#pendingDepthClear = slot.pendingDepthClear;
+  }
+
+  #getOrCreateSlot(slotId: string): ProcessGpuSlot {
+    let slot = this.#slots.get(slotId);
+    if (!slot) {
+      slot = this.#createEmptySlot(slotId);
+      this.#slots.set(slotId, slot);
+    }
+    return slot;
+  }
+
+  #ensureActiveSlotRegistered(): ProcessGpuSlot {
+    let slot = this.#slots.get(this.#activeSlotId);
+    if (!slot) {
+      slot = this.#createEmptySlot(this.#activeSlotId);
+      this.#slots.set(this.#activeSlotId, slot);
+      this.#saveActiveSlot();
+    }
+    return slot;
+  }
+
+  #destroySlotGpuResources(slot: ProcessGpuSlot): void {
+    for (const pool of slot.pools.values()) {
       pool.buffer?.destroy();
     }
-    for (const tex of this.#textures.values()) {
+    for (const tex of slot.textures.values()) {
       tex.texture.destroy();
+      if (tex.depthProxies) {
+        for (const proxy of tex.depthProxies.values()) {
+          proxy.texture.destroy();
+        }
+        tex.depthProxies.clear();
+      }
     }
-    this.#pools.clear();
-    this.#textures.clear();
-    this.#samplers.clear();
-    this.#shaders.clear();
+    slot.pools.clear();
+    slot.textures.clear();
+    slot.samplers.clear();
+    slot.shaders.clear();
+    slot.bindGroupCache.clear();
+    slot.vertexAttribs = [];
+    slot.vertexStreams = [];
+    slot.vertexBuffers.clear();
+    slot.indexBuffer = null;
+    slot.uniformBuffers.clear();
+    slot.storageBuffers.clear();
+    slot.textureSamplers.clear();
+    slot.pendingColorClears.clear();
+    slot.pendingDepthClear = null;
+    slot.lastPresentedTexId = 0;
+    slot.lastPresentedFlipY = false;
+    slot.lastPresentedCropX = 0;
+    slot.lastPresentedCropY = 0;
+    slot.lastPresentedCropW = 0;
+    slot.lastPresentedCropH = 0;
+  }
+
+  setActiveSlot(slotId: string): void {
+    if (slotId === this.#activeSlotId && this.#slots.has(slotId)) {
+      return;
+    }
+    this.#endActiveRenderPass();
+    this.#saveActiveSlot();
+    const next = this.#getOrCreateSlot(slotId);
+    this.#loadSlot(next);
+    this.#boundPipelineKey = '';
+  }
+
+  setForegroundSlot(slotId: string): void {
+    this.#foregroundSlotId = slotId;
+  }
+
+  setOverlaySlot(slotId: string | null, visible: boolean): void {
+    this.#overlaySlotId = slotId;
+    this.#overlayVisible = visible && slotId !== null;
+  }
+
+  resetSlot(slotId: string): void {
+    if (slotId === this.#activeSlotId) {
+      this.#endActiveRenderPass();
+      this.#flushDeferredDestroys();
+      this.#saveActiveSlot();
+    }
+    const slot = this.#slots.get(slotId);
+    if (slot) {
+      this.#destroySlotGpuResources(slot);
+    }
+    const rpPrefix = `${slotId}|`;
+    for (const key of this.#renderPipelines.keys()) {
+      if (key.startsWith(rpPrefix)) {
+        this.#renderPipelines.delete(key);
+      }
+    }
+    const cpPrefix = `${slotId}:`;
+    for (const key of this.#computePipelines.keys()) {
+      if (key.startsWith(cpPrefix)) {
+        this.#computePipelines.delete(key);
+      }
+    }
+    if (slotId === 'default') {
+      const fresh = this.#createEmptySlot('default');
+      this.#slots.set('default', fresh);
+      if (this.#activeSlotId === 'default') {
+        this.#loadSlot(fresh);
+        this.#boundPipelineKey = '';
+        this.#selfTestInitialized = false;
+      }
+    } else {
+      this.#slots.delete(slotId);
+      if (slotId === this.#activeSlotId) {
+        const fresh = this.#createEmptySlot(slotId);
+        this.#loadSlot(fresh);
+        this.#boundPipelineKey = '';
+      }
+    }
+  }
+
+  compositeNow(): void {
+    const device = this.#device;
+    if (!device || this.#deviceLost || !this.#context) {
+      return;
+    }
+    if (this.#activeEncoder) {
+      this.#endActiveRenderPass();
+      this.#compositeToCanvas(device);
+      return;
+    }
+    this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-composite' });
+    this.#encoderHasCommands = false;
+    this.#blitWrittenInEncoder = false;
+    try {
+      this.#compositeToCanvas(device);
+      if (this.#encoderHasCommands) {
+        this.#submitCommandBuffer(device, this.#activeEncoder.finish());
+      } else {
+        this.#activeEncoder.finish();
+      }
+    } finally {
+      this.#activeEncoder = null;
+      this.#encoderHasCommands = false;
+      this.#blitWrittenInEncoder = false;
+    }
+  }
+
+  resetGuestResources(): void {
+    this.#endActiveRenderPass();
+    this.#flushDeferredDestroys();
+    this.#saveActiveSlot();
+    for (const slot of this.#slots.values()) {
+      this.#destroySlotGpuResources(slot);
+    }
+    this.#slots.clear();
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
-    this.#bindGroupCache.clear();
-    this.#vertexAttribs = [];
-    this.#vertexStreams = [];
-    this.#vertexBuffers.clear();
-    this.#indexBuffer = null;
-    this.#uniformBuffers.clear();
-    this.#storageBuffers.clear();
-    this.#textureSamplers.clear();
-    this.#pendingColorClears.clear();
-    this.#pendingDepthClear = null;
-    this.#rtState = {
-      colorCount: 0,
-      colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
-      depthTexId: 0,
-      width: 1280,
-      height: 720,
-    };
-    this.#scissor.active = false;
+    const defaultSlot = this.#createEmptySlot('default');
+    this.#slots.set('default', defaultSlot);
+    this.#loadSlot(defaultSlot);
+    this.#foregroundSlotId = 'default';
+    this.#overlaySlotId = null;
+    this.#overlayVisible = false;
     this.#boundPipelineKey = '';
     this.#uniformStagingCursor = 0;
+    this.#bufferUploadStagingCursor = 0;
     this.#selfTestInitialized = false;
+    this.#clearSwapchain();
+  }
+
+  #clearSwapchain(): void {
+    const device = this.#device;
+    const ctx = this.#context;
+    if (!device || this.#deviceLost || !ctx || this.#activeEncoder) {
+      return;
+    }
+    try {
+      const enc = device.createCommandEncoder({ label: 'wasmnx-clear-reset' });
+      const swapView = ctx.getCurrentTexture().createView();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: swapView,
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0.04, g: 0.05, b: 0.06, a: 1.0 },
+          },
+        ],
+      });
+      pass.end();
+      this.#submitCommandBuffer(device, enc.finish());
+    } catch {
+      // Ignore if canvas is detached or context unconfigured.
+    }
   }
 
   #ensurePoolBuffer(device: GPUDevice, pool: PoolEntry, guestRam?: Uint8Array | null): GPUBuffer | null {
@@ -1272,7 +1724,7 @@ export class WebGpuExecutor {
     }
     const allocSize = Math.max(256, Math.min(pool.size, this.#maxBufferSize)) & ~3;
     const buffer = device.createBuffer({
-      label: `pool-${pool.id}`,
+      label: this.#slotLabel(`pool-${pool.id}`),
       size: allocSize,
       usage:
         GPUBufferUsage.VERTEX |
@@ -1297,7 +1749,18 @@ export class WebGpuExecutor {
   }
 
   getStats(): GpuExecutorStats {
+    let bufferPools = 0;
+    let textures = 0;
+    let samplers = 0;
+    let shaders = 0;
+    for (const slot of this.#slots.values()) {
+      bufferPools += slot.pools.size;
+      textures += slot.textures.size;
+      samplers += slot.samplers.size;
+      shaders += slot.shaders.size;
+    }
     return {
+      backend: 'webgpu',
       initialized: this.isReady,
       adapterDescription: this.#adapterDescription,
       canvasFormat: this.#canvasFormat,
@@ -1307,10 +1770,10 @@ export class WebGpuExecutor {
       drawsLastFrame: this.#drawsLastFrame,
       totalDraws: this.#totalDraws,
       packetsLastStream: this.#packetsLastStream,
-      bufferPools: this.#pools.size,
-      textures: this.#textures.size,
-      samplers: this.#samplers.size,
-      shaders: this.#shaders.size,
+      bufferPools,
+      textures,
+      samplers,
+      shaders,
       renderPipelines: this.#renderPipelines.size,
       computePipelines: this.#computePipelines.size,
       lastError: this.#lastError,
@@ -1328,6 +1791,7 @@ export class WebGpuExecutor {
       throw new Error('WebGpuExecutor is not initialized.');
     }
 
+    this.#ensureActiveSlotRegistered();
     const reader = new GpuCmdStreamReader(streamBuffer, byteOffset, byteLength);
     const view = reader.view;
     const cursor: StreamPacketCursor = { op: GpuCmdOp.Nop, flags: 0, byteSize: 0, offset: 0 };
@@ -1339,6 +1803,7 @@ export class WebGpuExecutor {
     this.#encoderHasCommands = false;
     this.#blitWrittenInEncoder = false;
     this.#uniformStagingCursor = 0;
+    this.#bufferUploadStagingCursor = 0;
     this.#currentGuestRam = guestRam;
 
     try {
@@ -1351,12 +1816,14 @@ export class WebGpuExecutor {
         this.#submitCommandBuffer(device, this.#activeEncoder.finish());
       } else {
         this.#activeEncoder.finish();
+        this.#flushDeferredDestroys();
       }
     } finally {
       this.#activePass = null;
       this.#activeEncoder = null;
       this.#encoderHasCommands = false;
       this.#currentGuestRam = null;
+      this.#flushDeferredDestroys();
     }
 
     this.#packetsLastStream = reader.packetCount;
@@ -1385,7 +1852,9 @@ export class WebGpuExecutor {
 
         const existing = this.#pools.get(poolId);
         if (existing) {
-          existing.buffer?.destroy();
+          if (existing.buffer) {
+            this.#deferredDestroyBuffers.push(existing.buffer);
+          }
           this.#bindGroupCache.clear();
         }
 
@@ -1411,7 +1880,9 @@ export class WebGpuExecutor {
         const poolId = view.getUint32(base + GPU_CMD_OFFSETS.DestroyBufferPool.poolId, true);
         const entry = this.#pools.get(poolId);
         if (entry) {
-          entry.buffer?.destroy();
+          if (entry.buffer) {
+            this.#deferredDestroyBuffers.push(entry.buffer);
+          }
           this.#pools.delete(poolId);
           this.#bindGroupCache.clear();
         }
@@ -1419,7 +1890,6 @@ export class WebGpuExecutor {
       }
 
       case GpuCmdOp.UploadBufferData: {
-        this.#flushEncoderBeforeQueueWrite(device);
         const o = GPU_CMD_OFFSETS.UploadBufferData;
         const poolId = view.getUint32(base + o.poolId, true);
         const poolOffset = toSafeNumber(view.getBigUint64(base + o.offset, true));
@@ -1436,31 +1906,65 @@ export class WebGpuExecutor {
         const delta = poolOffset & 3;
         const alignedPoolOff = poolOffset - delta;
         const maxPoolLen = pool.allocatedSize - alignedPoolOff;
+
+        const writeUpload = (srcOff: number, roundedLen: number, paddedCopyBytes = -1): void => {
+          const enc = this.#activeEncoder;
+          const staging = this.#bufferUploadStaging;
+          // Mid-encoder upload: stage into a disjoint slice of #bufferUploadStaging and
+          // encode copyBufferToBuffer so we avoid flushing/submitting the GPU encoder per draw!
+          if (
+            this.#encoderHasCommands &&
+            enc &&
+            typeof enc.copyBufferToBuffer === 'function' &&
+            staging &&
+            roundedLen <= this.#bufferUploadStagingCapacity
+          ) {
+            if (this.#bufferUploadStagingCursor + roundedLen > this.#bufferUploadStagingCapacity) {
+              this.#flushEncoderBeforeQueueWrite(device);
+              this.#bufferUploadStagingCursor = 0;
+            }
+            const curEnc = this.#activeEncoder;
+            if (this.#encoderHasCommands && curEnc) {
+              this.#endActiveRenderPass();
+              const stageOff = this.#bufferUploadStagingCursor;
+              this.#bufferUploadStagingCursor += alignUp4(roundedLen);
+              if (paddedCopyBytes >= 0) {
+                const padded = new Uint8Array(roundedLen);
+                padded.set(guestRam.subarray(srcOff, srcOff + paddedCopyBytes), 0);
+                device.queue.writeBuffer(staging, stageOff, padded, 0, roundedLen);
+              } else {
+                this.#writeBufferFromGuestRam(device, staging, stageOff, guestRam, srcOff, roundedLen);
+              }
+              curEnc.copyBufferToBuffer(staging, stageOff, buffer, alignedPoolOff, roundedLen);
+              this.#encoderHasCommands = true;
+              return;
+            }
+          }
+          this.#flushEncoderBeforeQueueWrite(device);
+          if (paddedCopyBytes >= 0) {
+            const padded = new Uint8Array(roundedLen);
+            padded.set(guestRam.subarray(srcOff, srcOff + paddedCopyBytes), 0);
+            device.queue.writeBuffer(buffer, alignedPoolOff, padded, 0, roundedLen);
+          } else {
+            this.#writeBufferFromGuestRam(device, buffer, alignedPoolOff, guestRam, srcOff, roundedLen);
+          }
+        };
+
         if (delta === 0) {
           const roundedLen = Math.min(alignUp4(size), maxPoolLen) & ~3;
           if (roundedLen <= 0) {
             return;
           }
           if (ramOffset + roundedLen <= guestRam.byteLength) {
-            this.#writeBufferFromGuestRam(device, buffer, alignedPoolOff, guestRam, ramOffset, roundedLen);
+            writeUpload(ramOffset, roundedLen);
           } else {
-            const padded = new Uint8Array(roundedLen);
-            const copyBytes = Math.min(size, roundedLen);
-            padded.set(guestRam.subarray(ramOffset, ramOffset + copyBytes), 0);
-            device.queue.writeBuffer(buffer, alignedPoolOff, padded, 0, roundedLen);
+            writeUpload(ramOffset, roundedLen, Math.min(size, roundedLen));
           }
         } else if (ramOffset >= delta) {
           const alignedRamOff = ramOffset - delta;
           const roundedLen = Math.min(alignUp4(size + delta), maxPoolLen) & ~3;
           if (roundedLen > 0 && alignedRamOff + roundedLen <= guestRam.byteLength) {
-            this.#writeBufferFromGuestRam(
-              device,
-              buffer,
-              alignedPoolOff,
-              guestRam,
-              alignedRamOff,
-              roundedLen,
-            );
+            writeUpload(alignedRamOff, roundedLen);
           }
         }
         return;
@@ -1476,20 +1980,43 @@ export class WebGpuExecutor {
         const layers = Math.max(1, view.getUint32(base + o.layers, true));
         const guestFormat = view.getUint32(base + o.format, true) as GpuFormat;
         const target = view.getUint32(base + o.target, true) as GpuTextureTarget;
+        const texFlags = view.getUint32(base + o.flags, true);
+        const swizzle = unpackNvnSwizzle(texFlags);
 
         const existing = this.#textures.get(texId);
         if (existing) {
-          existing.texture.destroy();
+          this.#deferredDestroyTextures.push(existing.texture);
+          if (existing.depthProxies) {
+            for (const proxy of existing.depthProxies.values()) {
+              this.#deferredDestroyTextures.push(proxy.texture);
+            }
+            existing.depthProxies.clear();
+          }
           this.#bindGroupCache.clear();
         }
 
         const fmtInfo = getGpuFormatInfo(guestFormat);
+        const swizzleToRgba8 =
+          swizzle !== null &&
+          (guestFormat === GpuFormat.BC4RUnorm ||
+            guestFormat === GpuFormat.BC5RGUnorm ||
+            guestFormat === GpuFormat.R8Unorm ||
+            guestFormat === GpuFormat.RG8Unorm ||
+            guestFormat === GpuFormat.RGBA8Unorm ||
+            guestFormat === GpuFormat.RGBA8UnormSrgb ||
+            guestFormat === GpuFormat.BGRA8Unorm ||
+            guestFormat === GpuFormat.BGRA8UnormSrgb);
         const unsupportedCompressed =
-          (fmtInfo.requiresFeature === 'texture-compression-bc' && !this.#supportsBc) ||
-          (fmtInfo.requiresFeature === 'texture-compression-astc' && !this.#supportsAstc);
-        let webgpuFormat: GPUTextureFormat = unsupportedCompressed
-          ? 'rgba8unorm'
-          : fmtInfo.webgpuFormat;
+          !swizzleToRgba8 &&
+          ((fmtInfo.requiresFeature === 'texture-compression-bc' && !this.#supportsBc) ||
+            (fmtInfo.requiresFeature === 'texture-compression-astc' && !this.#supportsAstc));
+        let webgpuFormat: GPUTextureFormat = swizzleToRgba8
+          ? guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb
+            ? 'rgba8unorm-srgb'
+            : 'rgba8unorm'
+          : unsupportedCompressed
+            ? 'rgba8unorm'
+            : fmtInfo.webgpuFormat;
         if (webgpuFormat === 'depth32float-stencil8' && !this.#supportsDepth32FloatStencil8) {
           webgpuFormat = 'depth24plus-stencil8';
         }
@@ -1517,7 +2044,7 @@ export class WebGpuExecutor {
                     )
                   : Math.min(layers, this.#maxTextureArrayLayers);
 
-        const isCompressed = !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
+        const isCompressed = !swizzleToRgba8 && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
         const maxDimX =
           dimension === '1d'
             ? this.#maxTextureDim1D
@@ -1585,7 +2112,7 @@ export class WebGpuExecutor {
         }
 
         const texture = device.createTexture({
-          label: `tex-${texId}`,
+          label: this.#slotLabel(`tex-${texId}`),
           size: { width: texWidth, height: texHeight, depthOrArrayLayers },
           mipLevelCount: clampedLevels,
           dimension,
@@ -1615,6 +2142,7 @@ export class WebGpuExecutor {
           id: texId,
           texture,
           view: texture.createView(samplingViewDesc),
+          view2dArray: null,
           attachmentView,
           width: texWidth,
           height: texHeight,
@@ -1627,6 +2155,15 @@ export class WebGpuExecutor {
           isDepth: fmtInfo.isDepth,
           isStencil: fmtInfo.isStencil,
           isFallbackCompressed: unsupportedCompressed,
+          swizzle,
+          swizzleToRgba8,
+          depthClearGen: 0,
+          stencilClearGen: 0,
+          syncedDepthClearGen: 0,
+          syncedStencilClearGen: 0,
+          lastDepthClearValue: 1.0,
+          lastStencilClearValue: 0,
+          depthProxies: null,
         });
         return;
       }
@@ -1635,9 +2172,19 @@ export class WebGpuExecutor {
         const texId = view.getUint32(base + GPU_CMD_OFFSETS.DestroyTexture.texId, true);
         const entry = this.#textures.get(texId);
         if (entry) {
-          entry.texture.destroy();
+          this.#deferredDestroyTextures.push(entry.texture);
+          if (entry.depthProxies) {
+            for (const proxy of entry.depthProxies.values()) {
+              this.#deferredDestroyTextures.push(proxy.texture);
+            }
+            entry.depthProxies.clear();
+          }
           this.#textures.delete(texId);
           this.#bindGroupCache.clear();
+          const activeSlot = this.#slots.get(this.#activeSlotId);
+          if (activeSlot && activeSlot.lastPresentedTexId === texId) {
+            activeSlot.lastPresentedTexId = 0;
+          }
         }
         return;
       }
@@ -1671,7 +2218,8 @@ export class WebGpuExecutor {
         const mipW = Math.max(1, tex.width >> mipLevel);
         const mipH = tex.target === GpuTextureTarget.Tex1D ? 1 : Math.max(1, tex.height >> mipLevel);
         const fmtInfo = getGpuFormatInfo(tex.guestFormat);
-        const isCompressed = !tex.isFallbackCompressed && fmtInfo.requiresFeature !== undefined;
+        const isCompressed =
+          !tex.swizzleToRgba8 && !tex.isFallbackCompressed && fmtInfo.requiresFeature !== undefined;
         const blocksX = Math.ceil(mipW / fmtInfo.blockWidth);
         const blocksY = Math.ceil(mipH / fmtInfo.blockHeight);
 
@@ -1689,7 +2237,31 @@ export class WebGpuExecutor {
           bytesPerRow = blocksX * fmtInfo.bytesPerBlock;
         }
 
-        if (fmtInfo.softwareConvert) {
+        let outBpb = fmtInfo.bytesPerBlock;
+        let outBlocksX = blocksX;
+        let outBlocksY = blocksY;
+        if (tex.swizzleToRgba8 && tex.swizzle) {
+          if (tex.guestFormat === GpuFormat.BC4RUnorm) {
+            data = decodeBc4ToRgba8(data, mipW, mipH, tex.swizzle);
+          } else if (tex.guestFormat === GpuFormat.BC5RGUnorm) {
+            data = decodeBc5ToRgba8(data, mipW, mipH, tex.swizzle);
+          } else {
+            const ch: 1 | 2 | 4 =
+              tex.guestFormat === GpuFormat.R8Unorm
+                ? 1
+                : tex.guestFormat === GpuFormat.RG8Unorm
+                  ? 2
+                  : 4;
+            const isBgra =
+              tex.guestFormat === GpuFormat.BGRA8Unorm ||
+              tex.guestFormat === GpuFormat.BGRA8UnormSrgb;
+            data = expandUnormToSwizzledRgba8(data, mipW, mipH, bytesPerRow, ch, isBgra, tex.swizzle);
+          }
+          bytesPerRow = mipW * 4;
+          outBpb = 4;
+          outBlocksX = mipW;
+          outBlocksY = mipH;
+        } else if (fmtInfo.softwareConvert) {
           const tightRow = mipW * fmtInfo.bytesPerBlock;
           if (!isBlockLinear && bytesPerRow > tightRow) {
             const repacked = new Uint8Array(tightRow * mipH);
@@ -1703,14 +2275,16 @@ export class WebGpuExecutor {
           }
           data = convert16BitToRgba8(data, mipW * mipH, fmtInfo.softwareConvert);
           bytesPerRow = mipW * 4;
+          outBpb = 4;
+          outBlocksX = mipW;
+          outBlocksY = mipH;
         }
 
-        const outBpb = fmtInfo.softwareConvert ? 4 : fmtInfo.bytesPerBlock;
-        const minRowBytes = blocksX * outBpb;
+        const minRowBytes = outBlocksX * outBpb;
         if (bytesPerRow < minRowBytes) {
           bytesPerRow = minRowBytes;
         }
-        const minUploadBytes = blocksY > 1 ? bytesPerRow * (blocksY - 1) + minRowBytes : minRowBytes;
+        const minUploadBytes = outBlocksY > 1 ? bytesPerRow * (outBlocksY - 1) + minRowBytes : minRowBytes;
         const needBytes = Math.max(data.byteLength, minUploadBytes);
         if (this.#texUploadScratch.byteLength < needBytes) {
           this.#texUploadScratch = new Uint8Array(needBytes);
@@ -1722,17 +2296,17 @@ export class WebGpuExecutor {
         }
         const copyW = isCompressed
           ? blocksX * fmtInfo.blockWidth
-          : Math.min(blocksX * fmtInfo.blockWidth, mipW);
+          : mipW;
         const copyH =
           tex.target === GpuTextureTarget.Tex1D
             ? 1
             : isCompressed
               ? blocksY * fmtInfo.blockHeight
-              : Math.min(blocksY * fmtInfo.blockHeight, mipH);
+              : mipH;
         device.queue.writeTexture(
           { texture: tex.texture, mipLevel, origin: { x: 0, y: 0, z: arrayLayer } },
           uploadView,
-          { bytesPerRow, rowsPerImage: blocksY },
+          { bytesPerRow, rowsPerImage: outBlocksY },
           { width: copyW, height: copyH, depthOrArrayLayers: 1 },
         );
         return;
@@ -1762,7 +2336,7 @@ export class WebGpuExecutor {
             : 'linear';
 
         const desc: GPUSamplerDescriptor = {
-          label: `sampler-${samplerId}`,
+          label: this.#slotLabel(`sampler-${samplerId}`),
           minFilter,
           magFilter,
           mipmapFilter: mipFilter,
@@ -1828,7 +2402,7 @@ export class WebGpuExecutor {
             : rawWgsl;
 
         const module = device.createShaderModule({
-          label: `shader-${shaderId}-s${stage}`,
+          label: this.#slotLabel(`shader-${shaderId}-s${stage}`),
           code: wgsl,
         });
 
@@ -1879,8 +2453,13 @@ export class WebGpuExecutor {
         }
 
         this.#shaders.set(shaderId, entry);
-        this.#renderPipelines.clear();
-        this.#computePipelines.delete(shaderId);
+        const rpPrefix = `${this.#activeSlotId}|`;
+        for (const key of this.#renderPipelines.keys()) {
+          if (key.startsWith(rpPrefix)) {
+            this.#renderPipelines.delete(key);
+          }
+        }
+        this.#computePipelines.delete(`${this.#activeSlotId}:${shaderId}`);
         this.#bindGroupCache.clear();
         return;
       }
@@ -1911,6 +2490,14 @@ export class WebGpuExecutor {
         }
 
         const nextKey = this.#buildRenderTargetKey(colorCount, colorTexIds, depthTexId);
+        const curKey = this.#buildRenderTargetKey(
+          this.#rtState.colorCount,
+          this.#rtState.colorTexIds,
+          this.#rtState.depthTexId,
+        );
+        if (nextKey !== curKey) {
+          this.#flushPendingClears(device);
+        }
         if (nextKey !== this.#activePassTargetKey) {
           this.#endActiveRenderPass();
         }
@@ -2174,10 +2761,8 @@ export class WebGpuExecutor {
         const layer = view.getUint32(base + o.layer, true);
         const fmtInfo = getGpuFormatInfo(dstTex.guestFormat);
         const minBytesPerRow = Math.ceil(w / fmtInfo.blockWidth) * fmtInfo.bytesPerBlock;
-        const bytesPerRow =
-          pkt.byteSize >= 64
-            ? Math.max(256, view.getUint32(base + o.bytesPerRow, true))
-            : Math.ceil(minBytesPerRow / 256) * 256;
+        const rawBpr = pkt.byteSize >= 64 ? view.getUint32(base + o.bytesPerRow, true) : 0;
+        const bytesPerRow = alignUp256(Math.max(minBytesPerRow, rawBpr));
         const rowsPerImage =
           pkt.byteSize >= 64 && view.getUint32(base + o.rowsPerImage, true) > 0
             ? view.getUint32(base + o.rowsPerImage, true)
@@ -2300,12 +2885,9 @@ export class WebGpuExecutor {
         if (passW === 0) {
           passW = depthTex.width;
           passH = depthTex.height;
-          depthTexture = depthTex;
-          hasAny = true;
-        } else if (depthTex.width === passW && depthTex.height === passH) {
-          depthTexture = depthTex;
-          hasAny = true;
         }
+        depthTexture = depthTex;
+        hasAny = true;
       }
     }
 
@@ -2321,6 +2903,55 @@ export class WebGpuExecutor {
       height: passH,
       hasAny,
     };
+  }
+
+  #getOrCreateDepthProxy(
+    device: GPUDevice,
+    depthTex: TextureEntry,
+    width: number,
+    height: number,
+  ): DepthProxyEntry {
+    if (!depthTex.depthProxies) {
+      depthTex.depthProxies = new Map();
+    }
+    const key = `${width}x${height}`;
+    let proxy = depthTex.depthProxies.get(key);
+    if (proxy) {
+      return proxy;
+    }
+    if (depthTex.depthProxies.size >= 4) {
+      const oldestKey = depthTex.depthProxies.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = depthTex.depthProxies.get(oldestKey);
+        if (oldest) {
+          this.#deferredDestroyTextures.push(oldest.texture);
+        }
+        depthTex.depthProxies.delete(oldestKey);
+      }
+    }
+    const texture = device.createTexture({
+      label: this.#slotLabel(`depth-proxy-${depthTex.id}-${width}x${height}`),
+      size: { width, height, depthOrArrayLayers: 1 },
+      format: depthTex.webgpuFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const attachmentView = texture.createView({
+      dimension: '2d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    });
+    proxy = {
+      texture,
+      attachmentView,
+      width,
+      height,
+      syncedDepthClearGen: depthTex.depthClearGen > 0 ? -1 : 0,
+      syncedStencilClearGen: depthTex.stencilClearGen > 0 ? -1 : 0,
+    };
+    depthTex.depthProxies.set(key, proxy);
+    return proxy;
   }
 
   #ensureRenderPass(): GPURenderPassEncoder | null {
@@ -2353,21 +2984,50 @@ export class WebGpuExecutor {
 
     let depthStencilAttachment: GPURenderPassDepthStencilAttachment | undefined;
     const depthTex = resolved.depthTexture;
-    const depthAttachmentView = depthTex?.attachmentView ?? null;
-    if (depthTex && depthAttachmentView) {
+    if (depthTex && depthTex.attachmentView) {
       const clear = this.#pendingDepthClear;
+      if (clear) {
+        if ((clear.mask & 1) !== 0) {
+          depthTex.depthClearGen += 1;
+          depthTex.lastDepthClearValue = Number.isFinite(clear.depth)
+            ? Math.max(0.0, Math.min(1.0, clear.depth))
+            : 1.0;
+        }
+        if (depthTex.isStencil && (clear.mask & 2) !== 0) {
+          depthTex.stencilClearGen += 1;
+          depthTex.lastStencilClearValue = clear.stencil >>> 0;
+        }
+      }
+
+      const useProxy =
+        this.#device !== null &&
+        (depthTex.width !== resolved.width || depthTex.height !== resolved.height);
+      const proxy = useProxy
+        ? this.#getOrCreateDepthProxy(this.#device!, depthTex, resolved.width, resolved.height)
+        : null;
+      const syncTarget = proxy ?? depthTex;
+      const doClearDepth =
+        (clear !== null && (clear.mask & 1) !== 0) ||
+        syncTarget.syncedDepthClearGen !== depthTex.depthClearGen;
+      const doClearStencil =
+        depthTex.isStencil &&
+        ((clear !== null && (clear.mask & 2) !== 0) ||
+          syncTarget.syncedStencilClearGen !== depthTex.stencilClearGen);
+      if (doClearDepth) {
+        syncTarget.syncedDepthClearGen = depthTex.depthClearGen;
+      }
+      if (doClearStencil) {
+        syncTarget.syncedStencilClearGen = depthTex.stencilClearGen;
+      }
+
       depthStencilAttachment = {
-        view: depthAttachmentView,
-        depthLoadOp: clear && (clear.mask & 1) !== 0 ? 'clear' : 'load',
+        view: proxy ? proxy.attachmentView : depthTex.attachmentView,
+        depthLoadOp: doClearDepth ? 'clear' : 'load',
         depthStoreOp: 'store',
-        depthClearValue: clear ? clear.depth : 1.0,
-        stencilLoadOp: depthTex.isStencil
-          ? clear && (clear.mask & 2) !== 0
-            ? 'clear'
-            : 'load'
-          : undefined,
+        depthClearValue: depthTex.lastDepthClearValue,
+        stencilLoadOp: depthTex.isStencil ? (doClearStencil ? 'clear' : 'load') : undefined,
         stencilStoreOp: depthTex.isStencil ? 'store' : undefined,
-        stencilClearValue: depthTex.isStencil && clear ? clear.stencil : undefined,
+        stencilClearValue: depthTex.isStencil ? depthTex.lastStencilClearValue : undefined,
       };
     }
 
@@ -2410,8 +3070,24 @@ export class WebGpuExecutor {
     }
   }
 
+  #flushDeferredDestroys(): void {
+    if (this.#deferredDestroyTextures.length > 0) {
+      for (const tex of this.#deferredDestroyTextures) {
+        tex.destroy();
+      }
+      this.#deferredDestroyTextures.length = 0;
+    }
+    if (this.#deferredDestroyBuffers.length > 0) {
+      for (const buf of this.#deferredDestroyBuffers) {
+        buf.destroy();
+      }
+      this.#deferredDestroyBuffers.length = 0;
+    }
+  }
+
   #submitCommandBuffer(device: GPUDevice, cmdBuf: GPUCommandBuffer): void {
     device.queue.submit([cmdBuf]);
+    this.#flushDeferredDestroys();
     if (typeof device.queue.onSubmittedWorkDone === 'function') {
       this.#inFlightSubmits += 1;
       void device.queue.onSubmittedWorkDone().then(
@@ -2432,6 +3108,7 @@ export class WebGpuExecutor {
       this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-stream' });
       this.#encoderHasCommands = false;
       this.#blitWrittenInEncoder = false;
+      this.#bufferUploadStagingCursor = 0;
     }
   }
 
@@ -2475,26 +3152,43 @@ export class WebGpuExecutor {
     if (!fs || !vs.returnStructName || fs.stageInputs.length === 0) {
       return vs.module;
     }
-    const vsOutLocations = new Set(vs.stageOutputs.map((o) => o.location));
-    const missing = fs.stageInputs.filter((inp) => !vsOutLocations.has(inp.location));
-    if (missing.length === 0) {
+    const vsOutByLoc = new Map(vs.stageOutputs.map((o) => [o.location, o]));
+    const missing: WgslStageLocationInfo[] = [];
+    const interpUpdates: Array<{ location: number; interpolateAttr: string }> = [];
+    for (const inp of fs.stageInputs) {
+      const existing = vsOutByLoc.get(inp.location);
+      if (!existing) {
+        missing.push(inp);
+        continue;
+      }
+      const fsInterp = normalizeWgslInterpolateAttr(inp.interpolateAttr);
+      const vsInterp = normalizeWgslInterpolateAttr(existing.interpolateAttr);
+      if (fsInterp !== vsInterp) {
+        interpUpdates.push({ location: inp.location, interpolateAttr: fsInterp });
+      }
+    }
+    if (missing.length === 0 && interpUpdates.length === 0) {
       return vs.module;
     }
-    const patchKey = missing.map((m) => `${m.location}:${m.wgslType}`).join(',');
+    const patchKey = [
+      ...missing.map((m) => `+${m.location}:${m.wgslType}:${m.interpolateAttr}`),
+      ...interpUpdates.map((u) => `~${u.location}:${u.interpolateAttr}`),
+    ].join(',');
     const cached = vs.patchedVariants.get(patchKey);
     if (cached) {
       return cached;
     }
-    const patchedWgsl = patchVertexShaderForMissingOutputs(
+    const patchedWgsl = patchVertexShaderForFragmentInputs(
       vs.wgsl,
       vs.returnStructName,
       missing,
+      interpUpdates,
     );
     if (!patchedWgsl) {
       return vs.module;
     }
     const patchedMod = device.createShaderModule({
-      label: `shader-${vs.id}-s0-compat-${patchKey}`,
+      label: this.#slotLabel(`shader-${vs.id}-s0-compat-${patchKey}`),
       code: patchedWgsl,
     });
     vs.patchedVariants.set(patchKey, patchedMod);
@@ -2530,6 +3224,7 @@ export class WebGpuExecutor {
       .join(';');
     const streamSig = this.#vertexStreams.map((s) => `${s.stride}:${s.divisor}`).join(';');
     const key = [
+      this.#activeSlotId,
       ps.vsId,
       ps.fsId,
       webgpuTopo,
@@ -2692,6 +3387,7 @@ export class WebGpuExecutor {
       ps.cullMode === 1 ? 'front' : ps.cullMode === 2 ? 'back' : 'none';
     const frontFace: GPUFrontFace = ps.frontFace === 1 ? 'cw' : 'ccw';
     const vsModule = this.#resolveCompatibleVertexModule(device, vs, fs);
+    const fsModule = fs ? this.#resolveCompatibleFragmentModule(device, vs, fs) : undefined;
 
     const primitive: GPUPrimitiveState = {
       topology: webgpuTopo,
@@ -2703,27 +3399,28 @@ export class WebGpuExecutor {
     }
 
     const desc: GPURenderPipelineDescriptor = {
-      label: `rp-v${ps.vsId}-f${ps.fsId}`,
+      label: this.#slotLabel(`rp-v${ps.vsId}-f${ps.fsId}`),
       layout: 'auto',
       vertex: {
         module: vsModule,
         entryPoint: 'main',
         buffers: vertexBuffers,
       },
-      fragment: fs
-        ? {
-            module: fs.module,
-            entryPoint: 'main',
-            targets,
-          }
-        : undefined,
+      fragment:
+        fs && fsModule
+          ? {
+              module: fsModule,
+              entryPoint: 'main',
+              targets,
+            }
+          : undefined,
       primitive,
     };
 
     if (depthFormat) {
       desc.depthStencil = {
         format: depthFormat,
-        depthWriteEnabled: ps.depthWrite !== 0,
+        depthWriteEnabled: ps.depthTest !== 0 && ps.depthWrite !== 0,
         depthCompare: ps.depthTest !== 0 ? mapCompareFunc(ps.depthFunc) : 'always',
       };
     }
@@ -2767,17 +3464,62 @@ export class WebGpuExecutor {
     return view;
   }
 
+  #resolveCompatibleFragmentModule(
+    device: GPUDevice,
+    vs: ShaderEntry,
+    fs: ShaderEntry,
+  ): GPUShaderModule {
+    const collisions = computeStageBindingCollisions(vs, fs);
+    if (collisions.group0.size === 0 && collisions.group1.size === 0) {
+      return fs.module;
+    }
+    const g0Key = Array.from(collisions.group0).sort((a, b) => a - b).join(',');
+    const g1Key = Array.from(collisions.group1).sort((a, b) => a - b).join(',');
+    const patchKey = `fs-col:${g0Key}|${g1Key}`;
+    const cached = fs.patchedVariants.get(patchKey);
+    if (cached) {
+      return cached;
+    }
+    const patchedWgsl = remapFragmentShaderCollisions(
+      fs.wgsl,
+      collisions.group0,
+      collisions.group1,
+    );
+    const patchedMod = device.createShaderModule({
+      label: this.#slotLabel(`shader-${fs.id}-s1-remap-${g0Key}-${g1Key}`),
+      code: patchedWgsl,
+    });
+    fs.patchedVariants.set(patchKey, patchedMod);
+    return patchedMod;
+  }
+
   #collectPipelineBindings(shaders: readonly ShaderEntry[]): {
     group0: MergedBinding[];
     group1: MergedBinding[];
   } {
+    const vs = shaders.find((s) => s.stage === GpuShaderStage.Vertex);
+    const fs = shaders.find((s) => s.stage === GpuShaderStage.Fragment);
+    const collisions = computeStageBindingCollisions(vs, fs);
+
     const merged = new Map<string, MergedBinding>();
     for (const shader of shaders) {
+      const isFs = shader.stage === GpuShaderStage.Fragment;
       for (const b of shader.bindings) {
-        const key = `${b.group}:${b.binding}`;
+        const gpuBinding =
+          isFs && b.group === 0 && collisions.group0.has(b.binding)
+            ? b.binding + FS_GROUP0_COLLISION_OFFSET
+            : isFs && b.group === 1 && collisions.group1.has(b.binding)
+              ? b.binding + FS_GROUP1_COLLISION_OFFSET
+              : b.binding;
+        const key = `${b.group}:${gpuBinding}`;
         const existing = merged.get(key);
         if (!existing) {
-          merged.set(key, { ...b, stages: [shader.stage] });
+          merged.set(key, {
+            ...b,
+            binding: gpuBinding,
+            guestBinding: b.binding,
+            stages: [shader.stage],
+          });
         } else {
           if (b.minBytes > existing.minBytes) {
             existing.minBytes = b.minBytes;
@@ -2925,7 +3667,7 @@ export class WebGpuExecutor {
     for (const req of group0) {
       if (req.kind === 'uniform') {
         const minBytes = alignUp16(Math.max(16, req.minBytes));
-        const binding = this.#lookupBufferBinding(this.#uniformBuffers, req.stages, req.binding, true);
+        const binding = this.#lookupBufferBinding(this.#uniformBuffers, req.stages, req.guestBinding, true);
         const pool = binding ? this.#pools.get(binding.poolId) : undefined;
         const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
         if (!binding || !pool || !poolBuf || binding.offset >= pool.allocatedSize) {
@@ -2971,7 +3713,7 @@ export class WebGpuExecutor {
         }
       } else if (req.kind === 'storage') {
         const minBytes = alignUp4(Math.max(16, req.minBytes));
-        const slot = req.binding >= 16 ? req.binding - 16 : req.binding;
+        const slot = req.guestBinding >= 16 ? req.guestBinding - 16 : req.guestBinding;
         const binding = this.#lookupBufferBinding(this.#storageBuffers, req.stages, slot, false);
         const pool = binding ? this.#pools.get(binding.poolId) : undefined;
         const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
@@ -3028,7 +3770,7 @@ export class WebGpuExecutor {
     const group1KeyParts: string[] = [];
 
     for (const req of group1) {
-      const slot = req.binding >> 1;
+      const slot = req.guestBinding >> 1;
       const binding = this.#lookupTextureSamplerBinding(req.stages, slot);
 
       if (req.kind === 'texture') {
@@ -3041,15 +3783,29 @@ export class WebGpuExecutor {
           (tex.webgpuFormat === 'r32float' ||
             tex.webgpuFormat === 'rg32float' ||
             tex.webgpuFormat === 'rgba32float');
+        const texDim = tex ? textureTargetToViewDimension(tex.target) : null;
+        const canReinterpretAs2dArray =
+          tex !== undefined && reqDim === '2d-array' && texDim === '2d';
         const texCompatible =
           tex !== undefined &&
           tex.isDepth === reqDepth &&
           !isUnfilterableFloat32 &&
-          textureTargetToViewDimension(tex.target) === reqDim;
+          (texDim === reqDim || canReinterpretAs2dArray);
 
         if (texCompatible && tex) {
-          group1Entries.push({ binding: req.binding, resource: tex.view });
-          group1KeyParts.push(`t${req.binding}:${tex.id}`);
+          let view = tex.view;
+          if (canReinterpretAs2dArray) {
+            if (!tex.view2dArray) {
+              tex.view2dArray = tex.texture.createView({
+                dimension: '2d-array',
+                arrayLayerCount: Math.max(1, tex.layers),
+                aspect: tex.isDepth && tex.isStencil ? 'depth-only' : undefined,
+              });
+            }
+            view = tex.view2dArray;
+          }
+          group1Entries.push({ binding: req.binding, resource: view });
+          group1KeyParts.push(`t${req.binding}:${tex.id}${canReinterpretAs2dArray ? 'a' : ''}`);
         } else {
           const dummyView = this.#getDummyTextureView(device, reqDim, reqDepth);
           group1Entries.push({ binding: req.binding, resource: dummyView });
@@ -3273,14 +4029,15 @@ export class WebGpuExecutor {
     if (!this.#activeEncoder || !cs || cs.failed || groupsX === 0 || groupsY === 0 || groupsZ === 0) {
       return;
     }
-    let pipeline = this.#computePipelines.get(csId);
+    const cpKey = `${this.#activeSlotId}:${csId}`;
+    let pipeline = this.#computePipelines.get(cpKey);
     if (!pipeline) {
       pipeline = device.createComputePipeline({
-        label: `cp-${csId}`,
+        label: this.#slotLabel(`cp-${csId}`),
         layout: 'auto',
         compute: { module: cs.module, entryPoint: 'main' },
       });
-      this.#computePipelines.set(csId, pipeline);
+      this.#computePipelines.set(cpKey, pipeline);
     }
 
     const prepared = this.#preparePipelineResources(device, [cs]);
@@ -3291,32 +4048,75 @@ export class WebGpuExecutor {
     const pass = encoder.beginComputePass();
     this.#encoderHasCommands = true;
     pass.setPipeline(pipeline);
-    this.#bindPreparedResources(device, pass, pipeline, `cp-${csId}`, prepared);
+    this.#bindPreparedResources(device, pass, pipeline, cpKey, prepared);
     pass.dispatchWorkgroups(groupsX, groupsY, groupsZ);
     pass.end();
   }
 
-  #presentTexture(
-    device: GPUDevice,
-    texId: number,
-    cropX: number,
-    cropY: number,
-    cropW: number,
-    cropH: number,
-    flipY: boolean,
-  ): void {
-    const ctx = this.#context;
-    const encoder = this.#activeEncoder;
-    const blitPipeline = this.#blitPipeline;
-    const blitUniformBuffer = this.#blitUniformBuffer;
-    const blitSampler = this.#blitSampler;
-    const src = this.#textures.get(texId);
-    if (!ctx || !encoder || !blitPipeline || !blitUniformBuffer || !blitSampler || !src || src.isDepth) {
-      return;
+  #resolveSlotPresentTexture(
+    slotId: string | null,
+  ): { slot: ProcessGpuSlot; src: TextureEntry; view: GPUTextureView } | null {
+    if (!slotId) {
+      return null;
     }
-    const srcView = src.attachmentView ?? (src.target === GpuTextureTarget.Tex2D ? src.view : null);
-    if (!srcView) {
-      return;
+    const slot = this.#slots.get(slotId);
+    if (!slot || slot.lastPresentedTexId === 0) {
+      return null;
+    }
+    const src = slot.textures.get(slot.lastPresentedTexId);
+    if (!src || src.isDepth) {
+      return null;
+    }
+    const view = src.attachmentView ?? (src.target === GpuTextureTarget.Tex2D ? src.view : null);
+    if (!view) {
+      return null;
+    }
+    return { slot, src, view };
+  }
+
+  #writeBlitUvParams(
+    device: GPUDevice,
+    uniformBuffer: GPUBuffer,
+    scratch: Float32Array<ArrayBuffer>,
+    slot: ProcessGpuSlot,
+    src: TextureEntry,
+  ): void {
+    const cropX = slot.lastPresentedCropX;
+    const cropY = slot.lastPresentedCropY;
+    const cropW = slot.lastPresentedCropW;
+    const cropH = slot.lastPresentedCropH;
+    const flipY = slot.lastPresentedFlipY;
+    const u0 = cropW > 0 ? cropX / src.width : 0;
+    const v0 = cropH > 0 ? cropY / src.height : 0;
+    const uw = cropW > 0 ? cropW / src.width : 1;
+    const vh = cropH > 0 ? cropH / src.height : 1;
+    scratch[0] = u0;
+    scratch[1] = flipY ? v0 + vh : v0;
+    scratch[2] = uw;
+    scratch[3] = flipY ? -vh : vh;
+    device.queue.writeBuffer(uniformBuffer, 0, scratch);
+  }
+
+  #compositeToCanvas(device: GPUDevice): boolean {
+    const ctx = this.#context;
+    const blitPipeline = this.#blitPipeline;
+    const blitAlphaPipeline = this.#blitAlphaPipeline;
+    const blitUniformBuffer = this.#blitUniformBuffer;
+    const overlayBlitUniformBuffer = this.#overlayBlitUniformBuffer;
+    const blitSampler = this.#blitSampler;
+    if (!ctx || !this.#activeEncoder || !blitPipeline || !blitUniformBuffer || !blitSampler) {
+      return false;
+    }
+
+    const fg = this.#resolveSlotPresentTexture(this.#foregroundSlotId);
+    const ov =
+      this.#overlayVisible &&
+      this.#overlaySlotId !== null &&
+      this.#overlaySlotId !== this.#foregroundSlotId
+        ? this.#resolveSlotPresentTexture(this.#overlaySlotId)
+        : null;
+    if (!fg && !ov) {
+      return false;
     }
 
     if (this.#blitWrittenInEncoder) {
@@ -3324,35 +4124,41 @@ export class WebGpuExecutor {
     }
     const activeEnc = this.#activeEncoder;
     if (!activeEnc) {
-      return;
+      return false;
     }
 
-    const u0 = cropW > 0 ? cropX / src.width : 0;
-    const v0 = cropH > 0 ? cropY / src.height : 0;
-    const uw = cropW > 0 ? cropW / src.width : 1;
-    const vh = cropH > 0 ? cropH / src.height : 1;
-    this.#blitParamsScratch[0] = u0;
-    this.#blitParamsScratch[1] = flipY ? v0 + vh : v0;
-    this.#blitParamsScratch[2] = uw;
-    this.#blitParamsScratch[3] = flipY ? -vh : vh;
-    device.queue.writeBuffer(blitUniformBuffer, 0, this.#blitParamsScratch);
+    let fgBindGroup: GPUBindGroup | null = null;
+    if (fg) {
+      this.#writeBlitUvParams(device, blitUniformBuffer, this.#blitParamsScratch, fg.slot, fg.src);
+      fgBindGroup = device.createBindGroup({
+        layout: blitPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: blitUniformBuffer } },
+          { binding: 1, resource: fg.view },
+          { binding: 2, resource: blitSampler },
+        ],
+      });
+    }
+
+    let ovBindGroup: GPUBindGroup | null = null;
+    if (ov && blitAlphaPipeline && overlayBlitUniformBuffer) {
+      this.#writeBlitUvParams(
+        device,
+        overlayBlitUniformBuffer,
+        this.#overlayBlitParamsScratch,
+        ov.slot,
+        ov.src,
+      );
+      ovBindGroup = device.createBindGroup({
+        layout: blitAlphaPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: overlayBlitUniformBuffer } },
+          { binding: 1, resource: ov.view },
+          { binding: 2, resource: blitSampler },
+        ],
+      });
+    }
     this.#blitWrittenInEncoder = true;
-
-    const bindGroup = device.createBindGroup({
-      layout: blitPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: blitUniformBuffer } },
-        { binding: 1, resource: srcView },
-        { binding: 2, resource: blitSampler },
-      ],
-    });
-
-    if (this.#inFlightSubmits >= 6) {
-      this.#frameCount += 1;
-      this.#drawsLastFrame = this.#drawsCurrentFrame;
-      this.#drawsCurrentFrame = 0;
-      return;
-    }
 
     const swapView = ctx.getCurrentTexture().createView();
     const pass = activeEnc.beginRenderPass({
@@ -3366,10 +4172,58 @@ export class WebGpuExecutor {
       ],
     });
     this.#encoderHasCommands = true;
-    pass.setPipeline(blitPipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.draw(3, 1, 0, 0);
+    if (fgBindGroup) {
+      pass.setPipeline(blitPipeline);
+      pass.setBindGroup(0, fgBindGroup);
+      pass.draw(3, 1, 0, 0);
+    }
+    if (ovBindGroup && blitAlphaPipeline) {
+      pass.setPipeline(blitAlphaPipeline);
+      pass.setBindGroup(0, ovBindGroup);
+      pass.draw(3, 1, 0, 0);
+    }
     pass.end();
+    return true;
+  }
+
+  #presentTexture(
+    device: GPUDevice,
+    texId: number,
+    cropX: number,
+    cropY: number,
+    cropW: number,
+    cropH: number,
+    flipY: boolean,
+  ): void {
+    const src = this.#textures.get(texId);
+    if (!src || src.isDepth) {
+      return;
+    }
+    const srcView = src.attachmentView ?? (src.target === GpuTextureTarget.Tex2D ? src.view : null);
+    if (!srcView) {
+      return;
+    }
+
+    const activeSlot = this.#ensureActiveSlotRegistered();
+    activeSlot.lastPresentedTexId = texId;
+    activeSlot.lastPresentedFlipY = flipY;
+    activeSlot.lastPresentedCropX = cropX;
+    activeSlot.lastPresentedCropY = cropY;
+    activeSlot.lastPresentedCropW = cropW;
+    activeSlot.lastPresentedCropH = cropH;
+
+    const isForeground = this.#activeSlotId === this.#foregroundSlotId;
+    const isVisibleOverlay =
+      this.#overlayVisible &&
+      this.#overlaySlotId !== null &&
+      this.#activeSlotId === this.#overlaySlotId;
+    if (!isForeground && !isVisibleOverlay) {
+      return;
+    }
+
+    if (!this.#compositeToCanvas(device)) {
+      return;
+    }
 
     this.#frameCount += 1;
     this.#drawsLastFrame = this.#drawsCurrentFrame;
@@ -3582,19 +4436,28 @@ export class WebGpuExecutor {
   }
 
   destroy(): void {
-    for (const pool of this.#pools.values()) {
-      pool.buffer?.destroy();
+    this.#endActiveRenderPass();
+    this.#flushDeferredDestroys();
+    this.#saveActiveSlot();
+    for (const slot of this.#slots.values()) {
+      this.#destroySlotGpuResources(slot);
     }
-    for (const tex of this.#textures.values()) {
-      tex.texture.destroy();
-    }
+    this.#slots.clear();
+    const defaultSlot = this.#createEmptySlot('default');
+    this.#slots.set('default', defaultSlot);
+    this.#loadSlot(defaultSlot);
+    this.#foregroundSlotId = 'default';
+    this.#overlaySlotId = null;
+    this.#overlayVisible = false;
     for (const tex of this.#dummyExtraTextures) {
       tex.destroy();
     }
     this.#dummyTexture2D?.destroy();
     this.#dummyUniformBuffer?.destroy();
     this.#uniformStagingBuffer?.destroy();
+    this.#bufferUploadStaging?.destroy();
     this.#blitUniformBuffer?.destroy();
+    this.#overlayBlitUniformBuffer?.destroy();
     this.#videoBlitUniformBuffer?.destroy();
     this.#dummyExtraTextures = [];
     this.#dummyTextureViews.clear();
@@ -3604,14 +4467,17 @@ export class WebGpuExecutor {
     this.#uniformStagingBuffer = null;
     this.#uniformStagingCapacity = 0;
     this.#uniformStagingCursor = 0;
-    this.#pools.clear();
-    this.#textures.clear();
-    this.#samplers.clear();
-    this.#shaders.clear();
+    this.#bufferUploadStaging = null;
+    this.#bufferUploadStagingCapacity = 0;
+    this.#bufferUploadStagingCursor = 0;
+    this.#blitUniformBuffer = null;
+    this.#overlayBlitUniformBuffer = null;
+    this.#videoBlitUniformBuffer = null;
+    this.#blitPipeline = null;
+    this.#blitAlphaPipeline = null;
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
     this.#videoBlitPipelines.clear();
-    this.#bindGroupCache.clear();
     this.#selfTestInitialized = false;
   }
 }

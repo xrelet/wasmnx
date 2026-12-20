@@ -70,6 +70,10 @@ struct NcaSectionSummary {
     u64 aes_ctr_ex_offset = 0;
     u64 aes_ctr_ex_size = 0;
     std::array<u8, 16> aes_ctr_ex_header{};
+    bool has_compression = false;
+    u64 compression_offset = 0;
+    u64 compression_size = 0;
+    std::array<u8, 16> compression_header{};
 };
 
 class Nca {
@@ -88,6 +92,21 @@ public:
     bool HasRightsId() const { return has_rights_id_; }
     const Key128& RightsId() const { return rights_id_; }
     bool HasCtrKey() const { return has_ctr_key_; }
+
+    // True if this NCA is a Patch/Update NCA (TitleID ends in 0x800 or contains BKTR patch sections)
+    bool IsPatch() const {
+        if ((program_id_ & 0xFFFULL) == 0x800ULL) return true;
+        for (const auto& s : sections_) {
+            if (s.present && (s.has_bktr_indirect || s.has_bktr_aes_ctr_ex)) return true;
+        }
+        return false;
+    }
+
+    // True if this NCA belongs to DLC / Add-On Content (low 12 bits neither 0x000 nor 0x800)
+    bool IsDlc() const {
+        const u64 low12 = program_id_ & 0xFFFULL;
+        return program_id_ != 0 && low12 != 0ULL && low12 != 0x800ULL;
+    }
 
     const NcaSectionSummary& Section(int idx) const { return sections_[idx]; }
 

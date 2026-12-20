@@ -378,6 +378,8 @@ public:
     void SetHasWaitDeadline(bool b) { has_wait_deadline_ = b; }
     bool IsSleeping() const { return is_sleeping_; }
     void SetSleeping(bool s) { is_sleeping_ = s; }
+    bool IsWaitingSync() const { return is_waiting_sync_; }
+    void SetWaitingSync(bool w) { is_waiting_sync_ = w; }
 
 private:
     u32 slot_ = 0;
@@ -399,6 +401,7 @@ private:
     u64 wait_deadline_tick_ = 0;
     bool has_wait_deadline_ = false;
     bool is_sleeping_ = false;
+    bool is_waiting_sync_ = false;
 };
 
 // Horizon process handle table (up to 1024 concurrent live handles)

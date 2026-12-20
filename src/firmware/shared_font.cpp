@@ -93,6 +93,7 @@ constexpr std::array<u32, 3> kKnownBfttfKeys = {
 };
 
 constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kDefaultPriority = {
+    SharedFontType::NintendoExtension2,
     SharedFontType::NintendoExtension,
     SharedFontType::Standard,
     SharedFontType::ExtendedChineseSimplified,
@@ -102,6 +103,7 @@ constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kDefaultPrior
 };
 
 constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kChineseSimplePriority = {
+    SharedFontType::NintendoExtension2,
     SharedFontType::NintendoExtension,
     SharedFontType::ExtendedChineseSimplified,
     SharedFontType::ChineseSimplified,
@@ -111,6 +113,7 @@ constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kChineseSimpl
 };
 
 constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kChineseTraditionalPriority = {
+    SharedFontType::NintendoExtension2,
     SharedFontType::NintendoExtension,
     SharedFontType::ChineseTraditional,
     SharedFontType::ExtendedChineseSimplified,
@@ -120,6 +123,7 @@ constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kChineseTradi
 };
 
 constexpr std::array<SharedFontType, SharedFontPacker::kFontCount> kKoreanPriority = {
+    SharedFontType::NintendoExtension2,
     SharedFontType::NintendoExtension,
     SharedFontType::Korean,
     SharedFontType::ExtendedChineseSimplified,
@@ -138,6 +142,7 @@ const char* SharedFontPacker::FontTypeName(SharedFontType type) {
         case SharedFontType::ChineseTraditional:        return "FontChineseTraditional";
         case SharedFontType::Korean:                    return "FontKorean";
         case SharedFontType::NintendoExtension:         return "FontNintendoExtension";
+        case SharedFontType::NintendoExtension2:        return "FontNintendoExtension2";
         default:                                        return "Unknown";
     }
 }

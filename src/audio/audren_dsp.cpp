@@ -119,7 +119,7 @@ Result AudioRendererDsp::State::Render(StereoFrame& output) {
         }
         for (u32 c = 0; c < p.channels; ++c) {
             auto& channel = scratch.channels[c];
-            Filter(channel, p.filters, voice.history[c]);
+            Filter(channel, voice.filters, voice.history[c]);
             Gain(channel, voice.last_volume, p.volume);
             if (p.mix != wire::NoMix) {
                 Send(channel, graph.resources[p.resources[c]], Buffers(p.mix));

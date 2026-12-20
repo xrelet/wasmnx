@@ -65,8 +65,13 @@ public:
         return word;
     }
 
-    u32 ReadCbufValue(u32, u32) override {
+    u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override {
         if (building_cfg) {
+            if (cbuf_index == 1u && cbuf_offset + sizeof(u32) <= config.cb1_data.size()) {
+                u32 val = 0;
+                std::memcpy(&val, config.cb1_data.data() + cbuf_offset, sizeof(u32));
+                return val;
+            }
             throw std::invalid_argument("Indirect branch requires a guest jump table");
         }
         // TexturePass asks for handle metadata even for ordinary bound TEX.

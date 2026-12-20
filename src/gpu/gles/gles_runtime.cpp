@@ -3127,6 +3127,15 @@ void GlesRuntime::GlDeleteSync(u64 /*sync*/) {}
 // ============================================================================
 
 bool GlesRuntime::Dispatch(abi::CpuContext& ctx, const GuestMemCallbacks& mem, u32 hook_id) {
+    if (hook_id == interpose::kEglGlesNoopEglHookId) {
+        ctx.x[0] = static_cast<u64>(gl::kEglTrue);
+        return true;
+    }
+    if (hook_id == interpose::kEglGlesNoopGlHookId) {
+        ctx.x[0] = 0;
+        return true;
+    }
+
     const std::string_view name = interpose::GetEglGlesSymbolName(hook_id);
     if (name.empty()) return false;
 
@@ -3145,6 +3154,8 @@ bool GlesRuntime::Dispatch(abi::CpuContext& ctx, const GuestMemCallbacks& mem, u
     if (name == "eglGetConfigAttrib")     { ret32(EglGetConfigAttrib(mem, ctx.x[0], ctx.x[1], static_cast<i32>(ctx.x[2]), ctx.x[3])); return true; }
     if (name == "eglCreateWindowSurface") { ret64(EglCreateWindowSurface(mem, ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3])); return true; }
     if (name == "eglCreatePbufferSurface"){ ret64(EglCreatePbufferSurface(mem, ctx.x[0], ctx.x[1], ctx.x[2])); return true; }
+    if (name == "eglCreatePbufferFromClientBuffer") { ret64(EglCreatePbufferSurface(mem, ctx.x[0], ctx.x[3], ctx.x[4])); return true; }
+    if (name == "eglCreatePixmapSurface") { ret64(EglCreatePbufferSurface(mem, ctx.x[0], ctx.x[1], ctx.x[3])); return true; }
     if (name == "eglDestroySurface")      { ret32(EglDestroySurface(ctx.x[0], ctx.x[1])); return true; }
     if (name == "eglQuerySurface")        { ret32(EglQuerySurface(mem, ctx.x[0], ctx.x[1], static_cast<i32>(ctx.x[2]), ctx.x[3])); return true; }
     if (name == "eglCreateContext")       { ret64(EglCreateContext(mem, ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3])); return true; }
@@ -3159,7 +3170,13 @@ bool GlesRuntime::Dispatch(abi::CpuContext& ctx, const GuestMemCallbacks& mem, u
     if (name == "eglQueryString")         { ret64(EglQueryString(mem, ctx.x[0], static_cast<i32>(ctx.x[1]))); return true; }
     if (name == "eglGetError")            { ret32(EglGetError()); return true; }
     if (name == "eglGetProcAddress")      { ret64(EglGetProcAddress(mem, ctx.x[0])); return true; }
-    if (name == "eglWaitClient" || name == "eglWaitGL" || name == "eglWaitNative") { ret32(gl::kEglTrue); return true; }
+    if (name == "eglQueryAPI")            { ret32(egl_bound_api_ != 0 ? egl_bound_api_ : gl::kEglOpenglEsApi); return true; }
+    if (name == "eglWaitClient" || name == "eglWaitGL" || name == "eglWaitNative" ||
+        name == "eglReleaseThread" || name == "eglBindTexImage" || name == "eglReleaseTexImage" ||
+        name == "eglSurfaceAttrib" || name == "eglCopyBuffers") {
+        ret32(gl::kEglTrue);
+        return true;
+    }
 
     // ---- GL Queries & Errors ----
     if (name == "glGetString")            { ret64(GlGetString(mem, static_cast<u32>(ctx.x[0]))); return true; }
@@ -3169,10 +3186,16 @@ bool GlesRuntime::Dispatch(abi::CpuContext& ctx, const GuestMemCallbacks& mem, u
     if (name == "glGetBooleanv")          { GlGetBooleanv(mem, static_cast<u32>(ctx.x[0]), ctx.x[1]); return true; }
     if (name == "glGetFloatv")            { GlGetFloatv(mem, static_cast<u32>(ctx.x[0]), ctx.x[1]); return true; }
     if (name == "glGetError")             { ret32(GlGetError()); return true; }
+    if (name == "glGetDebugMessageLog")   { ret32(0); return true; }
     if (name == "glPixelStorei")          { GlPixelStorei(static_cast<u32>(ctx.x[0]), static_cast<i32>(ctx.x[1])); return true; }
     if (name == "glFlush" || name == "glFinish" || name == "glHint" ||
         name == "glLineWidth" || name == "glPolygonOffset" || name == "glPolygonMode" ||
-        name == "glSampleCoverage" || name == "glInvalidateFramebuffer") { return true; }
+        name == "glSampleCoverage" || name == "glInvalidateFramebuffer" ||
+        name == "glDebugMessageCallback" || name == "glDebugMessageControl" ||
+        name == "glDebugMessageInsert" || name == "glObjectLabel" ||
+        name == "glObjectPtrLabel" || name == "glGetObjectLabel" ||
+        name == "glGetObjectPtrLabel" || name == "glPushDebugGroup" ||
+        name == "glPopDebugGroup") { return true; }
 
     // ---- Viewport / Scissor / Clear / Fixed-function State ----
     if (name == "glViewport")             { GlViewport(static_cast<i32>(ctx.x[0]), static_cast<i32>(ctx.x[1]), static_cast<i32>(ctx.x[2]), static_cast<i32>(ctx.x[3])); return true; }

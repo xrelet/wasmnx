@@ -2582,6 +2582,14 @@ private:
         if (fname == "floatBitsToInt") return "bitcast<i32>(" + join_args() + ")";
         if (fname == "floatBitsToUint") return "bitcast<u32>(" + join_args() + ")";
         if (fname == "intBitsToFloat" || fname == "uintBitsToFloat") return "bitcast<f32>(" + join_args() + ")";
+        if (fname == "clamp" && args.size() == 3) {
+            auto is_num = [](const std::string& s, const char* a, const char* b, const char* c) {
+                return s == a || s == b || s == c;
+            };
+            if (is_num(args[1], "0.0", "0.0f", "0") && is_num(args[2], "1.0", "1.0f", "1")) {
+                return "saturate(" + args[0] + ")";
+            }
+        }
         if (fname == "packHalf2x16") return "pack2x16float(" + join_args() + ")";
         if (fname == "unpackHalf2x16") return "unpack2x16float(" + join_args() + ")";
 

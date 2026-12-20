@@ -168,7 +168,7 @@ private:
 
     std::size_t scanned_nca_count_ = 0;
     std::size_t decrypted_nca_count_ = 0;
-    std::string last_error_;
+    mutable std::string last_error_;
 };
 
 }  // namespace wasmnx::firmware

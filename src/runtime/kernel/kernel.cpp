@@ -387,6 +387,8 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
 
     const u64 pre_x0 = ctx->x[0];
     const u64 pre_x1 = ctx->x[1];
+    const u64 pre_x2 = ctx->x[2];
+    const u64 pre_x3 = ctx->x[3];
     const VAddr pre_pc = ctx->pc;
 
     switch (svc_id) {
@@ -461,6 +463,17 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
         const u32 res = static_cast<u32>(ctx->x[0]);
         if (res != 0 && res != svc_result::kTimedOut.raw && res != svc_result::kCancelled.raw) {
             last_failed_svc_ = LastFailedSvc{true, svc_id, res, pre_x0, pre_x1, pre_pc};
+            if (res == svc_result::kInvalidMemoryRegion.raw) {
+                char buf[220];
+                std::snprintf(buf, sizeof(buf),
+                              "[svc 0x%02x] -> 0xdc01 (InvalidMemoryRegion) x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx pc=0x%llx",
+                              svc_id, static_cast<unsigned long long>(pre_x0),
+                              static_cast<unsigned long long>(pre_x1),
+                              static_cast<unsigned long long>(pre_x2),
+                              static_cast<unsigned long long>(pre_x3),
+                              static_cast<unsigned long long>(pre_pc));
+                AppendLog(buf);
+            }
         }
     }
 }
@@ -825,6 +838,7 @@ void HorizonKernel::SvcWaitSynchronization(abi::CpuContext* ctx) {
     if (cur_thread) {
         std::lock_guard lock(mutex_);
         cur_thread->WaitingSyncObjects() = std::move(objs);
+        cur_thread->SetWaitingSync(true);
         if (timeout_ns > 0) {
             cur_thread->SetWaitDeadlineTick(GetCntpct() + NsToTicks(timeout_ns));
             cur_thread->SetHasWaitDeadline(true);
@@ -844,7 +858,20 @@ void HorizonKernel::SvcCancelSynchronization(abi::CpuContext* ctx) {
     auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, h));
     Result r = svc_result::kInvalidHandle;
     if (t) {
-        t->SetSyncCancelled(true);
+        std::lock_guard lock(mutex_);
+        if (t->State() == ThreadState::Waiting && t->IsWaitingSync()) {
+            t->SetWaitingSync(false);
+            t->SetSyncCancelled(false);
+            t->WaitingSyncObjects().clear();
+            t->SetHasWaitDeadline(false);
+            if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                tctx->x[0] = svc_result::kCancelled.raw;
+                tctx->x[1] = 0;
+            }
+            t->SetState(ThreadState::Running);
+        } else {
+            t->SetSyncCancelled(true);
+        }
         r = svc_result::kSuccess;
     }
     ctx->x[0] = r.raw;
@@ -1043,10 +1070,11 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                 continue;
             }
 
-            // Check WaitSynchronization waiters
+            // Check WaitSynchronization waiters (including num_handles == 0 waiting on svcCancelSynchronization/timeout)
             auto& objs = t->WaitingSyncObjects();
-            if (!objs.empty()) {
+            if (t->IsWaitingSync() || !objs.empty()) {
                 if (t->SyncCancelled()) {
+                    t->SetWaitingSync(false);
                     t->SetSyncCancelled(false);
                     objs.clear();
                     t->SetHasWaitDeadline(false);
@@ -1061,6 +1089,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                 bool woken = false;
                 for (std::size_t i = 0; i < objs.size(); ++i) {
                     if (objs[i] && objs[i]->IsSignaled()) {
+                        t->SetWaitingSync(false);
                         objs.clear();
                         t->SetHasWaitDeadline(false);
                         if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
@@ -1074,6 +1103,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                     }
                 }
                 if (!woken && t->HasWaitDeadline() && effective_now >= t->WaitDeadlineTick()) {
+                    t->SetWaitingSync(false);
                     objs.clear();
                     t->SetHasWaitDeadline(false);
                     if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
@@ -1571,9 +1601,12 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 22:  // UsedNonSystemMemorySize
             out = memory_.UsedPhysicalBytes();
             break;
-        case 23:  // IsApplication
-            out = 1;
+        case 23: {  // IsApplication
+            const u64 pid = process_->ProgramId();
+            const bool is_sys_applet = (pid >= 0x0100000000001000ULL && pid <= 0x0100000000001FFFULL);
+            out = is_sys_applet ? 0 : 1;
             break;
+        }
         case 24:  // FreeThreadCount
             out = abi::kMaxThreads - process_->Threads().size();
             break;

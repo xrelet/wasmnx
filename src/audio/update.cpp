@@ -58,11 +58,13 @@ u64 TotalSize(const UpdateDataHeader& h) {
 
 bool ValidHeader(const UpdateDataHeader& h, const AudioRendererParameterInternal& config,
                  std::size_t size) {
+    const std::size_t voice_sz =
+        config.revision >= Revision(15) ? sizeof(wire::VoiceV2) : sizeof(wire::Voice);
     return h.revision == config.revision && h.total_size <= size && TotalSize(h) == h.total_size &&
            h.behavior_size == sizeof(wire::Behavior) && !h.render_info_size &&
            h.memory_pools_size == (config.effect_count + 4 * config.voice_count) * sizeof(wire::MemoryPool) &&
            h.voice_resources_size == config.voice_count * sizeof(wire::ChannelResource) &&
-           h.voices_size == config.voice_count * sizeof(wire::Voice) &&
+           h.voices_size == config.voice_count * voice_sz &&
            h.effects_size == config.effect_count * sizeof(wire::Effect) &&
            h.sinks_size == config.sink_count * sizeof(wire::Sink) && h.performance_size == 0x10 &&
            (config.splitter_count ? h.splitter_size >= sizeof(wire::SplitterHeader) : !h.splitter_size);
@@ -111,7 +113,7 @@ Result CheckWave(wire::WaveBuffer& w, const wire::Voice& voice, const Graph& gra
     return ResultSuccess;
 }
 
-Result UpdateVoice(VoiceState& voice, wire::Voice& p, Graph& graph, u32 revision) {
+Result UpdateVoice(VoiceState& voice, wire::Voice& p, const Filters& filters, Graph& graph, u32 revision) {
     if (!p.used) {
         voice = {};
         return ResultSuccess;
@@ -122,7 +124,7 @@ Result UpdateVoice(VoiceState& voice, wire::Voice& p, Graph& graph, u32 revision
     if (p.used != 1 || p.is_new > 1 || p.play > wire::Play::Pause || p.quality > 2 ||
         !p.channels || p.channels > wire::MaxChannels || !p.sample_rate || p.sample_rate > 384000 ||
         !(p.pitch > 0 && double(p.pitch) * p.sample_rate <= OutputRate * MaxStep) ||
-        !GainValid(p.volume) || !ValidFilters(p.filters) || (p.decoding_flags & ~3u) ||
+        !GainValid(p.volume) || !ValidFilters(filters) || (p.decoding_flags & ~3u) ||
         p.wave_count > wire::WaveCount || p.wave_index >= wire::WaveCount || p.flush > wire::WaveCount)
         return InvalidUpdate;
     if (!WaveBytes(p.format, p.channels, 1)) return NotSupported;
@@ -179,6 +181,7 @@ Result UpdateVoice(VoiceState& voice, wire::Voice& p, Graph& graph, u32 revision
         voice.history = {};
     }
     voice.param = p;
+    voice.filters = filters;
     return ResultSuccess;
 }
 
@@ -220,9 +223,26 @@ bool ReadSplitters(Reader& reader, Graph& graph, u32 revision) {
         if (!reader.Read(p) || p.magic != p.Magic || p.id >= graph.destinations.size() || changed[p.id])
             return false;
         changed[p.id] = true;
+        const bool v2b = revision >= Revision(15);
         const bool extended = revision >= Revision(12);
-        if (extended && (!reader.Read(filters) || !ValidFilters(filters))) return false;
-        if (!reader.Read(used) || used > 1 || !reader.Skip(extended ? 11 : 3)) return false;
+        if (v2b) {
+            std::array<wire::BiquadFilterParameter2, 2> f2{};
+            if (!reader.Read(f2)) return false;
+            filters = {ToFloatFilter(f2[0]), ToFloatFilter(f2[1])};
+            if (!ValidFilters(filters)) return false;
+        } else if (extended) {
+            std::array<wire::BiquadFilterParameter, 2> f1{};
+            if (!reader.Read(f1)) return false;
+            filters = {ToFloatFilter(f1[0]), ToFloatFilter(f1[1])};
+            if (!ValidFilters(filters)) return false;
+        }
+        u8 reset_prev = 0;
+        if (!reader.Read(used) || used > 1) return false;
+        if (extended) {
+            if (!reader.Read(reset_prev) || !reader.Skip(10)) return false;
+        } else {
+            if (!reader.Skip(3)) return false;
+        }
         auto& dest = graph.destinations[p.id];
         if (!used || p.destination == wire::NoMix || p.destination == wire::NoSplitter) {
             dest = {};
@@ -233,7 +253,9 @@ bool ReadSplitters(Reader& reader, Graph& graph, u32 revision) {
         dest.mix = p.destination;
         dest.filters = filters;
         dest.route.gains = p.mix;
-        if (!dest.route.initialized) dest.route.previous = p.mix;
+        if (!dest.route.initialized || (revision >= Revision(13) && reset_prev != 0)) {
+            dest.route.previous = p.mix;
+        }
     }
     return reader.Left() < 16;
 }
@@ -319,7 +341,7 @@ Result AudioRendererDsp::Initialize(std::span<const u8> parameters, GuestMemory 
     if (parameters.size() != sizeof(config) || !memory.read || !memory.write) return InvalidUpdate;
     std::memcpy(&config, parameters.data(), sizeof(config));
     if ((config.revision & 0x00ffffff) != (Revision(0) & 0x00ffffff) ||
-        config.revision < Revision(1) || config.revision > Revision(12)) return NotSupported;
+        config.revision < Revision(1) || config.revision > Revision(15)) return NotSupported;
     if (!ValidConfig(config)) return InvalidUpdate;
     auto state = std::make_unique<State>();
     state->config = config;
@@ -375,8 +397,40 @@ Result AudioRendererDsp::State::Update(Bytes input, std::span<u8> output) {
     }
     for (auto& voice : next.voices) {
         wire::Voice p{};
-        if (!reader.Read(p)) return InvalidUpdate;
-        result = UpdateVoice(voice, p, next, config.revision);
+        Filters filters{};
+        if (config.revision >= Revision(15)) {
+            wire::VoiceV2 p2{};
+            if (!reader.Read(p2)) return InvalidUpdate;
+            p.id = p2.id;
+            p.node = p2.node;
+            p.is_new = p2.is_new;
+            p.used = p2.used;
+            p.play = p2.play;
+            p.format = p2.format;
+            p.sample_rate = p2.sample_rate;
+            p.priority = p2.priority;
+            p.sorting_order = p2.sorting_order;
+            p.channels = p2.channels;
+            p.pitch = p2.pitch;
+            p.volume = p2.volume;
+            p.wave_count = p2.wave_count;
+            p.wave_index = p2.wave_index;
+            p.coefficients = p2.coefficients;
+            p.coefficient_size = p2.coefficient_size;
+            p.mix = p2.mix;
+            p.splitter = p2.splitter;
+            p.waves = p2.waves;
+            p.resources = p2.resources;
+            p.reset_drop = p2.reset_drop;
+            p.flush = p2.flush;
+            p.decoding_flags = p2.decoding_flags;
+            p.quality = p2.quality;
+            filters = {ToFloatFilter(p2.filters[0]), ToFloatFilter(p2.filters[1])};
+        } else {
+            if (!reader.Read(p)) return InvalidUpdate;
+            filters = {ToFloatFilter(p.filters[0]), ToFloatFilter(p.filters[1])};
+        }
+        result = UpdateVoice(voice, p, filters, next, config.revision);
         if (result.IsFailure()) return result;
     }
 

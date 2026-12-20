@@ -407,25 +407,48 @@ export class NvdecWebCodecsBridge {
   }
 
   async #ensureSurfaceReady(surfaceKey: string): Promise<VideoFrame | undefined> {
-    // Always flush any pending decode targeting this surfaceKey first so DPB slot reuse
-    // never blits a stale VideoFrame from an earlier frame cycle.
+    // Wait briefly for any in-flight decode targeting this surfaceKey to complete naturally
+    // via VideoDecoder's output callback WITHOUT calling flush() mid-GOP (WebCodecs flush()
+    // resets the DPB and forces the next decode() chunk to be a keyframe).
     for (const state of this.#decoders.values()) {
       if (state.pendingTimestamps.size === 0 || state.decoder.state !== 'configured') {
         continue;
       }
-      let hasTarget = false;
+      let targetEntry: PendingDecodeEntry | null = null;
       for (const entry of state.pendingTimestamps.values()) {
         if (entry.surfaceKey === surfaceKey) {
-          hasTarget = true;
+          targetEntry = entry;
           break;
         }
       }
-      if (hasTarget) {
-        try {
-          await state.decoder.flush();
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
+      if (targetEntry) {
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        const timeoutPromise = new Promise<void>((resolve) => {
+          timerId = setTimeout(resolve, 40);
+        });
+        await Promise.race([targetEntry.promise, timeoutPromise]);
+        if (timerId !== null) {
+          clearTimeout(timerId);
+        }
+
+        // Only flush if the frame is still buffered (e.g. B-frame reorder queue or end-of-GOP).
+        // Per WebCodecs spec, any flush() requires the next decoded chunk to be a keyframe.
+        let stillPending = false;
+        for (const entry of state.pendingTimestamps.values()) {
+          if (entry.surfaceKey === surfaceKey) {
+            stillPending = true;
+            break;
+          }
+        }
+        if (stillPending && state.decoder.state === 'configured') {
+          try {
+            await state.decoder.flush();
+            state.needsKeyframe = true;
+          } catch (err) {
+            state.needsKeyframe = true;
+            const msg = err instanceof Error ? err.message : String(err);
+            this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
+          }
         }
       }
     }
@@ -440,8 +463,9 @@ export class NvdecWebCodecsBridge {
       if (state.pendingTimestamps.size > 0 && state.decoder.state === 'configured') {
         try {
           await state.decoder.flush();
+          state.needsKeyframe = true;
         } catch {
-          // Ignore flush error and continue
+          state.needsKeyframe = true;
         }
       }
     }

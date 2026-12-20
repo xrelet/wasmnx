@@ -592,3 +592,154 @@ test('Surface cache enforces bounded capacity and closes evicted VideoFrames', a
     globalThis.EncodedVideoChunk = prevChunk;
   }
 });
+
+test('Async WebCodecs output avoids mid-GOP flush() and never throws keyframe-required errors on delta frames', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const errors = [];
+  const createdDecoders = [];
+
+  class StrictAsyncVideoDecoder {
+    state = 'unconfigured';
+    flushCount = 0;
+    #needsKey = true;
+    #output;
+
+    constructor({ output }) {
+      this.#output = output;
+      createdDecoders.push(this);
+    }
+
+    configure() {
+      this.state = 'configured';
+      this.#needsKey = true;
+    }
+
+    decode(chunk) {
+      if (this.#needsKey && chunk.type !== 'key') {
+        throw new Error("Failed to execute 'decode' on 'VideoDecoder': A key frame is required after configure() or flush().");
+      }
+      this.#needsKey = false;
+      const frame = new MockVideoFrame({
+        timestamp: chunk.timestamp,
+        width: 320,
+        height: 180,
+        tag: chunk.data[0] ?? 0,
+      });
+      setTimeout(() => this.#output(frame), 2);
+    }
+
+    async flush() {
+      this.flushCount += 1;
+      this.#needsKey = true;
+    }
+
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  globalThis.VideoDecoder = StrictAsyncVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const blits = [];
+    const mockGpu = {
+      isReady: true,
+      blitExternalVideoFrame(dstTexId, frame) {
+        blits.push({ dstTexId, tag: frame.tag });
+        return true;
+      },
+    };
+
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: true,
+        surface_key: '0x1000',
+        luma_va: '0x1000',
+        chroma_va: '0x2000',
+        width: 320,
+        height: 180,
+        output_surface_index: 0,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x11, 0x00, 0x01, 0x65]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x1000',
+        src_luma_va: '0x1000',
+        src_chroma_va: '0x2000',
+        src_width: 320,
+        src_height: 180,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 320,
+        crop_h: 180,
+        dst_tex_id: 1,
+        dst_va: '0x9000',
+        dst_chroma_va: '0x0',
+        dst_width: 320,
+        dst_height: 180,
+        dst_stride: 1280,
+        dst_pixel_format: 31,
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+      {
+        kind: 'decode',
+        codec: 'h264',
+        codec_str: 'avc1.64002a',
+        is_keyframe: false,
+        surface_key: '0x3000',
+        luma_va: '0x3000',
+        chroma_va: '0x4000',
+        width: 320,
+        height: 180,
+        output_surface_index: 1,
+        frame_index: 2,
+        payloadBytes: new Uint8Array([0x22, 0x00, 0x01, 0x41]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x3000',
+        src_luma_va: '0x3000',
+        src_chroma_va: '0x4000',
+        src_width: 320,
+        src_height: 180,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 320,
+        crop_h: 180,
+        dst_tex_id: 2,
+        dst_va: '0xa000',
+        dst_chroma_va: '0x0',
+        dst_width: 320,
+        dst_height: 180,
+        dst_stride: 1280,
+        dst_pixel_format: 31,
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+    ]);
+
+    const bridge = new NvdecWebCodecsBridge((level, msg) => {
+      if (level === 'error') errors.push(msg);
+    });
+    await bridge.drainPending(emu, mockGpu);
+
+    assert.deepEqual(errors, []);
+    assert.equal(createdDecoders.length, 1);
+    assert.equal(createdDecoders[0].flushCount, 0, 'async frames must complete without mid-GOP flush()');
+    assert.equal(blits.length, 2);
+    assert.equal(blits[0].tag, 0x11);
+    assert.equal(blits[1].tag, 0x22);
+
+    bridge.dispose();
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});

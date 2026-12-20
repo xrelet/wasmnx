@@ -165,13 +165,71 @@ std::unique_ptr<Nca> NspPackage::FindProgramNca(const Pfs0& container, KeyStore&
     return best_program;
 }
 
+void NspPackage::InspectContentMeta(const Pfs0& container, KeyStore& keys,
+                                    u8& out_meta_type, u64& out_title_id) {
+    out_meta_type = 0;
+    out_title_id = 0;
+    for (const auto& entry : container.Entries()) {
+        if (EndsWith(entry.name, ".cnmt") && !EndsWith(entry.name, ".cnmt.nca") && entry.size >= 0x20) {
+            auto st = container.OpenFile(entry);
+            if (!st) continue;
+            std::array<u8, 0x20> hdr{};
+            if (st->Read(0, hdr.data(), hdr.size()) == hdr.size()) {
+                std::memcpy(&out_title_id, hdr.data(), sizeof(out_title_id));
+                out_meta_type = hdr[0x0C];
+                return;
+            }
+        }
+    }
+    for (const auto& entry : container.Entries()) {
+        if (!EndsWith(entry.name, ".cnmt.nca")) continue;
+        auto st = container.OpenFile(entry);
+        if (!st) continue;
+        Nca nca;
+        if (!nca.Open(st, keys)) continue;
+        Pfs0 meta_pfs;
+        if (!nca.OpenExeFs(meta_pfs)) continue;
+        for (const auto& me : meta_pfs.Entries()) {
+            if (!EndsWith(me.name, ".cnmt") || me.size < 0x20) continue;
+            auto mf = meta_pfs.OpenFile(me);
+            if (!mf) continue;
+            std::array<u8, 0x20> hdr{};
+            if (mf->Read(0, hdr.data(), hdr.size()) == hdr.size()) {
+                std::memcpy(&out_title_id, hdr.data(), sizeof(out_title_id));
+                out_meta_type = hdr[0x0C];
+                return;
+            }
+        }
+    }
+}
+
+bool NspPackage::IsBaseUpdateOnly() const {
+    if (base_meta_type_ == 0x81) return true;  // ContentMetaType::Patch
+    if (base_meta_title_id_ != 0 && (base_meta_title_id_ & 0xFFFULL) == 0x800ULL) return true;
+    if (base_program_nca_ && base_program_nca_->IsPatch()) return true;
+    return false;
+}
+
+bool NspPackage::IsBaseDlcOnly() const {
+    if (base_meta_type_ == 0x82) return true;  // ContentMetaType::AddOnContent
+    if (base_meta_title_id_ != 0) {
+        const u64 low12 = base_meta_title_id_ & 0xFFFULL;
+        if (low12 != 0ULL && low12 != 0x800ULL) return true;
+    }
+    if (base_program_nca_ && base_program_nca_->IsDlc()) return true;
+    return false;
+}
+
 bool NspPackage::Open(std::shared_ptr<IStorage> storage, KeyStore& keys) {
     open_ = false;
+    base_meta_type_ = 0;
+    base_meta_title_id_ = 0;
     base_program_nca_.reset();
     patch_program_nca_.reset();
 
     if (!pfs0_.Open(std::move(storage))) return false;
     base_program_nca_ = FindProgramNca(pfs0_, keys);
+    InspectContentMeta(pfs0_, keys, base_meta_type_, base_meta_title_id_);
     if (!base_program_nca_) return false;
 
     open_ = true;

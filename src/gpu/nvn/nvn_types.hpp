@@ -271,11 +271,20 @@ inline u32 NvnBlendOpToGpu(u32 nvn_op) {
 }
 
 // NVN wrap mode -> gpu_cmd address mode (0=repeat, 1=mirror-repeat, 2=clamp-to-edge)
+// Tegra X1 NVNwrapMode enum:
+//   0 = CLAMP, 1 = REPEAT, 2 = MIRROR_CLAMP, 3 = MIRROR_CLAMP_TO_EDGE,
+//   4 = MIRROR_CLAMP_TO_BORDER, 5 = CLAMP_TO_BORDER, 6 = MIRRORED_REPEAT, 7 = CLAMP_TO_EDGE
 inline u32 NvnWrapModeToGpu(u32 nvn_wrap) {
     switch (nvn_wrap) {
         case 1u: return 0u;  // REPEAT
-        case 7u: return 1u;  // MIRRORED_REPEAT
-        default: return 2u;  // CLAMP / CLAMP_TO_EDGE / CLAMP_TO_BORDER / MIRROR_CLAMP*
+        case 2u:             // MIRROR_CLAMP
+        case 3u:             // MIRROR_CLAMP_TO_EDGE (used heavily by qlaunch UI rounded rects)
+        case 4u:             // MIRROR_CLAMP_TO_BORDER
+        case 6u: return 1u;  // MIRRORED_REPEAT
+        case 0u:             // CLAMP
+        case 5u:             // CLAMP_TO_BORDER
+        case 7u:             // CLAMP_TO_EDGE
+        default: return 2u;
     }
 }
 
@@ -288,7 +297,7 @@ inline u32 NvnMipFilterFromMin(u32 nvn_min) { return (nvn_min == 1u || nvn_min >
 // Tegra X1 NVN DeviceInfo values (105 properties)
 inline constexpr std::array<i32, 105> kNvnDeviceInfoValues = {
     55,        // 0  API_MAJOR_VERSION
-    13,        // 1  API_MINOR_VERSION
+    16,        // 1  API_MINOR_VERSION (FW 21.0+/23.x requires >= 55.15)
     14,        // 2  UNIFORM_BUFFER_BINDINGS_PER_STAGE
     65536,     // 3  MAX_UNIFORM_BUFFER_SIZE
     256,       // 4  UNIFORM_BUFFER_ALIGNMENT

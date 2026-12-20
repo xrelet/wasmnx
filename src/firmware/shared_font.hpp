@@ -18,7 +18,8 @@ enum class SharedFontType : u32 {
     ChineseTraditional        = 3,
     Korean                    = 4,
     NintendoExtension         = 5,
-    Count                     = 6,
+    NintendoExtension2        = 6,
+    Count                     = 7,
 };
 
 struct SharedFontEntry {

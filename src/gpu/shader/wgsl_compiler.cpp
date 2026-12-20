@@ -2217,11 +2217,23 @@ private:
             case MaxwellOpcode::LDG: {
                 const i32 off = static_cast<i32>(ExtractSignedBits<20, 24>(raw));
                 const u32 sz = static_cast<u32>(ExtractBits<48, 3>(raw));
-                const u32 words = (sz == 6 || sz == 7) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string base_addr = "(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")";
-                for (u32 w = 0; w < words; ++w) {
-                    EmitRegWriteU32(os, ind, rd + w, "ssbo0[((" + base_addr + " >> 2u) + " + std::to_string(w) + "u)]");
+                os << ind << "{ let ldg_addr: u32 = " << base_addr << "; let ldg_base: u32 = (ldg_addr >> 2u);\n";
+                if (sz <= 3u) {
+                    const u32 bits = (sz <= 1u) ? 8u : 16u;
+                    const u32 mask = (sz <= 1u) ? 3u : 2u;
+                    const std::string shift = "((ldg_addr & " + std::to_string(mask) + "u) * 8u)";
+                    const std::string expr = (sz == 1u || sz == 3u)
+                        ? ("bitcast<u32>(extractBits(bitcast<i32>(ssbo0[ldg_base]), " + shift + ", " + std::to_string(bits) + "u))")
+                        : ("extractBits(ssbo0[ldg_base], " + shift + ", " + std::to_string(bits) + "u)");
+                    EmitRegWriteU32(os, ind + "  ", rd, expr);
+                } else {
+                    const u32 words = (sz == 6 || sz == 7) ? 4u : (sz == 5 ? 2u : 1u);
+                    for (u32 w = 0; w < words; ++w) {
+                        EmitRegWriteU32(os, ind + "  ", rd + w, "ssbo0[(ldg_base + " + std::to_string(w) + "u)]");
+                    }
                 }
+                os << ind << "}\n";
                 break;
             }
             case MaxwellOpcode::STG: {
@@ -2229,9 +2241,11 @@ private:
                 const u32 sz = static_cast<u32>(ExtractBits<48, 3>(raw));
                 const u32 words = (sz == 6) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string base_addr = "(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")";
+                os << ind << "{ let stg_base: u32 = (" << base_addr << " >> 2u);\n";
                 for (u32 w = 0; w < words; ++w) {
-                    os << ind << "ssbo0[((" << base_addr << " >> 2u) + " << w << "u)] = " << RegU32(rd + w) << ";\n";
+                    os << ind << "  ssbo0[(stg_base + " << w << "u)] = " << RegU32(rd + w) << ";\n";
                 }
+                os << ind << "}\n";
                 break;
             }
             case MaxwellOpcode::LDL: {
@@ -2240,9 +2254,11 @@ private:
                 const u32 words = (sz == 6) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string addr = (ra == kRegZero) ? HexU32(static_cast<u32>(ExtractBits<20, 24>(raw)))
                                                           : ("(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")");
+                os << ind << "{ let ldl_base: u32 = (" << addr << " >> 2u);\n";
                 for (u32 w = 0; w < words; ++w) {
-                    EmitRegWriteU32(os, ind, rd + w, "lmem[((" + addr + " >> 2u) + " + std::to_string(w) + "u) & 255u]");
+                    EmitRegWriteU32(os, ind + "  ", rd + w, "lmem[((ldl_base + " + std::to_string(w) + "u) & 255u)]");
                 }
+                os << ind << "}\n";
                 break;
             }
             case MaxwellOpcode::STL: {
@@ -2251,9 +2267,11 @@ private:
                 const u32 words = (sz == 6) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string addr = (ra == kRegZero) ? HexU32(static_cast<u32>(ExtractBits<20, 24>(raw)))
                                                           : ("(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")");
+                os << ind << "{ let stl_base: u32 = (" << addr << " >> 2u);\n";
                 for (u32 w = 0; w < words; ++w) {
-                    os << ind << "lmem[((" << addr << " >> 2u) + " << w << "u) & 255u] = " << RegU32(rd + w) << ";\n";
+                    os << ind << "  lmem[((stl_base + " << w << "u) & 255u)] = " << RegU32(rd + w) << ";\n";
                 }
+                os << ind << "}\n";
                 break;
             }
             case MaxwellOpcode::LDS: {
@@ -2262,9 +2280,11 @@ private:
                 const u32 words = (sz == 6) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string addr = (ra == kRegZero) ? HexU32(static_cast<u32>(ExtractBits<20, 24>(raw)))
                                                           : ("(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")");
+                os << ind << "{ let lds_base: u32 = (" << addr << " >> 2u);\n";
                 for (u32 w = 0; w < words; ++w) {
-                    EmitRegWriteU32(os, ind, rd + w, "smem[((" + addr + " >> 2u) + " + std::to_string(w) + "u) & 1023u]");
+                    EmitRegWriteU32(os, ind + "  ", rd + w, "smem[((lds_base + " + std::to_string(w) + "u) & 1023u)]");
                 }
+                os << ind << "}\n";
                 break;
             }
             case MaxwellOpcode::STS: {
@@ -2273,9 +2293,11 @@ private:
                 const u32 words = (sz == 6) ? 4u : (sz == 5 ? 2u : 1u);
                 const std::string addr = (ra == kRegZero) ? HexU32(static_cast<u32>(ExtractBits<20, 24>(raw)))
                                                           : ("(" + RegU32(ra) + " + " + HexU32(static_cast<u32>(off)) + ")");
+                os << ind << "{ let sts_base: u32 = (" << addr << " >> 2u);\n";
                 for (u32 w = 0; w < words; ++w) {
-                    os << ind << "smem[((" << addr << " >> 2u) + " << w << "u) & 1023u] = " << RegU32(rd + w) << ";\n";
+                    os << ind << "  smem[((sts_base + " << w << "u) & 1023u)] = " << RegU32(rd + w) << ";\n";
                 }
+                os << ind << "}\n";
                 break;
             }
 

@@ -104,6 +104,9 @@ std::optional<std::vector<u8>> ExtractStorageBytes(const IpcContext& ctx, std::s
 }
 
 u64 ActiveMainApplicationId(HorizonServices& services, HorizonKernel& kernel) {
+    if (u64 running_tid = services.RunningApplicationId(); running_tid != 0) {
+        return running_tid;
+    }
     if (u64 req_tid = services.RequestedLaunchTitleId(); req_tid != 0) {
         return req_tid;
     }
@@ -124,6 +127,7 @@ public:
             case 1: {  // TryLock(bool return_handle) -> (bool is_locked, CopyHandle event)
                 bool return_handle = ctx.req.ReadArgOr<u8>(0, 0) != 0;
                 locked_ = true;
+                if (event_.writable) event_.writable->Signal();
                 ctx.resp.Push<u8>(1);
                 if (return_handle) {
                     return ctx.PushCopyHandle(event_.readable);
@@ -132,6 +136,7 @@ public:
             }
             case 2: {  // Unlock
                 locked_ = false;
+                if (event_.writable) event_.writable->Signal();
                 return svc_result::kSuccess;
             }
             case 3:  // GetEvent -> CopyHandle
@@ -150,32 +155,149 @@ private:
     bool locked_ = false;
 };
 
+struct AppletLifecycleState {
+    explicit AppletLifecycleState(bool is_app)
+        : is_application(is_app),
+          msg_event(KEventPair::Create(true)),
+          sleep_lock_event(KEventPair::Create(true)),
+          res_change_event(KEventPair::Create(false)),
+          hdcp_event(KEventPair::Create(false)),
+          general_channel_event(KEventPair::Create(false)) {
+        // Match Ryujinx AppletState & Eden LifecycleManager:
+        // System/library applets (qlaunch) wait for ChangeIntoForeground (0x01) before
+        // transitioning out of their initial black screen. Applications receive FocusStateChanged (0x0F).
+        messages.push_back(0x01u);  // AppletMessage::ChangeIntoForeground
+        if (is_application) {
+            messages.push_back(0x0Fu);  // AppletMessage::FocusStateChanged
+        }
+        UpdateMessageEvent();
+    }
+
+    void PushMessage(u32 msg) {
+        if (msg == 0x01u) {
+            in_foreground = true;
+        } else if (msg == 0x02u) {
+            in_foreground = false;
+        }
+        messages.push_back(msg);
+        if (msg == 0x01u && handles_request_to_display) {
+            messages.push_back(51u);  // AppletMessage::RequestToDisplay
+        }
+        UpdateMessageEvent();
+    }
+
+    void EnableStartupLogoDisappeared() {
+        startup_logo_disappeared_pending = true;
+        UpdateMessageEvent();
+    }
+
+    void RequestForeground() {
+        const bool needs_fg = !foreground_requested || !in_foreground;
+        foreground_requested = true;
+        if (needs_fg) {
+            bool already_queued = false;
+            for (u32 m : messages) {
+                if (m == 0x01u) {
+                    already_queued = true;
+                    break;
+                }
+            }
+            if (!already_queued && (!foreground_acknowledged || !in_foreground)) {
+                in_foreground = true;
+                messages.push_back(0x01u);  // AppletMessage::ChangeIntoForeground
+                if (handles_request_to_display) {
+                    messages.push_back(51u);  // AppletMessage::RequestToDisplay
+                }
+            }
+        }
+        UpdateMessageEvent();
+    }
+
+    bool TryReceiveMessage(u32& out_msg) {
+        if (!messages.empty()) {
+            out_msg = messages.front();
+            messages.pop_front();
+            if (out_msg == 0x01u) {
+                foreground_acknowledged = true;
+            }
+            UpdateMessageEvent();
+            return true;
+        }
+        if (startup_logo_disappeared_pending) {
+            startup_logo_disappeared_pending = false;
+            out_msg = 95u;  // AppletMessage::StartupLogoDisappeared (FW 21.0+)
+            UpdateMessageEvent();
+            return true;
+        }
+        UpdateMessageEvent();
+        return false;
+    }
+
+    void UpdateMessageEvent() {
+        if (!msg_event.writable) return;
+        if (!messages.empty() || startup_logo_disappeared_pending) {
+            msg_event.writable->Signal();
+        } else {
+            msg_event.writable->Clear();
+        }
+    }
+
+    void SetHandlesRequestToDisplay(bool enable) {
+        handles_request_to_display = enable;
+        if (enable) {
+            PushMessage(51u);  // AppletMessage::RequestToDisplay
+        }
+    }
+
+    void NotifyReturnedToForeground() {
+        in_foreground = true;
+        bool already_queued = false;
+        for (u32 m : messages) {
+            if (m == 0x01u) {
+                already_queued = true;
+                break;
+            }
+        }
+        if (!already_queued) {
+            messages.push_back(0x01u);  // AppletMessage::ChangeIntoForeground
+            if (handles_request_to_display) {
+                messages.push_back(51u);  // AppletMessage::RequestToDisplay
+            }
+        }
+        UpdateMessageEvent();
+    }
+
+    bool is_application = true;
+    bool in_foreground = true;
+    bool foreground_requested = false;
+    bool foreground_acknowledged = false;
+    bool handles_request_to_display = false;
+    bool startup_logo_disappeared_pending = false;
+    KEventPair msg_event;
+    KEventPair sleep_lock_event;
+    KEventPair res_change_event;
+    KEventPair hdcp_event;
+    KEventPair general_channel_event;
+    std::deque<u32> messages;
+    std::deque<std::vector<u8>> general_channel;
+};
+
 class CommonStateGetterService final : public IService {
 public:
-    explicit CommonStateGetterService(HorizonServices& services)
+    CommonStateGetterService(HorizonServices& services, std::shared_ptr<AppletLifecycleState> state)
         : services_(services),
-          msg_event_(KEventPair::Create(true)),
-          sleep_lock_event_(KEventPair::Create(true)),
-          res_change_event_(KEventPair::Create(false)) {
-        // Queue initial InFocusChanged message (0x0F = FocusStateChanged)
-        messages_.push_back(0x0Fu);
-    }
+          state_(std::move(state)) {}
 
     const char* Name() const override { return "ICommonStateGetter"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetEventHandle -> CopyHandle
-                return ctx.PushCopyHandle(msg_event_.readable);
+                return ctx.PushCopyHandle(state_->msg_event.readable);
             case 1: {  // ReceiveMessage -> u32 AppletMessage
-                if (messages_.empty()) {
-                    if (msg_event_.writable) msg_event_.writable->Clear();
+                u32 msg = 0;
+                if (!state_->TryReceiveMessage(msg)) {
                     return am_result::kNoMessages;
-                }
-                u32 msg = messages_.front();
-                messages_.pop_front();
-                if (messages_.empty() && msg_event_.writable) {
-                    msg_event_.writable->Clear();
                 }
                 ctx.resp.Push<u32>(msg);
                 return svc_result::kSuccess;
@@ -192,28 +314,43 @@ public:
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             }
-            case 9: {  // GetCurrentFocusState -> u8 (1 = InFocus)
-                ctx.resp.Push<u8>(1);
+            case 9: {  // GetCurrentFocusState -> u8 (1 = InFocus, 2 = OutOfFocus)
+                ctx.resp.Push<u8>(services_.CurrentFocusState());
                 return svc_result::kSuccess;
             }
-            case 10:  // RequestToAcquireSleepLock
-            case 11:  // ReleaseSleepLock
-            case 12:  // ReleaseSleepLockTransiently
-            case 51:  // SetVrModeEnabled
-            case 52:  // SetLcdBacklightOffEnabled
-            case 53:  // BeginVrModeEx
-            case 54:  // EndVrModeEx
-            case 66:  // SetCpuBoostMode
-            case 130: // EnableStartupLogoDisappearedMessage
-            case 900: // SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled
+            case 10: {  // RequestToAcquireSleepLock
+                if (state_->sleep_lock_event.writable) state_->sleep_lock_event.writable->Signal();
                 return svc_result::kSuccess;
+            }
+            case 11:    // ReleaseSleepLock
+            case 12: {  // ReleaseSleepLockTransiently
+                if (state_->sleep_lock_event.writable) state_->sleep_lock_event.writable->Clear();
+                return svc_result::kSuccess;
+            }
             case 13:  // GetAcquiredSleepLockEvent
-                return ctx.PushCopyHandle(sleep_lock_event_.readable);
+                return ctx.PushCopyHandle(state_->sleep_lock_event.readable);
+            case 20: {  // PushToGeneralChannel(IStorage)
+                if (auto bytes = ExtractStorageBytes(ctx, 0)) {
+                    state_->general_channel.push_back(std::move(*bytes));
+                    if (state_->general_channel_event.writable) {
+                        state_->general_channel_event.writable->Signal();
+                    }
+                }
+                return svc_result::kSuccess;
+            }
+            case 30:  // GetHomeButtonReaderLockAccessor -> ILockAccessor
             case 31:  // GetReaderLockAccessorEx -> ILockAccessor
             case 32:  // GetWriterLockAccessorEx -> ILockAccessor
                 return ctx.PushInterface(std::make_shared<LockAccessorService>());
             case 50:  // IsVrModeEnabled -> bool
                 ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            case 51:  // SetVrModeEnabled
+            case 52:  // SetLcdBacklightOffEnabled
+            case 53:  // BeginVrModeEx
+            case 54:  // EndVrModeEx
+            case 66:  // SetCpuBoostMode
+            case 900: // SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled
                 return svc_result::kSuccess;
             case 60: {  // GetDefaultDisplayResolution -> u32 w, u32 h
                 ctx.resp.Push<u32>(1280);
@@ -221,13 +358,32 @@ public:
                 return svc_result::kSuccess;
             }
             case 61:  // GetDefaultDisplayResolutionChangeEvent
-                return ctx.PushCopyHandle(res_change_event_.readable);
+                return ctx.PushCopyHandle(state_->res_change_event.readable);
             case 62:  // GetHdcpAuthenticationState
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 63:  // GetHdcpAuthenticationStateChangeEvent
+                return ctx.PushCopyHandle(state_->hdcp_event.readable);
+            case 68:  // GetBuiltInDisplayType -> s32 (0 = LCD)
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
             case 91:  // GetCurrentPerformanceConfiguration
                 ctx.resp.Push<u32>(0x00020004u);
                 return svc_result::kSuccess;
+            case 120: {  // GetAppletLaunchedHistory -> (s32 count, OutArray<AppletId>)
+                const u32 aid = services_.EffectiveSystemAppletKind();
+                ctx.WriteOutAutoBuffer(&aid, sizeof(aid), 0);
+                ctx.resp.Push<i32>(1);
+                return svc_result::kSuccess;
+            }
+            case 130: {  // EnableStartupLogoDisappearedMessage (FW 21.0+)
+                state_->EnableStartupLogoDisappeared();
+                return svc_result::kSuccess;
+            }
+            case 200: {  // GetOperationModeSystemInfo -> u32
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
             case 300:  // GetSettingsPlatformRegion
                 ctx.resp.Push<u8>(1);  // Global
                 return svc_result::kSuccess;
@@ -242,23 +398,25 @@ public:
 
 private:
     HorizonServices& services_;
-    KEventPair msg_event_;
-    KEventPair sleep_lock_event_;
-    KEventPair res_change_event_;
-    std::deque<u32> messages_;
+    std::shared_ptr<AppletLifecycleState> state_;
 };
 
 class SelfControllerService final : public IService {
 public:
-    SelfControllerService()
-        : launchable_event_(KEventPair::Create(true)),
-          suspended_tick_event_(KEventPair::Create(false)) {}
+    SelfControllerService(HorizonServices& services, std::shared_ptr<AppletLifecycleState> state)
+        : services_(services),
+          state_(std::move(state)),
+          launchable_event_(KEventPair::Create(true)),
+          suspended_tick_event_(KEventPair::Create(true)) {}
 
     const char* Name() const override { return "ISelfController"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:   // Exit
+                services_.SetLibraryAppletExitRequested(true);
+                services_.PushHostWindowEvent(HostWindowEvent::AppletExited);
+                return svc_result::kSuccess;
             case 1:   // LockExit
             case 2:   // UnlockExit
             case 3:   // EnterFatalSection
@@ -266,11 +424,10 @@ public:
             case 10:  // SetScreenShotPermission
             case 11:  // SetOperationModeChangedNotification
             case 12:  // SetPerformanceModeChangedNotification
-            case 13:  // SetFocusHandlingMode
             case 14:  // SetRestartMessageEnabled
             case 16:  // SetOutOfFocusSuspendingEnabled
             case 19:  // SetAlbumImageOrientation
-            case 50:  // SetHandlesRequestToDisplay
+            case 51:  // ApproveToDisplay
             case 62:  // SetIdleTimeDetectionExtension
             case 65:  // ReportUserIsActive
             case 68:  // SetAutoSleepDisabled
@@ -279,7 +436,19 @@ public:
             case 120: // SaveCurrentScreenshot
             case 130: // SetRecordVolumeMuted
                 return svc_result::kSuccess;
+            case 50: {  // SetHandlesRequestToDisplay(bool enable)
+                const bool enable = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                if (state_) {
+                    state_->SetHandlesRequestToDisplay(enable);
+                }
+                return svc_result::kSuccess;
+            }
+            case 13: {  // SetFocusHandlingMode(bool notify, bool background, bool suspend)
+                if (state_) state_->UpdateMessageEvent();
+                return svc_result::kSuccess;
+            }
             case 9:   // GetLibraryAppletLaunchableEvent -> CopyHandle
+                if (launchable_event_.writable) launchable_event_.writable->Signal();
                 return ctx.PushCopyHandle(launchable_event_.readable);
             case 40: {  // CreateManagedDisplayLayer -> u64 layer_id
                 ctx.resp.Push<u64>(1);
@@ -321,7 +490,9 @@ public:
                 return svc_result::kSuccess;
             case 91:  // GetAccumulatedSuspendedTickChangedEvent
                 return ctx.PushCopyHandle(suspended_tick_event_.readable);
-            case 230:  // FW 20.0+
+            case 230:  // FW 20.0+ -> u16(0)
+                ctx.resp.Push<u16>(0);
+                return svc_result::kSuccess;
             case 240:  // FW 20.0+
                 return svc_result::kSuccess;
             default:
@@ -330,12 +501,15 @@ public:
     }
 
 private:
+    HorizonServices& services_;
+    std::shared_ptr<AppletLifecycleState> state_;
     KEventPair launchable_event_;
     KEventPair suspended_tick_event_;
 };
 
 class WindowControllerService final : public IService {
 public:
+    explicit WindowControllerService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "IWindowController"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -348,13 +522,20 @@ public:
             case 11:  // ReleaseForegroundRights
             case 12:  // RejectToChangeIntoBackground
                 return svc_result::kSuccess;
-            case 20:  // SetAppletWindowVisibility
+            case 20: {  // SetAppletWindowVisibility(bool visible)
+                const bool visible = ctx.req.ReadArgOr<u8>(0, 1) != 0;
+                services_.SetOverlayWindowVisible(visible);
+                return svc_result::kSuccess;
+            }
             case 21:  // SetAppletGpuTimeSlice
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    HorizonServices& services_;
 };
 
 class AudioControllerService final : public IService {
@@ -393,57 +574,164 @@ public:
         switch (ctx.req.command_id) {
             case 0:   // GetLastForegroundCaptureImage
             case 2:   // GetLastApplicationCaptureImage
-            case 3:   // GetCallerAppletCaptureImage
+            case 3: { // GetCallerAppletCaptureImage
+                FillDarkCaptureBuffer(ctx);
+                return svc_result::kSuccess;
+            }
+            case 5:   // GetLastForegroundCaptureImageEx -> bool was_written
+            case 6:   // GetLastApplicationCaptureImageEx -> bool was_written
+            case 7: { // GetCallerAppletCaptureImageEx -> bool was_written
+                FillDarkCaptureBuffer(ctx);
+                ctx.resp.Push<u8>(1);
+                return svc_result::kSuccess;
+            }
             case 10:  // AcquireLastApplicationCaptureBuffer
             case 12:  // AcquireLastForegroundCaptureBuffer
             case 14:  // AcquireCallerAppletCaptureBuffer
+                return am_result::kNotSupported;
+            case 22:  // AcquireLastApplicationCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
+            case 24:  // AcquireLastForegroundCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
+            case 26:  // AcquireCallerAppletCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
+                ctx.resp.Push<u8>(1);
+                ctx.resp.PushZero(3);
+                ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
             case 8:   // TakeScreenShotOfOwnLayer
             case 11:  // ReleaseLastApplicationCaptureBuffer
             case 13:  // ReleaseLastForegroundCaptureBuffer
             case 15:  // ReleaseCallerAppletCaptureBuffer
+            case 20:  // ClearCaptureBuffer
+            case 23:  // ReleaseLastApplicationCaptureSharedBuffer
+            case 25:  // ReleaseLastForegroundCaptureSharedBuffer
+            case 27:  // ReleaseCallerAppletCaptureSharedBuffer
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
+
+private:
+    static void FillDarkCaptureBuffer(IpcContext& ctx) {
+        const u64 cap = ctx.OutAutoBufferSize(0);
+        if (cap == 0) return;
+        const std::size_t write_sz = static_cast<std::size_t>(std::min<u64>(cap, 1280ULL * 720ULL * 4ULL));
+        std::vector<u8> buf(write_sz, 0);
+        for (std::size_t i = 0; i + 4 <= write_sz; i += 4) {
+            buf[i + 0] = 0x18;
+            buf[i + 1] = 0x1C;
+            buf[i + 2] = 0x24;
+            buf[i + 3] = 0xFF;
+        }
+        ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
+    }
 };
 
 class LibraryAppletAccessorService final : public IService {
 public:
+    struct SharedWaitState {
+        std::mutex mutex;
+        bool started = false;
+        bool completed = false;
+        u32 result = 0;
+        std::deque<std::vector<u8>> out_data;
+        KEventPair state_event;
+        KEventPair out_data_event;
+        KEventPair interactive_out_event;
+        KEventPair exit_req_event;
+
+        SharedWaitState()
+            : state_event(KEventPair::Create(false)),
+              out_data_event(KEventPair::Create(false)),
+              interactive_out_event(KEventPair::Create(false)),
+              exit_req_event(KEventPair::Create(false)) {}
+    };
+
     LibraryAppletAccessorService(HorizonServices& services, u32 applet_id = 0, u32 mode = 0)
         : services_(services),
           applet_id_(applet_id),
           mode_(mode),
-          state_event_(KEventPair::Create(true)),
-          out_data_event_(KEventPair::Create(true)),
-          interactive_out_event_(KEventPair::Create(false)),
-          exit_req_event_(KEventPair::Create(false)) {}
+          wait_(std::make_shared<SharedWaitState>()) {
+        if (!services_.LleLibraryAppletsAvailable()) {
+            wait_->completed = true;
+            if (wait_->state_event.writable) wait_->state_event.writable->Signal();
+            if (wait_->out_data_event.writable) wait_->out_data_event.writable->Signal();
+        }
+    }
 
     const char* Name() const override { return "ILibraryAppletAccessor"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetAppletStateChangedEvent
-                return ctx.PushCopyHandle(state_event_.readable);
-            case 1:  // IsCompleted -> bool
-                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(wait_->state_event.readable);
+            case 1: {  // IsCompleted -> bool
+                std::lock_guard lock(wait_->mutex);
+                ctx.resp.Push<u8>(wait_->completed ? 1 : 0);
                 return svc_result::kSuccess;
+            }
             case 10: {  // Start
                 PendingLibraryAppletRequest req{};
                 req.applet_id = applet_id_;
                 req.mode = mode_;
                 req.in_data_buffers = pushed_in_data_;
+                const bool lle = services_.LleLibraryAppletsAvailable() && applet_id_ != 0;
+                {
+                    std::lock_guard lock(wait_->mutex);
+                    wait_->started = true;
+                    if (lle) {
+                        wait_->completed = false;
+                        wait_->result = 0;
+                        wait_->out_data.clear();
+                        if (wait_->state_event.writable) wait_->state_event.writable->Clear();
+                        if (wait_->out_data_event.writable) wait_->out_data_event.writable->Clear();
+                    } else {
+                        wait_->completed = true;
+                        if (wait_->state_event.writable) wait_->state_event.writable->Signal();
+                        if (wait_->out_data_event.writable) wait_->out_data_event.writable->Signal();
+                    }
+                }
+                if (lle) {
+                    std::weak_ptr<SharedWaitState> weak_wait = wait_;
+                    services_.SetActiveLibraryAppletCompleter(
+                        [weak_wait](u32 res, std::vector<std::vector<u8>> out_bufs) {
+                            auto w = weak_wait.lock();
+                            if (!w) return;
+                            std::lock_guard lock(w->mutex);
+                            w->result = res;
+                            for (auto& b : out_bufs) {
+                                w->out_data.push_back(std::move(b));
+                            }
+                            w->completed = true;
+                            if (!w->out_data.empty() && w->out_data_event.writable) {
+                                w->out_data_event.writable->Signal();
+                            }
+                            if (w->state_event.writable) {
+                                w->state_event.writable->Signal();
+                            }
+                        });
+                }
                 services_.EnqueuePendingLibraryAppletRequest(std::move(req));
-                if (state_event_.writable) state_event_.writable->Signal();
                 return svc_result::kSuccess;
             }
-            case 20:  // RequestExit
-            case 25:  // Terminate
-                if (state_event_.writable) state_event_.writable->Signal();
-                if (exit_req_event_.writable) exit_req_event_.writable->Signal();
+            case 20:    // RequestExit
+            case 25: {  // Terminate
+                bool was_waiting = false;
+                {
+                    std::lock_guard lock(wait_->mutex);
+                    was_waiting = wait_->started && !wait_->completed;
+                    wait_->completed = true;
+                    if (wait_->state_event.writable) wait_->state_event.writable->Signal();
+                    if (wait_->exit_req_event.writable) wait_->exit_req_event.writable->Signal();
+                }
+                if (was_waiting) {
+                    services_.PushHostWindowEvent(HostWindowEvent::TerminateLibraryApplet);
+                }
                 return svc_result::kSuccess;
-            case 30:  // GetResult
+            }
+            case 30: {  // GetResult
+                std::lock_guard lock(wait_->mutex);
+                return Result{wait_->result};
+            }
             case 60:  // PresetLibraryAppletGpuTimeSliceZero
             case 90:  // Cmd90 (20.0.0+)
             case 150: // RequestForAppletToGetForeground
@@ -456,8 +744,22 @@ public:
                 return svc_result::kSuccess;
             }
             case 101: {  // PopOutData -> IStorage
+                {
+                    std::lock_guard lock(wait_->mutex);
+                    if (!wait_->out_data.empty()) {
+                        auto data = std::move(wait_->out_data.front());
+                        wait_->out_data.pop_front();
+                        if (wait_->out_data.empty() && wait_->out_data_event.writable) {
+                            wait_->out_data_event.writable->Clear();
+                        }
+                        return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(data)));
+                    }
+                }
                 if (auto data = services_.PopLibraryAppletOutData()) {
                     return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
+                }
+                if (services_.LleLibraryAppletsAvailable()) {
+                    return am_result::kNoDataInChannel;
                 }
                 // Retail game fallback: return zeroed storage so games without LLE applet active don't stall
                 return ctx.PushInterface(std::make_shared<AppletStorageService>(std::vector<u8>(0x100, 0)));
@@ -475,9 +777,9 @@ public:
                 return am_result::kNoDataInChannel;
             }
             case 105:  // GetPopOutDataEvent
-                return ctx.PushCopyHandle(out_data_event_.readable);
+                return ctx.PushCopyHandle(wait_->out_data_event.readable);
             case 106:  // GetPopInteractiveOutDataEvent
-                return ctx.PushCopyHandle(interactive_out_event_.readable);
+                return ctx.PushCopyHandle(wait_->interactive_out_event.readable);
             case 110:  // NeedsToExitProcess -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -485,7 +787,7 @@ public:
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             case 170:  // GetExitRequestedEvent (22.0.0+)
-                return ctx.PushCopyHandle(exit_req_event_.readable);
+                return ctx.PushCopyHandle(wait_->exit_req_event.readable);
             default:
                 return svc_result::kSuccess;
         }
@@ -496,10 +798,7 @@ private:
     u32 applet_id_ = 0;
     u32 mode_ = 0;
     std::vector<std::vector<u8>> pushed_in_data_;
-    KEventPair state_event_;
-    KEventPair out_data_event_;
-    KEventPair interactive_out_event_;
-    KEventPair exit_req_event_;
+    std::shared_ptr<SharedWaitState> wait_;
 };
 
 class LibraryAppletCreatorService final : public IService {
@@ -600,31 +899,37 @@ private:
 
 class HomeMenuFunctionsService final : public IService {
 public:
-    explicit HomeMenuFunctionsService(HorizonServices& services)
+    HomeMenuFunctionsService(HorizonServices& services, std::shared_ptr<AppletLifecycleState> state)
         : services_(services),
-          general_channel_event_(KEventPair::Create(false)) {}
+          state_(std::move(state)) {}
 
     const char* Name() const override { return "IHomeMenuFunctions"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 10:  // RequestToGetForeground
+                if (state_) state_->RequestForeground();
+                services_.PushHostWindowEvent(HostWindowEvent::RequestHomeMenuForeground);
+                return svc_result::kSuccess;
             case 11:  // LockForeground
+                if (state_) state_->NotifyReturnedToForeground();
+                services_.PushHostWindowEvent(HostWindowEvent::RequestHomeMenuForeground);
+                return svc_result::kSuccess;
             case 12:  // UnlockForeground
                 return svc_result::kSuccess;
             case 20: {  // PopFromGeneralChannel -> IStorage
-                if (general_channel_.empty()) {
+                if (state_->general_channel.empty()) {
                     return am_result::kNoDataInChannel;
                 }
-                auto data = std::move(general_channel_.front());
-                general_channel_.pop_front();
-                if (general_channel_.empty() && general_channel_event_.writable) {
-                    general_channel_event_.writable->Clear();
+                auto data = std::move(state_->general_channel.front());
+                state_->general_channel.pop_front();
+                if (state_->general_channel.empty() && state_->general_channel_event.writable) {
+                    state_->general_channel_event.writable->Clear();
                 }
                 return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(data)));
             }
             case 21: {  // GetPopFromGeneralChannelEvent -> CopyHandle
-                return ctx.PushCopyHandle(general_channel_event_.readable);
+                return ctx.PushCopyHandle(state_->general_channel_event.readable);
             }
             case 30:    // GetHomeButtonWriterLockAccessor
             case 31: {  // GetWriterLockAccessorEx
@@ -677,8 +982,7 @@ public:
 
 private:
     HorizonServices& services_;
-    KEventPair general_channel_event_;
-    std::deque<std::vector<u8>> general_channel_;
+    std::shared_ptr<AppletLifecycleState> state_;
     u32 last_exit_reason_ = 0;
 };
 
@@ -721,35 +1025,67 @@ private:
 
 class ApplicationAccessorService final : public IService {
 public:
-    ApplicationAccessorService(HorizonServices& services, u64 title_id)
+    struct SharedAppState {
+        KEventPair state_event;
+        std::atomic<bool> completed{false};
+        SharedAppState() : state_event(KEventPair::Create(false)) {}
+    };
+
+    ApplicationAccessorService(HorizonServices& services, u64 title_id, bool from_floating = false)
         : services_(services),
           title_id_(title_id),
-          state_event_(KEventPair::Create(false)) {}
+          from_floating_(from_floating),
+          app_state_(std::make_shared<SharedAppState>()) {
+        std::weak_ptr<SharedAppState> weak_state = app_state_;
+        services_.RegisterApplicationExitSink([weak_state]() -> bool {
+            auto st = weak_state.lock();
+            if (!st) return false;
+            st->completed.store(true, std::memory_order_release);
+            if (st->state_event.writable) st->state_event.writable->Signal();
+            return true;
+        });
+    }
 
     const char* Name() const override { return "IApplicationAccessor"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetAppletStateChangedEvent -> CopyHandle
-                return ctx.PushCopyHandle(state_event_.readable);
+                return ctx.PushCopyHandle(app_state_->state_event.readable);
             case 1:  // IsCompleted -> bool
-                ctx.resp.Push<u8>(completed_ ? 1 : 0);
+                ctx.resp.Push<u8>(app_state_->completed.load(std::memory_order_acquire) ? 1 : 0);
                 return svc_result::kSuccess;
             case 10: {  // Start
                 started_ = true;
-                if (title_id_ != 0) {
+                app_state_->completed.store(false, std::memory_order_release);
+                if (app_state_->state_event.writable) app_state_->state_event.writable->Clear();
+                if (title_id_ != 0 && !from_floating_) {
                     services_.SetRequestedLaunchTitleId(title_id_);
                 }
                 return svc_result::kSuccess;
             }
             case 20:    // RequestExit
             case 25: {  // Terminate
-                completed_ = true;
-                if (state_event_.writable) state_event_.writable->Signal();
+                app_state_->completed.store(true, std::memory_order_release);
+                if (app_state_->state_event.writable) app_state_->state_event.writable->Signal();
+                services_.PushHostWindowEvent(HostWindowEvent::TerminateApplication);
                 return svc_result::kSuccess;
             }
-            case 30:   // GetResult
             case 101:  // RequestForApplicationToGetForeground
+                if (from_floating_ && !initial_floating_fg_handled_) {
+                    // On initial attachment of a game already launched externally (Open File / VGC),
+                    // qlaunch calls Start + RequestForApplicationToGetForeground during boot.
+                    // Keep qlaunch in foreground (user pressed HOME to open it) by bouncing it
+                    // through ChangeIntoBackground -> DetectShortPressingHomeButton so its internal
+                    // state machine treats the floating app as paused in the background.
+                    initial_floating_fg_handled_ = true;
+                    services_.PushAppletMessage(0x02u);  // ChangeIntoBackground
+                    services_.PushAppletMessage(20u);    // DetectShortPressingHomeButton
+                    return svc_result::kSuccess;
+                }
+                services_.PushHostWindowEvent(HostWindowEvent::RequestApplicationForeground);
+                return svc_result::kSuccess;
+            case 30:   // GetResult
             case 110:  // TerminateAllLibraryApplets
             case 121:  // PushLaunchParameter
             case 130:  // SetUsers
@@ -803,9 +1139,10 @@ public:
 private:
     HorizonServices& services_;
     u64 title_id_ = 0;
-    KEventPair state_event_;
+    bool from_floating_ = false;
+    bool initial_floating_fg_handled_ = false;
+    std::shared_ptr<SharedAppState> app_state_;
     bool started_ = false;
-    bool completed_ = false;
 };
 
 class ApplicationCreatorService final : public IService {
@@ -818,7 +1155,7 @@ public:
             case 0: {  // CreateApplication(u64 title_id) -> IApplicationAccessor
                 u64 tid = ctx.req.ReadArgOr<u64>(0, 0);
                 if (tid != 0) {
-                    services_.SetRequestedLaunchTitleId(tid);
+                    services_.MarkApplicationAttached(tid);
                 }
                 return ctx.PushInterface(std::make_shared<ApplicationAccessorService>(services_, tid));
             }
@@ -830,7 +1167,12 @@ public:
                 return ctx.PushInterface(std::make_shared<ApplicationAccessorService>(services_, tid));
             }
             case 100: {  // PopFloatingApplicationForDevelopment -> IApplicationAccessor
-                return am_result::kNoDataInChannel;
+                u64 tid = services_.ConsumeFloatingApplicationId();
+                if (tid == 0) {
+                    return am_result::kNoDataInChannel;
+                }
+                services_.MarkApplicationAttached(tid);
+                return ctx.PushInterface(std::make_shared<ApplicationAccessorService>(services_, tid, true));
             }
             default:
                 return svc_result::kSuccess;
@@ -882,7 +1224,12 @@ public:
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
             case 300: {  // GetCurrentApplicationId -> u64
-                ctx.resp.Push<u64>(services_.RequestedLaunchTitleId());
+                const u64 running = services_.RunningApplicationId();
+                ctx.resp.Push<u64>(running != 0 ? running : services_.RequestedLaunchTitleId());
+                return svc_result::kSuccess;
+            }
+            case 310: {  // IsSystemAppletHomeMenu (FW 19.0+) -> bool
+                ctx.resp.Push<u8>(services_.EffectiveSystemAppletKind() == 0x03u ? 1 : 0);
                 return svc_result::kSuccess;
             }
             case 350: {  // FW 20.0+ -> u16(0)
@@ -935,6 +1282,7 @@ public:
             }
             case 10: {  // ExitProcessAndReturn
                 services_.SetLibraryAppletExitRequested(true);
+                services_.PushHostWindowEvent(HostWindowEvent::AppletExited);
                 return svc_result::kSuccess;
             }
             case 11: {  // GetLibraryAppletInfo -> LibraryAppletInfo (8 bytes)
@@ -957,8 +1305,8 @@ public:
             }
             case 14: {  // GetCallerAppletIdentityInfo -> AppletIdentityInfo (16 bytes)
                 AppletIdentityInfo info{};
-                info.applet_id = 3;  // SystemAppletMenu (qlaunch)
-                info.application_id = 0x0100000000001000ULL;
+                info.applet_id = services_.CallerAppletId();
+                info.application_id = services_.CallerProgramId();
                 ctx.resp.Push(info);
                 return svc_result::kSuccess;
             }
@@ -978,14 +1326,14 @@ public:
             }
             case 17: {  // GetCallerStackInfo -> (i32 count, OutAutoBuffer AppletIdentityInfo[])
                 AppletIdentityInfo caller{};
-                caller.applet_id = 3;
-                caller.application_id = 0x0100000000001000ULL;
+                caller.applet_id = services_.CallerAppletId();
+                caller.application_id = services_.CallerProgramId();
                 ctx.WriteOutAutoBuffer(&caller, sizeof(caller), 0);
                 ctx.resp.Push<i32>(1);
                 return svc_result::kSuccess;
             }
             case 18: {  // GetNextReturnDestinationAppletId -> u32
-                ctx.resp.Push<u32>(3);  // SystemAppletMenu
+                ctx.resp.Push<u32>(services_.CallerAppletId());
                 return svc_result::kSuccess;
             }
             case 19: {  // GetDesirableKeyboardLayout -> u32
@@ -1029,6 +1377,7 @@ public:
             }
             case 80: {  // RequestExitToSelf
                 services_.SetLibraryAppletExitRequested(true);
+                services_.PushHostWindowEvent(HostWindowEvent::AppletExited);
                 return svc_result::kSuccess;
             }
             case 110: {  // GetMainAppletAvailableUsers -> (u8 is_valid, i32 count, OutAutoBuffer Uid[])
@@ -1054,7 +1403,8 @@ public:
         : services_(services),
           gpu_err_event_(KEventPair::Create(false)),
           friend_inv_event_(KEventPair::Create(false)),
-          notif_event_(KEventPair::Create(false)) {}
+          notif_event_(KEventPair::Create(false)),
+          health_warning_event_(KEventPair::Create(true)) {}
 
     const char* Name() const override { return "IApplicationFunctions"; }
 
@@ -1126,6 +1476,8 @@ public:
                 return ctx.PushCopyHandle(friend_inv_event_.readable);
             case 150:  // GetNotificationStorageChannelEvent
                 return ctx.PushCopyHandle(notif_event_.readable);
+            case 160:  // GetHealthWarningDisappearedSystemEvent
+                return ctx.PushCopyHandle(health_warning_event_.readable);
             default:
                 return svc_result::kSuccess;
         }
@@ -1136,6 +1488,7 @@ private:
     KEventPair gpu_err_event_;
     KEventPair friend_inv_event_;
     KEventPair notif_event_;
+    KEventPair health_warning_event_;
 };
 
 class DebugFunctionsService final : public IService {
@@ -1146,20 +1499,79 @@ public:
 
 class OverlayFunctionsService final : public IService {
 public:
+    explicit OverlayFunctionsService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "IOverlayFunctions"; }
-    Result HandleCommand(IpcContext&) override { return svc_result::kSuccess; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // BeginToWatchShortHomeButtonMessage
+                services_.SetOverlayWatchingShortHome(true);
+                return svc_result::kSuccess;
+            case 1:  // EndToWatchShortHomeButtonMessage
+                services_.SetOverlayWatchingShortHome(false);
+                return svc_result::kSuccess;
+            case 2: {  // GetApplicationIdForLogo -> u64
+                ctx.resp.Push<u64>(ActiveMainApplicationId(services_, ctx.kernel));
+                return svc_result::kSuccess;
+            }
+            case 4:   // SetAutoSleepTimeAndDimmingTimeEnabled
+            case 5:   // TerminateApplicationAndSetReason
+            case 6:   // SetScreenShotPermissionGlobally
+            case 10:  // StartShutdownSequenceForOverlay
+            case 11:  // StartRebootSequenceForOverlay
+            case 30:  // SetHealthWarningShowingState
+            case 50:  // SetGpuTimeSliceBoostForApplication
+            case 60:  // Unknown60
+            case 70:  // Unknown70
+            case 90:  // SetRequiresGpuResourceUse
+                return svc_result::kSuccess;
+            case 20: {  // SetHandlingHomeButtonShortPressedEnabled(bool enabled)
+                const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetOverlayWatchingShortHome(enabled);
+                return svc_result::kSuccess;
+            }
+            case 21: {  // SetHandlingTouchScreenInputEnabled(bool enabled)
+                const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetOverlayHandlingTouch(enabled);
+                return svc_result::kSuccess;
+            }
+            case 31: {  // IsHealthWarningRequired -> bool
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
 };
+
+void BindLifecycleToServices(HorizonServices& services, const std::shared_ptr<AppletLifecycleState>& state) {
+    std::weak_ptr<AppletLifecycleState> weak_state = state;
+    services.RegisterAppletMessageSink([weak_state](u32 msg) -> bool {
+        auto st = weak_state.lock();
+        if (!st) return false;
+        st->PushMessage(msg);
+        return true;
+    });
+}
 
 class ApplicationProxyService final : public IService {
 public:
-    explicit ApplicationProxyService(HorizonServices& services) : services_(services) {}
+    explicit ApplicationProxyService(HorizonServices& services)
+        : services_(services),
+          state_(std::make_shared<AppletLifecycleState>(true)) {
+        BindLifecycleToServices(services_, state_);
+    }
     const char* Name() const override { return "IApplicationProxy"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_));
-            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>());
-            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>());
+            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_, state_));
+            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
+            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
             case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
@@ -1171,23 +1583,32 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AppletLifecycleState> state_;
 };
 
 class SystemAppletProxyService final : public IService {
 public:
-    explicit SystemAppletProxyService(HorizonServices& services) : services_(services) {}
+    explicit SystemAppletProxyService(HorizonServices& services)
+        : services_(services),
+          state_(std::make_shared<AppletLifecycleState>(false)) {
+        BindLifecycleToServices(services_, state_);
+        if (services_.FloatingApplicationId() != 0ULL) {
+            // Game was launched externally (Open File / VGC card) before Home Menu booted.
+            state_->PushMessage(60u);  // AppletMessage::FloatingApplicationDetected
+        }
+    }
     const char* Name() const override { return "ISystemAppletProxy"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_));
-            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>());
-            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>());
+            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_, state_));
+            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
+            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
             case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
-            case 20:   return ctx.PushInterface(std::make_shared<HomeMenuFunctionsService>(services_));
+            case 20:   return ctx.PushInterface(std::make_shared<HomeMenuFunctionsService>(services_, state_));
             case 21:   return ctx.PushInterface(std::make_shared<GlobalStateControllerService>());
             case 22:   return ctx.PushInterface(std::make_shared<ApplicationCreatorService>(services_));
             case 23:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
@@ -1198,26 +1619,31 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AppletLifecycleState> state_;
 };
 
 class LibraryAppletProxyService final : public IService {
 public:
-    explicit LibraryAppletProxyService(HorizonServices& services) : services_(services) {}
+    explicit LibraryAppletProxyService(HorizonServices& services)
+        : services_(services),
+          state_(std::make_shared<AppletLifecycleState>(false)) {
+        BindLifecycleToServices(services_, state_);
+    }
     const char* Name() const override { return "ILibraryAppletProxy"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_));
-            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>());
-            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>());
+            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_, state_));
+            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
+            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
             case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<LibraryAppletSelfAccessorService>(services_));
-            case 21:
-            case 22:
-            case 23:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
+            case 21:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
+            case 22:   return ctx.PushInterface(std::make_shared<HomeMenuFunctionsService>(services_, state_));
+            case 23:   return ctx.PushInterface(std::make_shared<GlobalStateControllerService>());
             case 1000: return ctx.PushInterface(std::make_shared<DebugFunctionsService>());
             default:   return sf_result::kUnknownCommandId;
         }
@@ -1225,25 +1651,30 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AppletLifecycleState> state_;
 };
 
 class OverlayAppletProxyService final : public IService {
 public:
-    explicit OverlayAppletProxyService(HorizonServices& services) : services_(services) {}
+    explicit OverlayAppletProxyService(HorizonServices& services)
+        : services_(services),
+          state_(std::make_shared<AppletLifecycleState>(false)) {
+        BindLifecycleToServices(services_, state_);
+    }
     const char* Name() const override { return "IOverlayAppletProxy"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_));
-            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>());
-            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>());
+            case 0:    return ctx.PushInterface(std::make_shared<CommonStateGetterService>(services_, state_));
+            case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
+            case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
             case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
-            case 20:   return ctx.PushInterface(std::make_shared<OverlayFunctionsService>());
-            case 21:
-            case 23:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
+            case 20:   return ctx.PushInterface(std::make_shared<OverlayFunctionsService>(services_));
+            case 21:   return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
+            case 23:   return ctx.PushInterface(std::make_shared<GlobalStateControllerService>());
             case 1000: return ctx.PushInterface(std::make_shared<DebugFunctionsService>());
             default:   return sf_result::kUnknownCommandId;
         }
@@ -1251,6 +1682,7 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AppletLifecycleState> state_;
 };
 
 class AppletOEService final : public IService {

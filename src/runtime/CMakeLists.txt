@@ -17,6 +17,7 @@ add_library(wasmnx_runtime STATIC
     services/am.cpp
     services/apm_set_time_acc.cpp
     services/audren.cpp
+    services/icon_resize.cpp
     services/lm_nvdrv_misc.cpp
     services/system_applets.cpp
 )
@@ -24,6 +25,7 @@ add_library(wasmnx_runtime STATIC
 target_compile_features(wasmnx_runtime PUBLIC cxx_std_20)
 target_include_directories(wasmnx_runtime PUBLIC
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/third_party
 )
 target_link_libraries(wasmnx_runtime PUBLIC dynarmic_a64_ir)
 if(TARGET wasmnx_audio)

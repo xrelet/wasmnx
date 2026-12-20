@@ -56,10 +56,8 @@ void Filter(Block& samples, const Filters& filters, Histories& history) {
             continue;
         }
         // Horizon stores the feedback coefficients with the sign already applied.
-        constexpr float scale = 1.0f / 16384;
-        const float a0 = p.numerator[0] * scale, a1 = p.numerator[1] * scale;
-        const float a2 = p.numerator[2] * scale;
-        const float b1 = p.denominator[0] * scale, b2 = p.denominator[1] * scale;
+        const float a0 = p.a0, a1 = p.a1, a2 = p.a2;
+        const float b1 = p.b1, b2 = p.b2;
         for (auto& sample : samples) {
             const float out = Clean(a0 * sample + a1 * h.x1 + a2 * h.x2 + b1 * h.y1 + b2 * h.y2);
             h = {sample, h.x1, out, h.y1};

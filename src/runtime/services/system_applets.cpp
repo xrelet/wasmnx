@@ -1,4 +1,5 @@
 #include "runtime/services/services.hpp"
+#include "runtime/services/icon_resize.hpp"
 
 #include <algorithm>
 #include <array>
@@ -83,8 +84,11 @@ struct NsApplicationRecord {
 };
 static_assert(sizeof(NsApplicationRecord) == 0x18);
 
-constexpr u32 kAppViewFlagsVgcInserted = 0x401f17u;
-constexpr u32 kAppViewFlagsVgcEjected  = 0x001f07u;
+// FW 20.0+ ApplicationView.flags (+0x0C) bits verified from qlaunch 23.6.0:
+//   bit 25 (0x02000000): IsVirtualGameCardInserted -> solid blue VGC badge (frame 0)
+//   bits 26..27 (0x0C000000): VirtualGameCardMode=1 (VGC-managed) -> hollow VGC badge (frame 1) when bit 25=0, bit 22=0, bit 21=0, bit 4=1
+constexpr u32 kAppViewFlagsVgcInserted = 0x0E401F17u;
+constexpr u32 kAppViewFlagsVgcEjected  = 0x0C001F17u;
 
 struct NsApplicationViewV19 {
     u64 application_id = 0;         // 0x00
@@ -105,10 +109,10 @@ struct NsApplicationViewV20 {
     u64 application_id = 0;         // 0x00
     u32 version = 0x70000;          // 0x08
     u32 flags = kAppViewFlagsVgcInserted;  // 0x0C
-    u32 unk = 0;                    // 0x10
-    u32 pad = 0;                    // 0x14
-    u8 download_state[0x20]{};      // 0x18
-    u8 download_progress[0x20]{};   // 0x38
+    u8 download_state[0x20]{};      // 0x10..0x2F
+    u8 download_progress[0x20]{};   // 0x30..0x4F
+    u8 control_data_revision = 0;   // 0x50 (FW 20.0+ icon/control revision byte)
+    u8 tail_pad[7]{};               // 0x51..0x57
 };
 static_assert(sizeof(NsApplicationViewV20) == 0x58);
 
@@ -209,9 +213,19 @@ Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u
         return ns_result::kControlDataNotFound;
     }
 
+    const std::vector<u8>* icon_to_write = &entry->icon_jpeg;
+    if (flag1 == 1 && !entry->icon_jpeg.empty()) {
+        if (entry->icon_jpeg_174.empty()) {
+            entry->icon_jpeg_174 = ResizeIconJpegTo174(entry->icon_jpeg);
+        }
+        if (!entry->icon_jpeg_174.empty()) {
+            icon_to_write = &entry->icon_jpeg_174;
+        }
+    }
+
     const u64 out_cap = ctx.OutAutoBufferSize(0);
     std::vector<u8> payload;
-    payload.reserve(0x4000 + entry->icon_jpeg.size());
+    payload.reserve(0x4000 + icon_to_write->size());
 
     if (entry->nacp_raw.size() == 0x4000) {
         payload.insert(payload.end(), entry->nacp_raw.begin(), entry->nacp_raw.end());
@@ -219,8 +233,8 @@ Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u
         auto nacp = HorizonServices::BuildDefaultNacp(entry->name, entry->author, entry->display_version, entry->title_id);
         payload.insert(payload.end(), nacp.begin(), nacp.end());
     }
-    if (!entry->icon_jpeg.empty()) {
-        payload.insert(payload.end(), entry->icon_jpeg.begin(), entry->icon_jpeg.end());
+    if (!icon_to_write->empty()) {
+        payload.insert(payload.end(), icon_to_write->begin(), icon_to_write->end());
     }
 
     const std::size_t to_write = static_cast<std::size_t>(std::min<u64>(out_cap, payload.size()));
@@ -362,7 +376,14 @@ public:
                         u64 tid = 0;
                         std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
                         const InstalledTitleEntry* entry = services_.FindTitle(tid);
-                        if (entry && entry->nacp_raw.size() >= 0x300) {
+                        if (entry && entry->nacp_raw.size() >= 0x4000 && entry->nacp_raw[0x3215] == 1u) {
+                            std::array<u8, 0x300> title_entry{};
+                            const std::size_t nlen = std::min<std::size_t>(entry->name.size(), 0x1FFu);
+                            const std::size_t alen = std::min<std::size_t>(entry->author.size(), 0xFFu);
+                            if (nlen > 0) std::memcpy(title_entry.data(), entry->name.data(), nlen);
+                            if (alen > 0) std::memcpy(title_entry.data() + 0x200u, entry->author.data(), alen);
+                            tmem->WriteHost(off, title_entry.data(), title_entry.size());
+                        } else if (entry && entry->nacp_raw.size() >= 0x300) {
                             tmem->WriteHost(off, entry->nacp_raw.data(), 0x300);
                         } else {
                             tmem->WriteHost(off, blank.data(), blank.size());
@@ -797,6 +818,7 @@ private:
             if (!views.empty()) {
                 ctx.WriteOutAutoBuffer(views.data(), views.size() * sizeof(NsApplicationViewWithPromotionInfoV20), 0);
             }
+            ctx.resp.Push<u32>(static_cast<u32>(n));
         }
         return svc_result::kSuccess;
     }
@@ -1240,6 +1262,7 @@ public:
             case 308:  // ApplyNpadSystemCommonPolicyFull
             case 311:  // SetNpadPlayerLedBlinkingDevice
             case 312:  // SetSupportedNpadStyleSetAll
+            case 322:  // SetNpadSystemExtStateEnabled
             case 500:  // SetAppletResourceUserId
             case 501:  // RegisterAppletResourceUserId
             case 502:  // UnregisterAppletResourceUserId
@@ -1291,9 +1314,6 @@ public:
             case 703:  // GetUniquePadIds
             case 1004: // GetUniquePads
                 write_unique_pad();
-                return svc_result::kSuccess;
-            case 322:  // GetIrSensorState -> u32
-                ctx.resp.Push<u32>(0);
                 return svc_result::kSuccess;
             case 323:  // GetXcdHandleForNpadWithIrSensor -> u64
                 ctx.resp.Push<u64>(0);
@@ -1594,6 +1614,78 @@ public:
     }
 };
 
+class BcatDeliveryCacheProgressService final : public IService {
+public:
+    BcatDeliveryCacheProgressService() : event_(KEventPair::Create(true)) {}
+    const char* Name() const override { return "IDeliveryCacheProgressService"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetEvent -> CopyHandle
+                return ctx.PushCopyHandle(event_.readable);
+            case 1: {  // GetImpl -> OutLargeData<DeliveryCacheProgressImpl> (0x200 bytes)
+                std::array<u8, 0x200> impl{};
+                const i32 status_done = 9;  // DeliveryCacheProgressStatus::Done
+                std::memcpy(impl.data(), &status_done, sizeof(status_done));
+                ctx.WriteOutAutoBuffer(impl.data(), impl.size(), 0);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair event_;
+};
+
+class BcatManagerSubService final : public IService {
+public:
+    explicit BcatManagerSubService(const char* name) : name_(name) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        if (std::string_view(name_) == "IDeliveryCacheStorageService") {
+            switch (ctx.req.command_id) {
+                case 0:  // CreateFileService
+                    return ctx.PushInterface(std::make_shared<StubSubService>("IDeliveryCacheFileService"));
+                case 1:  // CreateDirectoryService
+                    return ctx.PushInterface(std::make_shared<StubSubService>("IDeliveryCacheDirectoryService"));
+                case 10:  // EnumerateDeliveryCacheDirectory -> i32 count = 0
+                    ctx.resp.Push<i32>(0);
+                    return svc_result::kSuccess;
+                default:
+                    return svc_result::kSuccess;
+            }
+        }
+        // IBcatService
+        switch (ctx.req.command_id) {
+            case 10100:  // RequestSyncDeliveryCache
+            case 10101:  // RequestSyncDeliveryCacheWithDirectoryName
+            case 20100:  // RequestSyncDeliveryCacheWithApplicationId
+            case 20101:  // RequestSyncDeliveryCacheWithApplicationIdAndDirectoryName
+            case 20300:  // GetDeliveryCacheStorageUpdateNotifier
+            case 20301:  // RequestSuspendDeliveryTask -> IDeliveryCacheProgressService
+                return ctx.PushInterface(std::make_shared<BcatDeliveryCacheProgressService>());
+            case 90100:  // GetDeliveryTaskList
+            case 90101:  // GetDeliveryTaskListForSystem
+            case 90200:  // GetDeliveryList
+            case 90300:  // GetPushNotificationLog
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 90301:  // GetDeliveryCacheStorageUsage -> (u64, u64)
+                ctx.resp.Push<u64>(0);
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+};
+
 class BcatServiceCreator final : public IService {
 public:
     const char* Name() const override { return "bcat:m"; }
@@ -1601,10 +1693,10 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // CreateBcatService
-                return ctx.PushInterface(std::make_shared<StubSubService>("IBcatService"));
+                return ctx.PushInterface(std::make_shared<BcatManagerSubService>("IBcatService"));
             case 1:  // CreateDeliveryCacheStorageService
             case 2:  // CreateDeliveryCacheStorageServiceWithApplicationId
-                return ctx.PushInterface(std::make_shared<StubSubService>("IDeliveryCacheStorageService"));
+                return ctx.PushInterface(std::make_shared<BcatManagerSubService>("IDeliveryCacheStorageService"));
             default:
                 return svc_result::kSuccess;
         }
@@ -1646,7 +1738,7 @@ public:
                 return ctx.PushCopyHandle(event_.readable);
             case 5:   // GetNativeHandleHolder / GetCurrentTransferTaskEventHolder -> INativeHandleHolder
             case 9:   // GetNativeHandleHolder -> INativeHandleHolder (cmd 0 -> CopyHandle)
-                return ctx.PushInterface(std::make_shared<EventHolderSubService>("olsc::INativeHandleHolder"));
+                return ctx.PushInterface(std::make_shared<EventHolderSubService>("olsc::INativeHandleHolder", true));
             default:
                 return svc_result::kSuccess;
         }
@@ -1740,11 +1832,17 @@ public:
             case 0:   // StartGamepadPairing
             case 1:   // CancelGamepadPairing
             case 2:   // ClearGamepadPairingDatabase
+                return svc_result::kSuccess;
             case 4:   // EnableRadio
+                radio_enabled_ = true;
+                return svc_result::kSuccess;
             case 5:   // DisableRadio
+                radio_enabled_ = false;
+                return svc_result::kSuccess;
+            case 6:   // IsRadioEnabled -> bool (true = Bluetooth ON, Airplane Mode OFF)
+                ctx.resp.Push<u8>(radio_enabled_ ? 1u : 0u);
                 return svc_result::kSuccess;
             case 3:   // GetPairedGamepadCount -> u8(0)
-            case 6:   // IsRadioEnabled -> bool(false)
             case 9:   // IsGamepadPairingStarted -> bool(false)
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
@@ -1764,6 +1862,7 @@ public:
 private:
     KEventPair radio_event_;
     KEventPair pairing_event_;
+    bool radio_enabled_ = true;
 };
 
 class BtmSystemService final : public IService {
@@ -1906,6 +2005,14 @@ public:
             case 404:  // Nfc ListDevices -> i32 count = 0
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
+            case 3:    // IsNfcEnabledOld -> bool (true = Airplane Mode OFF)
+            case 403:  // IsNfcEnabled -> bool (true = Airplane Mode OFF)
+                ctx.resp.Push<u8>(nfc_enabled_ ? 1u : 0u);
+                return svc_result::kSuccess;
+            case 100:  // SetNfcEnabledOld(bool)
+            case 500:  // SetNfcEnabled(bool)
+                nfc_enabled_ = (ctx.req.ReadArgOr<u8>(0, 1) != 0);
+                return svc_result::kSuccess;
             case 17:   // AttachActivateEvent
             case 18:   // AttachDeactivateEvent
             case 19:   // AttachAvailabilityChangeEvent
@@ -1923,6 +2030,7 @@ public:
 private:
     const char* name_;
     KEventPair event_;
+    bool nfc_enabled_ = true;
 };
 
 class NfcNfpManagerService final : public IService {
@@ -1987,18 +2095,37 @@ public:
             case 4:  // IsTargetMute -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
+            case 5:  // SetTargetMute
+                return svc_result::kSuccess;
             case 6:  // IsTargetConnected -> bool
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             case 8:  // GetDefaultTarget -> i32
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
-            case 15: // GetAudioOutputMode -> i32 (1 = Stereo)
+            case 9:  // GetAudioOutputMode -> i32 (1 = Stereo)
+            case 13: // GetOutputModeSetting -> i32 (1 = Stereo)
                 ctx.resp.Push<i32>(1);
                 return svc_result::kSuccess;
-            case 17: // AcquireTargetNotification -> CopyHandle
+            case 10: // SetAudioOutputMode
+            case 11: // SetForceMutePolicy
+            case 14: // SetOutputModeSetting
+            case 15: // SetOutputTarget
+            case 17: // SetHeadphoneOutputLevelMode
+            case 22: // NotifyHeadphoneVolumeWarningDisplayedEvent
+            case 30: // SetSpeakerAutoMuteEnabled
+                return svc_result::kSuccess;
+            case 12: // GetForceMutePolicy -> i32 (0 = Disable)
+            case 18: // GetHeadphoneOutputLevelMode -> i32 (0 = Normal)
+            case 32: // GetActiveOutputTarget -> i32 (0 = BuiltInSpeaker)
+                ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 31: // IsSpeakerAutoMuteEnabled -> bool (false)
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            case 34: // AcquireTargetNotification -> CopyHandle
                 return ctx.PushCopyHandle(target_notif_event_.readable);
-            case 5000: // FW 18+/20+ OpenAudioController -> IAudioController
+            case 5000: // FW 19+/20+ OpenAudioController -> IAudioController
                 return ctx.PushInterface(std::make_shared<AudCtlService>());
             default:
                 return svc_result::kSuccess;
@@ -2136,6 +2263,44 @@ public:
     }
 };
 
+class OvlnReceiverSubService final : public IService {
+public:
+    OvlnReceiverSubService() : receive_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "ovln::IReceiver"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // AddSource
+            case 1:  // RemoveSource
+                return svc_result::kSuccess;
+            case 2:  // GetReceiveEventHandle -> CopyHandle
+                return ctx.PushCopyHandle(receive_event_.readable);
+            case 3:  // Receive -> NoMessages
+            case 4:  // ReceiveWithTick -> NoMessages
+                return Result{136, 200};
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair receive_event_;
+};
+
+class OvlnReceiverService final : public IService {
+public:
+    const char* Name() const override { return "ovln:rcv"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // OpenReceiver -> IReceiver
+                return ctx.PushInterface(std::make_shared<OvlnReceiverSubService>());
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
 class SfdnsresService final : public IService {
 public:
     const char* Name() const override { return "sfdnsres"; }
@@ -2164,6 +2329,22 @@ public:
 }  // namespace
 
 void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& services) {
+    // Retail Application SAC user-tier services (safe for all profiles; prevents 0x1015 SM::NotAllowed in Unity/indie games)
+    kernel.RegisterService("psm",      []() { return std::make_shared<PsmServerService>(); });
+    kernel.RegisterService("sfdnsres", []() { return std::make_shared<SfdnsresService>(); });
+    kernel.RegisterService("irs",      [&kernel]() { return std::make_shared<IrSensorServerService>(kernel); });
+    kernel.RegisterService("fatal:u",  []() { return std::make_shared<FatalUserService>(); });
+    kernel.RegisterService("ngc:u",    []() { return std::make_shared<NgcService>(); });
+    kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
+    kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
+    kernel.RegisterService("nsd:u",    [&services]() { return std::make_shared<NsdManagerService>(services); });
+    kernel.RegisterService("stpl:u",   []() { return std::make_shared<StubSubService>("stpl:u"); });
+    kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
+    kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
+    kernel.RegisterService("ldn:u",    []() { return std::make_shared<LdnCreatorService>("ldn:u"); });
+    kernel.RegisterService("nfc:user", []() { return std::make_shared<NfcNfpManagerService>("nfc:user"); });
+    kernel.RegisterService("nfp:user", []() { return std::make_shared<NfcNfpManagerService>("nfp:user"); });
+
     // CRITICAL: Only unlock privileged System Applet services under ServiceProfile::SystemApplet!
     if (!services.AllowSystemAppletServices()) {
         return;
@@ -2176,7 +2357,6 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
     kernel.RegisterService("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
     kernel.RegisterService("hid:sys", []() { return std::make_shared<HidSystemServerService>(); });
-    kernel.RegisterService("psm",     []() { return std::make_shared<PsmServerService>(); });
     kernel.RegisterService("lbl",     []() { return std::make_shared<LblControllerService>(); });
 
     // Remaining qlaunch / swkbd / miiEdit SAC services
@@ -2192,24 +2372,19 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("nim:shp",  []() { return std::make_shared<NimShopService>(); });
     kernel.RegisterService("olsc:s",   []() { return std::make_shared<OlscSystemService>(); });
     kernel.RegisterService("ovln:snd", []() { return std::make_shared<OvlnSenderService>(); });
+    kernel.RegisterService("ovln:rcv", []() { return std::make_shared<OvlnReceiverService>(); });
     kernel.RegisterService("npns:s",   []() { return std::make_shared<NpnsSystemService>(); });
+    kernel.RegisterService("npns:u",   []() { return std::make_shared<NpnsSystemService>(); });
     kernel.RegisterService("btm:sys",  []() { return std::make_shared<BtmSystemService>(); });
-    kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("erpt:r",   []() { return std::make_shared<ErptReportSessionService>(); });
-    kernel.RegisterService("fatal:u",  []() { return std::make_shared<FatalUserService>(); });
-    kernel.RegisterService("ngc:u",    []() { return std::make_shared<NgcService>(); });
     kernel.RegisterService("ngct:s",   []() { return std::make_shared<NgctService>("ngct:s"); });
-    kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
     kernel.RegisterService("ldn:m",    []() { return std::make_shared<LdnCreatorService>("ldn:m"); });
     kernel.RegisterService("ldn:s",    []() { return std::make_shared<LdnCreatorService>("ldn:s"); });
     kernel.RegisterService("lp2p:m",   []() { return std::make_shared<LdnCreatorService>("lp2p:m"); });
     kernel.RegisterService("nfc:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfc:sys"); });
     kernel.RegisterService("nfp:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfp:sys"); });
-    kernel.RegisterService("irs",      [&kernel]() { return std::make_shared<IrSensorServerService>(kernel); });
     kernel.RegisterService("audctl",   []() { return std::make_shared<AudCtlService>(); });
-    kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
     kernel.RegisterService("ntc",      []() { return std::make_shared<NtcStaticService>(); });
-    kernel.RegisterService("nsd:u",    [&services]() { return std::make_shared<NsdManagerService>(services); });
     kernel.RegisterService("htc",      []() { return std::make_shared<StubSubService>("htc"); });
     kernel.RegisterService("htc:tenv", []() { return std::make_shared<HtcTenvManagerService>(); });
     kernel.RegisterService("htcs:sys", []() { return std::make_shared<StubSubService>("htcs:sys"); });
@@ -2218,8 +2393,6 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("mig:usr",  []() { return std::make_shared<StubSubService>("mig:usr"); });
     kernel.RegisterService("eupld:r",  []() { return std::make_shared<StubSubService>("eupld:r"); });
     kernel.RegisterService("banana",   []() { return std::make_shared<StubSubService>("banana"); });
-    kernel.RegisterService("sfdnsres", []() { return std::make_shared<SfdnsresService>(); });
-    kernel.RegisterService("stpl:u",   []() { return std::make_shared<StubSubService>("stpl:u"); });
     kernel.RegisterService("stpl:sys", []() { return std::make_shared<StubSubService>("stpl:sys"); });
 }
 

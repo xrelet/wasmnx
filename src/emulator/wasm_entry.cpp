@@ -24,8 +24,14 @@ std::vector<wasmnx::f32> g_audio_scratch;
 wasmnx::video::VideoJob g_active_video_job;
 std::string g_active_video_job_json;
 std::vector<wasmnx::u8> g_last_applet_out_data;
+wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
+std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
+std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
+std::string g_firmware_applets_json;
+std::vector<wasmnx::u8> g_last_savedata_archive;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
+std::string g_last_settings_json;
 std::string g_last_exception;
 
 std::string EscapeJsonString(std::string_view s) {
@@ -102,8 +108,63 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_last_gpu_stream.clear();
     g_active_video_job = {};
     g_active_video_job_json.clear();
+    g_last_applet_out_data.clear();
+    g_pending_applet_req = {};
+    g_pending_completion_out_data.clear();
+    g_extracted_applet_nsos.clear();
+    g_firmware_applets_json.clear();
+    g_last_savedata_archive.clear();
+    g_last_settings_json.clear();
     g_last_exception.clear();
     g_emu.reset();
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_program_id() {
+    return g_emu ? g_emu->Kernel().Process().ProgramId() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_savedata_dirty() {
+    if (!g_emu) return 0;
+    auto fs = g_emu->Services().SaveDataFs();
+    return (fs && fs->ConsumeDirty()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_export_savedata_size() {
+    g_last_exception.clear();
+    g_last_savedata_archive.clear();
+    if (!g_emu) return 0;
+    auto fs = g_emu->Services().SaveDataFs();
+    if (!fs) return 0;
+    try {
+        g_last_savedata_archive = fs->Serialize();
+        return static_cast<uint32_t>(g_last_savedata_archive.size());
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_export_savedata_size", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_export_savedata_size");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_export_savedata_ptr() {
+    return g_last_savedata_archive.data();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_import_savedata(const uint8_t* ptr, uint32_t len) {
+    g_last_exception.clear();
+    if (!g_emu || !ptr || len == 0) return 0;
+    auto fs = g_emu->Services().SaveDataFs();
+    if (!fs) return 0;
+    try {
+        return fs->Deserialize({ptr, len}) ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_import_savedata", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_import_savedata");
+        return 0;
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_ram_base_ptr() {
@@ -385,9 +446,21 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_extract_nsp_metadata(const uint8_t* nsp_byte
         char tid_hex[24];
         std::snprintf(tid_hex, sizeof(tid_hex), "%016llx",
                       static_cast<unsigned long long>(g_extracted_meta.title_id));
+        char raw_tid_hex[24];
+        std::snprintf(raw_tid_hex, sizeof(raw_tid_hex), "%016llx",
+                      static_cast<unsigned long long>(
+                          g_extracted_meta.raw_title_id ? g_extracted_meta.raw_title_id : g_extracted_meta.title_id));
         g_extracted_meta_json = "{\"title_id\":\"";
         g_extracted_meta_json += tid_hex;
-        g_extracted_meta_json += "\",\"version\":";
+        g_extracted_meta_json += "\",\"raw_title_id\":\"";
+        g_extracted_meta_json += raw_tid_hex;
+        g_extracted_meta_json += "\",\"content_meta_type\":";
+        g_extracted_meta_json += std::to_string(static_cast<unsigned>(g_extracted_meta.content_meta_type));
+        g_extracted_meta_json += ",\"is_update\":";
+        g_extracted_meta_json += g_extracted_meta.is_update ? "true" : "false";
+        g_extracted_meta_json += ",\"is_dlc\":";
+        g_extracted_meta_json += g_extracted_meta.is_dlc ? "true" : "false";
+        g_extracted_meta_json += ",\"version\":";
         g_extracted_meta_json += std::to_string(g_extracted_meta.version);
         g_extracted_meta_json += ",\"name\":\"";
         g_extracted_meta_json += EscapeJsonString(g_extracted_meta.name);
@@ -440,6 +513,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_extracted_icon_size() {
     return static_cast<uint32_t>(g_extracted_meta.icon_jpeg.size());
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_clear_applet_in_data() {
+    if (g_emu) g_emu->Services().ClearLibraryAppletInData();
+}
+
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_applet_in_data(const uint8_t* data, uint32_t len) {
     if (!g_emu || !data || len == 0) return;
     g_emu->Services().PushLibraryAppletInData(std::vector<wasmnx::u8>(data, data + len));
@@ -458,6 +535,142 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_applet_out_data_size() {
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_applet_out_data_ptr() {
     return g_last_applet_out_data.data();
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_applets_json() {
+    g_firmware_applets_json = "[";
+    if (g_emu) {
+        auto applets = g_emu->ListFirmwareApplets();
+        for (size_t i = 0; i < applets.size(); ++i) {
+            if (i > 0) g_firmware_applets_json.push_back(',');
+            char pid_hex[24];
+            std::snprintf(pid_hex, sizeof(pid_hex), "%016llx",
+                          static_cast<unsigned long long>(applets[i].program_id));
+            g_firmware_applets_json += "{\"program_id\":\"";
+            g_firmware_applets_json += pid_hex;
+            g_firmware_applets_json += "\",\"name\":\"";
+            g_firmware_applets_json += EscapeJsonString(applets[i].name);
+            g_firmware_applets_json += "\"}";
+        }
+    }
+    g_firmware_applets_json.push_back(']');
+    return g_firmware_applets_json.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_extract_applet_nsos(uint64_t program_id) {
+    g_last_exception.clear();
+    g_extracted_applet_nsos.clear();
+    if (!g_emu || program_id == 0) return 0;
+    try {
+        if (!g_emu->ExtractFirmwareAppletNsos(program_id, g_extracted_applet_nsos)) {
+            return 0;
+        }
+        return static_cast<uint32_t>(g_extracted_applet_nsos.size());
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_extract_applet_nsos", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_extract_applet_nsos");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_extracted_applet_nso_name(uint32_t idx) {
+    return idx < g_extracted_applet_nsos.size() ? g_extracted_applet_nsos[idx].first.c_str() : "";
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_extracted_applet_nso_ptr(uint32_t idx) {
+    return idx < g_extracted_applet_nsos.size() ? g_extracted_applet_nsos[idx].second.data() : nullptr;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_extracted_applet_nso_size(uint32_t idx) {
+    return idx < g_extracted_applet_nsos.size()
+               ? static_cast<uint32_t>(g_extracted_applet_nsos[idx].second.size())
+               : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_lle_library_applets_available(int available) {
+    if (g_emu) g_emu->Services().SetLleLibraryAppletsAvailable(available != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_caller_applet_identity(uint32_t applet_id, uint64_t program_id) {
+    if (g_emu) g_emu->Services().SetCallerAppletIdentity(applet_id, program_id);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_pending_applet() {
+    g_pending_applet_req = {};
+    if (!g_emu) return 0;
+    auto req = g_emu->Services().PopPendingLibraryAppletRequest();
+    if (!req) return 0;
+    g_pending_applet_req = std::move(*req);
+    return g_pending_applet_req.applet_id;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_mode() {
+    return g_pending_applet_req.mode;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_in_data_count() {
+    return static_cast<uint32_t>(g_pending_applet_req.in_data_buffers.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pending_applet_in_data_ptr(uint32_t idx) {
+    return idx < g_pending_applet_req.in_data_buffers.size()
+               ? g_pending_applet_req.in_data_buffers[idx].data()
+               : nullptr;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_in_data_size(uint32_t idx) {
+    return idx < g_pending_applet_req.in_data_buffers.size()
+               ? static_cast<uint32_t>(g_pending_applet_req.in_data_buffers[idx].size())
+               : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_clear_pending_completion_out_data() {
+    g_pending_completion_out_data.clear();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_completion_out_data(const uint8_t* data, uint32_t len) {
+    if (!data || len == 0) return;
+    g_pending_completion_out_data.emplace_back(data, data + len);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_complete_library_applet(uint32_t result) {
+    if (!g_emu) {
+        g_pending_completion_out_data.clear();
+        return;
+    }
+    auto out_bufs = std::move(g_pending_completion_out_data);
+    g_pending_completion_out_data.clear();
+    g_emu->Services().CompleteActiveLibraryApplet(result, std::move(out_bufs));
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_applet_exit_requested() {
+    return (g_emu && g_emu->Services().LibraryAppletExitRequested()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_applet_message(uint32_t msg) {
+    if (g_emu) g_emu->Services().PushAppletMessage(msg);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_focus_state(uint32_t focus_state) {
+    if (g_emu) g_emu->Services().SetCurrentFocusState(static_cast<wasmnx::u8>(focus_state));
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_application_running(uint64_t title_id, int running) {
+    if (g_emu) g_emu->Services().SetRunningApplication(title_id, running != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_clear_requested_launch_title_id() {
+    if (g_emu) g_emu->Services().ClearRequestedLaunchTitleId();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_host_window_event() {
+    return g_emu ? static_cast<uint32_t>(g_emu->Services().PopHostWindowEvent()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_overlay_status() {
+    return g_emu ? g_emu->Services().OverlayStatusMask() : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_requested_launch_title_id() {
@@ -596,6 +809,10 @@ EMSCRIPTEN_KEEPALIVE const float* wasmnx_emu_audio_ptr() {
     return g_audio_scratch.data();
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_audio_buffered(uint32_t frames) {
+    if (g_emu) g_emu->Services().SetHostAudioBufferedFrames(frames);
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_video_pending_count() {
     return g_emu ? g_emu->Services().Video().PendingJobCount() : 0;
 }
@@ -686,6 +903,34 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_pad_input(uint64_t buttons, int32_t lx,
     pad.rstick_y = ry;
     g_emu->Services().SetPadInput(0, pad);  // Player 1 Pro Controller
     g_emu->Services().SetPadInput(8, pad);  // Handheld
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_touch_input(uint32_t active, uint32_t x, uint32_t y) {
+    if (g_emu) g_emu->Services().SetTouchInput(active != 0, x, y);
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_set_settings_json(const char* json) {
+    g_last_exception.clear();
+    if (!g_emu || !json) return 0;
+    try {
+        return g_emu->ApplySystemSettingsJson(json) ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_set_settings_json", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_set_settings_json");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_settings_dirty() {
+    return (g_emu && g_emu->ConsumeSettingsDirty()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_get_settings_json() {
+    if (!g_emu) return "";
+    g_last_settings_json = g_emu->ExportSystemSettingsJson();
+    return g_last_settings_json.c_str();
 }
 
 // ============================================================================

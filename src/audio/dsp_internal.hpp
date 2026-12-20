@@ -10,9 +10,37 @@
 
 namespace wasmnx::audio::detail {
 
+struct FloatFilter {
+    u8 enabled{};
+    float a0{}, a1{}, a2{}, b1{}, b2{};
+};
+
 using Block = std::array<float, FrameSamples>;
-using Filters = std::array<wire::BiquadFilterParameter, 2>;
+using Filters = std::array<FloatFilter, 2>;
 constexpr u32 MaxStep = 16;
+
+inline FloatFilter ToFloatFilter(const wire::BiquadFilterParameter& p) {
+    constexpr float kScale = 1.0f / 16384.0f;
+    return FloatFilter{
+        p.enabled,
+        p.numerator[0] * kScale,
+        p.numerator[1] * kScale,
+        p.numerator[2] * kScale,
+        p.denominator[0] * kScale,
+        p.denominator[1] * kScale,
+    };
+}
+
+inline FloatFilter ToFloatFilter(const wire::BiquadFilterParameter2& p) {
+    return FloatFilter{
+        p.enabled,
+        p.numerator[0],
+        p.numerator[1],
+        p.numerator[2],
+        p.denominator[0],
+        p.denominator[1],
+    };
+}
 
 template <class T, std::size_t N>
 T Parameters(const std::array<u8, N>& bytes) {
@@ -45,6 +73,7 @@ struct Cursor {
 
 struct VoiceState {
     wire::Voice param{};
+    Filters filters{};
     Cursor cursor{};
     double phase{};  // fractional source sample in units of 1 / OutputRate
     float last_volume{};

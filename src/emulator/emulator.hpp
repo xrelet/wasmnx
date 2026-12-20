@@ -49,7 +49,11 @@ struct TrampolineModule {
 
 struct ExtractedNspMetadata {
     u64 title_id = 0;
+    u64 raw_title_id = 0;
     u32 version = 0;
+    u8 content_meta_type = 0;
+    bool is_update = false;
+    bool is_dlc = false;
     std::string name;
     std::string author;
     std::string display_version;
@@ -88,6 +92,12 @@ public:
     bool LoadFirmwareApplet(u64 program_id,
                             std::span<const u8> zip_bytes,
                             std::string_view prod_keys_text);
+
+    // List indexed firmware applets and extract raw NSO binaries from the already-loaded firmware
+    // without reloading or replacing the active guest process (used for background AOT pre-translation).
+    std::vector<firmware::FirmwareAppletInfo> ListFirmwareApplets() const;
+    bool ExtractFirmwareAppletNsos(u64 program_id,
+                                   std::vector<std::pair<std::string, std::vector<u8>>>& out_nsos);
 
     // Register installed titles in ns:am2 for Home Menu (qlaunch) display.
     bool RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
@@ -173,6 +183,11 @@ public:
     void FallbackBlock(abi::CpuContext* ctx, VAddr pc);
     u64  FpHelper(abi::CpuContext* ctx, u32 op, u64 a, u64 b, u64 c);
     void VecHelper(abi::CpuContext* ctx, u32 op, u32 rd, u32 rn, u32 rm, u32 imm);
+
+    // System Settings & RTC/TimeZone JSON persistence bridge
+    bool ApplySystemSettingsJson(std::string_view json);
+    std::string ExportSystemSettingsJson() const;
+    bool ConsumeSettingsDirty();
 
     // GPU & Audio drains
     std::vector<u8> DrainGpuCommands() { return gpu_.DrainCommandStream(); }

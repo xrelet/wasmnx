@@ -22,12 +22,19 @@ import {
   getGpuFormatInfo,
   gpuFormatToVertexFormat,
 } from '../src/gpu/gpu_cmd_types.ts';
-import { convert16BitToRgba8, deswizzleTegraBlockLinear } from '../src/gpu/tegra_swizzle.ts';
+import {
+  convert16BitToRgba8,
+  decodeBc4ToRgba8,
+  decodeBc5ToRgba8,
+  deswizzleTegraBlockLinear,
+} from '../src/gpu/tegra_swizzle.ts';
 import {
   WebGpuExecutor,
   parseWgslBindings,
   parseWgslVertexInputs,
+  patchVertexShaderForFragmentInputs,
 } from '../src/gpu/webgpu_executor.ts';
+import { WebGl2Executor } from '../src/gpu/webgl2_executor.ts';
 import {
   HID_ATTR_IS_CONNECTED,
   HID_LIFO_ENTRY_COUNT,
@@ -1072,7 +1079,14 @@ test('WebGpuExecutor hardens vertex compaction, dummy VS slots, attachmentView, 
   assert.equal(tex100.mipLevelCount, 7, '64x64 mipLevelCount should be clamped from 12 to 7');
   assert.equal(renderPasses.length, 1);
   assert.equal(renderPasses[0].colorAttachments.length, 1, 'mismatched 32x32 color target should be skipped');
-  assert.equal(renderPasses[0].depthStencilAttachment, undefined, 'mismatched 32x32 depth target should be skipped');
+  assert.deepEqual(renderPasses[0].depthStencilAttachment?.view, {
+    textureLabel: 'depth-proxy-102-64x64',
+    dimension: '2d',
+    baseMipLevel: 0,
+    mipLevelCount: 1,
+    baseArrayLayer: 0,
+    arrayLayerCount: 1,
+  }, 'mismatched 32x32 depth target should bind a 64x64 depth proxy');
   assert.deepEqual(renderPasses[0].colorAttachments[0].view, {
     textureLabel: 'tex-100',
     dimension: '2d',
@@ -1457,4 +1471,583 @@ test('WebGpuExecutor defers pool buffers, ignores multi-GiB virtual/physical poo
   assert.equal(exec.getStats().bufferPools, 0);
   assert.equal(exec.getStats().textures, 0);
   assert.equal(exec.isReady, true);
+});
+
+test('WebGpuExecutor remaps colliding VS/FS @group(0) bindings and decodes swizzled BC4/BC5', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const shaderModules = [];
+  const bindGroupCalls = [];
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return { label: desc.label ?? 'buf', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        format: desc.format,
+        usage: desc.usage,
+        createView(vd = {}) {
+          return { textureLabel: desc.label, dimension: vd.dimension ?? '2d' };
+        },
+        destroy() {},
+      };
+    },
+    createSampler(desc) {
+      return { label: desc.label ?? 'samp' };
+    },
+    createShaderModule(desc) {
+      shaderModules.push(desc);
+      return { label: desc.label ?? 'sm', code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      return {
+        label: desc.label ?? 'rp',
+        getBindGroupLayout(group) {
+          return { pipelineLabel: desc.label ?? 'rp', group };
+        },
+      };
+    },
+    createComputePipeline(desc) {
+      return { label: desc.label ?? 'cp', getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      bindGroupCalls.push(desc);
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        beginRenderPass() {
+          return {
+            setViewport() {},
+            setScissorRect() {},
+            setPipeline() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setBindGroup() {},
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+
+  const mockCtx = { getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const exec = new WebGpuExecutor({}, undefined, undefined);
+  exec.initializeWithDevice(mockDevice, mockCtx, 'rgba8unorm', 'MockGPU');
+
+  const vsWgsl = `
+    @group(0) @binding(3) var<uniform> cb3: array<vec4<u32>, 16>;
+    @vertex
+    fn main(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {
+      return pos + vec4<f32>(f32(cb3[0].x), 0.0, 0.0, 0.0);
+    }
+  `;
+  const fsWgsl = `
+    @group(0) @binding(3) var<uniform> cb3: array<vec4<u32>, 2>;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(f32(cb3[0].x), 0.0, 0.0, 1.0);
+    }
+  `;
+
+  const b = new GpuCmdStreamBuilder(2048, true);
+  b.createBufferPool(1, 0n, 4096n, 0)
+    .createBufferPool(2, 0n, 4096n, 0)
+    .createTexture({
+      texId: 1,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 1280,
+      height: 720,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([1], 0, 1280, 720)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Vertex, 3, 1, 0n, 256n)
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Fragment, 3, 2, 0n, 32n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+
+  const ram = new Uint8Array(65536);
+  const s = b.finish();
+  exec.executeStream(s.buffer, ram, s.byteOffset, s.byteLength);
+
+  // Fragment shader should be remapped to @binding(67) so VS cb3 (pool-1) and FS cb3 (pool-2) do not collide!
+  const remappedFs = shaderModules.find((m) => m.label.includes('remap'));
+  assert.ok(remappedFs, 'expected remapped FS shader module for colliding cb3');
+  assert.ok(remappedFs.code.includes('@group(0) @binding(67)'));
+
+  const bg0 = bindGroupCalls.find((bg) => bg.layout.pipelineLabel === 'rp-v1-f2' && bg.layout.group === 0);
+  assert.ok(bg0, 'expected group(0) bind group for rp-v1-f2');
+  assert.deepEqual(bg0.entries.map((e) => e.binding), [3, 67]);
+  assert.equal(bg0.entries[0].resource.buffer.label, 'pool-1');
+  assert.equal(bg0.entries[1].resource.buffer.label, 'pool-2');
+
+  // Verify BC4 and BC5 swizzle decoders (solid block: r0=200, r1=200 -> all pixels 200; g0=80, g1=80 -> 80)
+  const bc4 = new Uint8Array([200, 200, 0, 0, 0, 0, 0, 0]);
+  const rgba4 = decodeBc4ToRgba8(bc4, 4, 4, [1, 1, 1, 2]); // [One, One, One, R]
+  assert.deepEqual([...rgba4.subarray(0, 4)], [255, 255, 255, 200]);
+
+  const bc5 = new Uint8Array([200, 200, 0, 0, 0, 0, 0, 0, 80, 80, 0, 0, 0, 0, 0, 0]);
+  const rgba5 = decodeBc5ToRgba8(bc5, 4, 4, [2, 2, 2, 3]); // [R, R, R, G]
+  assert.deepEqual([...rgba5.subarray(0, 4)], [200, 200, 200, 80]);
+});
+
+test('WebGpuExecutor and WebGl2Executor isolate multi-process slots and composite alpha-blended overlay in one pass', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const destroyedBuffers = [];
+  const destroyedTextures = [];
+  const createdPipelines = new Map();
+  const bufferWrites = [];
+  const swapPasses = [];
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      const buf = {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        usage: desc.usage,
+        destroy() {
+          destroyedBuffers.push(buf.label);
+        },
+      };
+      return buf;
+    },
+    createTexture(desc) {
+      const tex = {
+        label: desc.label ?? 'tex',
+        size: desc.size,
+        format: desc.format,
+        usage: desc.usage,
+        createView(vd = {}) {
+          return { textureLabel: tex.label, dimension: vd.dimension ?? '2d' };
+        },
+        destroy() {
+          destroyedTextures.push(tex.label);
+        },
+      };
+      return tex;
+    },
+    createSampler(desc) {
+      return { label: desc.label ?? 'samp' };
+    },
+    createShaderModule(desc) {
+      return { label: desc.label ?? 'sm', code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      const rp = {
+        label: desc.label ?? 'rp',
+        desc,
+        getBindGroupLayout(group) {
+          return { pipelineLabel: rp.label, group };
+        },
+      };
+      createdPipelines.set(rp.label, desc);
+      return rp;
+    },
+    createComputePipeline(desc) {
+      return { label: desc.label ?? 'cp', getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        beginRenderPass(desc) {
+          const isSwap = desc.colorAttachments?.[0]?.view?.textureLabel === 'swapchain';
+          const record = {
+            loadOp: desc.colorAttachments?.[0]?.loadOp,
+            draws: [],
+          };
+          let curPipeline = null;
+          let curBg0 = null;
+          if (isSwap) {
+            swapPasses.push(record);
+          }
+          return {
+            setViewport() {},
+            setScissorRect() {},
+            setPipeline(p) {
+              curPipeline = p.label;
+            },
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setBindGroup(g, bg) {
+              if (g === 0) curBg0 = bg;
+            },
+            draw(count) {
+              if (isSwap) {
+                record.draws.push({
+                  pipeline: curPipeline,
+                  count,
+                  uniformLabel: curBg0?.entries?.[0]?.resource?.buffer?.label,
+                  textureLabel: curBg0?.entries?.[1]?.resource?.textureLabel,
+                });
+              }
+            },
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer(buf, offset, data) {
+        const bytes =
+          data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        bufferWrites.push({ label: buf.label, offset, data: new Float32Array(bytes.slice().buffer) });
+      },
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockCtx = {
+    getCurrentTexture() {
+      return { createView: () => ({ textureLabel: 'swapchain' }) };
+    },
+  };
+
+  const gpu = new WebGpuExecutor({});
+  gpu.initializeWithDevice(mockDevice, mockCtx, 'bgra8unorm', 'MockGPU');
+
+  // Verify alpha blit pipeline blend state is configured for standard alpha compositing
+  const alphaDesc = createdPipelines.get('wasmnx-present-blit-alpha-pipeline');
+  assert.ok(alphaDesc, 'missing wasmnx-present-blit-alpha-pipeline');
+  assert.deepEqual(alphaDesc.fragment.targets[0].blend, {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  });
+
+  const ram = new Uint8Array(4096);
+  const makeSlotFrameStream = (flipY) => {
+    const b = new GpuCmdStreamBuilder(1024, true);
+    b.createBufferPool(1, 0n, 1024n, 0)
+      .uploadBufferData(1, 0n, 64n, 0n)
+      .createTexture({
+        texId: 1,
+        poolId: 1,
+        poolOffset: 0n,
+        width: 1280,
+        height: 720,
+        format: GpuFormat.RGBA8Unorm,
+        target: GpuTextureTarget.Tex2D,
+      })
+      .present(1, 0, 0, 1280, 720, 1, flipY ? GPU_PRESENT_FLAG_FLIP_Y : 0);
+    return b.finish();
+  };
+
+  gpu.setForegroundSlot('qlaunch');
+  gpu.setOverlaySlot('overlay', true);
+
+  // 1. qlaunch creates poolId=1, texId=1 and presents (no flipY)
+  gpu.setActiveSlot('qlaunch');
+  const qStream = makeSlotFrameStream(false);
+  gpu.executeStream(qStream.buffer, ram, qStream.byteOffset, qStream.byteLength);
+  assert.equal(swapPasses.length, 1);
+  assert.equal(swapPasses[0].draws.length, 1);
+  assert.equal(swapPasses[0].draws[0].pipeline, 'wasmnx-present-blit-pipeline');
+  assert.equal(swapPasses[0].draws[0].textureLabel, 'qlaunch:tex-1');
+
+  // 2. overlay creates colliding poolId=1, texId=1 and presents (with FLIP_Y) -> single pass composites BOTH!
+  gpu.setActiveSlot('overlay');
+  const ovStream = makeSlotFrameStream(true);
+  gpu.executeStream(ovStream.buffer, ram, ovStream.byteOffset, ovStream.byteLength);
+  assert.equal(swapPasses.length, 2);
+  assert.equal(swapPasses[1].loadOp, 'clear');
+  assert.deepEqual(swapPasses[1].draws, [
+    {
+      pipeline: 'wasmnx-present-blit-pipeline',
+      count: 3,
+      uniformLabel: 'wasmnx-blit-params',
+      textureLabel: 'qlaunch:tex-1',
+    },
+    {
+      pipeline: 'wasmnx-present-blit-alpha-pipeline',
+      count: 3,
+      uniformLabel: 'wasmnx-overlay-blit-params',
+      textureLabel: 'overlay:tex-1',
+    },
+  ]);
+
+  // Verify separate uniform buffers preserved qlaunch flipY=false and overlay flipY=true without clobbering
+  const fgWrite = bufferWrites.filter((w) => w.label === 'wasmnx-blit-params').at(-1);
+  const ovWrite = bufferWrites.filter((w) => w.label === 'wasmnx-overlay-blit-params').at(-1);
+  assert.deepEqual([...fgWrite.data], [0, 0, 1, 1]);
+  assert.deepEqual([...ovWrite.data], [0, 1, 1, -1]);
+
+  // 3. Backgrounded 'game' slot emits stray Present -> recorded without touching canvas swapchain
+  gpu.setActiveSlot('game');
+  const gStream = makeSlotFrameStream(false);
+  gpu.executeStream(gStream.buffer, ram, gStream.byteOffset, gStream.byteLength);
+  assert.equal(swapPasses.length, 2, 'backgrounded slot Present must not touch swapchain');
+
+  // 4. Switching foreground to 'game' + compositeNow() composites game + visible overlay immediately
+  gpu.setForegroundSlot('game');
+  gpu.compositeNow();
+  assert.equal(swapPasses.length, 3);
+  assert.equal(swapPasses[2].draws.length, 2);
+  assert.equal(swapPasses[2].draws[0].textureLabel, 'game:tex-1');
+  assert.equal(swapPasses[2].draws[1].textureLabel, 'overlay:tex-1');
+
+  // 5. resetSlot('overlay') destroys ONLY overlay resources and preserves qlaunch & game textures
+  gpu.resetSlot('overlay');
+  assert.ok(destroyedBuffers.includes('overlay:pool-1'));
+  assert.ok(destroyedTextures.includes('overlay:tex-1'));
+  assert.equal(destroyedBuffers.includes('qlaunch:pool-1'), false);
+  assert.equal(destroyedTextures.includes('qlaunch:tex-1'), false);
+  assert.equal(destroyedTextures.includes('game:tex-1'), false);
+  assert.equal(gpu.getStats().textures, 2);
+
+  // Switching foreground back to qlaunch + compositeNow() still renders qlaunch:tex-1 cleanly
+  gpu.setForegroundSlot('qlaunch');
+  gpu.compositeNow();
+  assert.equal(swapPasses.length, 4);
+  assert.equal(swapPasses[3].draws.length, 1);
+  assert.equal(swapPasses[3].draws[0].textureLabel, 'qlaunch:tex-1');
+  gpu.destroy();
+
+  // Verify matching WebGl2Executor slot isolation and alpha-blended overlay compositing
+  let nextGlId = 1;
+  const glDeletedTextures = new Set();
+  const glDeletedBuffers = new Set();
+  const glBlitDraws = [];
+  let glBlendEnabled = false;
+  let glBoundTex = null;
+  const glBlendFuncs = [];
+  const mockGl = {
+    drawingBufferWidth: 1280,
+    drawingBufferHeight: 720,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    RENDERER: 0x1f01,
+    UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8a34,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    MAX_COLOR_ATTACHMENTS: 0x8cdf,
+    MAX_VERTEX_ATTRIBS: 0x8869,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+    MAX_UNIFORM_BUFFER_BINDINGS: 0x8a2f,
+    UNIFORM_BUFFER: 0x8a11,
+    COPY_WRITE_BUFFER: 0x8f37,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    DYNAMIC_COPY: 0x88ea,
+    TEXTURE0: 0x84c0,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_CUBE_MAP: 0x8513,
+    TEXTURE_2D_ARRAY: 0x8c1a,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_WRAP_R: 0x8072,
+    TEXTURE_MAX_LEVEL: 0x813d,
+    TEXTURE_COMPARE_MODE: 0x884c,
+    TEXTURE_COMPARE_FUNC: 0x884d,
+    COMPARE_REF_TO_TEXTURE: 0x884e,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    UNSIGNED_BYTE: 0x1401,
+    DEPTH_COMPONENT16: 0x81a5,
+    FRAMEBUFFER: 0x8d40,
+    COLOR_BUFFER_BIT: 0x4000,
+    SCISSOR_TEST: 0x0c11,
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    BLEND: 0x0be2,
+    LESS: 0x0201,
+    ONE: 1,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    FUNC_ADD: 0x8006,
+    TRIANGLES: 4,
+    getExtension: () => null,
+    getParameter: (p) => (p === 0x8a34 ? 256 : 16),
+    createBuffer: () => ({ id: nextGlId++ }),
+    deleteBuffer: (b) => { if (b) glDeletedBuffers.add(b.id); },
+    bindBuffer() {},
+    bufferData() {},
+    bufferSubData() {},
+    createTexture: () => ({ id: nextGlId++ }),
+    deleteTexture: (t) => { if (t) glDeletedTextures.add(t.id); },
+    activeTexture() {},
+    bindTexture(_target, tex) {
+      glBoundTex = tex;
+    },
+    texStorage2D() {},
+    texStorage3D() {},
+    texSubImage2D() {},
+    texParameteri() {},
+    createSampler: () => ({ id: nextGlId++ }),
+    deleteSampler() {},
+    bindSampler() {},
+    samplerParameteri() {},
+    createShader: () => ({ id: nextGlId++ }),
+    deleteShader() {},
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    createProgram: () => ({ id: nextGlId++ }),
+    deleteProgram() {},
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    useProgram() {},
+    getUniformLocation: (_p, name) => ({ name }),
+    uniform1i() {},
+    uniform4f() {},
+    createFramebuffer: () => ({ id: nextGlId++ }),
+    deleteFramebuffer() {},
+    bindFramebuffer() {},
+    createVertexArray: () => ({ id: nextGlId++ }),
+    deleteVertexArray() {},
+    bindVertexArray() {},
+    viewport() {},
+    colorMask() {},
+    clearColor() {},
+    clear() {},
+    enable(cap) {
+      if (cap === mockGl.BLEND) glBlendEnabled = true;
+    },
+    disable(cap) {
+      if (cap === mockGl.BLEND) glBlendEnabled = false;
+    },
+    blendFuncSeparate(...args) {
+      glBlendFuncs.push(args);
+    },
+    blendEquationSeparate() {},
+    drawArrays() {
+      glBlitDraws.push({ texId: glBoundTex?.id ?? null, blend: glBlendEnabled });
+    },
+  };
+
+  const glExec = new WebGl2Executor({ width: 1280, height: 720 });
+  glExec.initializeWithContext(mockGl, 'MockGL2');
+  glExec.setForegroundSlot('qlaunch');
+  glExec.setOverlaySlot('overlay', true);
+
+  glExec.setActiveSlot('qlaunch');
+  glExec.executeStream(qStream.buffer, ram, qStream.byteOffset, qStream.byteLength);
+  assert.equal(glBlitDraws.length, 1);
+  const qGlTexId = glBlitDraws[0].texId;
+  assert.equal(glBlitDraws[0].blend, false);
+
+  glExec.setActiveSlot('overlay');
+  glExec.executeStream(ovStream.buffer, ram, ovStream.byteOffset, ovStream.byteLength);
+  assert.equal(glBlitDraws.length, 3);
+  assert.equal(glBlitDraws[1].texId, qGlTexId);
+  assert.equal(glBlitDraws[1].blend, false);
+  const ovGlTexId = glBlitDraws[2].texId;
+  assert.notEqual(ovGlTexId, qGlTexId);
+  assert.equal(glBlitDraws[2].blend, true);
+  assert.deepEqual(glBlendFuncs.at(-1), [
+    mockGl.SRC_ALPHA,
+    mockGl.ONE_MINUS_SRC_ALPHA,
+    mockGl.ONE,
+    mockGl.ONE_MINUS_SRC_ALPHA,
+  ]);
+
+  glExec.resetSlot('overlay');
+  assert.equal(glDeletedTextures.has(ovGlTexId), true);
+  assert.equal(glDeletedTextures.has(qGlTexId), false);
+  assert.equal(glExec.getStats().textures, 1);
+  glExec.compositeNow();
+  assert.equal(glBlitDraws.length, 4);
+  assert.equal(glBlitDraws[3].texId, qGlTexId);
+  assert.equal(glBlitDraws[3].blend, false);
+  glExec.destroy();
+});
+
+test('patchVertexShaderForFragmentInputs reconciles @interpolate attributes and missing outputs', () => {
+  const vsWgsl = `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) attr0: vec4<f32>,
+  @interpolate(flat) @location(1) attr1: vec4<f32>,
+};
+@vertex fn main() -> VsOut {
+  var out: VsOut;
+  return out;
+}
+`;
+  const patched = patchVertexShaderForFragmentInputs(
+    vsWgsl,
+    'VsOut',
+    [{ location: 2, wgslType: 'vec4<f32>', interpolateAttr: '@interpolate(linear)' }],
+    [
+      { location: 0, interpolateAttr: '@interpolate(linear)' },
+      { location: 1, interpolateAttr: '' },
+    ],
+  );
+  assert.ok(patched);
+  assert.match(patched, /@location\(0\)\s+@interpolate\(linear\)\s+attr0:\s*vec4<f32>/);
+  assert.match(patched, /@location\(1\)\s+attr1:\s*vec4<f32>/);
+  assert.doesNotMatch(patched, /@interpolate\(flat\)/);
+  assert.match(patched, /@location\(2\)\s+@interpolate\(linear\)\s+wasmnx_pad_out_2:\s*vec4<f32>/);
 });

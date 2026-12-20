@@ -54,6 +54,10 @@ public:
 
     bool IsOpen() const { return open_; }
     u64 ProgramId() const;
+    u8 BaseContentMetaType() const { return base_meta_type_; }
+    u64 BaseMetaTitleId() const { return base_meta_title_id_; }
+    bool IsBaseUpdateOnly() const;
+    bool IsBaseDlcOnly() const;
 
     const Pfs0& Container() const { return pfs0_; }
     const Nca* BaseProgramNca() const { return base_program_nca_.get(); }
@@ -71,8 +75,11 @@ public:
 
 private:
     static std::unique_ptr<Nca> FindProgramNca(const Pfs0& container, KeyStore& keys);
+    static void InspectContentMeta(const Pfs0& container, KeyStore& keys, u8& out_meta_type, u64& out_title_id);
 
     bool open_ = false;
+    u8 base_meta_type_ = 0;
+    u64 base_meta_title_id_ = 0;
     Pfs0 pfs0_;
     Pfs0 update_pfs0_;
     std::unique_ptr<Nca> base_program_nca_;

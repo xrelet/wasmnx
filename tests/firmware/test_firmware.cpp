@@ -316,14 +316,15 @@ void TestSyntheticSharedFontPacker() {
         CHECK(SharedFontPacker::IsValidTrueTypeMagic(data));
     }
 
-    std::array<u32, 6> types{}, offsets{}, sizes{};
+    std::array<u32, SharedFontPacker::kFontCount> types{}, offsets{}, sizes{};
     u32 count = 0;
     CHECK(packer.GetFontsInOrderOfPriority("zh-CN", types, offsets, sizes, count));
-    CHECK(count == 6);
-    CHECK(types[0] == static_cast<u32>(SharedFontType::NintendoExtension));
-    CHECK(types[1] == static_cast<u32>(SharedFontType::ExtendedChineseSimplified));
+    CHECK(count == SharedFontPacker::kFontCount);
+    CHECK(types[0] == static_cast<u32>(SharedFontType::NintendoExtension2));
+    CHECK(types[1] == static_cast<u32>(SharedFontType::NintendoExtension));
+    CHECK(types[2] == static_cast<u32>(SharedFontType::ExtendedChineseSimplified));
     CHECK(packer.GetFontsInOrderOfPriority("ko", types, offsets, sizes, count));
-    CHECK(types[1] == static_cast<u32>(SharedFontType::Korean));
+    CHECK(types[2] == static_cast<u32>(SharedFontType::Korean));
 }
 
 void TestSyntheticTimeZones() {
@@ -426,6 +427,107 @@ void TestSyntheticTimeZones() {
     CHECK(TimeZoneParser::ToCalendarTime(v1_rule, 0, cal));
     CHECK(cal.time.year == 1970 && cal.time.month == 1 && cal.time.day == 1 && cal.time.hour == 9);
     CHECK(cal.additional_info.TimeZoneAbbreviation() == "JST");
+}
+
+std::vector<u8> BuildSyntheticAppletNca(u64 program_id, u8 key_gen_raw, u8 encryption_type,
+                                        std::span<const u8> section0_payload = {}) {
+    const std::size_t payload_sectors =
+        std::max<std::size_t>(1, (section0_payload.size() + 0x1FFu) / 0x200u);
+    std::vector<u8> nca(0xC00 + payload_sectors * 0x200u, 0);
+    // Plaintext NCA3 magic at 0x200
+    nca[0x200] = 'N'; nca[0x201] = 'C'; nca[0x202] = 'A'; nca[0x203] = '3';
+    nca[0x205] = 0;  // NcaContentType::Program
+    nca[0x206] = (key_gen_raw <= 2) ? key_gen_raw : 2;
+    nca[0x207] = 2;  // key_index = 2 (system)
+    const u64 content_size = nca.size();
+    std::memcpy(nca.data() + 0x208, &content_size, sizeof(content_size));
+    std::memcpy(nca.data() + 0x210, &program_id, sizeof(program_id));
+    nca[0x220] = key_gen_raw;
+
+    // FsInfo[0]: sectors [6, 6 + payload_sectors)
+    const u32 start_sec = 6;
+    const u32 end_sec = static_cast<u32>(6 + payload_sectors);
+    std::memcpy(nca.data() + 0x240, &start_sec, sizeof(start_sec));
+    std::memcpy(nca.data() + 0x244, &end_sec, sizeof(end_sec));
+
+    // NcaFsHeader[0] at 0x400: PartitionFs (ExeFS), HashType::None, requested encryption_type
+    nca[0x400 + 2] = 1;  // PartitionFs
+    nca[0x400 + 3] = 1;  // None
+    nca[0x400 + 4] = encryption_type;
+
+    if (!section0_payload.empty()) {
+        std::memcpy(nca.data() + 0xC00, section0_payload.data(), section0_payload.size());
+    }
+    return nca;
+}
+
+void TestLoadAppletErrorReporting() {
+    constexpr u64 kOldAppletPid   = 0x0100000000001005ULL;  // keygen 1 -> master_key_00
+    constexpr u64 kNewerAppletPid = 0x0100000000001000ULL;  // keygen 0x16 -> master_key_0x15
+    constexpr u64 kEmptyExeFsPid  = 0x0100000000001008ULL;  // keygen 1, valid empty PFS0
+
+    // Synthetic test-only keys: header_key + key_area_key_system_00 only (no newer master_key_15)
+    runtime::fs::KeyStore old_keys;
+    CHECK(old_keys.LoadProdKeysText(
+        "header_key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n"
+        "key_area_key_system_00 = 202122232425262728292a2b2c2d2e2f\n"));
+
+    runtime::fs::KeyStore empty_keys;
+
+    // 1. Archive containing ONLY a newer-generation applet NCA fails LoadFromZipMemory with master_key_0x15
+    const auto newer_nca = BuildSyntheticAppletNca(kNewerAppletPid, 0x16, /*AesCtr=*/3);
+    {
+        std::vector<SyntheticZipEntry> entries = {
+            {"newer_qlaunch.nca", ZipReader::kMethodStored, newer_nca, newer_nca},
+        };
+        const auto zip = BuildSyntheticZip(entries);
+        FirmwarePackage fw;
+        CHECK(!fw.LoadFromZipMemory(zip, old_keys));
+        CHECK(!fw.LastError().empty());
+        CHECK(fw.LastError().find("master_key_0x15") != std::string::npos);
+    }
+
+    // 2. Archive containing both an older-keyed applet (so ZIP loads) and a newer-keyed applet
+    //    produces descriptive LoadApplet errors on every failure path.
+    const auto old_bad_exefs_nca = BuildSyntheticAppletNca(kOldAppletPid, 0x01, /*AesCtr=*/3);
+    std::vector<u8> empty_pfs0(0x20, 0);
+    empty_pfs0[0] = 'P'; empty_pfs0[1] = 'F'; empty_pfs0[2] = 'S'; empty_pfs0[3] = '0';
+    const auto empty_exefs_nca = BuildSyntheticAppletNca(kEmptyExeFsPid, 0x01, /*None=*/1, empty_pfs0);
+    {
+        std::vector<SyntheticZipEntry> entries = {
+            {"old_error.nca", ZipReader::kMethodStored, old_bad_exefs_nca, old_bad_exefs_nca},
+            {"newer_qlaunch.nca", ZipReader::kMethodStored, newer_nca, newer_nca},
+            {"empty_swkbd.nca", ZipReader::kMethodStored, empty_exefs_nca, empty_exefs_nca},
+        };
+        const auto zip = BuildSyntheticZip(entries);
+        FirmwarePackage fw;
+        CHECK(fw.LoadFromZipMemory(zip, old_keys));
+
+        FirmwareAppletPackage out;
+
+        // Missing master_key_0x15 for newer applet
+        CHECK(!fw.LoadApplet(kNewerAppletPid, old_keys, out));
+        CHECK(!fw.LastError().empty());
+        CHECK(fw.LastError().find("master_key_0x15") != std::string::npos);
+        CHECK(fw.LastError().find("0x0100000000001000") != std::string::npos);
+
+        // Missing header_key
+        CHECK(!fw.LoadApplet(kNewerAppletPid, empty_keys, out));
+        CHECK(fw.LastError().find("header_key") != std::string::npos);
+
+        // Applet not found
+        CHECK(!fw.LoadApplet(0x0100000000001999ULL, old_keys, out));
+        CHECK(fw.LastError().find("was not found") != std::string::npos);
+        CHECK(fw.LastError().find("0x0100000000001999") != std::string::npos);
+
+        // Decryption / PFS0 header failure
+        CHECK(!fw.LoadApplet(kOldAppletPid, old_keys, out));
+        CHECK(fw.LastError().find("Failed to decrypt ExeFS") != std::string::npos);
+
+        // Valid ExeFS with zero NSO modules
+        CHECK(!fw.LoadApplet(kEmptyExeFsPid, old_keys, out));
+        CHECK(fw.LastError().find("no executable NSO modules") != std::string::npos);
+    }
 }
 
 #ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
@@ -767,7 +869,12 @@ void TestRealFirmware23_6_0(const std::string& fw_zip_path, const std::string& p
     CHECK(fw.HasSystemData(FirmwarePackage::kSystemVersionProgramId));
     CHECK(fw.HasSystemData(FirmwarePackage::kTimeZoneBinaryProgramId));
     CHECK(fw.HasSystemData(FirmwarePackage::kFontStandardId));
+    CHECK(fw.HasSystemData(0x0100000000000802ULL));  // MiiModel (PublicData NCA)
     CHECK(fw.SystemDataIds().size() >= 10);
+    {
+        auto mii_st = fw.OpenSystemDataRomFs(0x0100000000000802ULL, keys);
+        CHECK(mii_st != nullptr && mii_st->GetSize() > 0);
+    }
     {
         auto sysver_st = fw.OpenSystemDataRomFs(FirmwarePackage::kSystemVersionProgramId, keys);
         CHECK(sysver_st != nullptr && sysver_st->GetSize() > 0);
@@ -873,6 +980,7 @@ int main(int argc, char** argv) {
     TestCrc32AndInflateAndZip();
     TestSyntheticSharedFontPacker();
     TestSyntheticTimeZones();
+    TestLoadAppletErrorReporting();
 #ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
     TestSyntheticStaticNvnAutoHook();
 #endif

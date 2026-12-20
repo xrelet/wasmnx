@@ -71,9 +71,18 @@ struct VirtualFileSystem {
     std::mutex mutex;
     std::map<std::string, std::vector<u8>> files;
     std::map<std::string, bool> dirs;
+    std::atomic<bool> dirty{false};
+    std::atomic<u64> commit_generation{0};
 
     VirtualFileSystem() { dirs["/"] = true; }
     static std::string NormalizePath(std::string_view path);
+    void EnsureParentDirsLocked(std::string_view normalized_path);
+    void MarkDirty(bool is_commit = false);
+    bool IsDirty() const { return dirty.load(std::memory_order_acquire); }
+    bool ConsumeDirty() { return dirty.exchange(false, std::memory_order_acq_rel); }
+    u64 CommitGeneration() const { return commit_generation.load(std::memory_order_acquire); }
+    std::vector<u8> Serialize();
+    bool Deserialize(std::span<const u8> bytes);
 };
 
 // Service access profile:
@@ -100,7 +109,8 @@ struct InstalledTitleEntry {
     std::string author;
     std::string display_version;
     std::vector<u8> nacp_raw;      // 0x4000 bytes (synthesized if empty)
-    std::vector<u8> icon_jpeg;     // JPEG bytes for Home Menu icon
+    std::vector<u8> icon_jpeg;     // JPEG bytes for Home Menu icon (256x256)
+    mutable std::vector<u8> icon_jpeg_174;  // Lazily resized 174x174 JPEG for All Software grid (flag1==1)
     std::vector<u8> cnmt_raw;      // optional raw .cnmt bytes
 };
 
@@ -109,6 +119,100 @@ struct PendingLibraryAppletRequest {
     u32 applet_id = 0;
     u32 mode = 0;
     std::vector<std::vector<u8>> in_data_buffers;
+};
+
+// Host-level multi-process window events emitted by Horizon AM services
+enum class HostWindowEvent : u32 {
+    None = 0,
+    RequestHomeMenuForeground = 1,
+    RequestApplicationForeground = 2,
+    TerminateApplication = 3,
+    TerminateLibraryApplet = 4,
+    AppletExited = 5,
+};
+
+struct TvSettingsState {
+    u32 flags = 0;
+    u32 tv_resolution = 0;      // Auto
+    u32 hdmi_content_type = 4;  // Game
+    u32 rgb_range = 1;          // Full
+    u32 cmu_mode = 0;           // None
+    u32 tv_underscan = 0;
+    f32 tv_gamma = 1.0f;
+    f32 contrast_ratio = 1.0f;
+};
+static_assert(sizeof(TvSettingsState) == 0x20);
+
+struct SleepSettingsState {
+    u32 flags = 0;
+    u32 handheld_sleep_plan = 5;  // Never
+    u32 console_sleep_plan = 5;   // Never
+};
+static_assert(sizeof(SleepSettingsState) == 0x0C);
+
+struct NotificationSettingsState {
+    u32 flags = 0;
+    u32 volume = 1;  // Low
+    u32 head_hour = 9;
+    u32 head_minute = 0;
+    u32 tail_hour = 21;
+    u32 tail_minute = 0;
+};
+static_assert(sizeof(NotificationSettingsState) == 0x18);
+
+// Mutable Horizon System Settings & RTC/TimeZone state (persisted via browser JSON bridge)
+struct SystemSettingsState {
+    std::string language_code = "en-US";
+    u32 color_set_id = 1;               // 0 = BasicWhite (Light), 1 = BasicBlack (Dark)
+    i32 region_code = 1;                // 0=Japan, 1=USA, 2=Europe, 3=Australia, 4=HTK, 5=Taiwan
+    std::string nickname = "WasmNX";    // up to 0x7F bytes
+    std::string timezone_name = "UTC";  // IANA location name, up to 0x23 bytes
+    i32 utc_offset_seconds = 0;         // local timezone UTC offset in seconds (e.g. +3600 = UTC+1)
+    i64 rtc_offset_seconds = 0;         // signed offset added to host std::time(nullptr)
+    bool auto_time_correction = true;
+    bool battery_percentage_flag = true;
+    bool wireless_lan_enabled = true;
+    bool bluetooth_enabled = true;
+    bool nfc_enabled = true;
+    bool auto_update_enabled = false;
+
+    // Additional mutable Horizon system settings
+    u32 primary_album_storage = 0;      // 0 = Nand, 1 = SdCard
+    bool lock_screen_flag = false;
+    bool console_info_upload_flag = false;
+    bool auto_app_download_flag = false;
+    bool usb30_enabled = true;
+    bool speaker_auto_mute_flag = true;
+    u8 quest_flag = 0;
+    bool bluetooth_afh_enabled = true;
+    bool bluetooth_boost_enabled = true;
+    bool in_repair_process_enabled = false;
+    u32 error_report_share_permission = 0;
+    u32 applet_launch_flags = 0;
+    u32 keyboard_layout = 1;            // EnglishUs
+    u32 touch_screen_mode = 1;          // Standard
+    i32 platform_region = 1;            // Global
+    i32 push_notification_activity_mode_on_sleep = 0;
+    i32 panel_crc_mode = 0;
+    f32 vibration_master_volume = 1.0f;
+    u32 account_settings_flags = 1u;  // bit 0 = SetSysUserSelectorFlag_SkipsIfSingleUser
+    std::array<u32, 5> audio_output_modes = {1, 1, 1, 1, 1};
+    std::array<u8, 8> audio_volume_speaker = {0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0};
+    std::array<u8, 8> audio_volume_headphone = {0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0};
+    std::array<u8, 0x2C> backlight_settings{};
+    TvSettingsState tv_settings{};
+    SleepSettingsState sleep_settings{};
+    NotificationSettingsState notification_settings{};
+    std::vector<std::array<u8, 0x18>> account_notification_settings;
+    std::vector<u8> network_settings;   // packed 0x400-byte entries
+    std::array<u8, 16> clock_source_id{
+        0x57, 0x4E, 0x58, 0x54, 0x49, 0x4D, 0x45, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    i64 external_steady_clock_internal_offset = 0;
+    i64 steady_clock_test_offset = 0;
+    i64 device_timezone_updated_time = 0;
+    i64 user_clock_updated_time = 0;
 };
 
 // Central Horizon HLE Service Registry & Shared State
@@ -135,6 +239,8 @@ public:
     const std::array<u8, 0x100>& SystemVersionRaw() const { return system_version_raw_; }
 
     // Library Applet IStorage channels (used by swkbd, miiEdit, playerSelect, controller, error)
+    void ClearLibraryAppletInData();
+    void ClearLibraryAppletOutData();
     void PushLibraryAppletInData(std::vector<u8> data);
     void UnpopLibraryAppletInData(std::vector<u8> data);
     std::optional<std::vector<u8>> PopLibraryAppletInData();
@@ -166,6 +272,61 @@ public:
     const std::vector<PendingLibraryAppletRequest>& PendingLibraryAppletRequests() const { return pending_lib_applet_reqs_; }
     std::optional<PendingLibraryAppletRequest> PopPendingLibraryAppletRequest();
 
+    // Multi-process LLE library applet & window manager coordination
+    void SetLleLibraryAppletsAvailable(bool available) {
+        lle_library_applets_available_.store(available, std::memory_order_release);
+    }
+    bool LleLibraryAppletsAvailable() const {
+        return lle_library_applets_available_.load(std::memory_order_acquire);
+    }
+    using LibraryAppletCompletionCallback =
+        std::function<void(u32 result, std::vector<std::vector<u8>> out_data)>;
+    void SetActiveLibraryAppletCompleter(LibraryAppletCompletionCallback cb);
+    void CompleteActiveLibraryApplet(u32 result, std::vector<std::vector<u8>> out_data);
+
+    void RegisterAppletMessageSink(std::function<bool(u32)> sink);
+    void PushAppletMessage(u32 msg);
+    u8 CurrentFocusState() const { return current_focus_state_.load(std::memory_order_acquire); }
+    void SetCurrentFocusState(u8 state) { current_focus_state_.store(state, std::memory_order_release); }
+
+    void SetCallerAppletIdentity(u32 applet_id, u64 program_id);
+    u32 CallerAppletId() const { return caller_applet_id_.load(std::memory_order_acquire); }
+    u64 CallerProgramId() const { return caller_program_id_.load(std::memory_order_acquire); }
+
+    void RegisterApplicationExitSink(std::function<bool()> sink);
+    void SetRunningApplication(u64 title_id, bool running);
+    u64 RunningApplicationId() const { return running_application_id_.load(std::memory_order_acquire); }
+    bool IsApplicationRunning() const { return running_application_active_.load(std::memory_order_acquire); }
+    void MarkApplicationAttached(u64 title_id) {
+        attached_application_id_.store(title_id, std::memory_order_release);
+        if (floating_application_id_.load(std::memory_order_acquire) == title_id) {
+            floating_application_id_.store(0ULL, std::memory_order_release);
+        }
+    }
+    u64 FloatingApplicationId() const { return floating_application_id_.load(std::memory_order_acquire); }
+    u64 ConsumeFloatingApplicationId() { return floating_application_id_.exchange(0ULL, std::memory_order_acq_rel); }
+
+    void PushHostWindowEvent(HostWindowEvent ev);
+    HostWindowEvent PopHostWindowEvent();
+
+    // OverlayDisplay (0x010000000000100C) visibility & short-home-button watch state
+    void SetOverlayWindowVisible(bool visible) {
+        overlay_window_visible_.store(visible, std::memory_order_release);
+    }
+    void SetOverlayWatchingShortHome(bool watching) {
+        overlay_watching_short_home_.store(watching, std::memory_order_release);
+    }
+    void SetOverlayHandlingTouch(bool handling) {
+        overlay_handling_touch_.store(handling, std::memory_order_release);
+    }
+    u32 OverlayStatusMask() const {
+        u32 mask = 0;
+        if (overlay_window_visible_.load(std::memory_order_acquire)) mask |= 1u;
+        if (overlay_watching_short_home_.load(std::memory_order_acquire)) mask |= 2u;
+        if (overlay_handling_touch_.load(std::memory_order_acquire)) mask |= 4u;
+        return mask;
+    }
+
     // Active system/library applet kind (e.g. 0x0F/0x03=qlaunch, 0x11=swkbd, 0x12=miiEdit, 0x10=playerSelect, 0x0C=controller, 0x0E=error)
     void SetSystemAppletKind(u32 applet_id) { system_applet_kind_ = applet_id; }
     u32 SystemAppletKind() const { return system_applet_kind_; }
@@ -175,10 +336,10 @@ public:
     bool LibraryAppletExitRequested() const { return lib_applet_exit_requested_.load(std::memory_order_acquire); }
 
     // Attach packed 0x1100000 SharedFont image from FirmwarePackage (Track C)
-    void AttachSharedFont(std::span<const u8> packed_image, const std::array<SharedFontEntryInfo, 6>& entries);
+    void AttachSharedFont(std::span<const u8> packed_image, const std::array<SharedFontEntryInfo, 7>& entries);
     std::shared_ptr<KSharedMemory> EnsureSharedFontMemory();
     std::shared_ptr<KSharedMemory> SharedFontMemory() const { return shared_font_shmem_; }
-    const std::array<SharedFontEntryInfo, 6>& SharedFontEntries() const { return shared_font_entries_; }
+    const std::array<SharedFontEntryInfo, 7>& SharedFontEntries() const { return shared_font_entries_; }
 
     // Attach game RomFS (from loaded NSP/NCA) so fsp-srv OpenDataStorageByCurrentProcess serves real game data!
     void MountRomFs(std::shared_ptr<fs::IStorage> romfs_storage);
@@ -197,6 +358,7 @@ public:
     // HID SharedMemory & live input updates
     std::shared_ptr<KSharedMemory> HidSharedMemory() const { return hid_shmem_; }
     void SetPadInput(u32 controller_index, const HidPadInput& input);
+    void SetTouchInput(bool active, u32 x, u32 y);
 
     // Display / VI / Binder state
     KEventPair& VsyncEvent() { return vsync_event_; }
@@ -209,6 +371,16 @@ public:
     // Audio Renderer shared ring buffer
     AudioRingBuffer& AudioRing() { return audio_ring_; }
     const AudioRingBuffer& AudioRing() const { return audio_ring_; }
+    void SetHostAudioBufferedFrames(u32 frames) {
+        host_audio_buffered_frames_.store(frames, std::memory_order_relaxed);
+    }
+    u32 HostAudioBufferedFrames() const {
+        return host_audio_buffered_frames_.load(std::memory_order_relaxed);
+    }
+    u32 TotalBufferedAudioFrames() const {
+        return audio_ring_.AvailableReadFrames() +
+               host_audio_buffered_frames_.load(std::memory_order_relaxed);
+    }
 
     // Video subsystem (NVDEC + VIC + Host1x + nvmap)
     video::VideoSubsystem& Video() { return *video_; }
@@ -223,13 +395,51 @@ public:
     std::string AccountNickname() const;
     void SetAccountNickname(std::string nickname);
 
-    // Language & system settings
-    u64 LanguageCode() const { return language_code_; }  // e.g. "en-US\0\0\0"
-    void SetLanguageCode(u64 lang) { language_code_ = lang; }
-    i32 ColorSetId() const { return color_set_id_; }
-    void SetColorSetId(i32 id) { color_set_id_ = id; }
+    // Mutable System Settings & RTC/TimeZone persistence
+    static u64 PackLanguageCode(std::string_view code);
+    static std::string UnpackLanguageCode(u64 packed);
+
+    SystemSettingsState SnapshotSystemSettings() const;
+    void MutateSystemSettings(const std::function<void(SystemSettingsState&)>& fn,
+                              bool mark_dirty = false,
+                              bool sync_time_shmem = false);
+
+    void MarkSettingsDirty() { settings_dirty_.store(true, std::memory_order_release); }
+    bool IsSettingsDirty() const { return settings_dirty_.load(std::memory_order_acquire); }
+    bool ConsumeSettingsDirty() { return settings_dirty_.exchange(false, std::memory_order_acq_rel); }
+
+    bool ApplySystemSettingsJson(std::string_view json);
+    std::string ExportSystemSettingsJson() const;
+
+    // Language & system settings convenience accessors (backed by SystemSettingsState)
+    u64 LanguageCode() const;  // e.g. "en-US\0\0\0"
+    void SetLanguageCode(u64 lang, bool mark_dirty = false);
+    i32 ColorSetId() const;
+    void SetColorSetId(i32 id, bool mark_dirty = false);
+    i32 RegionCode() const;
+    void SetRegionCode(i32 region, bool mark_dirty = false);
     std::string DeviceNickname() const;
-    void SetDeviceNickname(std::string nickname);
+    void SetDeviceNickname(std::string nickname, bool mark_dirty = false);
+    std::string TimeZoneName() const;
+    void SetTimeZoneName(std::string tz, bool mark_dirty = false);
+    i32 UtcOffsetSeconds() const;
+    void SetUtcOffsetSeconds(i32 offset_sec, bool mark_dirty = false);
+    i64 RtcOffsetSeconds() const;
+    void SetRtcOffsetSeconds(i64 offset_sec, bool mark_dirty = false);
+    bool AutoTimeCorrection() const;
+    void SetAutoTimeCorrection(bool enabled, bool mark_dirty = false);
+
+    // Unified Horizon Time SharedMemory & steady/POSIX clock helpers
+    static i64 CurrentUptimeNs();
+    i64 SteadyBootNs() const { return steady_boot_ns_; }
+    i64 CurrentSteadyRawNs() const;
+    i64 CurrentSteadySeconds() const;
+    i64 CurrentPosixSeconds() const;
+    std::shared_ptr<KSharedMemory> EnsureTimeSharedMemory();
+    std::shared_ptr<KSharedMemory> TimeSharedMemory() const;
+    void SyncTimeSharedMemory();
+    void RegisterTimeOperationEvent(std::shared_ptr<KWritableEvent> ev);
+    void SignalTimeOperationEvents();
 
 private:
     void RegisterAll();
@@ -239,7 +449,7 @@ private:
     ServiceProfile profile_ = ServiceProfile::Application;
 
     std::shared_ptr<KSharedMemory> shared_font_shmem_;
-    std::array<SharedFontEntryInfo, 6> shared_font_entries_{};
+    std::array<SharedFontEntryInfo, 7> shared_font_entries_{};
 
     std::shared_ptr<fs::IStorage> romfs_storage_;
     std::shared_ptr<fs::RomFs> romfs_;
@@ -249,7 +459,16 @@ private:
     std::shared_ptr<VirtualFileSystem> sd_fs_;
 
     std::shared_ptr<KSharedMemory> hid_shmem_;
-    std::array<u64, 10> hid_sample_counters_{};
+    std::array<u64, 10> hid_sample_counters_{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    u64 hid_touch_sample_counter_ = 1;
+    bool hid_touch_prev_active_ = false;
+    u32 hid_touch_start_x_ = 0;
+    u32 hid_touch_start_y_ = 0;
+    u32 hid_touch_prev_x_ = 0;
+    u32 hid_touch_prev_y_ = 0;
+    bool hid_touch_panned_ = false;
+    u64 hid_gesture_event_counter_ = 1;
+    u64 hid_gesture_context_counter_ = 1;
     std::mutex hid_mutex_;
 
     KEventPair vsync_event_;
@@ -258,6 +477,7 @@ private:
     std::atomic<u64> queued_frames_{0};
 
     AudioRingBuffer audio_ring_;
+    std::atomic<u32> host_audio_buffered_frames_{0};
     std::unique_ptr<video::VideoSubsystem> video_;
 
     // System Applet & Library Applet shared state
@@ -274,13 +494,32 @@ private:
     KEventPair lib_applet_extra_storage_event_;
     std::atomic<u64> requested_launch_title_id_{0};
     std::vector<PendingLibraryAppletRequest> pending_lib_applet_reqs_;
+    std::atomic<bool> lle_library_applets_available_{false};
+    LibraryAppletCompletionCallback active_lib_applet_completer_;
+    std::vector<std::function<bool(u32)>> applet_message_sinks_;
+    std::vector<std::function<bool()>> app_exit_sinks_;
+    std::deque<HostWindowEvent> host_window_events_;
+    std::atomic<u8> current_focus_state_{1};
+    std::atomic<u32> caller_applet_id_{3};
+    std::atomic<u64> caller_program_id_{0x0100000000001000ULL};
+    std::atomic<u64> running_application_id_{0};
+    std::atomic<bool> running_application_active_{false};
+    std::atomic<u64> attached_application_id_{0};
+    std::atomic<u64> floating_application_id_{0};
+    std::atomic<bool> overlay_window_visible_{true};
+    std::atomic<bool> overlay_watching_short_home_{false};
+    std::atomic<bool> overlay_handling_touch_{false};
     u32 system_applet_kind_ = 0;
     std::atomic<bool> lib_applet_exit_requested_{false};
 
     u8 operation_mode_ = 0;  // 0 = Handheld, 1 = Docked
-    u64 language_code_ = 0x00000053552D6E65ULL;  // "en-US" little-endian
-    i32 color_set_id_ = 1;  // 0 = BasicWhite, 1 = BasicBlack
-    std::string device_nickname_ = "WasmNX";
+    mutable std::mutex settings_mutex_;
+    SystemSettingsState settings_{};
+    std::atomic<bool> settings_dirty_{false};
+    i64 steady_boot_ns_ = 0;
+    std::shared_ptr<KSharedMemory> time_shmem_;
+    u32 time_shmem_counter_ = 0;
+    std::vector<std::weak_ptr<KWritableEvent>> time_op_events_;
     std::string account_nickname_ = "WasmNX";
     std::array<u8, 16> default_uid_{
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
