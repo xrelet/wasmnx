@@ -84,6 +84,10 @@ export type RtcModeSetting = 'auto' | 'custom';
 export type OperationModeSetting = 'docked' | 'handheld';
 
 export const DEFAULT_ACCOUNT_UID_HEX = '01000000000000005741534D4E580001';
+export const DEFAULT_ACCOUNT_ICON_ID = 1;
+export const DEFAULT_ACCOUNT_BG_COLOR_ID = 0x1000002f; // Switch AvatarImage Royal Blue (#0051BD)
+export const SWITCH_BG_COLOR_ID_MIN = 0x10000001;
+export const SWITCH_BG_COLOR_ID_MAX = 0x10000048;
 export const MAX_USER_ACCOUNTS = 8;
 export const INITIAL_LAUNCH_COMPLETED_FLAGS = 0x00010101;
 
@@ -93,16 +97,46 @@ export interface AccountColorOption {
   hex: string;
 }
 
-export const ACCOUNT_BG_PALETTE: readonly AccountColorOption[] = [
-  { id: 0, name: 'Switch Red', hex: '#E60012' },
-  { id: 1, name: 'Horizon Teal', hex: '#006B7D' },
-  { id: 2, name: 'Cobalt Blue', hex: '#2257BF' },
-  { id: 3, name: 'Forest Green', hex: '#1B7A43' },
-  { id: 4, name: 'Amethyst', hex: '#7B3FA0' },
-  { id: 5, name: 'Burnt Orange', hex: '#B84A00' },
-  { id: 6, name: 'Berry', hex: '#B01E68' },
-  { id: 7, name: 'Slate', hex: '#3D4552' },
+// Canonical Nintendo Switch AvatarImage (010000000000080A:/bg/table.bin) 72 background colors.
+const SWITCH_BG_COLOR_HEX: readonly string[] = [
+  '#FFCCCC', '#FF9999', '#FF6969', '#FF0000', '#C80A0A', '#6F1010',
+  '#FFE3CC', '#FFC399', '#FFB066', '#FF8400', '#C17F3A', '#6E4722',
+  '#FFFF99', '#FFFF00', '#FFE600', '#FFB600', '#BFA645', '#7E6C0F',
+  '#F0FF99', '#E6FF31', '#D3F025', '#C6D600', '#A1B026', '#67730F',
+  '#D4F9C7', '#B4F49C', '#86E66C', '#34D70D', '#4FA31D', '#247519',
+  '#BFEFE1', '#91E3CE', '#65E6C3', '#00DBA1', '#2EAC8B', '#0F7358',
+  '#C0E4F0', '#91DCF2', '#5ED6EB', '#13BEED', '#3496C1', '#165E72',
+  '#AED5F7', '#80BDFF', '#479BFF', '#314FFF', '#0051BD', '#1C3D68',
+  '#E4CCFF', '#D2A8FF', '#B66BFF', '#8C19FF', '#711DBD', '#451278',
+  '#FFCCF9', '#FFA6E4', '#FF73D4', '#FF19DF', '#BF0ABC', '#691579',
+  '#F5F5F5', '#D9D9D9', '#B3B3B3', '#808080', '#474B55', '#282828',
+  '#EBF0F7', '#C3CAD9', '#99A0B3', '#666C80', '#3C4459', '#131D45',
 ] as const;
+
+export const ACCOUNT_BG_PALETTE: readonly AccountColorOption[] = [
+  { id: 0x10000005, name: 'Switch Red', hex: '#C80A0A' },
+  { id: 0x1000002a, name: 'Horizon Teal', hex: '#165E72' },
+  { id: 0x1000002f, name: 'Cobalt Blue', hex: '#0051BD' },
+  { id: 0x1000001e, name: 'Forest Green', hex: '#247519' },
+  { id: 0x10000035, name: 'Amethyst', hex: '#711DBD' },
+  { id: 0x1000000a, name: 'Burnt Orange', hex: '#FF8400' },
+  { id: 0x1000003b, name: 'Berry', hex: '#BF0ABC' },
+  { id: 0x10000041, name: 'Slate', hex: '#474B55' },
+] as const;
+
+export function normalizeAccountBgColorId(raw: unknown, fallbackIndex = 2): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const intVal = Math.trunc(raw);
+    if (intVal >= SWITCH_BG_COLOR_ID_MIN && intVal <= SWITCH_BG_COLOR_ID_MAX) {
+      return intVal;
+    }
+    if (intVal >= 0 && intVal < ACCOUNT_BG_PALETTE.length) {
+      return ACCOUNT_BG_PALETTE[intVal]!.id;
+    }
+    return ACCOUNT_BG_PALETTE[Math.abs(intVal) % ACCOUNT_BG_PALETTE.length]!.id;
+  }
+  return ACCOUNT_BG_PALETTE[Math.abs(fallbackIndex) % ACCOUNT_BG_PALETTE.length]!.id;
+}
 
 export interface UserAccountProfile {
   uid: string; // 32 uppercase hex chars (16 bytes)
@@ -157,8 +191,12 @@ export function generateSwitchAccountUid(): string {
 }
 
 export function getAccountColorHex(bgColorId: number): string {
-  const found = ACCOUNT_BG_PALETTE.find((c) => c.id === bgColorId);
-  return found ? found.hex : ACCOUNT_BG_PALETTE[1]!.hex;
+  const normalized = normalizeAccountBgColorId(bgColorId);
+  const idx = normalized - SWITCH_BG_COLOR_ID_MIN;
+  if (idx >= 0 && idx < SWITCH_BG_COLOR_HEX.length) {
+    return SWITCH_BG_COLOR_HEX[idx]!;
+  }
+  return ACCOUNT_BG_PALETTE[2]!.hex;
 }
 
 export interface StoredSystemSettings {
@@ -410,8 +448,8 @@ export function createDefaultAccount(nickname = 'WasmNX'): UserAccountProfile {
   return {
     uid: DEFAULT_ACCOUNT_UID_HEX,
     nickname,
-    iconId: 1,
-    bgColorId: 1,
+    iconId: DEFAULT_ACCOUNT_ICON_ID,
+    bgColorId: DEFAULT_ACCOUNT_BG_COLOR_ID,
     lastEditTimestamp: Math.floor(Date.now() / 1000),
   };
 }
@@ -462,14 +500,11 @@ function sanitizeAccountList(
       const uid = normalizeAccountUidHex(obj.uid);
       if (!uid || seen.has(uid)) continue;
       seen.add(uid);
-      const bgRaw =
-        typeof obj.bgColorId === 'number' && Number.isInteger(obj.bgColorId)
-          ? Math.abs(obj.bgColorId) % ACCOUNT_BG_PALETTE.length
-          : out.length % ACCOUNT_BG_PALETTE.length;
+      const bgRaw = normalizeAccountBgColorId(obj.bgColorId, out.length + 2);
       const iconRaw =
         typeof obj.iconId === 'number' && Number.isInteger(obj.iconId) && obj.iconId >= 0
           ? obj.iconId
-          : 1;
+          : DEFAULT_ACCOUNT_ICON_ID;
       const ts =
         typeof obj.lastEditTimestamp === 'number' && Number.isFinite(obj.lastEditTimestamp)
           ? Math.max(0, Math.trunc(obj.lastEditTimestamp))
@@ -745,15 +780,12 @@ export class SystemSettingsStore {
       nickname,
       `Player ${this.#stored.accounts.length + 1}`,
     );
-    const colorIdx =
-      typeof bgColorId === 'number' && Number.isInteger(bgColorId)
-        ? Math.abs(bgColorId) % ACCOUNT_BG_PALETTE.length
-        : this.#stored.accounts.length % ACCOUNT_BG_PALETTE.length;
+    const colorId = normalizeAccountBgColorId(bgColorId, this.#stored.accounts.length + 2);
     const profile: UserAccountProfile = {
       uid: generateSwitchAccountUid(),
       nickname: cleanNick,
-      iconId: 1,
-      bgColorId: colorIdx,
+      iconId: DEFAULT_ACCOUNT_ICON_ID,
+      bgColorId: colorId,
       lastEditTimestamp: Math.floor(Date.now() / 1000),
     };
     const accounts = [...this.#stored.accounts, profile];
@@ -782,7 +814,7 @@ export class SystemSettingsStore {
           patch.nickname !== undefined ? sanitizeNickname(patch.nickname, acc.nickname) : acc.nickname,
         bgColorId:
           patch.bgColorId !== undefined
-            ? Math.abs(Math.trunc(patch.bgColorId)) % ACCOUNT_BG_PALETTE.length
+            ? normalizeAccountBgColorId(patch.bgColorId, 2)
             : acc.bgColorId,
         iconId:
           patch.iconId !== undefined && Number.isInteger(patch.iconId) && patch.iconId >= 0

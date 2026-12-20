@@ -499,8 +499,10 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnCommandBufferSetStencilValueMask");
     NVN_NOOP("nvnCommandBufferSetStencilMask");
     NVN_NOOP("nvnCommandBufferSetPrimitiveRestart");
-    NVN_NOOP("nvnCommandBufferSetCopyRowStride");
-    NVN_NOOP("nvnCommandBufferSetCopyImageStride");
+    NVN_FN("nvnCommandBufferSetCopyRowStride", CommandBufferSetCopyRowStride);
+    NVN_FN("nvnCommandBufferSetCopyImageStride", CommandBufferSetCopyImageStride);
+    NVN_FN("nvnCommandBufferGetCopyRowStride", CommandBufferGetCopyRowStride);
+    NVN_FN("nvnCommandBufferGetCopyImageStride", CommandBufferGetCopyImageStride);
 
     // ---- Queue ----
     NVN_FN("nvnQueueBuilderSetDevice", QueueBuilderSetDevice);

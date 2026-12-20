@@ -23,6 +23,7 @@ std::string g_last_log;
 std::vector<wasmnx::f32> g_audio_scratch;
 wasmnx::video::VideoJob g_active_video_job;
 std::string g_active_video_job_json;
+std::string g_active_gpu_readback_json;
 std::vector<wasmnx::u8> g_last_applet_out_data;
 wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
@@ -963,6 +964,20 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_video_pop_job_json() {
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_video_write_guest_bytes(uint64_t guest_va, const uint8_t* src_ptr, uint32_t size) {
     if (!g_emu || !src_ptr || size == 0) return 0;
     return g_emu->Memory().WriteBytes(guest_va, src_ptr, size) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_gpu_readback_count() {
+    return g_emu ? g_emu->PendingGpuReadbackCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_gpu_pop_readback_json() {
+    wasmnx::gpu::PendingGpuReadback job{};
+    if (!g_emu || !g_emu->PopPendingGpuReadback(job)) {
+        g_active_gpu_readback_json.clear();
+        return "";
+    }
+    g_active_gpu_readback_json = wasmnx::gpu::NvnRuntime::SerializeReadbackToJson(job);
+    return g_active_gpu_readback_json.c_str();
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {

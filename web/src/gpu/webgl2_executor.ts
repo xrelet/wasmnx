@@ -4276,6 +4276,129 @@ export class WebGl2Executor implements GpuExecutor {
     }
   }
 
+  async readbackTexture(
+    slotId: string,
+    texId: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    mipLevel: number,
+    arrayLayer: number,
+  ): Promise<Uint8Array | null> {
+    const gl = this.#gl;
+    if (!gl || this.#contextLost || width <= 0 || height <= 0) {
+      return null;
+    }
+    const texMap =
+      slotId === this.#activeSlotId ? this.#textures : this.#slots.get(slotId)?.textures;
+    const tex = texMap?.get(texId);
+    if (!tex || tex.spec.isDepth || tex.spec.isStencil) {
+      return null;
+    }
+
+    const clampedMip = Math.max(0, Math.min(mipLevel | 0, tex.levels - 1));
+    const clampedLayer = Math.max(0, Math.min(arrayLayer | 0, Math.max(1, tex.layers) - 1));
+    const mipW = Math.max(1, tex.width >> clampedMip);
+    const mipH = Math.max(1, tex.height >> clampedMip);
+    const rx = Math.max(0, Math.min(x | 0, mipW - 1));
+    const ry = Math.max(0, Math.min(y | 0, mipH - 1));
+    const rw = Math.max(1, Math.min(width | 0, mipW - rx));
+    const rh = Math.max(1, Math.min(height | 0, mipH - ry));
+
+    const fbo = this.#copySrcFbo ?? gl.createFramebuffer();
+    const ownsFbo = fbo !== this.#copySrcFbo;
+    if (!fbo) {
+      return null;
+    }
+
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      if (tex.glTarget === gl.TEXTURE_2D) {
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          tex.texture,
+          clampedMip,
+        );
+      } else if (tex.glTarget === gl.TEXTURE_2D_ARRAY || tex.glTarget === gl.TEXTURE_3D) {
+        gl.framebufferTextureLayer(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          tex.texture,
+          clampedMip,
+          clampedLayer,
+        );
+      } else if (tex.glTarget === gl.TEXTURE_CUBE_MAP) {
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_CUBE_MAP_POSITIVE_X + Math.min(5, clampedLayer),
+          tex.texture,
+          clampedMip,
+        );
+      } else {
+        return null;
+      }
+
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        return null;
+      }
+
+      const rgba = new Uint8Array(rw * rh * 4);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      gl.readPixels(rx, ry, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+
+      if (tex.spec.isBgraSwizzle) {
+        for (let i = 0; i + 3 < rgba.byteLength; i += 4) {
+          const tmp = rgba[i]!;
+          rgba[i] = rgba[i + 2]!;
+          rgba[i + 2] = tmp;
+        }
+      }
+
+      if (
+        tex.guestFormat === GpuFormat.R8Unorm ||
+        tex.guestFormat === GpuFormat.R8Snorm
+      ) {
+        const out = new Uint8Array(rw * rh);
+        for (let i = 0; i < out.byteLength; i += 1) {
+          out[i] = rgba[i * 4]!;
+        }
+        return out;
+      }
+      if (
+        tex.guestFormat === GpuFormat.RG8Unorm ||
+        tex.guestFormat === GpuFormat.RG8Snorm
+      ) {
+        const out = new Uint8Array(rw * rh * 2);
+        for (let i = 0, j = 0; j < out.byteLength; i += 4, j += 2) {
+          out[j] = rgba[i]!;
+          out[j + 1] = rgba[i + 1]!;
+        }
+        return out;
+      }
+
+      return rgba;
+    } catch {
+      return null;
+    } finally {
+      try {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      } catch {
+        // Ignore detach errors.
+      }
+      if (ownsFbo) {
+        gl.deleteFramebuffer(fbo);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.#fboDirty = true;
+    }
+  }
+
   runSelfTest(phaseRadians = 0): GpuExecutorStats {
     const ram = this.#selfTestRam;
     const verts = new Float32Array(ram.buffer, 0, 15);

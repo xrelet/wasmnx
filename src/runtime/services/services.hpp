@@ -162,13 +162,39 @@ struct NotificationSettingsState {
 };
 static_assert(sizeof(NotificationSettingsState) == 0x18);
 
+inline constexpr u32 kDefaultAccountIconId = 1u;
+inline constexpr u32 kDefaultAccountBgColorId = 0x1000002Fu;  // Switch AvatarImage Royal Blue (#0051BD)
+inline constexpr u32 kSwitchBgColorIdMin = 0x10000001u;
+inline constexpr u32 kSwitchBgColorIdMax = 0x10000048u;
+
+inline constexpr std::array<u32, 8> kAccountBgColorPalette = {
+    0x10000005u,  // 0: Switch Red (#C80A0A)
+    0x1000002Au,  // 1: Horizon Teal (#165E72)
+    0x1000002Fu,  // 2: Cobalt Blue (#0051BD)
+    0x1000001Eu,  // 3: Forest Green (#247519)
+    0x10000035u,  // 4: Amethyst (#711DBD)
+    0x1000000Au,  // 5: Burnt Orange (#FF8400)
+    0x1000003Bu,  // 6: Berry (#BF0ABC)
+    0x10000041u,  // 7: Slate (#474B55)
+};
+
+inline constexpr u32 NormalizeSwitchBgColorId(u32 raw) {
+    if (raw >= kSwitchBgColorIdMin && raw <= kSwitchBgColorIdMax) {
+        return raw;
+    }
+    if (raw < kAccountBgColorPalette.size()) {
+        return kAccountBgColorPalette[raw];
+    }
+    return kDefaultAccountBgColorId;
+}
+
 // Per-user Nintendo Switch account profile record (max 8 committed users)
 struct AccountProfileRecord {
     std::array<u8, 16> uid{};
     std::string nickname;
     u64 last_edit_timestamp = 0;
-    u32 icon_id = 1;
-    u8 bg_color_id = 1;
+    u32 icon_id = kDefaultAccountIconId;
+    u32 bg_color_id = kDefaultAccountBgColorId;
     std::array<u8, 16> mii_id{};
     std::array<u8, 0x80> raw_user_data{};
     bool has_raw_user_data = false;
@@ -563,7 +589,7 @@ public:
                             std::string_view nickname,
                             u64 last_edit_timestamp,
                             u32 icon_id,
-                            u8 bg_color_id,
+                            u32 bg_color_id,
                             const std::array<u8, 16>& mii_id,
                             const std::vector<u8>* avatar_jpeg = nullptr,
                             const std::array<u8, 0x80>* raw_user_data = nullptr);

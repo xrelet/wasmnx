@@ -2530,3 +2530,158 @@ test('WebGpuExecutor clamps min/max blend factors to one, resolves TextureBindin
   assert.ok(destroyedTextures.includes('applet:tex-30-feedback'));
   exec.destroy();
 });
+
+test('WebGpuExecutor.readbackTexture unpads 256-byte aligned rows and cleans up staging buffer', async () => {
+  globalThis.GPUBufferUsage = {
+    MAP_READ: 0x0001,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+  };
+  globalThis.GPUTextureUsage = {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    RENDER_ATTACHMENT: 0x10,
+  };
+  globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  globalThis.GPUMapMode = { READ: 1, WRITE: 2 };
+
+  let readbackCopies = [];
+  let stagingUnmapped = 0;
+  let stagingDestroyed = 0;
+
+  const mockDevice = {
+    features: new Set(),
+    limits: { maxTextureDimension2D: 8192 },
+    createBuffer(desc) {
+      const storage = new Uint8Array(desc.size);
+      return {
+        label: desc.label,
+        size: desc.size,
+        usage: desc.usage,
+        _storage: storage,
+        async mapAsync() {},
+        getMappedRange(offset = 0, size = desc.size) {
+          return storage.buffer.slice(offset, offset + size);
+        },
+        unmap() {
+          stagingUnmapped += 1;
+        },
+        destroy() {
+          if (desc.label?.includes('readback-tex-')) {
+            stagingDestroyed += 1;
+          }
+        },
+      };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        width: desc.size.width,
+        height: desc.size.height,
+        format: desc.format,
+        usage: desc.usage,
+        createView() {
+          return { textureLabel: desc.label };
+        },
+        destroy() {},
+      };
+    },
+    createSampler() {
+      return {};
+    },
+    createShaderModule() {
+      return {};
+    },
+    createRenderPipeline() {
+      return { getBindGroupLayout: () => ({}) };
+    },
+    createCommandEncoder() {
+      return {
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        copyTextureToBuffer(src, dst, copySize) {
+          readbackCopies.push({ src, dst, copySize });
+          const bpr = dst.bytesPerRow;
+          for (let r = 0; r < copySize.height; r += 1) {
+            for (let c = 0; c < copySize.width; c += 1) {
+              const off = r * bpr + c * 4;
+              dst.buffer._storage[off + 0] = r * 10 + c;
+              dst.buffer._storage[off + 1] = 0x55;
+              dst.buffer._storage[off + 2] = 0xaa;
+              dst.buffer._storage[off + 3] = 0xff;
+            }
+          }
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext() {
+      return {
+        configure() {},
+        getCurrentTexture() {
+          return { createView: () => ({}) };
+        },
+      };
+    },
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+  exec.setActiveSlot('applet');
+
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(512, true)
+    .createTexture({
+      texId: 42,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 4,
+      height: 3,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .finish();
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // Switch active slot away to verify readbackTexture resolves by slotId independently
+  exec.setActiveSlot('game');
+  const pixels = await exec.readbackTexture('applet', 42, 0, 0, 4, 3, 0, 0);
+  assert.ok(pixels instanceof Uint8Array);
+  assert.equal(pixels.byteLength, 4 * 3 * 4);
+  assert.equal(readbackCopies.length, 1);
+  assert.equal(readbackCopies[0].dst.bytesPerRow, 256);
+  // Row 0, col 0 -> [0, 0x55, 0xaa, 0xff]; Row 2, col 3 -> [23, 0x55, 0xaa, 0xff]
+  assert.deepEqual([...pixels.subarray(0, 4)], [0, 0x55, 0xaa, 0xff]);
+  assert.deepEqual([...pixels.subarray((2 * 4 + 3) * 4, (2 * 4 + 4) * 4)], [23, 0x55, 0xaa, 0xff]);
+  assert.equal(stagingUnmapped, 1);
+  assert.equal(stagingDestroyed, 1);
+  exec.destroy();
+});

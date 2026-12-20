@@ -61,6 +61,16 @@ export interface GpuExecutor {
     dstWidth: number,
     dstHeight: number,
   ): boolean;
+  readbackTexture(
+    slotId: string,
+    texId: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    mipLevel: number,
+    arrayLayer: number,
+  ): Promise<Uint8Array | null>;
   runSelfTest(phaseRadians?: number): GpuExecutorStats;
   destroy(): void;
 }

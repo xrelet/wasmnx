@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -173,7 +174,25 @@ struct NvnCommandBufferHost {
     bool cmd_cb_enabled = false;
     bool ctrl_cb_enabled = false;
     bool recording = false;
+    u64 copy_row_stride = 0;
+    u64 copy_image_stride = 0;
     std::shared_ptr<NvnCommandList> active_list;
+};
+
+struct PendingGpuReadback {
+    u32 tex_id = 0;
+    u32 x = 0;
+    u32 y = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 mip = 0;
+    u32 layer = 0;
+    u64 dst_cpu_va = 0;
+    u64 dst_max_bytes = 0;
+    u32 row_stride = 0;
+    u32 flags = 0;
+    u32 format = 0;
+    u32 bpp = 4;
 };
 
 struct NvnQueueState {
@@ -257,6 +276,11 @@ public:
     // Fast lookup of an active NVN texture backed by the given guest VA (for zero-copy VIC GPU blit)
     u32 FindTextureIdAtGuestVa(VAddr guest_va) const;
     void MarkTextureHostVideoOwned(u32 tex_id);
+
+    // Pending GPU->CPU texture readbacks enqueued by CopyTextureToBuffer
+    u32 PendingReadbackCount() const { return static_cast<u32>(pending_readbacks_.size()); }
+    bool PopPendingReadback(PendingGpuReadback& out);
+    static std::string SerializeReadbackToJson(const PendingGpuReadback& job);
 
     // ---- Device ----
     void DeviceBuilderSetDefaults(const GuestMemCallbacks& mem, VAddr builder);
@@ -513,6 +537,10 @@ public:
     void CommandBufferCopyBufferToTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 src, VAddr dst_tex, VAddr dst_view, VAddr dst_region, i32 flags);
     void CommandBufferCopyTextureToTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr src_view, VAddr src_region, VAddr dst_tex, VAddr dst_view, VAddr dst_region, i32 flags);
     void CommandBufferCopyTextureToBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr src_view, VAddr src_region, u64 dst, i32 flags);
+    void CommandBufferSetCopyRowStride(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 stride);
+    void CommandBufferSetCopyImageStride(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 stride);
+    u64  CommandBufferGetCopyRowStride(const GuestMemCallbacks& mem, VAddr cmd_buf);
+    u64  CommandBufferGetCopyImageStride(const GuestMemCallbacks& mem, VAddr cmd_buf);
     void CommandBufferClearBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 dst, u64 size, i32 value);
     void CommandBufferUpdateUniformBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 buffer, u64 buf_size, u64 update_off, u64 update_size, VAddr data);
     void CommandBufferBarrier(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 barrier);
@@ -644,6 +672,7 @@ private:
     std::unordered_map<u64, std::shared_ptr<NvnCommandList>> recorded_lists_;
     std::unordered_map<u32, NvnQueueHost> queues_;
     std::unordered_map<u32, NvnWindowHost> windows_;
+    std::deque<PendingGpuReadback> pending_readbacks_;
 
     // Shader cache: hash -> shader_id, plus stored CompiledWgslShader
     struct VertexShaderSource {

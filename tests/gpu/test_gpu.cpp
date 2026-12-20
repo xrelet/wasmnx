@@ -1172,6 +1172,135 @@ void TestNvnFullLifecycle() {
               << emitted_fs_wgsl.size() << " B).\n";
 }
 
+void TestNvnCopyTextureToBufferReadback() {
+    std::cout << "[TEST] NVN CopyTextureToBuffer Readback Queue...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(8ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnDispatcher disp;
+
+    VAddr alloc_cur = kRamBase + 0x1000;
+    auto guest_alloc = [&](size_t size, size_t align = 64) -> VAddr {
+        alloc_cur = (alloc_cur + align - 1) & ~(static_cast<VAddr>(align) - 1);
+        VAddr ptr = alloc_cur;
+        alloc_cur += size;
+        return ptr;
+    };
+
+    auto call = [&](const char* name, std::initializer_list<u64> xregs) -> u64 {
+        abi::CpuContext ctx{};
+        size_t i = 0;
+        for (u64 v : xregs) {
+            if (i < 8) ctx.x[i++] = v;
+        }
+        const u32 hook = disp.GetHookId(name);
+        EXPECT_TRUE(hook != 0);
+        EXPECT_TRUE(disp.Invoke(ctx, mem, hook));
+        return ctx.x[0];
+    };
+
+    const VAddr dev_b   = guest_alloc(0x100);
+    const VAddr dev     = guest_alloc(0x3000);
+    const VAddr pool_b  = guest_alloc(0x100);
+    const VAddr tex_pool= guest_alloc(0x100);
+    const VAddr buf_pool= guest_alloc(0x100);
+    const VAddr tex_b   = guest_alloc(0x100);
+    const VAddr tex     = guest_alloc(0x100);
+    const VAddr view    = guest_alloc(0x40);
+    const VAddr region  = guest_alloc(0x40);
+    const VAddr buf_b   = guest_alloc(0x100);
+    const VAddr buf     = guest_alloc(0x100);
+    const VAddr q_b     = guest_alloc(0x100);
+    const VAddr q       = guest_alloc(0x2000);
+    const VAddr cb      = guest_alloc(0x100);
+    const VAddr handle_slot = guest_alloc(0x40);
+
+    const VAddr tex_storage = guest_alloc(0x100000, 0x10000);
+    const VAddr buf_storage = guest_alloc(0x100000, 0x1000);
+
+    call("nvnDeviceBuilderSetDefaults", {dev_b});
+    EXPECT_EQ(call("nvnDeviceInitialize", {dev, dev_b}), 1u);
+
+    call("nvnMemoryPoolBuilderSetDevice", {pool_b, dev});
+    call("nvnMemoryPoolBuilderSetDefaults", {pool_b});
+    call("nvnMemoryPoolBuilderSetFlags", {pool_b, static_cast<u64>(kNvnPoolCpuUncached | kNvnPoolGpuCached)});
+    call("nvnMemoryPoolBuilderSetStorage", {pool_b, tex_storage, 0x100000});
+    EXPECT_EQ(call("nvnMemoryPoolInitialize", {tex_pool, pool_b}), 1u);
+
+    call("nvnMemoryPoolBuilderSetStorage", {pool_b, buf_storage, 0x100000});
+    EXPECT_EQ(call("nvnMemoryPoolInitialize", {buf_pool, pool_b}), 1u);
+
+    call("nvnTextureBuilderSetDevice", {tex_b, dev});
+    call("nvnTextureBuilderSetDefaults", {tex_b});
+    call("nvnTextureBuilderSetTarget", {tex_b, static_cast<u64>(kNvnTarget2D)});
+    call("nvnTextureBuilderSetSize2D", {tex_b, 256, 256});
+    call("nvnTextureBuilderSetFormat", {tex_b, static_cast<u64>(nvn_fmt::kRGBA8)});
+    call("nvnTextureBuilderSetStorage", {tex_b, tex_pool, 0});
+    EXPECT_EQ(call("nvnTextureInitialize", {tex, tex_b}), 1u);
+
+    call("nvnBufferBuilderSetDevice", {buf_b, dev});
+    call("nvnBufferBuilderSetDefaults", {buf_b});
+    call("nvnBufferBuilderSetStorage", {buf_b, buf_pool, 0x1000, 256ULL * 256ULL * 4ULL + 0x1000ULL});
+    EXPECT_EQ(call("nvnBufferInitialize", {buf, buf_b}), 1u);
+    const u64 dst_gpu_va = call("nvnBufferGetAddress", {buf});
+    EXPECT_EQ(dst_gpu_va, buf_storage + 0x1000);
+
+    call("nvnQueueBuilderSetDevice", {q_b, dev});
+    call("nvnQueueBuilderSetDefaults", {q_b});
+    EXPECT_EQ(call("nvnQueueInitialize", {q, q_b}), 1u);
+
+    EXPECT_EQ(call("nvnCommandBufferInitialize", {cb, dev}), 1u);
+    call("nvnCommandBufferBeginRecording", {cb});
+    call("nvnCommandBufferSetCopyRowStride", {cb, 2048});
+    call("nvnCommandBufferSetCopyImageStride", {cb, 2048ULL * 256ULL});
+    EXPECT_EQ(call("nvnCommandBufferGetCopyRowStride", {cb}), 2048u);
+    EXPECT_EQ(call("nvnCommandBufferGetCopyImageStride", {cb}), 2048ULL * 256ULL);
+
+    call("nvnTextureViewSetDefaults", {view});
+    call("nvnTextureViewSetLevels", {view, 0, 1});
+    call("nvnTextureViewSetLayers", {view, 0, 1});
+
+    mem.Write<i32>(region + 0, 0);
+    mem.Write<i32>(region + 4, 0);
+    mem.Write<i32>(region + 8, 0);
+    mem.Write<i32>(region + 12, 256);
+    mem.Write<i32>(region + 16, 256);
+    mem.Write<i32>(region + 20, 1);
+
+    call("nvnCommandBufferCopyTextureToBuffer",
+         {cb, tex, view, region, dst_gpu_va, static_cast<u64>(kNvnCopyFlagMirrorY)});
+    const u64 cmd_handle = call("nvnCommandBufferEndRecording", {cb});
+    EXPECT_TRUE(cmd_handle != 0);
+    mem.Write<u64>(handle_slot, cmd_handle);
+
+    EXPECT_EQ(disp.Runtime().PendingReadbackCount(), 0u);
+    call("nvnQueueSubmitCommands", {q, 1, handle_slot});
+    EXPECT_EQ(disp.Runtime().PendingReadbackCount(), 1u);
+
+    PendingGpuReadback job{};
+    EXPECT_TRUE(disp.Runtime().PopPendingReadback(job));
+    EXPECT_EQ(disp.Runtime().PendingReadbackCount(), 0u);
+    EXPECT_EQ(job.tex_id, mem.Read<u32>(tex + nvn_off::kTexHostId));
+    EXPECT_EQ(job.x, 0u);
+    EXPECT_EQ(job.y, 0u);
+    EXPECT_EQ(job.width, 256u);
+    EXPECT_EQ(job.height, 256u);
+    EXPECT_EQ(job.mip, 0u);
+    EXPECT_EQ(job.layer, 0u);
+    EXPECT_EQ(job.dst_cpu_va, buf_storage + 0x1000);
+    EXPECT_EQ(job.row_stride, 2048u);
+    EXPECT_EQ(job.flags, kNvnCopyFlagMirrorY);
+    EXPECT_EQ(job.format, static_cast<u32>(GpuFormat::RGBA8Unorm));
+    EXPECT_EQ(job.bpp, 4u);
+
+    const std::string json = NvnRuntime::SerializeReadbackToJson(job);
+    EXPECT_TRUE(json.find("\"width\":256") != std::string::npos);
+    EXPECT_TRUE(json.find("\"height\":256") != std::string::npos);
+    EXPECT_TRUE(json.find("\"rowStride\":2048") != std::string::npos);
+    EXPECT_TRUE(json.find("\"flags\":8") != std::string::npos);
+    std::cout << "  Verified CopyTextureToBuffer readback job JSON: " << json << "\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1181,6 +1310,7 @@ int main(int argc, char** argv) {
     TestBlockLinear();
     TestMaxwellToWgsl();
     TestNvnFullLifecycle();
+    TestNvnCopyTextureToBufferReadback();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

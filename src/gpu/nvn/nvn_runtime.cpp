@@ -119,6 +119,48 @@ void NvnRuntime::MarkTextureHostVideoOwned(u32 tex_id) {
     }
 }
 
+bool NvnRuntime::PopPendingReadback(PendingGpuReadback& out) {
+    if (pending_readbacks_.empty()) {
+        return false;
+    }
+    out = pending_readbacks_.front();
+    pending_readbacks_.pop_front();
+    return true;
+}
+
+std::string NvnRuntime::SerializeReadbackToJson(const PendingGpuReadback& job) {
+    std::string s;
+    s.reserve(256);
+    s += "{\"texId\":";
+    s += std::to_string(job.tex_id);
+    s += ",\"x\":";
+    s += std::to_string(job.x);
+    s += ",\"y\":";
+    s += std::to_string(job.y);
+    s += ",\"width\":";
+    s += std::to_string(job.width);
+    s += ",\"height\":";
+    s += std::to_string(job.height);
+    s += ",\"mip\":";
+    s += std::to_string(job.mip);
+    s += ",\"layer\":";
+    s += std::to_string(job.layer);
+    s += ",\"dstCpuVa\":";
+    s += std::to_string(job.dst_cpu_va);
+    s += ",\"dstMaxBytes\":";
+    s += std::to_string(job.dst_max_bytes);
+    s += ",\"rowStride\":";
+    s += std::to_string(job.row_stride);
+    s += ",\"flags\":";
+    s += std::to_string(job.flags);
+    s += ",\"format\":";
+    s += std::to_string(job.format);
+    s += ",\"bpp\":";
+    s += std::to_string(job.bpp);
+    s += "}";
+    return s;
+}
+
 std::optional<NvnRuntime::ResolvedBuffer> NvnRuntime::ResolveGpuAddress(u64 gpu_va) const {
     if (gpu_va == 0) return std::nullopt;
     for (const auto& [id, p] : pools_) {
@@ -1733,6 +1775,8 @@ u64 NvnRuntime::CommandBufferGetControlMemoryFree(const GuestMemCallbacks& mem, 
 void NvnRuntime::CommandBufferBeginRecording(const GuestMemCallbacks& mem, VAddr cmd_buf) {
     if (auto* cb = GetCmdBuf(mem, cmd_buf)) {
         cb->recording = true;
+        cb->copy_row_stride = 0;
+        cb->copy_image_stride = 0;
         cb->active_list = std::make_shared<NvnCommandList>();
     }
 }
@@ -2210,14 +2254,52 @@ void NvnRuntime::CommandBufferCopyTextureToTexture(
 }
 
 void NvnRuntime::CommandBufferCopyTextureToBuffer(
-    const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr, VAddr src_region, u64 dst, i32) {
+    const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr src_view, VAddr src_region, u64 dst, i32 flags) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
-    if (!cb || !cb->recording || src_tex == 0 || src_region == 0) return;
+    if (!cb || !cb->recording || src_tex == 0 || src_region == 0 || dst == 0) return;
     RecordedCommand c{};
     c.op = RecordedOp::CopyTextureToBuffer;
     c.u0 = mem.Read<u32>(src_tex + nvn_off::kTexHostId);
+    c.u1 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 0)));
+    c.u2 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 4)));
+    c.u3 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 8)));
+    c.u4 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 12)));
+    c.u5 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 16)));
+    c.u6 = static_cast<u32>(std::max(1, mem.Read<i32>(src_region + 20)));
+    u32 mip = 0, layer = 0;
+    if (src_view != 0) {
+        const u64 w = mem.Read<u64>(src_view);
+        if (w & (1ULL << 56)) mip = static_cast<u32>((w >> 32) & 0xFFu);
+        if (w & (1ULL << 57)) layer = static_cast<u32>(w & 0xFFFFu);
+    }
+    c.u7 = (mip & 0xFFFFu) | (layer << 16);
     c.a0 = dst;
+    c.a1 = cb->copy_row_stride;
+    c.a2 = cb->copy_image_stride;
+    c.words = {static_cast<u32>(flags)};
     cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferSetCopyRowStride(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 stride) {
+    if (auto* cb = GetCmdBuf(mem, cmd_buf)) {
+        cb->copy_row_stride = stride;
+    }
+}
+
+void NvnRuntime::CommandBufferSetCopyImageStride(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 stride) {
+    if (auto* cb = GetCmdBuf(mem, cmd_buf)) {
+        cb->copy_image_stride = stride;
+    }
+}
+
+u64 NvnRuntime::CommandBufferGetCopyRowStride(const GuestMemCallbacks& mem, VAddr cmd_buf) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    return cb ? cb->copy_row_stride : 0;
+}
+
+u64 NvnRuntime::CommandBufferGetCopyImageStride(const GuestMemCallbacks& mem, VAddr cmd_buf) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    return cb ? cb->copy_image_stride : 0;
 }
 
 void NvnRuntime::CommandBufferClearBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 dst, u64 size, i32 value) {
@@ -2982,6 +3064,57 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     pkt.src_mip = cmd.words[9]; pkt.src_layer = cmd.words[10];
                     pkt.dst_mip = cmd.words[11]; pkt.dst_layer = cmd.words[12];
                     cmd_writer_.EmitCopyTextureToTexture(pkt);
+                }
+                break;
+            }
+            case RecordedOp::CopyTextureToBuffer: {
+                FlushDirtyPoolsAndTextures(mem);
+                auto dst = ResolveGpuAddress(cmd.a0);
+                auto tit = textures_.find(cmd.u0);
+                if (dst && dst->cpu_va != 0 && dst->max_size > 0 && tit != textures_.end()) {
+                    const NvnTextureInfo& tex = tit->second;
+                    const u32 mip = cmd.u7 & 0xFFFFu;
+                    const u32 view_layer = cmd.u7 >> 16;
+                    const u32 mip_w = std::max(1u, tex.width >> mip);
+                    const u32 mip_h = std::max(1u, tex.height >> mip);
+                    const u32 x = cmd.u1;
+                    const u32 y = cmd.u2;
+                    const u32 z = cmd.u3;
+                    const u32 w = cmd.u4 ? cmd.u4 : mip_w;
+                    const u32 h = cmd.u5 ? cmd.u5 : mip_h;
+                    const u32 d = std::max(1u, cmd.u6);
+                    if (w > 0 && h > 0) {
+                        const NvnFormatInfo& fmt = GetNvnFormatInfo(tex.nvn_format);
+                        const u32 bpp = std::max(1u, fmt.bytes_per_block);
+                        const u32 flags = cmd.words.empty() ? 0u : cmd.words[0];
+                        const u32 row_stride = static_cast<u32>(cmd.a1);
+                        const u64 eff_row_stride = row_stride ? static_cast<u64>(row_stride)
+                                                              : (static_cast<u64>(w) * bpp);
+                        const u64 eff_img_stride = cmd.a2 ? cmd.a2 : (eff_row_stride * h);
+                        const bool mirror_z = (flags & kNvnCopyFlagMirrorZ) != 0;
+                        const u32 base_layer = (tex.nvn_target != kNvnTarget3D) ? (view_layer + z) : view_layer;
+
+                        for (u32 slice = 0; slice < d; ++slice) {
+                            const u32 dst_slice = mirror_z ? (d - 1u - slice) : slice;
+                            const u64 byte_off = static_cast<u64>(dst_slice) * eff_img_stride;
+                            if (byte_off >= dst->max_size) continue;
+                            PendingGpuReadback job{};
+                            job.tex_id = tex.base_tex_id != 0 ? tex.base_tex_id : tex.tex_id;
+                            job.x = x;
+                            job.y = y;
+                            job.width = w;
+                            job.height = h;
+                            job.mip = mip;
+                            job.layer = base_layer + slice;
+                            job.dst_cpu_va = dst->cpu_va + byte_off;
+                            job.dst_max_bytes = dst->max_size - byte_off;
+                            job.row_stride = row_stride;
+                            job.flags = flags;
+                            job.format = static_cast<u32>(tex.gpu_format);
+                            job.bpp = bpp;
+                            pending_readbacks_.push_back(job);
+                        }
+                    }
                 }
                 break;
             }

@@ -492,6 +492,13 @@ inline constexpr i32 kNvnTexFlagSparse            = 0x020;
 inline constexpr i32 kNvnTexFlagLinearRenderTarget= 0x040;
 inline constexpr i32 kNvnTexFlagMinimalLayout     = 0x200;
 
+// NVN copy flags (nvnCommandBufferCopy* flags bitmask)
+inline constexpr u32 kNvnCopyFlagLinearFilter     = 1u << 0;  // 0x01
+inline constexpr u32 kNvnCopyFlagEngine2D         = 1u << 1;  // 0x02
+inline constexpr u32 kNvnCopyFlagMirrorX          = 1u << 2;  // 0x04
+inline constexpr u32 kNvnCopyFlagMirrorY          = 1u << 3;  // 0x08
+inline constexpr u32 kNvnCopyFlagMirrorZ          = 1u << 4;  // 0x10
+
 // NVN guest struct field offsets (exact match to Switch NVN / Switch NVN ABI)
 namespace nvn_off {
 

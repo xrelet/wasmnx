@@ -259,8 +259,8 @@ HorizonServices::HorizonServices(HorizonKernel& kernel, ServiceProfile profile)
         default_user.uid = default_uid_;
         default_user.nickname = "WasmNX";
         default_user.last_edit_timestamp = 0;
-        default_user.icon_id = 1;
-        default_user.bg_color_id = 1;
+        default_user.icon_id = kDefaultAccountIconId;
+        default_user.bg_color_id = kDefaultAccountBgColorId;
         default_user.is_pending = false;
         accounts_.push_back(std::move(default_user));
         active_uid_ = default_uid_;
@@ -1142,8 +1142,8 @@ Result HorizonServices::BeginUserRegistration(std::array<u8, 16>& out_uid) {
     rec.nickname = "User " + std::to_string(committed + 1);
     const i64 now_posix = static_cast<i64>(std::time(nullptr)) + settings_.rtc_offset_seconds;
     rec.last_edit_timestamp = static_cast<u64>(std::max<i64>(0, now_posix));
-    rec.icon_id = 1;
-    rec.bg_color_id = static_cast<u8>((committed + 1) % 8);
+    rec.icon_id = kDefaultAccountIconId;
+    rec.bg_color_id = kAccountBgColorPalette[(committed + 2) % kAccountBgColorPalette.size()];
     rec.is_pending = true;
     accounts_.push_back(std::move(rec));
     out_uid = fresh;
@@ -1278,7 +1278,7 @@ Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
                                          std::string_view nickname,
                                          u64 last_edit_timestamp,
                                          u32 icon_id,
-                                         u8 bg_color_id,
+                                         u32 bg_color_id,
                                          const std::array<u8, 16>& mii_id,
                                          const std::vector<u8>* avatar_jpeg,
                                          const std::array<u8, 0x80>* raw_user_data) {
@@ -1305,7 +1305,7 @@ Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
             last_edit_timestamp ? last_edit_timestamp
                                 : static_cast<u64>(std::max<i64>(0, now_posix));
         target->icon_id = icon_id;
-        target->bg_color_id = bg_color_id;
+        target->bg_color_id = NormalizeSwitchBgColorId(bg_color_id);
         target->mii_id = mii_id;
         if (raw_user_data) {
             target->raw_user_data = *raw_user_data;
@@ -1316,7 +1316,7 @@ Result HorizonServices::StoreUserProfile(const std::array<u8, 16>& uid,
         } else if (target->has_raw_user_data) {
             target->raw_user_data[0] = 1;
             std::memcpy(target->raw_user_data.data() + 0x04, &icon_id, sizeof(icon_id));
-            const u32 bg32 = static_cast<u32>(bg_color_id);
+            const u32 bg32 = target->bg_color_id;
             std::memcpy(target->raw_user_data.data() + 0x08, &bg32, sizeof(bg32));
             std::memcpy(target->raw_user_data.data() + 0x10, mii_id.data(), 16);
         }
@@ -2110,8 +2110,8 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                     while (true) {
                         if (!parser.Consume('{')) return false;
                         AccountProfileRecord rec{};
-                        rec.icon_id = 1;
-                        rec.bg_color_id = 1;
+                        rec.icon_id = kDefaultAccountIconId;
+                        rec.bg_color_id = kDefaultAccountBgColorId;
                         rec.is_pending = false;
                         bool uid_ok = false;
                         bool has_avatar_field = false;
@@ -2134,9 +2134,10 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                                     if (!parser.ParseInt64(ival)) return false;
                                     rec.icon_id = static_cast<u32>(std::max<i64>(0, ival));
                                 } else if (akey == "bgColorId") {
-                                    i64 bval = 1;
+                                    i64 bval = static_cast<i64>(kDefaultAccountBgColorId);
                                     if (!parser.ParseInt64(bval)) return false;
-                                    rec.bg_color_id = static_cast<u8>(bval & 0xFF);
+                                    rec.bg_color_id = NormalizeSwitchBgColorId(
+                                        static_cast<u32>(std::max<i64>(0, bval)));
                                 } else if (akey == "lastEditTimestamp") {
                                     i64 tval = 0;
                                     if (!parser.ParseInt64(tval)) return false;

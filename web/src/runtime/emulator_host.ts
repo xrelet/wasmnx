@@ -543,6 +543,8 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_video_pending_count(): number;
   _wasmnx_emu_video_pop_job_json(): bigint;
   _wasmnx_emu_video_write_guest_bytes(guestVa: bigint, srcPtr: bigint, size: number): number;
+  _wasmnx_emu_gpu_readback_count?(): number;
+  _wasmnx_emu_gpu_pop_readback_json?(): bigint;
   _wasmnx_emu_log_count(): number;
   _wasmnx_emu_get_log(idx: number): bigint;
   _wasmnx_emu_last_error(): bigint;
@@ -5658,6 +5660,27 @@ export class EmulatorHost {
             getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
             return undefined;
           }
+          if ((emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
+            return this.#drainGpuReadbacks(slot).then(() => {
+              if (slot.stopRequested) {
+                if (this.#slots.get(slot.id) === slot) {
+                  getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+                }
+                return undefined;
+              }
+              if (presentHookIds.has(hookId)) {
+                this.#drainSlotOutputs(slot);
+                return new Promise<void>((resolve) => {
+                  slot.frameWaiters.push(resolve);
+                  this.#scheduleSlotPump(slot);
+                });
+              }
+              if (this.#shouldYieldSlice(slot)) {
+                return this.#yieldToBrowser(slot);
+              }
+              return undefined;
+            });
+          }
           if (presentHookIds.has(hookId)) {
             this.#drainSlotOutputs(slot);
             return new Promise<void>((resolve) => {
@@ -6085,6 +6108,120 @@ export class EmulatorHost {
         const msg = this.#formatError(err);
         const backendLabel = this.#gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
         this.#appendLog('GPU', 'error', `${backendLabel} executeStream fault (${slot.id}): ${msg}`);
+      }
+    }
+  }
+
+  async #drainGpuReadbacks(slot: GuestProcessSlot): Promise<void> {
+    const emu = slot.emu;
+    if (
+      typeof emu._wasmnx_emu_gpu_readback_count !== 'function' ||
+      typeof emu._wasmnx_emu_gpu_pop_readback_json !== 'function'
+    ) {
+      return;
+    }
+
+    // Flush all pending GPU draws/copies issued before CopyTextureToBuffer
+    this.#drainGpuCommandsOnly(slot);
+
+    while (
+      !slot.stopRequested &&
+      this.#slots.get(slot.id) === slot &&
+      emu._wasmnx_emu_gpu_readback_count() > 0
+    ) {
+      const jsonPtr = Number(emu._wasmnx_emu_gpu_pop_readback_json());
+      if (jsonPtr === 0) break;
+      const jsonStr = emu.UTF8ToString(jsonPtr);
+      if (!jsonStr || jsonStr === '{}') break;
+
+      let job: {
+        texId: number;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        mip: number;
+        layer: number;
+        dstCpuVa: number | string;
+        dstMaxBytes?: number;
+        rowStride: number;
+        flags: number;
+        format: number;
+        bpp?: number;
+      };
+      try {
+        job = JSON.parse(jsonStr);
+      } catch {
+        continue;
+      }
+
+      if (!this.#gpu || !this.#gpu.isReady || job.width <= 0 || job.height <= 0) {
+        continue;
+      }
+      const dstVa = BigInt(job.dstCpuVa ?? 0);
+      if (dstVa === 0n) continue;
+
+      const raw = await this.#gpu.readbackTexture(
+        slot.id,
+        job.texId,
+        job.x,
+        job.y,
+        job.width,
+        job.height,
+        job.mip,
+        job.layer,
+      );
+      if (!raw || raw.byteLength === 0 || slot.stopRequested || this.#slots.get(slot.id) !== slot) {
+        continue;
+      }
+
+      const bpp = Math.max(
+        1,
+        Math.floor(raw.byteLength / Math.max(1, job.width * job.height)) || job.bpp || 4,
+      );
+      const tightRowBytes = job.width * bpp;
+      const outRowStride = job.rowStride > 0 ? job.rowStride : tightRowBytes;
+      const mirrorX = (job.flags & 0x04) !== 0;
+      const mirrorY = (job.flags & 0x08) !== 0;
+
+      let outBytes: Uint8Array;
+      if (!mirrorX && !mirrorY && outRowStride === tightRowBytes) {
+        outBytes = raw;
+      } else {
+        outBytes = new Uint8Array(outRowStride * job.height);
+        for (let row = 0; row < job.height; row += 1) {
+          const srcRow = mirrorY ? job.height - 1 - row : row;
+          const srcOff = srcRow * tightRowBytes;
+          const dstOff = row * outRowStride;
+          if (!mirrorX) {
+            outBytes.set(raw.subarray(srcOff, srcOff + tightRowBytes), dstOff);
+          } else {
+            for (let col = 0; col < job.width; col += 1) {
+              const sIdx = srcOff + (job.width - 1 - col) * bpp;
+              const dIdx = dstOff + col * bpp;
+              for (let c = 0; c < bpp; c += 1) {
+                outBytes[dIdx + c] = raw[sIdx + c]!;
+              }
+            }
+          }
+        }
+      }
+
+      const maxWrite =
+        typeof job.dstMaxBytes === 'number' && job.dstMaxBytes > 0
+          ? Math.min(outBytes.byteLength, job.dstMaxBytes)
+          : outBytes.byteLength;
+      if (maxWrite <= 0) continue;
+
+      const ptr = emu._malloc(maxWrite);
+      if (ptr === 0) continue;
+      try {
+        new Uint8Array(emu.wasmMemory.buffer, ptr, maxWrite).set(
+          maxWrite === outBytes.byteLength ? outBytes : outBytes.subarray(0, maxWrite),
+        );
+        emu._wasmnx_emu_video_write_guest_bytes(dstVa, BigInt(ptr), maxWrite);
+      } finally {
+        emu._free(ptr);
       }
     }
   }

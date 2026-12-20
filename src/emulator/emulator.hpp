@@ -200,6 +200,12 @@ public:
         gles_.OnCommandsDrained();
         return gpu_.DrainCommandStream();
     }
+    u32 PendingGpuReadbackCount() const {
+        return gpu_.Runtime().PendingReadbackCount();
+    }
+    bool PopPendingGpuReadback(gpu::PendingGpuReadback& out) {
+        return gpu_.Runtime().PopPendingReadback(out);
+    }
     u32 DrainAudioFramesF32(f32* out_lr, u32 max_frames) {
         return services_.AudioRing().PopFramesF32(out_lr, max_frames);
     }

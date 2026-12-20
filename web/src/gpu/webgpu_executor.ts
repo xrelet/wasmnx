@@ -4805,6 +4805,154 @@ export class WebGpuExecutor implements GpuExecutor {
     return false;
   }
 
+  async readbackTexture(
+    slotId: string,
+    texId: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    mipLevel: number,
+    arrayLayer: number,
+  ): Promise<Uint8Array | null> {
+    const device = this.#device;
+    if (!device || width <= 0 || height <= 0) {
+      return null;
+    }
+    const texMap =
+      slotId === this.#activeSlotId ? this.#textures : this.#slots.get(slotId)?.textures;
+    const tex = texMap?.get(texId);
+    if (!tex || tex.isDepth || tex.isStencil) {
+      return null;
+    }
+
+    const clampedMip = Math.max(0, Math.min(mipLevel | 0, tex.levels - 1));
+    const clampedLayer = Math.max(0, Math.min(arrayLayer | 0, Math.max(1, tex.layers) - 1));
+    const mipW = Math.max(1, tex.width >> clampedMip);
+    const mipH = Math.max(1, tex.height >> clampedMip);
+    const rx = Math.max(0, Math.min(x | 0, mipW - 1));
+    const ry = Math.max(0, Math.min(y | 0, mipH - 1));
+    const rw = Math.max(1, Math.min(width | 0, mipW - rx));
+    const rh = Math.max(1, Math.min(height | 0, mipH - ry));
+
+    let bpp = 4;
+    switch (tex.webgpuFormat) {
+      case 'r8unorm':
+      case 'r8snorm':
+      case 'r8uint':
+      case 'r8sint':
+        bpp = 1;
+        break;
+      case 'rg8unorm':
+      case 'rg8snorm':
+      case 'rg8uint':
+      case 'rg8sint':
+      case 'r16float':
+      case 'r16uint':
+      case 'r16sint':
+        bpp = 2;
+        break;
+      case 'rgba16float':
+      case 'rgba16uint':
+      case 'rgba16sint':
+      case 'rg32float':
+      case 'rg32uint':
+      case 'rg32sint':
+        bpp = 8;
+        break;
+      case 'rgba32float':
+      case 'rgba32uint':
+      case 'rgba32sint':
+        bpp = 16;
+        break;
+      default:
+        bpp = 4;
+        break;
+    }
+
+    const tightBytesPerRow = rw * bpp;
+    const alignedBytesPerRow = (tightBytesPerRow + 255) & ~255;
+    const stagingSize = alignedBytesPerRow * rh;
+    const mapReadUsage = (GPUBufferUsage.MAP_READ ?? 0x0001) | GPUBufferUsage.COPY_DST;
+    const mapModeRead = globalThis.GPUMapMode?.READ ?? 0x0001;
+
+    let staging: GPUBuffer | null = null;
+    let mapped = false;
+    try {
+      this.#endActiveRenderPass();
+      staging = device.createBuffer({
+        label: this.#slotLabel(`readback-tex-${texId}`),
+        size: stagingSize,
+        usage: mapReadUsage,
+      });
+
+      const encoder = device.createCommandEncoder({
+        label: this.#slotLabel(`readback-enc-${texId}`),
+      });
+      encoder.copyTextureToBuffer(
+        {
+          texture: tex.texture,
+          mipLevel: clampedMip,
+          origin: { x: rx, y: ry, z: clampedLayer },
+        },
+        {
+          buffer: staging,
+          offset: 0,
+          bytesPerRow: alignedBytesPerRow,
+          rowsPerImage: rh,
+        },
+        {
+          width: rw,
+          height: rh,
+          depthOrArrayLayers: 1,
+        },
+      );
+      device.queue.submit([encoder.finish()]);
+
+      await staging.mapAsync(mapModeRead);
+      mapped = true;
+
+      const src = new Uint8Array(staging.getMappedRange(0, stagingSize));
+      const out = new Uint8Array(tightBytesPerRow * rh);
+      if (alignedBytesPerRow === tightBytesPerRow) {
+        out.set(src.subarray(0, out.byteLength));
+      } else {
+        for (let row = 0; row < rh; row += 1) {
+          const srcOff = row * alignedBytesPerRow;
+          out.set(src.subarray(srcOff, srcOff + tightBytesPerRow), row * tightBytesPerRow);
+        }
+      }
+
+      const webgpuIsBgra =
+        tex.webgpuFormat === 'bgra8unorm' || tex.webgpuFormat === 'bgra8unorm-srgb';
+      const guestIsBgra =
+        tex.guestFormat === GpuFormat.BGRA8Unorm ||
+        tex.guestFormat === GpuFormat.BGRA8UnormSrgb;
+      if (bpp === 4 && webgpuIsBgra !== guestIsBgra) {
+        for (let i = 0; i + 3 < out.byteLength; i += 4) {
+          const tmp = out[i]!;
+          out[i] = out[i + 2]!;
+          out[i + 2] = tmp;
+        }
+      }
+
+      return out;
+    } catch {
+      return null;
+    } finally {
+      if (staging) {
+        if (mapped) {
+          try {
+            staging.unmap();
+          } catch {
+            // Ignore unmap errors on device loss.
+          }
+        }
+        staging.destroy();
+      }
+    }
+  }
+
   destroy(): void {
     this.#endActiveRenderPass();
     this.#flushDeferredDestroys();

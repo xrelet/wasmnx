@@ -2174,8 +2174,8 @@ struct AccountUserData {
     u8 has_mii = 0;
     u8 extra_flags = 0;
     u8 reserved_03 = 0;
-    u32 icon_id = 1;
-    u32 bg_color_id = 1;
+    u32 icon_id = kDefaultAccountIconId;
+    u32 bg_color_id = kDefaultAccountBgColorId;
     u32 reserved_0c = 0;
     std::array<u8, 16> mii_id{};
     u8 reserved_20[0x60]{};
@@ -2214,11 +2214,12 @@ AccountUserData MakeAccountUserDataFromRecord(const AccountProfileRecord& rec) {
     if (rec.has_raw_user_data) {
         std::memcpy(&ud, rec.raw_user_data.data(), sizeof(ud));
         if (ud.version == 0) ud.version = 1;
+        ud.bg_color_id = NormalizeSwitchBgColorId(ud.bg_color_id);
         return ud;
     }
     ud.version = 1;
     ud.icon_id = rec.icon_id;
-    ud.bg_color_id = rec.bg_color_id;
+    ud.bg_color_id = NormalizeSwitchBgColorId(rec.bg_color_id);
     ud.mii_id = rec.mii_id;
     return ud;
 }
@@ -2390,7 +2391,7 @@ public:
                 }
 
                 u32 icon_id = existing->icon_id;
-                u8 bg_color_id = existing->bg_color_id;
+                u32 bg_color_id = existing->bg_color_id;
                 std::array<u8, 16> mii_id = existing->mii_id;
                 std::array<u8, 0x80> raw_ud{};
                 const std::array<u8, 0x80>* raw_ud_ptr = nullptr;
@@ -2400,7 +2401,7 @@ public:
                     AccountUserData ud{};
                     std::memcpy(&ud, raw_ud.data(), sizeof(ud));
                     icon_id = ud.icon_id;
-                    bg_color_id = static_cast<u8>(ud.bg_color_id & 0xFFu);
+                    bg_color_id = NormalizeSwitchBgColorId(ud.bg_color_id);
                     mii_id = ud.mii_id;
                     raw_ud_ptr = &raw_ud;
                 }

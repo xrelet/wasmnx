@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { SystemSettingsPatch, TelemetrySnapshot } from '../runtime/emulator_host';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
+  DEFAULT_ACCOUNT_BG_COLOR_ID,
   getAccountColorHex,
   type OperationModeSetting,
   type ThemeModeSetting,
@@ -240,7 +241,11 @@ export function SetupWizard({
                     <div class="wizard-profile-preview">
                       <span
                         class="user-avatar-circle"
-                        style={{ backgroundColor: getAccountColorHex(primaryAccount?.bgColorId ?? 1) }}
+                        style={{
+                          backgroundColor: getAccountColorHex(
+                            primaryAccount?.bgColorId ?? DEFAULT_ACCOUNT_BG_COLOR_ID,
+                          ),
+                        }}
                       >
                         {primaryAccount?.avatarJpegBase64 ? (
                           <img

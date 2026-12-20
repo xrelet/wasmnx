@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  DEFAULT_ACCOUNT_BG_COLOR_ID,
   DEFAULT_ACCOUNT_UID_HEX,
   MAX_USER_ACCOUNTS,
   SYSTEM_SETTINGS_STORAGE_KEY,
   SystemSettingsStore,
   computeTimezoneOffsetSeconds,
+  getAccountColorHex,
   inferSwitchRegion,
   mapBrowserLocaleToSwitchLanguage,
+  normalizeAccountBgColorId,
 } from '../src/runtime/system_settings.ts';
 import { getSystemTitleInfo, isWebKitAppletProgramId } from '../src/runtime/system_titles.ts';
 import { buildWebCommonReturnValue, parseWebAppletInData } from '../src/runtime/web_applet.ts';
@@ -159,8 +162,12 @@ test('SystemSettingsStore persists updates and applies guest JSON changes', () =
     }
     assert.equal(reloaded.getSnapshot().resolved.accounts.length, 1);
 
-    // Avatar JPEG round-trips across runtime JSON and guest JSON sync
+    // Avatar JPEG and full 32-bit Switch bgColorId round-trip across runtime JSON and guest JSON sync
     const lastUid = reloaded.getSnapshot().resolved.accounts[0].uid;
+    assert.equal(normalizeAccountBgColorId(1), 0x1000002a);
+    assert.equal(normalizeAccountBgColorId(0x10000039), 0x10000039);
+    assert.equal(getAccountColorHex(DEFAULT_ACCOUNT_BG_COLOR_ID), '#0051BD');
+    assert.equal(getAccountColorHex(0x10000039), '#FF73D4');
     assert.equal(
       reloaded.applyFromGuestJson(
         JSON.stringify({
@@ -169,7 +176,7 @@ test('SystemSettingsStore persists updates and applies guest JSON changes', () =
               uid: lastUid,
               nickname: 'IconUser',
               iconId: 7,
-              bgColorId: 2,
+              bgColorId: 0x10000039,
               lastEditTimestamp: 1700000123,
               avatarJpegBase64: '/9j/4AAQSkZJRg==',
             },
@@ -181,6 +188,7 @@ test('SystemSettingsStore persists updates and applies guest JSON changes', () =
     );
     const rtWithAvatar = JSON.parse(reloaded.toRuntimeJson());
     assert.equal(rtWithAvatar.accounts[0].avatarJpegBase64, '/9j/4AAQSkZJRg==');
+    assert.equal(rtWithAvatar.accounts[0].bgColorId, 0x10000039);
 
     // Deleting the last user succeeds and enforces initialLaunchFlags = 0 (OOBE/starter)
     assert.equal(reloaded.deleteAccount(lastUid), true);
