@@ -539,3 +539,21 @@ test('XCI header parsing, KeyArea prefix, filename hints, and VGC pairing with u
   assert.equal(pair?.baseFile.name, xciBase.name);
   assert.equal(pair?.updateFile?.name, nspUpd.name);
 });
+
+test('TitleLibrary orders titles by most recently launched first', async () => {
+  const lib = new TitleLibrary();
+  await lib.init();
+  const tidA = '0100111000AAA000';
+  const tidB = '0100222000BBB000';
+  const tidC = '0100333000CCC000';
+  const fileA = makeFakeFile(`Alpha [${tidA}][v0].nsp`, buildSyntheticPfs0([{ name: 'a.cnmt', data: makeRawCnmt(tidA, 0, 0x80) }]).bytes);
+  const fileB = makeFakeFile(`Beta [${tidB}][v0].nsp`, buildSyntheticPfs0([{ name: 'b.cnmt', data: makeRawCnmt(tidB, 0, 0x80) }]).bytes);
+  const fileC = makeFakeFile(`Gamma [${tidC}][v0].nsp`, buildSyntheticPfs0([{ name: 'c.cnmt', data: makeRawCnmt(tidC, 0, 0x80) }]).bytes);
+
+  await lib.mountFileList([fileA, fileB, fileC], 'Games');
+  assert.deepEqual(lib.getTitles().map((t) => t.titleId), [tidA, tidB, tidC]);
+
+  await lib.recordTitlePlayed(tidC, 1000);
+  await lib.recordTitlePlayed(tidB, 2000);
+  assert.deepEqual(lib.getTitles().map((t) => t.titleId), [tidB, tidC, tidA]);
+});

@@ -15,7 +15,7 @@ import {
   type ThemeModeSetting,
 } from '../runtime/system_settings';
 import { formatByteSize } from './BootOverlay';
-import { getTitleMonogram } from './LauncherOverlay';
+import { getTitleMonogram } from './ConsoleWorkspace';
 
 export type InspectorTab = 'console' | 'storage' | 'settings' | 'gpu' | 'controls';
 type LogFilter = 'ALL' | LogEntry['source'];
@@ -84,6 +84,8 @@ export interface InspectorDrawerProps {
   onAddFirmware: () => void;
   onForgetFirmware: () => void;
   onClearAotCache: () => void;
+  onExportSave: (titleId: string) => void;
+  onImportSaveZip: (targetTitleId?: string) => void;
   onDeleteSave: (titleId: string) => void;
   onOpenCompatGate: () => void;
   onUpdateSettings: (patch: SystemSettingsPatch) => void;
@@ -112,6 +114,8 @@ export function InspectorDrawer({
   onAddFirmware,
   onForgetFirmware,
   onClearAotCache,
+  onExportSave,
+  onImportSaveZip,
   onDeleteSave,
   onOpenCompatGate,
   onUpdateSettings,
@@ -667,7 +671,10 @@ export function InspectorDrawer({
                 <div class="vault-card-summary">
                   {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
                     ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
-                    : 'Not loaded. Needed for system fonts and Home Menu.'}
+                    : 'Not loaded. Firmware 23.6.0 is recommended (other versions may not work).'}
+                </div>
+                <div class="vault-card-meta">
+                  Recommended: Firmware 23.6.0 (other versions may not work)
                 </div>
               </div>
 
@@ -694,11 +701,15 @@ export function InspectorDrawer({
               <div class="vault-card">
                 <div class="vault-card-head">
                   <span class="vault-card-title">Save Data</span>
-                  <span class="section-meta">
-                    {saves.length > 0
-                      ? `${saves.length} title${saves.length === 1 ? '' : 's'}`
-                      : 'Empty'}
-                  </span>
+                  <div class="vault-card-actions">
+                    <button
+                      type="button"
+                      class="btn-inline"
+                      onClick={() => onImportSaveZip()}
+                    >
+                      Import ZIP
+                    </button>
+                  </div>
                 </div>
                 {saves.length === 0 ? (
                   <div class="vault-card-summary">No saves yet.</div>
@@ -718,13 +729,22 @@ export function InspectorDrawer({
                               {entry.fileCount === 1 ? '' : 's'} · {formatByteSize(entry.totalBytes)}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            class="btn-inline"
-                            onClick={() => onDeleteSave(entry.titleId)}
-                          >
-                            Delete
-                          </button>
+                          <div class="sys-actions">
+                            <button
+                              type="button"
+                              class="btn-inline"
+                              onClick={() => onExportSave(entry.titleId)}
+                            >
+                              Export
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-inline"
+                              onClick={() => onDeleteSave(entry.titleId)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </div>
                       );
                     })}

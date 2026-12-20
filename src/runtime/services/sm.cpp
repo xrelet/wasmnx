@@ -1306,6 +1306,15 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                 } else {
                     updated.account_settings_flags &= ~1u;
                 }
+            } else if (key == "operationMode") {
+                i64 val = 1;
+                if (!parser.ParseInt64(val)) return false;
+                const u8 mode = val ? 1u : 0u;
+                if (operation_mode_ != mode) {
+                    operation_mode_ = mode;
+                    PushAppletMessage(30u);  // OperationModeChanged
+                    PushAppletMessage(31u);  // PerformanceModeChanged
+                }
             } else {
                 if (!parser.SkipValue()) return false;
             }
@@ -1361,6 +1370,8 @@ std::string HorizonServices::ExportSystemSettingsJson() const {
     out += s.auto_update_enabled ? "true" : "false";
     out += ",\"skipAccountSelection\":";
     out += ((s.account_settings_flags & 1u) != 0) ? "true" : "false";
+    out += ",\"operationMode\":";
+    out += operation_mode_ ? "1" : "0";
     out += "}";
     return out;
 }

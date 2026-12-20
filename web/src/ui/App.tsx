@@ -12,8 +12,31 @@ import {
 } from '../runtime/emulator_host';
 import { BootOverlay } from './BootOverlay';
 import { CompatGate } from './CompatGate';
+import {
+  ConsoleWorkspace,
+  type SaveFeedbackNotice,
+  type WorkspaceSection,
+} from './ConsoleWorkspace';
+import {
+  IconDocked,
+  IconExitFullscreen,
+  IconFolder,
+  IconFullscreen,
+  IconHandheld,
+  IconHome,
+  IconInspector,
+  IconMoon,
+  IconOpenFile,
+  IconPause,
+  IconPlay,
+  IconQuickSettings,
+  IconReset,
+  IconSettings,
+  IconSun,
+  IconVolume,
+  IconVolumeMuted,
+} from './Icons';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
-import { LauncherOverlay } from './LauncherOverlay';
 
 function readCompatAccepted(): boolean {
   try {
@@ -54,6 +77,30 @@ function saveCompatAccepted(): void {
   }
 }
 
+function formatGpuVendorSummary(backend: GpuBackendKind, adapter: string, initialized: boolean): string {
+  const prefix = backend === 'webgl2' ? 'WebGL2' : 'WebGPU';
+  if (!initialized) {
+    return `${prefix} (not ready)`;
+  }
+  const clean = adapter.trim();
+  if (!clean || clean === 'uninitialized' || clean === 'Not initialized') {
+    return prefix;
+  }
+  const parts = clean
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const upper = part.toUpperCase();
+      if (upper === 'AMD' || upper === 'NVIDIA' || upper === 'INTEL' || upper === 'APPLE' || upper === 'ARM') {
+        return upper;
+      }
+      if (/^rdna/i.test(part)) return part.toUpperCase();
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    });
+  return `${prefix} · ${parts.join(' ')}`;
+}
+
 interface GpuInitRequest {
   backend: GpuBackendKind;
   seq: number;
@@ -89,6 +136,9 @@ export function App() {
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('console');
+  const [pageSection, setPageSection] = useState<WorkspaceSection>('library');
+  const [modalSection, setModalSection] = useState<WorkspaceSection | null>(null);
+  const [saveNotice, setSaveNotice] = useState<SaveFeedbackNotice | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
@@ -97,13 +147,22 @@ export function App() {
   const [modules, setModules] = useState<readonly LoadedModuleInfo[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const dropZoneRef = useRef<HTMLElement | null>(null);
+  const dropZoneRef = useRef<HTMLDivElement | null>(null);
+  const viewportFrameRef = useRef<HTMLElement | null>(null);
   const inputFilesRef = useRef<HTMLInputElement | null>(null);
   const inputKeysRef = useRef<HTMLInputElement | null>(null);
   const inputFirmwareRef = useRef<HTMLInputElement | null>(null);
   const inputFolderRef = useRef<HTMLInputElement | null>(null);
+  const inputSaveZipRef = useRef<HTMLInputElement | null>(null);
+  const inputSaveFolderRef = useRef<HTMLInputElement | null>(null);
+  const pendingSaveTargetRef = useRef<string | undefined>(undefined);
 
-  // Core host initialization (without locking the GPU canvas before CompatGate completes).
+  // Sync Horizon theme (Basic White / Basic Black) to document root
+  const uiTheme = telemetry.settings.resolved.colorSetId === 1 ? 'dark' : 'light';
+  useEffect(() => {
+    document.documentElement.dataset.theme = uiTheme;
+  }, [uiTheme]);
+
   useEffect(() => {
     const unsubTelemetry = host.subscribeTelemetry((snap) => {
       setTelemetry(snap);
@@ -121,7 +180,6 @@ export function App() {
     };
   }, [host]);
 
-  // Only receive and render log streams while the Inspector drawer is open.
   useEffect(() => {
     host.setInspectorVisible(drawerOpen);
     if (!drawerOpen) {
@@ -135,7 +193,6 @@ export function App() {
     };
   }, [host, drawerOpen]);
 
-  // Attach the freshly mounted <canvas> element and initialize the chosen GPU backend.
   useEffect(() => {
     if (!gpuInitRequest) {
       return;
@@ -193,18 +250,18 @@ export function App() {
     };
   }, [host, gpuInitRequest]);
 
-  // Fullscreen state synchronization.
   useEffect(() => {
     const onFullscreenChange = (): void => {
-      setIsFullscreen(Boolean(dropZoneRef.current && document.fullscreenElement === dropZoneRef.current));
+      setIsFullscreen(
+        Boolean(viewportFrameRef.current && document.fullscreenElement === viewportFrameRef.current),
+      );
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
 
-  // Close mobile/tablet drawer on Escape when CompatGate is not open, and handle HOME / Quick Settings shortcuts.
   useEffect(() => {
-    if (compatGateOpen) {
+    if (compatGateOpen || modalSection !== null) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -219,7 +276,7 @@ export function App() {
         setDrawerOpen(false);
         return;
       }
-      if (isTextInput) {
+      if (isTextInput || host.getSystemSettings().resolved.lowEndMode) {
         return;
       }
       if (event.key === 'Home') {
@@ -236,7 +293,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [host, drawerOpen, compatGateOpen]);
+  }, [host, drawerOpen, compatGateOpen, modalSection]);
 
   const openCompatGate = useCallback(() => {
     host.probeCapabilities();
@@ -272,6 +329,16 @@ export function App() {
     }
   }, [host]);
 
+  const handleToggleTheme = useCallback(() => {
+    const isDarkNow = host.getSystemSettings().resolved.colorSetId === 1;
+    host.updateSystemSettings({ themeMode: isDarkNow ? 'light' : 'dark' });
+  }, [host]);
+
+  const handleToggleOperationMode = useCallback(() => {
+    const cur = host.getSystemSettings().resolved.operationMode;
+    host.updateSystemSettings({ operationMode: cur === 'docked' ? 'handheld' : 'docked' });
+  }, [host]);
+
   const handleCanvasPointer = useCallback(
     (event: JSX.TargetedPointerEvent<HTMLCanvasElement>, active: boolean): void => {
       const canvas = canvasRef.current;
@@ -286,17 +353,17 @@ export function App() {
   );
 
   const handleToggleFullscreen = useCallback(async () => {
-    if (!document.fullscreenEnabled || !dropZoneRef.current) {
+    if (!document.fullscreenEnabled || !viewportFrameRef.current) {
       return;
     }
     try {
       if (document.fullscreenElement) {
         await document.exitFullscreen();
       } else {
-        await dropZoneRef.current.requestFullscreen();
+        await viewportFrameRef.current.requestFullscreen();
       }
     } catch {
-      // Ignore fullscreen request rejections from user gesture checks.
+      // Ignore fullscreen request rejections.
     }
   }, []);
 
@@ -316,6 +383,96 @@ export function App() {
       void host.mountNspFolderFiles(Array.from(files));
       input.value = '';
     }
+  };
+
+  const handleExportSave = useCallback(
+    async (titleId: string): Promise<void> => {
+      try {
+        const res = await host.exportSaveDataZip(titleId);
+        const blobBytes = new Uint8Array(res.bytes.byteLength);
+        blobBytes.set(res.bytes);
+        const blob = new Blob([blobBytes], { type: 'application/zip' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+        setSaveNotice({
+          tone: 'ok',
+          text: `Exported ${res.fileName} (${res.fileCount} file${res.fileCount === 1 ? '' : 's'}).`,
+        });
+      } catch (err) {
+        setSaveNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [host],
+  );
+
+  const handleRequestImportSaveZip = useCallback((targetTitleId?: string): void => {
+    pendingSaveTargetRef.current = targetTitleId;
+    inputSaveZipRef.current?.click();
+  }, []);
+
+  const handleRequestImportSaveFolder = useCallback((targetTitleId?: string): void => {
+    pendingSaveTargetRef.current = targetTitleId;
+    inputSaveFolderRef.current?.click();
+  }, []);
+
+  const handleSaveZipInputChange = (input: HTMLInputElement | null): void => {
+    if (!input) return;
+    const files = input.files;
+    if (!files || files.length === 0) return;
+    const target = pendingSaveTargetRef.current;
+    pendingSaveTargetRef.current = undefined;
+    const fileList = Array.from(files);
+    input.value = '';
+    void (async () => {
+      try {
+        const res =
+          fileList.length === 1
+            ? await host.importSaveDataZip(fileList[0]!, target)
+            : await host.importSaveDataFiles(fileList, target);
+        setSaveNotice({
+          tone: res.warning ? 'warn' : 'ok',
+          text: `Imported ${res.fileCount} file${res.fileCount === 1 ? '' : 's'} for ${res.titleId}.${res.warning ? ` ${res.warning}` : ''}`,
+        });
+      } catch (err) {
+        setSaveNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+  };
+
+  const handleSaveFolderInputChange = (input: HTMLInputElement | null): void => {
+    if (!input) return;
+    const files = input.files;
+    if (!files || files.length === 0) return;
+    const target = pendingSaveTargetRef.current;
+    pendingSaveTargetRef.current = undefined;
+    const fileList = Array.from(files);
+    input.value = '';
+    void (async () => {
+      try {
+        const res = await host.importSaveDataFiles(fileList, target);
+        setSaveNotice({
+          tone: res.warning ? 'warn' : 'ok',
+          text: `Imported ${res.fileCount} file${res.fileCount === 1 ? '' : 's'} for ${res.titleId}.${res.warning ? ` ${res.warning}` : ''}`,
+        });
+      } catch (err) {
+        setSaveNotice({
+          tone: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
   };
 
   const handleDragOver = (event: JSX.TargetedDragEvent<HTMLElement>): void => {
@@ -342,6 +499,9 @@ export function App() {
   };
 
   const isRunning = telemetry.runMode !== 'idle';
+  const lowEndMode = telemetry.settings.resolved.lowEndMode;
+  const isDocked = telemetry.settings.resolved.operationMode === 'docked';
+  const isDark = uiTheme === 'dark';
   const gpuCapLabel = telemetry.gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
   const isInitializing =
     !telemetry.initialized ||
@@ -353,7 +513,6 @@ export function App() {
     ? 92
     : Math.min(88, Math.max(8, telemetry.initPercent));
 
-  // Topbar state readout
   let stateLabel = 'Idle';
   let stateAttr = 'idle';
   if (isInitializing) {
@@ -366,7 +525,10 @@ export function App() {
     stateLabel = 'Paused';
     stateAttr = 'paused';
   } else if (telemetry.runMode === 'guest') {
-    stateLabel = `Running · ${telemetry.fps} FPS`;
+    const fgName = telemetry.processes.foregroundName;
+    stateLabel = fgName
+      ? `${fgName} · ${telemetry.fps} FPS`
+      : `Running · ${telemetry.fps} FPS`;
     stateAttr = 'running';
   } else if (telemetry.runMode === 'self-test-loop') {
     stateLabel = `Self-Test · ${telemetry.fps} FPS`;
@@ -377,136 +539,259 @@ export function App() {
   }
 
   const showInit = isInitializing && !telemetry.bootProgress.active && !isRunning;
-  const showEmpty = !isInitializing && !telemetry.bootProgress.active && !isRunning;
-  const hasOverlay = telemetry.bootProgress.active || showInit || showEmpty;
-  const cap = telemetry.capabilities;
-  const sabOk = cap.sharedArrayBuffer && cap.crossOriginIsolated;
+  const showHomePage = !isInitializing && !telemetry.bootProgress.active && !isRunning;
+  const hasOverlay = telemetry.bootProgress.active || showInit;
   const fullscreenSupported = typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
-
-  const gpuCapAvailable = telemetry.gpuBackend === 'webgl2' ? cap.webgl2 : cap.webgpu;
-  const gpuCapStatus = telemetry.gpu.initialized
-    ? 'ok'
-    : diagnosticsOnly
-      ? 'warn'
-      : gpuCapAvailable
-        ? 'warn'
-        : 'err';
-  const gpuCapSuffix = telemetry.gpu.initialized
-    ? 'ok'
-    : diagnosticsOnly
-      ? 'diag'
-      : gpuCapAvailable
-        ? 'init err'
-        : 'off';
-
   const errorText = telemetry.errorMessage?.trim() || null;
 
+  const openSection = useCallback(
+    (sec: WorkspaceSection) => {
+      if (showHomePage) {
+        setPageSection(sec);
+      } else {
+        setModalSection(sec);
+      }
+    },
+    [showHomePage],
+  );
+
+  const gpuStatusText = diagnosticsOnly
+    ? 'Diagnostics Only'
+    : formatGpuVendorSummary(
+        telemetry.gpuBackend,
+        telemetry.gpu.adapterDescription,
+        telemetry.gpu.initialized,
+      );
+  const fwStatusText = telemetry.vault.firmwareDisplayVersion
+    ? `FW ${telemetry.vault.firmwareDisplayVersion}`
+    : telemetry.vault.firmwarePersisted
+      ? 'FW Ready'
+      : 'No FW';
+  const audioStatusText = telemetry.muted
+    ? 'Muted'
+    : telemetry.audio.running
+      ? `${Math.round(telemetry.audio.sampleRate / 1000)} kHz`
+      : 'Idle';
+
+  const workspaceSharedProps = {
+    telemetry,
+    saveNotice,
+    onOpenFiles: () => inputFilesRef.current?.click(),
+    onLaunchHomeMenu: () => {
+      void host.bootFirmwareApplet(0x0100000000001000n, 'Home Menu');
+    },
+    onSelectFolder: handleOpenGameFolderPicker,
+    onRemountFolder: () => {
+      void host.remountSavedFolder();
+    },
+    onRescanFolder: () => {
+      void host.rescanMountedFolder();
+    },
+    onClearLibrary: () => {
+      void host.clearCachedLibrary();
+    },
+    onBootVgcTitle: (titleId: string) => {
+      void host.bootVgcTitle(titleId);
+    },
+    onBootApplet: (programId: bigint, label: string) => {
+      void host.bootFirmwareApplet(programId, label);
+    },
+    onAddKeys: () => inputKeysRef.current?.click(),
+    onForgetKeys: () => {
+      void host.forgetKeys();
+    },
+    onAddFirmware: () => inputFirmwareRef.current?.click(),
+    onForgetFirmware: () => {
+      void host.forgetFirmware();
+    },
+    onClearAotCache: () => {
+      void host.clearAotCache();
+    },
+    onExportSave: (titleId: string) => {
+      void handleExportSave(titleId);
+    },
+    onImportSaveZip: handleRequestImportSaveZip,
+    onImportSaveFolder: handleRequestImportSaveFolder,
+    onDeleteSave: (titleId: string) => {
+      setSaveNotice(null);
+      void host.deleteSaveData(titleId);
+    },
+    onOpenCompatGate: openCompatGate,
+    onUpdateSettings: (patch: Parameters<EmulatorHost['updateSystemSettings']>[0]) =>
+      host.updateSystemSettings(patch),
+    onResetSettings: () => host.resetSystemSettings(),
+  };
+
   return (
-    <div class="shell" id="app-shell">
+    <div class="shell" id="app-shell" data-theme={uiTheme}>
       <header class="topbar">
         <div class="brand">
           <span class="wordmark">WasmNX</span>
           <span class="state-readout" id="topbar-state" data-state={stateAttr}>
             {stateLabel}
           </span>
-          {telemetry.gpuBackend === 'webgl2' && !diagnosticsOnly && (
-            <button
-              type="button"
-              class="backend-tag is-webgl2"
-              id="topbar-backend-tag"
-              title="WebGL2 fallback active. Select to change graphics backend."
-              onClick={openCompatGate}
-            >
-              WebGL2 · Limited 2D
-            </button>
-          )}
         </div>
 
         <nav class="toolbar" aria-label="Runtime controls">
           <button
             type="button"
-            class="btn btn-primary"
+            class="icon-btn is-accent"
             id="btn-open-files"
             disabled={isInitializing}
+            aria-label="Open Game File"
+            data-tooltip="Open File"
+            title="Open NSP, XCI, or NSO file"
             onClick={() => inputFilesRef.current?.click()}
           >
-            Open File
+            <IconOpenFile size={18} />
           </button>
-          {telemetry.runMode === 'guest' && (
+
+          <button
+            type="button"
+            class={`icon-btn ${showHomePage && pageSection === 'library' ? 'is-active' : ''}`.trim()}
+            id="btn-topbar-library"
+            disabled={isInitializing}
+            aria-label="Game Library"
+            data-tooltip="Library"
+            title="Game Library & Virtual Game Cards"
+            onClick={() => openSection('library')}
+          >
+            <IconFolder size={18} />
+          </button>
+
+          {telemetry.runMode === 'guest' && !lowEndMode && (
             <>
+              <span class="toolbar-sep" aria-hidden="true" />
               <button
                 type="button"
-                class="btn"
+                class="icon-btn"
                 id="btn-home"
-                title="Short press HOME (Home key) to toggle Home Menu and running game"
+                aria-label="Home Menu"
+                data-tooltip="Home (Home key)"
+                title="Short press HOME (Home key or Gamepad Guide)"
                 onClick={() => host.pressHomeShort()}
               >
-                Home
+                <IconHome size={18} />
               </button>
               {(telemetry.processes.overlayAlive ||
                 (telemetry.vault.keysPersisted && telemetry.vault.firmwarePersisted)) && (
                 <button
                   type="button"
-                  class="btn"
+                  class={`icon-btn ${telemetry.processes.overlayOpen ? 'is-active' : ''}`.trim()}
                   id="btn-overlay"
+                  aria-label="Quick Settings"
                   aria-pressed={telemetry.processes.overlayOpen}
-                  title="Long press HOME (F9 or Shift+Home) to toggle Quick Settings overlay"
+                  data-tooltip="Quick Settings (F9)"
+                  title="Long press HOME (F9, Shift+Home, or hold Gamepad Guide)"
                   onClick={() => host.pressHomeLong()}
                 >
-                  Quick Settings
+                  <IconQuickSettings size={18} />
                 </button>
               )}
             </>
           )}
+
+          <span class="toolbar-sep" aria-hidden="true" />
+
           <button
             type="button"
-            class="btn"
+            class={`icon-btn ${telemetry.paused && isRunning ? 'is-active' : ''}`.trim()}
             id="btn-pause"
             disabled={!isRunning}
+            aria-label={telemetry.paused ? 'Resume' : 'Pause'}
+            data-tooltip={telemetry.paused ? 'Resume' : 'Pause'}
+            title={telemetry.paused ? 'Resume emulation' : 'Pause emulation'}
             onClick={() => host.togglePause()}
           >
-            {telemetry.paused ? 'Resume' : 'Pause'}
+            {telemetry.paused ? <IconPlay size={18} /> : <IconPause size={18} />}
           </button>
+
           <button
             type="button"
-            class="btn"
+            class="icon-btn"
             id="btn-reset"
             disabled={!isRunning && !telemetry.bootProgress.active}
+            aria-label="Stop and Return to Library"
+            data-tooltip="Stop / Return to Library"
+            title="Stop emulation and return to Library"
             onClick={() => host.reset()}
           >
-            Reset
+            <IconReset size={18} />
           </button>
+
           <button
             type="button"
-            class="btn"
+            class={`icon-btn ${telemetry.muted ? 'is-active' : ''}`.trim()}
             id="btn-mute"
+            aria-label={telemetry.muted ? 'Unmute Audio' : 'Mute Audio'}
             aria-pressed={telemetry.muted}
+            data-tooltip={telemetry.muted ? 'Unmute' : 'Mute'}
+            title={telemetry.muted ? 'Unmute audio' : 'Mute audio'}
             onClick={() => host.toggleMute()}
           >
-            {telemetry.muted ? 'Unmute' : 'Mute'}
+            {telemetry.muted ? <IconVolumeMuted size={18} /> : <IconVolume size={18} />}
           </button>
+
           <button
             type="button"
-            class="btn"
+            class={`icon-btn ${isFullscreen ? 'is-active' : ''}`.trim()}
             id="btn-fullscreen"
-            disabled={!fullscreenSupported}
+            disabled={!fullscreenSupported || showHomePage}
+            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
             aria-pressed={isFullscreen}
+            data-tooltip={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            title={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
             onClick={() => {
               void handleToggleFullscreen();
             }}
           >
-            {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            {isFullscreen ? <IconExitFullscreen size={18} /> : <IconFullscreen size={18} />}
           </button>
+
+          <span class="toolbar-sep" aria-hidden="true" />
+
           <button
             type="button"
-            class="btn"
+            class="icon-btn"
+            id="btn-topbar-theme"
+            aria-label={isDark ? 'Switch to Basic White theme' : 'Switch to Basic Black theme'}
+            data-tooltip={isDark ? 'Basic White' : 'Basic Black'}
+            title={isDark ? 'Switch to Basic White theme' : 'Switch to Basic Black theme'}
+            onClick={handleToggleTheme}
+          >
+            {isDark ? <IconSun size={18} /> : <IconMoon size={18} />}
+          </button>
+
+          <button
+            type="button"
+            class={`icon-btn ${
+              (showHomePage && pageSection === 'settings') || modalSection === 'settings'
+                ? 'is-active'
+                : ''
+            }`.trim()}
+            id="btn-topbar-settings"
+            disabled={isInitializing}
+            aria-label="Console Settings"
+            data-tooltip="Settings"
+            title="Console Settings, Theme, Low-End Mode & Backend"
+            onClick={() => openSection('settings')}
+          >
+            <IconSettings size={18} />
+          </button>
+
+          <button
+            type="button"
+            class={`icon-btn ${drawerOpen ? 'is-active' : ''}`.trim()}
             id="btn-toggle-drawer"
             disabled={isInitializing}
+            aria-label={drawerOpen ? 'Close Inspector' : 'Open Inspector'}
             aria-expanded={drawerOpen}
             aria-controls="inspector-drawer"
+            data-tooltip={drawerOpen ? 'Close Inspector' : 'Inspector'}
+            title="Runtime Console Logs & GPU Inspector"
             onClick={() => setDrawerOpen((prev) => !prev)}
           >
-            {drawerOpen ? 'Close Inspector' : 'Inspector'}
+            <IconInspector size={18} />
           </button>
         </nav>
 
@@ -546,193 +831,197 @@ export function App() {
           hidden
           onChange={(event) => handleFolderInputChange(event.currentTarget)}
         />
+        <input
+          ref={inputSaveZipRef}
+          type="file"
+          id="input-save-zip"
+          accept=".zip,.bin"
+          multiple
+          hidden
+          onChange={(event) => handleSaveZipInputChange(event.currentTarget)}
+        />
+        <input
+          ref={inputSaveFolderRef}
+          type="file"
+          id="input-save-folder"
+          {...({ webkitdirectory: '' } as Record<string, string>)}
+          multiple
+          hidden
+          onChange={(event) => handleSaveFolderInputChange(event.currentTarget)}
+        />
       </header>
 
       <div class={`workspace ${drawerOpen ? '' : 'drawer-collapsed'}`.trim()} id="workspace">
         <main class="stage-column">
-          <div class="viewport-stage">
-            <div class="viewport-measure">
-              <section
-                ref={dropZoneRef}
-                class={`viewport-frame ${dragOver ? 'is-dragover' : ''} ${
-                  hasOverlay ? 'has-overlay' : ''
-                }`.trim()}
-                id="drop-zone"
-                aria-label={`Nintendo Switch ${gpuCapLabel} viewport`}
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={handleDrop}
-              >
-                <canvas
-                  key={`${canvasBackendKey}-${canvasGen}`}
-                  ref={canvasRef}
-                  id="gpu-canvas"
-                  width={1280}
-                  height={720}
-                  style={{ touchAction: 'none' }}
-                  onPointerDown={(event) => {
-                    if (event.button !== 0 && event.pointerType === 'mouse') return;
-                    event.currentTarget.setPointerCapture?.(event.pointerId);
-                    handleCanvasPointer(event, true);
-                  }}
-                  onPointerMove={(event) => {
-                    if (event.buttons === 0 && event.pointerType === 'mouse') return;
-                    handleCanvasPointer(event, true);
-                  }}
-                  onPointerUp={(event) => {
-                    handleCanvasPointer(event, false);
-                  }}
-                  onPointerCancel={(event) => {
-                    handleCanvasPointer(event, false);
-                  }}
-                  onLostPointerCapture={(event) => {
-                    handleCanvasPointer(event, false);
-                  }}
-                />
+          <div
+            ref={dropZoneRef}
+            class={`stage-body ${dragOver ? 'is-dragover' : ''}`.trim()}
+            id="drop-zone"
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+          >
+            <div class="viewport-stage">
+              <div class="viewport-measure">
+                <section
+                  ref={viewportFrameRef}
+                  class={`viewport-frame ${hasOverlay ? 'has-overlay' : ''}`.trim()}
+                  aria-label={`Nintendo Switch ${gpuCapLabel} viewport`}
+                >
+                  <canvas
+                    key={`${canvasBackendKey}-${canvasGen}`}
+                    ref={canvasRef}
+                    id="gpu-canvas"
+                    width={1280}
+                    height={720}
+                    style={{ touchAction: 'none' }}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0 && event.pointerType === 'mouse') return;
+                      event.currentTarget.setPointerCapture?.(event.pointerId);
+                      handleCanvasPointer(event, true);
+                    }}
+                    onPointerMove={(event) => {
+                      if (event.buttons === 0 && event.pointerType === 'mouse') return;
+                      handleCanvasPointer(event, true);
+                    }}
+                    onPointerUp={(event) => {
+                      handleCanvasPointer(event, false);
+                    }}
+                    onPointerCancel={(event) => {
+                      handleCanvasPointer(event, false);
+                    }}
+                    onLostPointerCapture={(event) => {
+                      handleCanvasPointer(event, false);
+                    }}
+                  />
 
-                {errorText && !compatGateOpen && (
-                  <div class="error-toast" id="error-banner" role="alert">
-                    <span class="error-toast-label">Error</span>
-                    <span class="error-toast-text" id="error-text">
-                      {errorText}
-                    </span>
-                    <button
-                      type="button"
-                      class="btn-inline"
-                      id="btn-error-logs"
-                      onClick={() => {
-                        setDrawerOpen(true);
-                        setActiveTab('console');
-                      }}
-                    >
-                      View Logs
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-inline"
-                      id="btn-dismiss-error"
-                      onClick={() => host.clearError()}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-
-                <div class="drop-scrim" id="drop-scrim" aria-hidden="true">
-                  <span class="drop-scrim-label">Drop Switch files to load</span>
-                </div>
-
-                {showInit && (
-                  <div class="viewport-overlay" id="init-overlay" role="status" aria-live="polite">
-                    <div class="init-card">
-                      <div class="init-head">
-                        <span class="init-spinner" aria-hidden="true" />
-                        <div class="init-copy">
-                          <h2 class="init-title">Initializing WasmNX</h2>
-                          <p class="init-detail">{initDetail}</p>
+                  {showInit && (
+                    <div class="viewport-overlay" id="init-overlay" role="status" aria-live="polite">
+                      <div class="init-card">
+                        <div class="init-head">
+                          <span class="init-spinner" aria-hidden="true" />
+                          <div class="init-copy">
+                            <h2 class="init-title">Initializing WasmNX</h2>
+                            <p class="init-detail">{initDetail}</p>
+                          </div>
+                          <span class="boot-percent">{initPercent}%</span>
                         </div>
-                        <span class="boot-percent">{initPercent}%</span>
-                      </div>
-                      <div
-                        class="progress-track"
-                        role="progressbar"
-                        aria-label="Initialization progress"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={initPercent}
-                      >
-                        <div class="progress-fill" style={{ width: `${initPercent}%` }} />
+                        <div
+                          class="progress-track"
+                          role="progressbar"
+                          aria-label="Initialization progress"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={initPercent}
+                        >
+                          <div class="progress-fill" style={{ width: `${initPercent}%` }} />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {showEmpty && (
-                  <LauncherOverlay
-                    vault={telemetry.vault}
-                    library={telemetry.library}
-                    settings={telemetry.settings}
-                    aotCachedCount={telemetry.aotCachedCount}
-                    gpuBackend={telemetry.gpuBackend}
-                    gpu={telemetry.gpu}
-                    diagnosticsOnly={diagnosticsOnly}
-                    bootActive={telemetry.bootProgress.active}
-                    onOpenFiles={() => inputFilesRef.current?.click()}
-                    onLaunchHomeMenu={() => {
-                      void host.bootFirmwareApplet(0x0100000000001000n, 'Home Menu');
-                    }}
-                    onSelectFolder={handleOpenGameFolderPicker}
-                    onRemountFolder={() => {
-                      void host.remountSavedFolder();
-                    }}
-                    onRescanFolder={() => {
-                      void host.rescanMountedFolder();
-                    }}
-                    onViewAllTitles={() => {
-                      setDrawerOpen(true);
-                      setActiveTab('storage');
-                    }}
-                    onBootVgcTitle={(titleId) => {
-                      void host.bootVgcTitle(titleId);
-                    }}
-                    onAddKeys={() => inputKeysRef.current?.click()}
-                    onForgetKeys={() => {
-                      void host.forgetKeys();
-                    }}
-                    onAddFirmware={() => inputFirmwareRef.current?.click()}
-                    onForgetFirmware={() => {
-                      void host.forgetFirmware();
-                    }}
-                    onClearAotCache={() => {
-                      void host.clearAotCache();
-                    }}
-                    onOpenCompatGate={openCompatGate}
-                    onOpenSettings={() => {
-                      setDrawerOpen(true);
-                      setActiveTab('settings');
-                    }}
-                  />
-                )}
+                  {telemetry.bootProgress.active && (
+                    <BootOverlay
+                      progress={telemetry.bootProgress}
+                      onCancel={() => host.abortBoot()}
+                    />
+                  )}
+                </section>
+              </div>
+            </div>
 
-                {telemetry.bootProgress.active && (
-                  <BootOverlay
-                    progress={telemetry.bootProgress}
-                    onCancel={() => host.abortBoot()}
-                  />
-                )}
-              </section>
+            {showHomePage && (
+              <ConsoleWorkspace
+                mode="page"
+                section={pageSection}
+                onSelectSection={setPageSection}
+                {...workspaceSharedProps}
+              />
+            )}
+
+            {errorText && !compatGateOpen && (
+              <div class="error-toast" id="error-banner" role="alert">
+                <span class="error-toast-label">Error</span>
+                <span class="error-toast-text" id="error-text">
+                  {errorText}
+                </span>
+                <button
+                  type="button"
+                  class="btn-inline"
+                  id="btn-error-logs"
+                  onClick={() => {
+                    setDrawerOpen(true);
+                    setActiveTab('console');
+                  }}
+                >
+                  View Logs
+                </button>
+                <button
+                  type="button"
+                  class="btn-inline"
+                  id="btn-dismiss-error"
+                  onClick={() => host.clearError()}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            <div class="drop-scrim" id="drop-scrim" aria-hidden="true">
+              <span class="drop-scrim-label">Drop Switch files to load</span>
             </div>
           </div>
 
-          <footer class="status-strip" aria-label="Platform capabilities and telemetry">
-            <div class="capability-group" id="capability-list">
-              <span class={`cap-item is-${gpuCapStatus}`} id="cap-gpu">
-                {gpuCapLabel} {gpuCapSuffix}
-              </span>
-              <span class="cap-sep" aria-hidden="true">
-                ·
-              </span>
-              <span class={`cap-item is-${cap.wasm64 ? 'ok' : 'warn'}`} id="cap-wasm64">
-                WASM64 {cap.wasm64 ? 'ok' : '32-bit'}
-              </span>
-              <span class="cap-sep" aria-hidden="true">
-                ·
-              </span>
-              <span class={`cap-item is-${sabOk ? 'ok' : 'err'}`} id="cap-sab">
-                SAB {sabOk ? 'ok' : 'missing'}
-              </span>
-              <span class="cap-sep" aria-hidden="true">
-                ·
-              </span>
-              <span class={`cap-item is-${cap.wasmSimd ? 'ok' : 'warn'}`} id="cap-simd">
-                SIMD {cap.wasmSimd ? 'ok' : 'off'}
-              </span>
-              <span class="cap-sep" aria-hidden="true">
-                ·
-              </span>
-              <span class={`cap-item is-${cap.jspi ? 'ok' : 'warn'}`} id="cap-jspi">
-                JSPI {cap.jspi ? 'ok' : 'sync'}
-              </span>
+          <footer class="status-strip" aria-label="Emulator status bar">
+            <div class="status-left" id="ryu-status-bar">
+              <button
+                type="button"
+                class={`status-seg ${telemetry.gpuBackend === 'webgl2' ? 'is-warn' : ''}`.trim()}
+                id="status-backend"
+                title="Click to switch graphics backend or run compatibility check"
+                onClick={openCompatGate}
+              >
+                {gpuStatusText}
+              </button>
+              <span class="status-div" aria-hidden="true" />
+              <button
+                type="button"
+                class="status-seg"
+                id="status-opmode"
+                title="Click to toggle Docked / Handheld mode"
+                onClick={handleToggleOperationMode}
+              >
+                {isDocked ? <IconDocked size={14} /> : <IconHandheld size={14} />}
+                <span>{isDocked ? 'Docked' : 'Handheld'}</span>
+              </button>
+              <span class="status-div" aria-hidden="true" />
+              <button
+                type="button"
+                class={`status-seg ${telemetry.vault.firmwarePersisted ? '' : 'is-muted'}`.trim()}
+                id="status-firmware"
+                title={
+                  telemetry.vault.firmwareDisplayTitle
+                    ? `${telemetry.vault.firmwareDisplayTitle} (click to manage)`
+                    : 'Firmware 23.6.0 recommended (click to add)'
+                }
+                onClick={() => openSection('keys')}
+              >
+                {fwStatusText}
+              </button>
+              {lowEndMode && (
+                <>
+                  <span class="status-div" aria-hidden="true" />
+                  <button
+                    type="button"
+                    class="status-seg is-accent"
+                    id="status-lowend"
+                    title="Low-End Device Mode active (Home Menu & Quick Settings disabled)"
+                    onClick={() => openSection('settings')}
+                  >
+                    Low-End
+                  </button>
+                </>
+              )}
             </div>
 
             <dl class="metric-strip">
@@ -748,10 +1037,14 @@ export function App() {
                 <dt>Threads</dt>
                 <dd id="metric-threads">{telemetry.activeThreads}</dd>
               </div>
+              <div class="metric metric-hide-sm">
+                <dt>Audio</dt>
+                <dd id="metric-audio">{audioStatusText}</dd>
+              </div>
               <div class="metric">
-                <dt>Gamepad</dt>
+                <dt>Input</dt>
                 <dd id="metric-gamepad">
-                  {telemetry.hid.gamepadConnected ? 'Connected' : 'None'}
+                  {telemetry.hid.gamepadConnected ? 'Gamepad' : 'Keyboard'}
                 </dd>
               </div>
             </dl>
@@ -799,7 +1092,12 @@ export function App() {
             onClearAotCache={() => {
               void host.clearAotCache();
             }}
+            onExportSave={(titleId) => {
+              void handleExportSave(titleId);
+            }}
+            onImportSaveZip={handleRequestImportSaveZip}
             onDeleteSave={(titleId) => {
+              setSaveNotice(null);
               void host.deleteSaveData(titleId);
             }}
             onOpenCompatGate={openCompatGate}
@@ -809,6 +1107,16 @@ export function App() {
         )}
       </div>
 
+      {modalSection !== null && !showHomePage && (
+        <ConsoleWorkspace
+          mode="modal"
+          section={modalSection}
+          onSelectSection={setModalSection}
+          onClose={() => setModalSection(null)}
+          {...workspaceSharedProps}
+        />
+      )}
+
       {compatGateOpen && telemetry.initialized && (
         <CompatGate
           capabilities={telemetry.capabilities}
@@ -816,6 +1124,8 @@ export function App() {
           gpuReady={telemetry.gpu.initialized}
           gpuAdapter={telemetry.gpu.adapterDescription}
           isFirstLoad={!compatAccepted}
+          lowEndMode={lowEndMode}
+          onToggleLowEndMode={(enabled) => host.updateSystemSettings({ lowEndMode: enabled })}
           switching={switchingBackend}
           switchError={compatError}
           onSelectBackend={handleSelectBackend}

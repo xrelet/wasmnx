@@ -41,6 +41,18 @@ import {
   type SavedTitleSummary,
 } from './save_store';
 import {
+  SaveImportTargetRequiredError,
+  createEmptySaveTree,
+  encodeWxSave,
+  exportWxSaveToJksvZip,
+  importSaveFromEntries,
+  importSaveFromZip,
+  normalizeBaseTitleId,
+  parseTitleIdHex,
+  sniffZipKind,
+  type SaveImportEntry,
+} from './save_archive';
+import {
   SystemSettingsStore,
   type SystemSettingsPatch,
   type SystemSettingsSnapshot,
@@ -61,6 +73,23 @@ export type {
   VgcStatus,
   VgcTitleRecord,
 };
+
+export { SaveImportTargetRequiredError };
+
+export interface SaveExportOutput {
+  fileName: string;
+  bytes: Uint8Array;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface SaveImportOutput {
+  summary: SavedTitleSummary;
+  titleId: string;
+  fileCount: number;
+  totalBytes: number;
+  warning: string | null;
+}
 
 export type ProcessSlotId = 'qlaunch' | 'game' | 'applet' | 'overlay';
 
@@ -777,6 +806,14 @@ export class EmulatorHost {
 
   updateSystemSettings(patch: SystemSettingsPatch): SystemSettingsSnapshot {
     const snap = this.#settingsStore.update(patch);
+    if (snap.resolved.lowEndMode) {
+      if (this.#slots.has('overlay')) {
+        this.#destroySlot('overlay');
+      }
+      if (this.#slots.has('qlaunch') && this.#foregroundSlotId !== 'qlaunch') {
+        this.#destroySlot('qlaunch');
+      }
+    }
     this.#pushSettingsToAllSlots();
     this.#emitTelemetry();
     return snap;
@@ -1289,11 +1326,204 @@ export class EmulatorHost {
     };
   }
 
+  #pushSaveToLiveSlot(titleIdHex: string, wxSaveBytes: Uint8Array): boolean {
+    let pushed = false;
+    for (const slot of this.#slots.values()) {
+      if (slot.isOverlay || slot.stopRequested || slot.titleIdHex !== titleIdHex) {
+        continue;
+      }
+      if (typeof slot.emu._wasmnx_emu_import_savedata !== 'function') {
+        continue;
+      }
+      if (slot.saveFlushTimer !== 0) {
+        window.clearTimeout(slot.saveFlushTimer);
+        slot.saveFlushTimer = 0;
+      }
+      slot.saveDirtyPending = false;
+      const ptr = this.#allocBytes(slot.emu, wxSaveBytes);
+      try {
+        if (slot.emu._wasmnx_emu_import_savedata(BigInt(ptr), wxSaveBytes.byteLength) === 1) {
+          pushed = true;
+        }
+      } finally {
+        slot.emu._free(ptr);
+      }
+    }
+    return pushed;
+  }
+
   async deleteSaveData(titleId: string): Promise<void> {
-    await this.#saveStore.remove(titleId);
+    const key = normalizeBaseTitleId(titleId);
+    await this.#saveStore.remove(key);
+    this.#pushSaveToLiveSlot(key, encodeWxSave(createEmptySaveTree()));
     this.#saveSummaries = await this.#saveStore.listSummaries();
-    this.#appendLog('SYS', 'info', `Deleted saved data for ${titleId}.`);
+    this.#appendLog('SYS', 'info', `Deleted saved data for ${key}.`);
     this.#emitTelemetry();
+  }
+
+  async exportSaveDataZip(titleId: string): Promise<SaveExportOutput> {
+    const key = normalizeBaseTitleId(titleId);
+    for (const slot of this.#slots.values()) {
+      if (!slot.isOverlay && !slot.stopRequested && slot.titleIdHex === key) {
+        await this.#flushSlotSaveNow(slot);
+      }
+    }
+    const raw = await this.#saveStore.load(key);
+    if (!raw || raw.byteLength < 16) {
+      throw new Error(`No saved data found for ${key}.`);
+    }
+    const titleRec = this.#titleLibrary
+      .getTitles()
+      .find((t) => normalizeTitleId(t.titleId) === key);
+    const nacpBytes = titleRec?.nacpBase64 ? base64ToBytes(titleRec.nacpBase64) : null;
+    const nickname = this.#settingsStore.getSnapshot().resolved.nickname;
+    const exported = await exportWxSaveToJksvZip(raw, {
+      titleId: key,
+      titleName: titleRec?.name,
+      nickname,
+      nacpBytes,
+    });
+    this.#appendLog(
+      'SYS',
+      'info',
+      `Exported JKSV save backup ${exported.fileName} (${exported.fileCount} file${exported.fileCount === 1 ? '' : 's'}, ${(exported.totalBytes / 1024).toFixed(1)} KiB).`,
+    );
+    return {
+      fileName: exported.fileName,
+      bytes: exported.bytes,
+      fileCount: exported.fileCount,
+      totalBytes: exported.totalBytes,
+    };
+  }
+
+  async importSaveDataZip(file: File, targetTitleId?: string): Promise<SaveImportOutput> {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const explicitKey = targetTitleId ? (parseTitleIdHex(targetTitleId) ?? undefined) : undefined;
+    const existingInitial = explicitKey ? await this.#saveStore.load(explicitKey) : null;
+
+    let imported = await importSaveFromZip(bytes, {
+      targetTitleId: explicitKey,
+      sourceName: file.name,
+      existingWxSave: existingInitial,
+    });
+
+    // If titleId was auto-detected and a save already existed, re-merge to preserve sibling namespaces.
+    if (!explicitKey) {
+      const existingAuto = await this.#saveStore.load(imported.titleId);
+      if (existingAuto && existingAuto.byteLength >= 16) {
+        imported = await importSaveFromZip(bytes, {
+          targetTitleId: imported.titleId,
+          sourceName: file.name,
+          existingWxSave: existingAuto,
+        });
+      }
+    }
+
+    const summary = await this.#saveStore.save(imported.titleId, imported.wxSaveBytes);
+    const syncedLive = this.#pushSaveToLiveSlot(imported.titleId, imported.wxSaveBytes);
+    this.#saveSummaries = await this.#saveStore.listSummaries();
+
+    const titleRec = this.#titleLibrary
+      .getTitles()
+      .find((t) => normalizeTitleId(t.titleId) === imported.titleId);
+    const displayName = titleRec?.name ?? imported.titleId;
+    this.#appendLog(
+      'SYS',
+      imported.titleIdMismatchWarning ? 'warn' : 'info',
+      `Imported save data for ${displayName} (${imported.fileCount} file${imported.fileCount === 1 ? '' : 's'}, ${(imported.totalBytes / 1024).toFixed(1)} KiB)${syncedLive ? ' (restart running game to reload cached save)' : ''}.${imported.titleIdMismatchWarning ? ` ${imported.titleIdMismatchWarning}` : ''}`,
+    );
+    this.#emitTelemetry();
+    return {
+      summary,
+      titleId: imported.titleId,
+      fileCount: imported.fileCount,
+      totalBytes: imported.totalBytes,
+      warning: imported.titleIdMismatchWarning,
+    };
+  }
+
+  async importSaveDataFiles(
+    files: readonly File[],
+    targetTitleId?: string,
+  ): Promise<SaveImportOutput> {
+    if (files.length === 0) {
+      throw new Error('No save files selected.');
+    }
+    if (files.length === 1 && files[0]!.name.toLowerCase().endsWith('.zip')) {
+      return this.importSaveDataZip(files[0]!, targetTitleId);
+    }
+
+    // Strip the browser-provided picked directory root segment if present on every file.
+    const relPaths = files.map((f) => {
+      const rp = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
+      return (rp && rp.length > 0 ? rp : f.name).replace(/\\/g, '/').replace(/^\/+/, '');
+    });
+    let pickedFolderName: string | undefined;
+    const firstSegments = new Set(
+      relPaths.map((p) => (p.includes('/') ? p.slice(0, p.indexOf('/')) : '')),
+    );
+    const stripFirstDir =
+      firstSegments.size === 1 && !firstSegments.has('');
+    if (stripFirstDir) {
+      pickedFolderName = Array.from(firstSegments)[0];
+    }
+
+    const entries: SaveImportEntry[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i]!;
+      let rel = relPaths[i]!;
+      if (stripFirstDir && pickedFolderName) {
+        rel = rel.slice(pickedFolderName.length + 1);
+      }
+      if (!rel) continue;
+      entries.push({
+        path: rel,
+        data: new Uint8Array(await file.arrayBuffer()),
+        isDirectory: false,
+      });
+    }
+
+    const explicitKey = targetTitleId ? (parseTitleIdHex(targetTitleId) ?? undefined) : undefined;
+    const existingInitial = explicitKey ? await this.#saveStore.load(explicitKey) : null;
+
+    let imported = importSaveFromEntries(entries, {
+      targetTitleId: explicitKey,
+      sourceName: pickedFolderName ?? files[0]!.name,
+      existingWxSave: existingInitial,
+    });
+
+    if (!explicitKey) {
+      const existingAuto = await this.#saveStore.load(imported.titleId);
+      if (existingAuto && existingAuto.byteLength >= 16) {
+        imported = importSaveFromEntries(entries, {
+          targetTitleId: imported.titleId,
+          sourceName: pickedFolderName ?? files[0]!.name,
+          existingWxSave: existingAuto,
+        });
+      }
+    }
+
+    const summary = await this.#saveStore.save(imported.titleId, imported.wxSaveBytes);
+    const syncedLive = this.#pushSaveToLiveSlot(imported.titleId, imported.wxSaveBytes);
+    this.#saveSummaries = await this.#saveStore.listSummaries();
+
+    const titleRec = this.#titleLibrary
+      .getTitles()
+      .find((t) => normalizeTitleId(t.titleId) === imported.titleId);
+    const displayName = titleRec?.name ?? imported.titleId;
+    this.#appendLog(
+      'SYS',
+      imported.titleIdMismatchWarning ? 'warn' : 'info',
+      `Imported save folder for ${displayName} (${imported.fileCount} file${imported.fileCount === 1 ? '' : 's'}, ${(imported.totalBytes / 1024).toFixed(1)} KiB)${syncedLive ? ' (restart running game to reload cached save)' : ''}.`,
+    );
+    this.#emitTelemetry();
+    return {
+      summary,
+      titleId: imported.titleId,
+      fileCount: imported.fileCount,
+      totalBytes: imported.totalBytes,
+      warning: imported.titleIdMismatchWarning,
+    };
   }
 
   setDevMode(enabled: boolean): void {
@@ -1569,7 +1799,23 @@ export class EmulatorHost {
     }
 
     for (const zf of zipFiles) {
-      await this.#loadFirmwareZipFile(zf);
+      const zipBytes = new Uint8Array(await zf.arrayBuffer());
+      const kind = sniffZipKind(zipBytes);
+      if (kind === 'jksv-save') {
+        try {
+          await this.importSaveDataZip(zf);
+        } catch (err) {
+          this.#errorMessage = this.#formatError(err);
+          this.#appendLog('SYS', 'error', `Save import failed (${zf.name}): ${this.#errorMessage}`);
+          this.#emitTelemetry();
+        }
+      } else if (kind === 'firmware') {
+        await this.#loadFirmwareZipFile(zf);
+      } else {
+        this.#errorMessage = `${zf.name} is neither a Switch firmware archive (.nca files) nor a JKSV backup (.nx_save_meta.bin). To import a plain save ZIP, open Save Data and select a target game.`;
+        this.#appendLog('SYS', 'warn', this.#errorMessage);
+        this.#emitTelemetry();
+      }
     }
 
     if (nspFiles.length > 0) {
@@ -1854,6 +2100,8 @@ export class EmulatorHost {
       this.#emitTelemetry();
       return;
     }
+    await this.#titleLibrary.recordTitlePlayed(norm);
+    this.#emitTelemetry();
     await this.#loadNspFiles(
       pair.updateFile ? [pair.baseFile, pair.updateFile] : [pair.baseFile],
       options,
@@ -1871,6 +2119,18 @@ export class EmulatorHost {
       keepExistingSlots?: boolean;
     },
   ): Promise<void> {
+    if (
+      this.#settingsStore.getSnapshot().resolved.lowEndMode &&
+      (programId === HOME_MENU_PROGRAM_ID || programId === OVERLAY_DISP_PROGRAM_ID)
+    ) {
+      this.#appendLog(
+        'SYS',
+        'info',
+        `Skipped ${label}: disabled while Low-End Device Mode is enabled.`,
+      );
+      this.#emitTelemetry();
+      return;
+    }
     if (!this.#prodKeysText) {
       this.#errorMessage = `Add prod.keys before launching ${label}.`;
       this.#appendLog('SYS', 'warn', this.#errorMessage);
@@ -3303,6 +3563,7 @@ export class EmulatorHost {
 
   pressHomeShort(): void {
     if (this.#runMode !== 'guest') return;
+    if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return;
 
     if (this.#overlayOpen) {
       const ov = this.#slots.get('overlay');
@@ -3370,6 +3631,7 @@ export class EmulatorHost {
 
   pressHomeLong(): void {
     if (this.#runMode !== 'guest') return;
+    if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return;
     const ov = this.#slots.get('overlay');
     if (ov && !ov.stopRequested && !ov.exited) {
       if (this.#overlayOpen) {
@@ -3538,6 +3800,7 @@ export class EmulatorHost {
   }
 
   async #bootOverlayResident(openAfterBoot = false): Promise<void> {
+    if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return;
     if (
       this.#overlayBooting ||
       this.#slots.has('overlay') ||
@@ -4089,7 +4352,9 @@ export class EmulatorHost {
         .sort((a, b) => tasks[b]!.rawSz - tasks[a]!.rawSz);
       const maxNsoBytes = taskOrder.length > 0 ? tasks[taskOrder[0]!]!.rawSz : 0;
       const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-      const maxWorkers = maxNsoBytes > 20 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(6, hwThreads);
+      const lowEnd = this.#settingsStore.getSnapshot().resolved.lowEndMode;
+      const maxWorkers =
+        lowEnd || maxNsoBytes > 20 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(6, hwThreads);
       const poolSize = silent ? 1 : Math.min(Math.max(1, tasks.length), Math.max(1, maxWorkers));
 
       updateProgress(
@@ -4622,13 +4887,14 @@ export class EmulatorHost {
 
       // After Home Menu or a Game boots with firmware present, bring up resident overlayDisp
       // and (for Home Menu) pre-translate companion firmware applets in the background!
-      if (slotId === 'qlaunch') {
+      const lowEndActive = this.#settingsStore.getSnapshot().resolved.lowEndMode;
+      if (!lowEndActive && slotId === 'qlaunch') {
         void this.#bootOverlayResident(false).then(() => {
           if (this.#slots.get('qlaunch') === slot && !slot.stopRequested) {
             void this.#startBackgroundAppletPrewarm(slot);
           }
         });
-      } else if (slotId === 'game' && hasFirmwareForLle && !this.#slots.has('overlay')) {
+      } else if (!lowEndActive && slotId === 'game' && hasFirmwareForLle && !this.#slots.has('overlay')) {
         void this.#bootOverlayResident(false);
       }
     } catch (err) {

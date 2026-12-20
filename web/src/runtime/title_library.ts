@@ -16,6 +16,7 @@ export interface VgcTitleRecord {
   updateFileName: string | null; // optional matched Update NSP ([...800])
   status: VgcStatus; // 'inserted' = NSP readable in mounted folder/session; 'ejected' = cached locally, NSP unavailable
   lastSeenMs: number;
+  lastPlayedMs?: number;
 }
 
 export interface ExtractedTitleMeta {
@@ -642,8 +643,13 @@ export class TitleLibrary {
 
   getTitles(): VgcTitleRecord[] {
     return Array.from(this.#records.values())
-      .map((rec) => ({ ...rec }))
+      .map((rec) => ({ ...rec, lastPlayedMs: rec.lastPlayedMs ?? 0 }))
       .sort((a, b) => {
+        const playedA = a.lastPlayedMs ?? 0;
+        const playedB = b.lastPlayedMs ?? 0;
+        if (playedA !== playedB) {
+          return playedB - playedA;
+        }
         if (a.status !== b.status) {
           return a.status === 'inserted' ? -1 : 1;
         }
@@ -871,6 +877,7 @@ export class TitleLibrary {
       updateExtracted,
       'inserted',
     );
+    record.lastPlayedMs = Date.now();
 
     this.#records.set(baseTitleId, record);
     this.#mountedTitleSources.set(baseTitleId, {
@@ -879,6 +886,17 @@ export class TitleLibrary {
     });
     await this.#putTitle(record);
     return { ...record };
+  }
+
+  async recordTitlePlayed(titleId: string, playedAtMs = Date.now()): Promise<void> {
+    await this.#ensureInit();
+    const norm = normalizeTitleId(titleId);
+    if (!norm) return;
+    const prev = this.#records.get(norm);
+    if (!prev) return;
+    const updated: VgcTitleRecord = { ...prev, lastPlayedMs: playedAtMs };
+    this.#records.set(norm, updated);
+    await this.#putTitle(updated);
   }
 
   async readMountedNspPair(titleId: string): Promise<MountedNspPair | null> {
@@ -1282,6 +1300,7 @@ export class TitleLibrary {
       updateFileName: update ? update.source.name : null,
       status,
       lastSeenMs: Date.now(),
+      lastPlayedMs: prev?.lastPlayedMs ?? 0,
     };
   }
 

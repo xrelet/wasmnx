@@ -10,6 +10,8 @@ export interface CompatGateProps {
   gpuReady: boolean;
   gpuAdapter: string;
   isFirstLoad: boolean;
+  lowEndMode: boolean;
+  onToggleLowEndMode: (enabled: boolean) => void;
   switching: boolean;
   switchError: string | null;
   onSelectBackend: (backend: GpuBackendKind) => void;
@@ -75,7 +77,7 @@ function buildCapabilityRows(cap: PlatformCapabilities): CapabilityRow[] {
       statusLabel: cap.jspi ? 'Supported' : 'Optional',
       tone: cap.jspi ? 'ok' : 'warn',
       detail: cap.jspi
-        ? 'Async guest fibers are enabled for multi-threaded titles.'
+        ? 'Cooperative async guest fibers enabled for multi-threaded Switch titles (runs on main thread; AOT compile and audio run on workers).'
         : 'Unavailable. Single-thread synchronous fallback will be used.',
     },
     {
@@ -111,6 +113,8 @@ export function CompatGate({
   gpuReady,
   gpuAdapter,
   isFirstLoad,
+  lowEndMode,
+  onToggleLowEndMode,
   switching,
   switchError,
   onSelectBackend,
@@ -234,6 +238,21 @@ export function CompatGate({
         )}
 
         <section class="compat-decision" aria-label="Graphics backend selection">
+          <label class="compat-checkbox-row compat-lowend-row" htmlFor="chk-compat-lowend">
+            <input
+              type="checkbox"
+              id="chk-compat-lowend"
+              class="compat-checkbox"
+              checked={lowEndMode}
+              onChange={(event) => {
+                onToggleLowEndMode((event.currentTarget as HTMLInputElement).checked);
+              }}
+            />
+            <span>
+              Low-End Device Mode (disables Home Menu and Quick Settings to save RAM)
+            </span>
+          </label>
+
           {hasWebGpu ? (
             <div class="compat-branch">
               <div class="compat-primary-row">

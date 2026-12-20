@@ -81,6 +81,7 @@ export const COMMON_TIMEZONES: readonly string[] = [
 
 export type ThemeModeSetting = 'auto' | 'light' | 'dark';
 export type RtcModeSetting = 'auto' | 'custom';
+export type OperationModeSetting = 'docked' | 'handheld';
 
 export interface StoredSystemSettings {
   languageMode: 'auto' | SwitchLanguageCode;
@@ -96,6 +97,8 @@ export interface StoredSystemSettings {
   nfc: boolean;
   autoUpdate: boolean;
   skipAccountSelection: boolean;
+  operationMode: OperationModeSetting;
+  lowEndMode: boolean;
 }
 
 export interface ResolvedSystemSettings {
@@ -113,6 +116,8 @@ export interface ResolvedSystemSettings {
   nfc: boolean;
   autoUpdate: boolean;
   skipAccountSelection: boolean;
+  operationMode: OperationModeSetting;
+  lowEndMode: boolean;
 }
 
 export interface SystemSettingsSnapshot {
@@ -330,6 +335,8 @@ export function createDefaultStoredSettings(): StoredSystemSettings {
     nfc: true,
     autoUpdate: false,
     skipAccountSelection: true,
+    operationMode: 'docked',
+    lowEndMode: false,
   };
 }
 
@@ -396,6 +403,11 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
       typeof obj.skipAccountSelection === 'boolean'
         ? obj.skipAccountSelection
         : def.skipAccountSelection,
+    operationMode:
+      obj.operationMode === 'handheld' || obj.operationMode === 'docked'
+        ? obj.operationMode
+        : def.operationMode,
+    lowEndMode: typeof obj.lowEndMode === 'boolean' ? obj.lowEndMode : def.lowEndMode,
   };
 }
 
@@ -509,6 +521,8 @@ export class SystemSettingsStore {
         nfc: this.#stored.nfc,
         autoUpdate: this.#stored.autoUpdate,
         skipAccountSelection: this.#stored.skipAccountSelection,
+        operationMode: this.#stored.operationMode,
+        lowEndMode: this.#stored.lowEndMode,
       },
       browserDetected: {
         language: browserLanguage,
@@ -520,7 +534,11 @@ export class SystemSettingsStore {
   }
 
   toRuntimeJson(): string {
-    return JSON.stringify(this.getSnapshot().resolved);
+    const resolved = this.getSnapshot().resolved;
+    return JSON.stringify({
+      ...resolved,
+      operationMode: resolved.operationMode === 'docked' ? 1 : 0,
+    });
   }
 
   update(patch: SystemSettingsPatch): SystemSettingsSnapshot {

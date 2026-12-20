@@ -109,6 +109,15 @@ test('SystemSettingsStore persists updates and applies guest JSON changes', () =
     assert.equal(afterGuest.resolved.batteryPercent, false);
     assert.equal(afterGuest.resolved.skipAccountSelection, true);
 
+    // Verify operationMode (Docked/Handheld) and lowEndMode persistence + numeric runtime JSON
+    const updatedMode = reloaded.update({ operationMode: 'handheld', lowEndMode: true });
+    assert.equal(updatedMode.resolved.operationMode, 'handheld');
+    assert.equal(updatedMode.resolved.lowEndMode, true);
+    const runtimeJson = JSON.parse(reloaded.toRuntimeJson());
+    assert.equal(runtimeJson.operationMode, 0);
+    const dockedJson = JSON.parse(reloaded.update({ operationMode: 'docked' }) && reloaded.toRuntimeJson());
+    assert.equal(dockedJson.operationMode, 1);
+
     store.destroy();
     reloaded.destroy();
   } finally {
