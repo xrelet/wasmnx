@@ -88,6 +88,33 @@ test('compactProdKeysText keeps master_key_17+ and xci_header_key alongside the 
   ]);
 });
 
+test('compactProdKeysText preserves eticket_rsa_keypair (or extended kek fallback) for personalized tickets', () => {
+  const withKeypair = [
+    ...LIBHAC_DERIVATION_SOURCES.map((name, i) => `${name} = ${fakeHex(name === 'header_key_source' ? 32 : 16, i + 1)}`),
+    `master_key_16 = ${fakeHex(16, 40)}`,
+    `eticket_rsa_keypair = ${fakeHex(528, 41)}`,
+    `eticket_extended_kek = ${fakeHex(576, 42)}`,
+    `eticket_rsa_kek = ${fakeHex(16, 43)}`,
+  ].join('\n');
+
+  const resKp = compactProdKeysText(withKeypair);
+  assert.equal(resKp.compacted, true);
+  assert.ok(resKp.rootKeyNames.includes('eticket_rsa_keypair'));
+  assert.ok(!resKp.rootKeyNames.includes('eticket_extended_kek'));
+
+  const withExtKek = [
+    ...LIBHAC_DERIVATION_SOURCES.map((name, i) => `${name} = ${fakeHex(name === 'header_key_source' ? 32 : 16, i + 1)}`),
+    `master_key_16 = ${fakeHex(16, 40)}`,
+    `eticket_extended_kek = ${fakeHex(576, 42)}`,
+    `eticket_rsa_kek = ${fakeHex(16, 43)}`,
+  ].join('\n');
+
+  const resExt = compactProdKeysText(withExtKek);
+  assert.equal(resExt.compacted, true);
+  assert.ok(resExt.rootKeyNames.includes('eticket_extended_kek'));
+  assert.ok(resExt.rootKeyNames.includes('eticket_rsa_kek'));
+});
+
 test('compactProdKeysText preserves explicit keys for stripped/partial keyfiles missing derivation sources', () => {
   const raw = [
     `header_key = ${fakeHex(32, 1)}`,

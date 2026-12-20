@@ -258,6 +258,12 @@ export function compactProdKeysText(rawText: string): ProdKeysCompactionResult {
       addIfPresent(`master_key_${hex2(gen)}`);
     }
     addIfPresent('xci_header_key');
+    if (parsed.has('eticket_rsa_keypair')) {
+      addIfPresent('eticket_rsa_keypair');
+    } else if (parsed.has('eticket_extended_kek') && parsed.has('eticket_rsa_kek')) {
+      addIfPresent('eticket_extended_kek');
+      addIfPresent('eticket_rsa_kek');
+    }
 
     return {
       compactedText: `${kept.map(([k, v]) => `${k} = ${v}`).join('\n')}\n`,
@@ -306,6 +312,12 @@ export function compactProdKeysText(rawText: string): ProdKeysCompactionResult {
     }
   }
   addIfPresent('xci_header_key');
+  if (parsed.has('eticket_rsa_keypair')) {
+    addIfPresent('eticket_rsa_keypair');
+  } else if (parsed.has('eticket_extended_kek') && parsed.has('eticket_rsa_kek')) {
+    addIfPresent('eticket_extended_kek');
+    addIfPresent('eticket_rsa_kek');
+  }
 
   return {
     compactedText: kept.length > 0 ? `${kept.map(([k, v]) => `${k} = ${v}`).join('\n')}\n` : '',

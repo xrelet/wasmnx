@@ -138,6 +138,10 @@ std::unique_ptr<Nca> NspPackage::FindProgramNca(const Pfs0& container, KeyStore&
             auto st = container.OpenFile(entry);
             if (st) {
                 auto bytes = st->ReadAll();
+                if (entry.size > 0 && bytes.size() < entry.size) {
+                    // Streamed storage cache miss: bail so caller fetches the missing block and retries
+                    return nullptr;
+                }
                 keys.ParseAndAddTicket(bytes);
             }
         }

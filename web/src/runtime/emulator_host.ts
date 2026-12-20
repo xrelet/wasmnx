@@ -1575,14 +1575,19 @@ export class EmulatorHost {
 
     let baseFile = nspFiles[0]!;
     let updateFile: File | null = null;
+    const isUpdateFileName = (name: string): boolean => /upd|update|patch|800\]/i.test(name);
     if (nspFiles.length >= 2) {
       const sorted = [...nspFiles].sort((a, b) => {
-        const aUpd = /upd|update|patch|800\]/i.test(a.name) ? 1 : 0;
-        const bUpd = /upd|update|patch|800\]/i.test(b.name) ? 1 : 0;
+        const aUpd = isUpdateFileName(a.name) ? 1 : 0;
+        const bUpd = isUpdateFileName(b.name) ? 1 : 0;
         return aUpd - bUpd;
       });
       baseFile = sorted[0]!;
       updateFile = sorted[1]!;
+    } else if (isUpdateFileName(baseFile.name) && this.#stagedNspPair?.baseFile) {
+      // Allow dropping an Update NSP right after a Base NSP to layer it cleanly.
+      updateFile = baseFile;
+      baseFile = this.#stagedNspPair.baseFile;
     }
 
     this.#stagedNspPair = { baseFile, updateFile };

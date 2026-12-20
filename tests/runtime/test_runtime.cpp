@@ -2133,6 +2133,155 @@ void TestVgcAndQlaunchRuntime() {
     std::printf("  PASS\n");
 }
 
+// ============================================================================
+// Test 9: Pure-C++20 RSA-2048 OAEP-SHA256 Personalized Ticket Decryption
+// ============================================================================
+void TestPersonalizedTicketRsaOaep() {
+    std::printf("[Test 9] RSA-2048 OAEP-SHA256 Personalized Ticket Decryption...\n");
+
+    auto parse_hex = [](std::string_view hex, u8* out, std::size_t n) {
+        CHECK(hex.size() == n * 2);
+        auto hv = [](char c) -> u8 {
+            if (c >= '0' && c <= '9') return static_cast<u8>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<u8>(c - 'a' + 10);
+            if (c >= 'A' && c <= 'F') return static_cast<u8>(c - 'A' + 10);
+            std::abort();
+        };
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<u8>((hv(hex[i * 2]) << 4) | hv(hex[i * 2 + 1]));
+        }
+    };
+
+    // Purely synthetic 2048-bit RSA test keypair (generated from deterministic test primes, non-secret)
+    constexpr std::string_view kTestN =
+        "d8b2ea86c3d6d366dfdf00b214f4c7c7845a11d657cdb7956c41bc1f16540eb1"
+        "ed1a967f41e0c42b44c443fd065f61303a1203f3c6d74c5735329ef4488de057"
+        "1ac25322c86dec497eb0859368c67f700dd64b95bb935b21f09da3f45225fa51"
+        "23d21cc3c7cd950cde764430f0a5f48eea36ace39de0fee26cce9f70306dcfe1"
+        "35302746b61f04baac739a9efb39cdccee3ab42348568656dc20eb9e4c6d425c"
+        "60d0c42925910038f4439016780095589cff9e0cf195631d0f757786e0449a90"
+        "961f23386ae0e29b44146a04341a3b44a941f60b6cb0ed26c3949e053464b6f8"
+        "43f9ac7df09fd027349f50a50b1e38b7d586b3340558015f44dd918e03b0a21b";
+    constexpr std::string_view kTestD =
+        "09cdc6688471b2acc3d21e00f08bc682134dd3e2c3a42dfb17a3bdb416598534"
+        "ad8a7766987f67c0a162d3c49dc630ea72a62001a66c552ad8e04a6ab8e19a55"
+        "b6833629abb1b56ff9c858b2bb99c76835680d915fa4220a5e0d73be78fcf8df"
+        "34e4aba27be6a428a9e3e5dfe4f34d262e187d27eb1ba3cc70a9c472d9ee0dea"
+        "881ec4fc06e9c0b377595d846ce088503ce7db5da55014a884499fe57f73189c"
+        "9160c9538dba084744ba0cc779a5f4634eb937209247ac2eaf6bcf785295115f"
+        "a7722dc7b5c3f455511bf716052bd9d1ecac2f0699925400efc02e76c5c2d2d2"
+        "ba8b82aa986eb65866d9ad2bccf37e24685b860b78e1d337c13cc5207e2e7b21";
+    constexpr std::string_view kTestCt =
+        "6eacd1ac4ffeb5bddebb4f6e966e425e666d6f5b97dc3aa159a1e937c6fb3eba"
+        "d7c7e77560d78f0eef80b8293203ed3558c8628e3268148e573853113d5beaef"
+        "31147cdf4b2114690a20060419e4b977a22813acda64dd2a6af16682cb4329bf"
+        "3cd596a0c21834986dc74ab18ef94c9da58f61a12646104379b0b8ebc4d3ffde"
+        "08ed8b1c5c4af8600b74b0d668828cf668f92f89d8b25fa76b0c4de24db93838"
+        "ec7526ce5ed7884a5c0310ebfeaf0d4ee6b806c4c6e485e488b6039713ccd833"
+        "e28a35e01d2dfd444b5f1b13f42baff7621889008274c0cd27a86865653d10e4"
+        "4485a8a9ac083fdd294058553949c3db745210d4fafe4f80b3fe05e66a89bc4a";
+
+    fs::Rsa2048Block mod{}, priv_exp{}, ct{};
+    parse_hex(kTestN, mod.data(), 256);
+    parse_hex(kTestD, priv_exp.data(), 256);
+    parse_hex(kTestCt, ct.data(), 256);
+
+    const fs::Key128 expected_enc_tk = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
+    };
+
+    // 1. Direct OAEP-SHA256 decryption test
+    fs::Key128 decrypted_block{};
+    std::size_t dec_len = 0;
+    CHECK(fs::Rsa2048OaepSha256Decrypt(ct, priv_exp, mod,
+                                       decrypted_block.data(), decrypted_block.size(), dec_len));
+    CHECK(dec_len == 16);
+    CHECK(decrypted_block == expected_enc_tk);
+
+    // 2. Corrupt ciphertext must fail cleanly
+    fs::Rsa2048Block bad_ct = ct;
+    bad_ct[128] ^= 0x01;
+    CHECK(!fs::Rsa2048OaepSha256Decrypt(bad_ct, priv_exp, mod,
+                                        decrypted_block.data(), decrypted_block.size(), dec_len));
+
+    // 3. Build a synthetic personalized RSA-2048 ticket (sig=0x00010004, title_key_type=1)
+    std::vector<u8> tik(0x2C0, 0);
+    const u32 sig_type = 0x00010004u;
+    std::memcpy(tik.data(), &sig_type, 4);
+    u8* body = tik.data() + 0x140;
+    std::memcpy(body, "Root-CA00000003-XS00000024", 26);
+    std::memcpy(body + 0x040, ct.data(), ct.size());
+    body[0x140] = 2;  // format_version
+    body[0x141] = 1;  // personalized
+    body[0x145] = 0;  // key_gen 0
+    const fs::Key128 rid = {
+        0x01, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    std::memcpy(body + 0x160, rid.data(), 16);
+
+    const std::string tkek00_hex = "0102030405060708090a0b0c0d0e0f10";
+    fs::Key128 tkek00{};
+    parse_hex(tkek00_hex, tkek00.data(), 16);
+    fs::Key128 expected_plain_tk{};
+    fs::Aes128EcbDecrypt(tkek00, expected_enc_tk.data(), expected_plain_tk.data(), 16);
+
+    // 3a. KeyStore using direct eticket_rsa_keypair
+    {
+        const std::string kp_hex = std::string(kTestD) + std::string(kTestN) + "00010001000000000000000000000000";
+        const std::string prod_text =
+            "header_key = 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"
+            "titlekek_00 = " + tkek00_hex + "\n"
+            "eticket_rsa_keypair = " + kp_hex + "\n";
+        fs::KeyStore ks;
+        CHECK(ks.LoadProdKeysText(prod_text));
+        CHECK(ks.ParseAndAddTicket(tik));
+        auto got = ks.GetTitleKey(rid, 0);
+        CHECK(got.has_value());
+        CHECK(*got == expected_plain_tk);
+    }
+
+    // 3b. KeyStore deriving eticket_rsa_keypair from eticket_extended_kek + eticket_rsa_kek
+    {
+        fs::Key128 kek = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                           0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01 };
+        std::array<u8, 16> iv = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        std::array<u8, 560> plain_ext{};
+        std::memcpy(plain_ext.data(), priv_exp.data(), 256);
+        std::memcpy(plain_ext.data() + 256, mod.data(), 256);
+        plain_ext[512] = 0x00; plain_ext[513] = 0x01; plain_ext[514] = 0x00; plain_ext[515] = 0x01;
+        std::array<u8, 576> enc_ext{};
+        std::memcpy(enc_ext.data(), iv.data(), 16);
+        fs::Aes128CtrCrypt(kek, iv.data(), plain_ext.data(), enc_ext.data() + 16, plain_ext.size());
+
+        auto to_hex = [](const u8* p, std::size_t len) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string s;
+            s.reserve(len * 2);
+            for (std::size_t i = 0; i < len; ++i) {
+                s.push_back(kHex[p[i] >> 4]);
+                s.push_back(kHex[p[i] & 0xF]);
+            }
+            return s;
+        };
+
+        const std::string prod_text =
+            "header_key = 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"
+            "titlekek_00 = " + tkek00_hex + "\n"
+            "eticket_rsa_kek = " + to_hex(kek.data(), 16) + "\n"
+            "eticket_extended_kek = " + to_hex(enc_ext.data(), enc_ext.size()) + "\n";
+        fs::KeyStore ks;
+        CHECK(ks.LoadProdKeysText(prod_text));
+        CHECK(ks.ParseAndAddTicket(tik));
+        auto got = ks.GetTitleKey(rid, 0);
+        CHECK(got.has_value());
+        CHECK(*got == expected_plain_tk);
+    }
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2144,6 +2293,7 @@ int main() {
     TestRetailNsp();
     TestSystemAppletServices();
     TestVgcAndQlaunchRuntime();
+    TestPersonalizedTicketRsaOaep();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

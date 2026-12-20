@@ -428,4 +428,222 @@ Sha256Digest Sha256::Hash(const void* data, std::size_t len) {
     return sha.Final();
 }
 
+namespace {
+
+constexpr std::size_t kRsa2048Limbs = 64;
+using BigU2048 = std::array<u32, kRsa2048Limbs>;
+
+BigU2048 LoadBigEndian2048(const Rsa2048Block& bytes) {
+    BigU2048 out{};
+    for (std::size_t i = 0; i < kRsa2048Limbs; ++i) {
+        out[kRsa2048Limbs - 1 - i] = LoadBE32(bytes.data() + i * 4);
+    }
+    return out;
+}
+
+void StoreBigEndian2048(const BigU2048& val, Rsa2048Block& out) {
+    for (std::size_t i = 0; i < kRsa2048Limbs; ++i) {
+        StoreBE32(out.data() + i * 4, val[kRsa2048Limbs - 1 - i]);
+    }
+}
+
+int Cmp2048(const BigU2048& a, const BigU2048& b) {
+    for (std::size_t i = kRsa2048Limbs; i-- > 0;) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+void SubInPlace2048(BigU2048& a, const BigU2048& b) {
+    u64 borrow = 0;
+    for (std::size_t i = 0; i < kRsa2048Limbs; ++i) {
+        u64 diff = static_cast<u64>(a[i]) - static_cast<u64>(b[i]) - borrow;
+        a[i] = static_cast<u32>(diff);
+        borrow = (diff >> 63) & 1ULL;
+    }
+}
+
+bool IsGreaterThanOne2048(const BigU2048& a) {
+    for (std::size_t i = 1; i < kRsa2048Limbs; ++i) {
+        if (a[i] != 0) return true;
+    }
+    return a[0] > 1;
+}
+
+BigU2048 MontMul2048(const BigU2048& a, const BigU2048& b, const BigU2048& mod, u32 n0_prime) {
+    std::array<u32, kRsa2048Limbs + 1> t{};
+    for (std::size_t i = 0; i < kRsa2048Limbs; ++i) {
+        const u64 ai = a[i];
+        u64 c = 0;
+        for (std::size_t j = 0; j < kRsa2048Limbs; ++j) {
+            u64 prod = ai * static_cast<u64>(b[j]) + static_cast<u64>(t[j]) + c;
+            t[j] = static_cast<u32>(prod);
+            c = prod >> 32;
+        }
+        u64 sum = static_cast<u64>(t[kRsa2048Limbs]) + c;
+        t[kRsa2048Limbs] = static_cast<u32>(sum);
+        const u32 t_extra = static_cast<u32>(sum >> 32);
+
+        const u64 m = static_cast<u32>(t[0] * n0_prime);
+        u64 prod0 = m * static_cast<u64>(mod[0]) + static_cast<u64>(t[0]);
+        c = prod0 >> 32;
+        for (std::size_t j = 1; j < kRsa2048Limbs; ++j) {
+            u64 prod = m * static_cast<u64>(mod[j]) + static_cast<u64>(t[j]) + c;
+            t[j - 1] = static_cast<u32>(prod);
+            c = prod >> 32;
+        }
+        sum = static_cast<u64>(t[kRsa2048Limbs]) + c;
+        t[kRsa2048Limbs - 1] = static_cast<u32>(sum);
+        t[kRsa2048Limbs] = t_extra + static_cast<u32>(sum >> 32);
+    }
+
+    BigU2048 res{};
+    std::memcpy(res.data(), t.data(), kRsa2048Limbs * sizeof(u32));
+    if (t[kRsa2048Limbs] != 0 || Cmp2048(res, mod) >= 0) {
+        SubInPlace2048(res, mod);
+    }
+    return res;
+}
+
+void ApplyMgf1Sha256Xor(u8* target, std::size_t target_len, const u8* seed, std::size_t seed_len) {
+    u32 counter = 0;
+    std::size_t pos = 0;
+    while (pos < target_len) {
+        u8 ctr_be[4];
+        StoreBE32(ctr_be, counter++);
+        Sha256 sha;
+        sha.Update(seed, seed_len);
+        sha.Update(ctr_be, 4);
+        Sha256Digest digest = sha.Final();
+        const std::size_t take = std::min<std::size_t>(digest.size(), target_len - pos);
+        for (std::size_t i = 0; i < take; ++i) {
+            target[pos + i] ^= digest[i];
+        }
+        pos += take;
+    }
+}
+
+}  // namespace
+
+bool Rsa2048ModExp(const Rsa2048Block& base, const Rsa2048Block& exp,
+                   const Rsa2048Block& modulus, Rsa2048Block& out) {
+    const BigU2048 mod = LoadBigEndian2048(modulus);
+    if ((mod[0] & 1u) == 0 || !IsGreaterThanOne2048(mod)) {
+        return false;
+    }
+
+    BigU2048 s = LoadBigEndian2048(base);
+    if (Cmp2048(s, mod) >= 0) {
+        // Reduce once if base >= modulus; reject wildly out-of-range inputs
+        SubInPlace2048(s, mod);
+        if (Cmp2048(s, mod) >= 0) return false;
+    }
+
+    // Compute n0_prime = -mod[0]^(-1) mod 2^32 via Hensel lifting
+    u32 inv = 1;
+    for (int i = 0; i < 5; ++i) {
+        inv *= 2u - mod[0] * inv;
+    }
+    const u32 n0_prime = 0u - inv;
+
+    // Compute R^2 mod N = 2^4096 mod N via repeated doubling
+    BigU2048 r2{};
+    r2[0] = 1;
+    for (int bit = 0; bit < 4096; ++bit) {
+        u32 carry = 0;
+        for (std::size_t i = 0; i < kRsa2048Limbs; ++i) {
+            u32 next_carry = r2[i] >> 31;
+            r2[i] = (r2[i] << 1) | carry;
+            carry = next_carry;
+        }
+        if (carry != 0 || Cmp2048(r2, mod) >= 0) {
+            SubInPlace2048(r2, mod);
+        }
+    }
+
+    BigU2048 one{};
+    one[0] = 1;
+
+    const BigU2048 base_mont = MontMul2048(s, r2, mod, n0_prime);
+    BigU2048 acc = MontMul2048(one, r2, mod, n0_prime);
+
+    const BigU2048 e = LoadBigEndian2048(exp);
+    // Find highest set bit in exponent to skip leading zeros
+    int top_bit = -1;
+    for (int limb = static_cast<int>(kRsa2048Limbs) - 1; limb >= 0; --limb) {
+        if (e[static_cast<std::size_t>(limb)] != 0) {
+            for (int b = 31; b >= 0; --b) {
+                if ((e[static_cast<std::size_t>(limb)] >> b) & 1u) {
+                    top_bit = limb * 32 + b;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    for (int bit = top_bit; bit >= 0; --bit) {
+        acc = MontMul2048(acc, acc, mod, n0_prime);
+        if ((e[static_cast<std::size_t>(bit / 32)] >> (bit % 32)) & 1u) {
+            acc = MontMul2048(acc, base_mont, mod, n0_prime);
+        }
+    }
+
+    const BigU2048 result = MontMul2048(acc, one, mod, n0_prime);
+    StoreBigEndian2048(result, out);
+    return true;
+}
+
+bool Rsa2048OaepSha256Decrypt(const Rsa2048Block& ciphertext,
+                              const Rsa2048Block& private_exp,
+                              const Rsa2048Block& modulus,
+                              u8* out, std::size_t out_max, std::size_t& out_len) {
+    out_len = 0;
+    Rsa2048Block em{};
+    if (!Rsa2048ModExp(ciphertext, private_exp, modulus, em)) {
+        return false;
+    }
+
+    // RFC 8017 Section 7.1.2: EM = Y || maskedSeed (32 B) || maskedDB (223 B)
+    if (em[0] != 0x00) {
+        return false;
+    }
+
+    constexpr std::size_t kHashLen = 32;
+    constexpr std::size_t kDbLen = em.size() - 1 - kHashLen;  // 223 = 0xDF
+    u8* seed = em.data() + 1;
+    u8* db = em.data() + 1 + kHashLen;
+
+    ApplyMgf1Sha256Xor(seed, kHashLen, db, kDbLen);
+    ApplyMgf1Sha256Xor(db, kDbLen, seed, kHashLen);
+
+    // Verify lHash == SHA256("")
+    const Sha256Digest empty_hash = Sha256::Hash("", 0);
+    u8 hash_diff = 0;
+    for (std::size_t i = 0; i < kHashLen; ++i) {
+        hash_diff |= static_cast<u8>(db[i] ^ empty_hash[i]);
+    }
+    if (hash_diff != 0) {
+        return false;
+    }
+
+    // Parse PS (0x00*) || 0x01 || M
+    std::size_t idx = kHashLen;
+    while (idx < kDbLen && db[idx] == 0x00) {
+        ++idx;
+    }
+    if (idx >= kDbLen || db[idx] != 0x01) {
+        return false;
+    }
+    ++idx;
+
+    const std::size_t msg_len = kDbLen - idx;
+    if (msg_len == 0 || msg_len > out_max) {
+        return false;
+    }
+    std::memcpy(out, db + idx, msg_len);
+    out_len = msg_len;
+    return true;
+}
+
 }  // namespace wasmnx::runtime::fs

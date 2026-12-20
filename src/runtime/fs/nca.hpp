@@ -87,6 +87,7 @@ public:
     u8 KeyGeneration() const { return key_generation_; }
     bool HasRightsId() const { return has_rights_id_; }
     const Key128& RightsId() const { return rights_id_; }
+    bool HasCtrKey() const { return has_ctr_key_; }
 
     const NcaSectionSummary& Section(int idx) const { return sections_[idx]; }
 

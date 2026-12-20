@@ -83,6 +83,16 @@ private:
     std::array<std::optional<Key128>, kMaxKeyGenerations> titlekeks_;
     std::array<std::array<std::optional<Key128>, kMaxKeyGenerations>, 3> key_area_keys_;
 
+    // Console ETicket RSA-2048 keypair for personalized ticket decryption (title_key_type == 1)
+    struct EticketRsaKeyPair {
+        Rsa2048Block private_exp{};  // D (256 B BE)
+        Rsa2048Block modulus{};      // N (256 B BE)
+        Key128 public_exp{};         // E (16 B, first 4 B BE)
+    };
+    std::optional<EticketRsaKeyPair> eticket_rsa_keypair_;
+    std::optional<Key128> eticket_rsa_kek_;
+    std::optional<std::array<u8, 576>> eticket_extended_kek_;
+
     // Decrypted title keys (from title.keys or decrypted from .tik)
     std::unordered_map<Key128, Key128, RightsIdHash> decrypted_title_keys_;
     // Encrypted title keys from tickets (if loaded before prod.keys)

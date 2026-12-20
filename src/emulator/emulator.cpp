@@ -621,7 +621,15 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
 
     std::vector<runtime::fs::LoadedNso> loaded_nsos;
     if (!nsp_.LoadExeFsNsos(loaded_nsos) || loaded_nsos.empty()) {
-        last_error_ = "Failed to load ExeFS NSOs";
+        if (const auto* nca = nsp_.ActiveProgramNca(); nca && nca->HasRightsId() && !nca->HasCtrKey()) {
+            char rid_hex[33]{};
+            const auto& rid = nca->RightsId();
+            for (int i = 0; i < 16; ++i) std::snprintf(rid_hex + i * 2, 3, "%02x", rid[i]);
+            last_error_ = std::string("Missing title key for Rights ID ") + rid_hex +
+                          " (personalized ticket requires matching title.keys or console eticket_rsa_keypair in prod.keys)";
+        } else {
+            last_error_ = "Failed to load ExeFS NSOs";
+        }
         return false;
     }
 
@@ -735,9 +743,17 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
                 const bool ok = nsp_.OpenExeFs(streamed_exefs_);
                 if (blob_coord_->HasPendingRead()) return 2;
                 if (!ok) {
+                    if (const auto* nca = nsp_.ActiveProgramNca(); nca && nca->HasRightsId() && !nca->HasCtrKey()) {
+                        char rid_hex[33]{};
+                        const auto& rid = nca->RightsId();
+                        for (int i = 0; i < 16; ++i) std::snprintf(rid_hex + i * 2, 3, "%02x", rid[i]);
+                        last_error_ = std::string("Missing title key for Rights ID ") + rid_hex +
+                                      " (personalized ticket requires matching title.keys or console eticket_rsa_keypair in prod.keys)";
+                    } else {
+                        last_error_ = "Failed to open ExeFS PFS0 (streamed)";
+                    }
                     cleanup_temp();
                     streamed_stage_ = StreamedLoadStage::Idle;
-                    last_error_ = "Failed to open ExeFS PFS0 (streamed)";
                     return 0;
                 }
                 streamed_stage_ = StreamedLoadStage::ReadNpdm;
