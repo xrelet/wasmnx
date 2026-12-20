@@ -184,7 +184,10 @@ bool SharedFontPacker::DecodeBfttf(std::span<const u8> bfttf, std::vector<u8>& o
             break;
         }
     }
-    if (!matched) return false;
+    if (!matched) {
+        // Derive BFTTF XOR key dynamically (supports any firmware revision key, validated by TTF magic below).
+        key = magic ^ kBfttfDecodedMagic;
+    }
 
     // Header bytes [4..7] store the decoded TTF size in big-endian, XORed with the key.
     const u32 decoded_size = ByteSwap32(raw_size_word ^ key);

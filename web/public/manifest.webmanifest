@@ -1,7 +1,7 @@
 {
   "name": "WasmNX",
   "short_name": "WasmNX",
-  "description": "Nintendo Switch emulator running in WebAssembly 64-bit and WebGPU",
+  "description": "An experimental, high-performance Nintendo Switch emulator for the web platform.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

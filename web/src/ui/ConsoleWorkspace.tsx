@@ -1731,7 +1731,7 @@ export function ConsoleWorkspace({
                   <div>
                     <h1 class="sys-page-heading">About WasmNX</h1>
                     <p class="sys-meta">
-                      Nintendo Switch emulator built for WebAssembly 64-bit, JSPI, and WebGPU
+                      An experimental, high-performance Nintendo Switch emulator for the web platform.
                     </p>
                   </div>
                 </div>
