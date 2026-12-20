@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { cp, mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import gulp from 'gulp';
@@ -8,9 +9,12 @@ const ROOT_DIR = dirname(fileURLToPath(import.meta.url));
 const BUILD_NATIVE_DIR = resolve(ROOT_DIR, 'build-native');
 const BUILD_WASM_DIR = resolve(ROOT_DIR, 'build-wasm');
 const WEB_DIR = resolve(ROOT_DIR, 'web');
-const WEB_DIST_DIR = resolve(WEB_DIR, 'dist');
 const WEB_WASM_PUBLIC_DIR = resolve(WEB_DIR, 'public', 'wasm');
-const EMSDK_ENV_SCRIPT = process.env.EMSDK_ENV || '/opt/emsdk/emsdk_env.sh';
+const WEB_DIST_DIR = resolve(WEB_DIR, 'dist');
+const DEFAULT_JOBS = String(process.env.BUILD_JOBS || availableParallelism());
+const EMSDK_ENV_SCRIPT =
+  process.env.EMSDK_ENV ||
+  (process.env.EMSDK ? join(process.env.EMSDK, 'emsdk_env.sh') : '/opt/emsdk/emsdk_env.sh');
 
 function runProcess(command, args, options = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -63,7 +67,6 @@ async function collectArtifacts(dir, extensions, out = []) {
 }
 
 export async function buildNative() {
-  const jobs = String(process.env.BUILD_JOBS || '4');
   await runProcess('cmake', [
     '-S',
     ROOT_DIR,
@@ -75,26 +78,28 @@ export async function buildNative() {
     '--build',
     BUILD_NATIVE_DIR,
     '--parallel',
-    jobs,
+    DEFAULT_JOBS,
   ]);
 }
 
 export async function buildWasm() {
-  if (!(await exists(EMSDK_ENV_SCRIPT))) {
-    throw new Error(`Emscripten environment script not found at ${EMSDK_ENV_SCRIPT}`);
-  }
-
-  const jobs = String(process.env.BUILD_JOBS || '4');
+  const hasEnvScript = await exists(EMSDK_ENV_SCRIPT);
   const emCache = process.env.EM_CACHE || join(process.env.HOME || '/tmp', '.cache', 'emscripten');
-  const script = [
-    'set -euo pipefail',
-    `source "${EMSDK_ENV_SCRIPT}"`,
+  const lines = ['set -euo pipefail'];
+  if (hasEnvScript) {
+    lines.push(`source "${EMSDK_ENV_SCRIPT}"`);
+  } else {
+    lines.push(
+      'command -v emcmake >/dev/null 2>&1 || { echo "emcmake not found; source emsdk_env.sh or set EMSDK / EMSDK_ENV" >&2; exit 1; }',
+    );
+  }
+  lines.push(
     `export EM_CACHE="${emCache}"`,
     `emcmake cmake -S "${ROOT_DIR}" -B "${BUILD_WASM_DIR}" -DCMAKE_BUILD_TYPE=Release`,
-    `cmake --build "${BUILD_WASM_DIR}" --target wasmnx_emulator wasmnx_recomp_wasm --parallel ${jobs}`,
-  ].join('\n');
+    `cmake --build "${BUILD_WASM_DIR}" --target wasmnx_emulator wasmnx_recomp_wasm --parallel ${DEFAULT_JOBS}`,
+  );
 
-  await runProcess('bash', ['-lc', script]);
+  await runProcess('bash', ['-lc', lines.join('\n')]);
 
   await mkdir(WEB_WASM_PUBLIC_DIR, { recursive: true });
   const browserArtifacts = [
@@ -121,7 +126,7 @@ export async function test() {
   }
 
   await runProcess('pnpm', ['--filter', '@wasmnx/web', 'run', 'typecheck']);
-  await runProcess(process.execPath, ['--test', resolve(WEB_DIR, 'tests', 'gpu_cmd.test.mjs')]);
+  await runProcess('pnpm', ['--filter', '@wasmnx/web', 'run', 'test']);
 
   const wasmTestsDir = join(BUILD_WASM_DIR, 'tests');
   if (await exists(wasmTestsDir)) {
