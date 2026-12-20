@@ -144,6 +144,8 @@ const STORE_HANDLES = 'handles';
 const SAVED_FOLDER_KEY = 'nsp-folder';
 
 const PFS0_MAGIC = 0x30534650; // "PFS0"
+const HFS0_MAGIC = 0x30534648; // "HFS0"
+const XCI_HEAD_MAGIC = 0x44414548; // "HEAD"
 const INITIAL_HEADER_READ_BYTES = 64 * 1024;
 const MAX_HEADER_READ_BYTES = 4 * 1024 * 1024;
 const FULL_NSP_EXTRACT_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -220,35 +222,39 @@ export function getPfs0HeaderByteLength(bytes: Uint8Array): number | null {
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(0, true) !== PFS0_MAGIC) {
+  const magic = view.getUint32(0, true);
+  if (magic !== PFS0_MAGIC && magic !== HFS0_MAGIC) {
     return null;
   }
+  const entryStride = magic === HFS0_MAGIC ? 64 : 24;
   const fileCount = view.getUint32(4, true);
   const stringTableSize = view.getUint32(8, true);
   if (fileCount > 65536 || stringTableSize > MAX_HEADER_READ_BYTES) {
     return null;
   }
-  const total = 16 + fileCount * 24 + stringTableSize;
+  const total = 16 + fileCount * entryStride + stringTableSize;
   if (!Number.isSafeInteger(total) || total > MAX_HEADER_READ_BYTES) {
     return null;
   }
   return total;
 }
 
-export function parsePfs0Header(bytes: Uint8Array): Pfs0Header | null {
+export function parsePfs0Header(bytes: Uint8Array, baseOffset = 0): Pfs0Header | null {
   const dataOffset = getPfs0HeaderByteLength(bytes);
   if (dataOffset === null || dataOffset > bytes.byteLength) {
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  const entryStride = magic === HFS0_MAGIC ? 64 : 24;
   const fileCount = view.getUint32(4, true);
   const stringTableSize = view.getUint32(8, true);
   const entryTableOffset = 16;
-  const stringTableOffset = entryTableOffset + fileCount * 24;
+  const stringTableOffset = entryTableOffset + fileCount * entryStride;
 
   const entries: Pfs0Entry[] = [];
   for (let i = 0; i < fileCount; i += 1) {
-    const base = entryTableOffset + i * 24;
+    const base = entryTableOffset + i * entryStride;
     const relativeOffset = Number(view.getBigUint64(base, true));
     const size = Number(view.getBigUint64(base + 8, true));
     const nameOffset = view.getUint32(base + 16, true);
@@ -264,7 +270,7 @@ export function parsePfs0Header(bytes: Uint8Array): Pfs0Header | null {
     entries.push({
       name,
       relativeOffset,
-      offset: dataOffset + relativeOffset,
+      offset: baseOffset + dataOffset + relativeOffset,
       size,
     });
   }
@@ -272,14 +278,18 @@ export function parsePfs0Header(bytes: Uint8Array): Pfs0Header | null {
   return {
     fileCount,
     stringTableSize,
-    dataOffset,
+    dataOffset: baseOffset + dataOffset,
     entries,
   };
 }
 
+export function isGamePackageFileName(fileName: string): boolean {
+  return /\.(nsp|xci)$/i.test(fileName);
+}
+
 export function parseNspFileNameHint(fileName: string): ParsedNspFileNameHint {
   const baseName = fileName.replace(/^.*[\\/]/, '');
-  const withoutExt = baseName.replace(/\.nsp$/i, '');
+  const withoutExt = baseName.replace(/\.(nsp|xci)$/i, '');
 
   let rawTitleId: string | null = null;
   const bracketTidMatch = withoutExt.match(/[\[(]([0-9a-fA-F]{16})[\])]/);
@@ -343,6 +353,70 @@ export function parseNspFileNameHint(fileName: string): ParsedNspFileNameHint {
   };
 }
 
+async function readPartitionHeaderAtOffset(
+  blob: Blob,
+  offset: number,
+  maxBytes?: number,
+): Promise<Pfs0Header | null> {
+  if (offset < 0 || offset + 16 > blob.size) {
+    return null;
+  }
+  const limit = maxBytes !== undefined ? Math.min(blob.size - offset, maxBytes) : blob.size - offset;
+  const initialSize = Math.min(limit, INITIAL_HEADER_READ_BYTES);
+  if (initialSize < 16) {
+    return null;
+  }
+  const initialBytes = new Uint8Array(await blob.slice(offset, offset + initialSize).arrayBuffer());
+  const fullHeaderSize = getPfs0HeaderByteLength(initialBytes);
+  if (fullHeaderSize === null) {
+    return null;
+  }
+  if (fullHeaderSize <= initialBytes.byteLength) {
+    return parsePfs0Header(initialBytes, offset);
+  }
+  if (fullHeaderSize > limit) {
+    return null;
+  }
+  const exactBytes = new Uint8Array(await blob.slice(offset, offset + fullHeaderSize).arrayBuffer());
+  return parsePfs0Header(exactBytes, offset);
+}
+
+async function readXciSecureHeaderFromBlob(
+  blob: Blob,
+  initialBytes: Uint8Array,
+): Promise<Pfs0Header | null> {
+  if (initialBytes.byteLength < 0x200) {
+    return null;
+  }
+  const view = new DataView(initialBytes.buffer, initialBytes.byteOffset, initialBytes.byteLength);
+  let headBase = -1;
+  if (view.getUint32(0x100, true) === XCI_HEAD_MAGIC) {
+    headBase = 0;
+  } else if (initialBytes.byteLength >= 0x1200 && view.getUint32(0x1100, true) === XCI_HEAD_MAGIC) {
+    headBase = 0x1000;
+  } else {
+    return null;
+  }
+
+  const hfs0Offset = Number(view.getBigUint64(headBase + 0x130, true));
+  const rootOff = headBase + hfs0Offset;
+  if (!Number.isSafeInteger(rootOff) || rootOff < headBase + 0x200 || rootOff + 16 > blob.size) {
+    return null;
+  }
+
+  const rootHfs0 = await readPartitionHeaderAtOffset(blob, rootOff);
+  if (!rootHfs0) {
+    return null;
+  }
+  const partition =
+    rootHfs0.entries.find((e) => e.name === 'secure') ??
+    rootHfs0.entries.find((e) => e.name === 'normal');
+  if (!partition || partition.offset + 16 > blob.size) {
+    return null;
+  }
+  return readPartitionHeaderAtOffset(blob, partition.offset, partition.size);
+}
+
 export async function readPfs0HeaderFromBlob(blob: Blob): Promise<Pfs0Header | null> {
   const initialSize = Math.min(blob.size, INITIAL_HEADER_READ_BYTES);
   if (initialSize < 16) {
@@ -350,17 +424,17 @@ export async function readPfs0HeaderFromBlob(blob: Blob): Promise<Pfs0Header | n
   }
   const initialBytes = new Uint8Array(await blob.slice(0, initialSize).arrayBuffer());
   const fullHeaderSize = getPfs0HeaderByteLength(initialBytes);
-  if (fullHeaderSize === null) {
-    return null;
+  if (fullHeaderSize !== null) {
+    if (fullHeaderSize <= initialBytes.byteLength) {
+      return parsePfs0Header(initialBytes, 0);
+    }
+    if (fullHeaderSize > blob.size) {
+      return null;
+    }
+    const exactBytes = new Uint8Array(await blob.slice(0, fullHeaderSize).arrayBuffer());
+    return parsePfs0Header(exactBytes, 0);
   }
-  if (fullHeaderSize <= initialBytes.byteLength) {
-    return parsePfs0Header(initialBytes);
-  }
-  if (fullHeaderSize > blob.size) {
-    return null;
-  }
-  const exactBytes = new Uint8Array(await blob.slice(0, fullHeaderSize).arrayBuffer());
-  return parsePfs0Header(exactBytes);
+  return readXciSecureHeaderFromBlob(blob, initialBytes);
 }
 
 export async function buildMetadataPfs0Slice(
@@ -698,7 +772,7 @@ export class TitleLibrary {
   ): Promise<FolderMountResult> {
     await this.#ensureInit();
     const allFiles = Array.from(files);
-    const nspFiles = allFiles.filter((f) => f.name.toLowerCase().endsWith('.nsp'));
+    const nspFiles = allFiles.filter((f) => isGamePackageFileName(f.name));
     const resolvedName = folderName?.trim() || inferFolderNameFromFiles(allFiles);
     const sources: MountedFileSource[] = nspFiles.map((file) => ({
       kind: 'file',
@@ -1221,7 +1295,7 @@ export class TitleLibrary {
     }
     for await (const entry of dir.values()) {
       if (entry.kind === 'file') {
-        if (entry.name.toLowerCase().endsWith('.nsp')) {
+        if (isGamePackageFileName(entry.name)) {
           out.push({ kind: 'handle', handle: entry, name: entry.name });
         }
       } else if (entry.kind === 'directory' && !entry.name.startsWith('.')) {

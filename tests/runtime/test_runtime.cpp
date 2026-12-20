@@ -3189,6 +3189,40 @@ void TestSaveDataPersistenceAndMultiProcessAm() {
         CHECK(SendIpc(kernel, ctx, floating_acc, IpcRequestBuilder().SetCommand(120), resp));
         CHECK(resp.result.IsSuccess() && resp.ReadOut(0, acc_tid) && acc_tid == 0x0100554023408000ULL);
 
+        // Duplicate SetRunningApplication (or update tid | 0x800) must NOT emit a second 60u,
+        // and exiting before 60u is consumed must purge stale 60u instead of triggering 0x480.
+        services.SetRunningApplication(0x0100554023408800ULL, true);  // same base app ID -> already attached
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result == am_result::kNoMessages);
+
+        services.SetRunningApplication(0ULL, false);  // exits -> pushes ApplicationExited (6)
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 6u);
+
+        services.SetRunningApplication(0x0100A55003B5C000ULL, true);
+        services.SetRunningApplication(0x0100A55003B5C000ULL, true);  // duplicate ignored
+        services.SetRunningApplication(0ULL, false);                  // exits before 60u is popped
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, am_msg) && am_msg == 6u);  // stale 60u purged!
+        CHECK(SendIpc(kernel, ctx, csg, IpcRequestBuilder().SetCommand(1), resp));
+        CHECK(resp.result == am_result::kNoMessages);
+
+        // LLE library applet completing without OutData must provide one zeroed fallback storage
+        // rather than failing the caller's first PopOutData with 0x480 (AM::NoStorage).
+        services.SetLleLibraryAppletsAvailable(true);
+        CHECK(SendIpc(kernel, ctx, sys_proxy2, IpcRequestBuilder().SetCommand(11), resp));
+        Handle la_creator = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, la_creator,
+                      IpcRequestBuilder().SetCommand(0).Push<u32>(0x10).Push<u32>(0), resp));
+        Handle la_acc = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, la_acc, IpcRequestBuilder().SetCommand(10), resp));
+        CHECK(resp.result.IsSuccess());
+        services.CompleteActiveLibraryApplet(0, {});  // Completed with no out_data
+        CHECK(SendIpc(kernel, ctx, la_acc, IpcRequestBuilder().SetCommand(101), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);  // Fallback storage returned
+        CHECK(SendIpc(kernel, ctx, la_acc, IpcRequestBuilder().SetCommand(101), resp));
+        CHECK(resp.result == am_result::kNoDataInChannel);  // Second pop terminates loops cleanly
+
         // acc:su cmd=52 (TrySelectUserWithoutInteraction, FW 19.0.0+) obeys SkipAccountSelection
         // while cmd=4 (GetLastOpenedUser) always returns the active user UUID.
         Handle acc_su = GetService(kernel, ctx, sm_h, "acc:su");
@@ -3206,6 +3240,62 @@ void TestSaveDataPersistenceAndMultiProcessAm() {
         CHECK(SendIpc(kernel, ctx, acc_su, IpcRequestBuilder().SetCommand(52).Push<u64>(0), resp));
         CHECK(resp.result.IsSuccess() && resp.ReadOut(0, uid_lo) && resp.ReadOut(8, uid_hi));
         CHECK((uid_lo | uid_hi) != 0ULL);  // Enabled -> active user UUID
+
+        // XCI container unwrapping (both standard HEAD@0x100 and KeyArea-prefixed HEAD@0x1100)
+        auto build_hfs0 = [](const std::vector<std::pair<std::string, std::vector<u8>>>& items) {
+            std::string strtab;
+            std::vector<u32> name_offs;
+            for (const auto& [name, _] : items) {
+                name_offs.push_back(static_cast<u32>(strtab.size()));
+                strtab += name;
+                strtab.push_back('\0');
+            }
+            while ((strtab.size() % 16) != 0) strtab.push_back('\0');
+            const std::size_t hdr_sz = 16 + items.size() * 64 + strtab.size();
+            std::size_t payload_sz = 0;
+            for (const auto& [_, data] : items) payload_sz += data.size();
+            std::vector<u8> out(hdr_sz + payload_sz, 0);
+            const u32 magic = 0x30534648u;  // "HFS0"
+            const u32 count = static_cast<u32>(items.size());
+            const u32 str_sz = static_cast<u32>(strtab.size());
+            std::memcpy(out.data() + 0, &magic, 4);
+            std::memcpy(out.data() + 4, &count, 4);
+            std::memcpy(out.data() + 8, &str_sz, 4);
+            u64 rel = 0;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const std::size_t eb = 16 + i * 64;
+                const u64 sz = items[i].second.size();
+                std::memcpy(out.data() + eb + 0, &rel, 8);
+                std::memcpy(out.data() + eb + 8, &sz, 8);
+                std::memcpy(out.data() + eb + 16, &name_offs[i], 4);
+                if (sz > 0) {
+                    std::memcpy(out.data() + hdr_sz + rel, items[i].second.data(), sz);
+                }
+                rel += sz;
+            }
+            std::memcpy(out.data() + 16 + items.size() * 64, strtab.data(), strtab.size());
+            return out;
+        };
+
+        const std::vector<u8> sample_payload = {0x57, 0x41, 0x53, 0x4D, 0x4E, 0x58, 0x58, 0x43, 0x49};
+        auto secure_hfs0 = build_hfs0({{"game.nca", sample_payload}});
+        auto root_hfs0 = build_hfs0({{"update", {1, 2, 3, 4}}, {"normal", {5, 6}}, {"secure", secure_hfs0}});
+        for (u64 key_area_prefix : {0ULL, 0x1000ULL}) {
+            const u64 hfs0_rel_off = 0xF000ULL;
+            std::vector<u8> xci(static_cast<std::size_t>(key_area_prefix + hfs0_rel_off + root_hfs0.size()), 0);
+            const u32 head_magic = 0x44414548u;  // "HEAD"
+            std::memcpy(xci.data() + key_area_prefix + 0x100, &head_magic, 4);
+            std::memcpy(xci.data() + key_area_prefix + 0x130, &hfs0_rel_off, 8);
+            const u64 root_hdr_sz = 16 + 3 * 64 + 32;
+            std::memcpy(xci.data() + key_area_prefix + 0x138, &root_hdr_sz, 8);
+            std::memcpy(xci.data() + key_area_prefix + hfs0_rel_off, root_hfs0.data(), root_hfs0.size());
+
+            fs::Pfs0 xci_pfs;
+            CHECK(xci_pfs.Open(std::make_shared<fs::MemoryStorage>(std::move(xci))));
+            auto f = xci_pfs.OpenFile("game.nca");
+            CHECK(f != nullptr);
+            CHECK(f->ReadAll() == sample_payload);
+        }
     }
 
     std::printf("  PASS\n");

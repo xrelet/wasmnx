@@ -298,8 +298,9 @@ public:
     u64 RunningApplicationId() const { return running_application_id_.load(std::memory_order_acquire); }
     bool IsApplicationRunning() const { return running_application_active_.load(std::memory_order_acquire); }
     void MarkApplicationAttached(u64 title_id) {
-        attached_application_id_.store(title_id, std::memory_order_release);
-        if (floating_application_id_.load(std::memory_order_acquire) == title_id) {
+        const u64 base_tid = title_id & ~0xFFFULL;
+        attached_application_id_.store(base_tid, std::memory_order_release);
+        if ((floating_application_id_.load(std::memory_order_acquire) & ~0xFFFULL) == base_tid) {
             floating_application_id_.store(0ULL, std::memory_order_release);
         }
     }

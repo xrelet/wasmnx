@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <mutex>
 
 namespace wasmnx::runtime {
 
@@ -156,8 +157,9 @@ private:
 };
 
 struct AppletLifecycleState {
-    explicit AppletLifecycleState(bool is_app)
-        : is_application(is_app),
+    AppletLifecycleState(HorizonServices& services, bool is_app)
+        : services_(services),
+          is_application(is_app),
           msg_event(KEventPair::Create(true)),
           sleep_lock_event(KEventPair::Create(true)),
           res_change_event(KEventPair::Create(false)),
@@ -170,10 +172,28 @@ struct AppletLifecycleState {
         if (is_application) {
             messages.push_back(0x0Fu);  // AppletMessage::FocusStateChanged
         }
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
+    }
+
+    void PurgeStaleFloatingLocked() {
+        if (services_.FloatingApplicationId() == 0ULL) {
+            messages.erase(std::remove(messages.begin(), messages.end(), 60u), messages.end());
+        }
     }
 
     void PushMessage(u32 msg) {
+        std::lock_guard lock(mutex);
+        PurgeStaleFloatingLocked();
+        if (msg == 60u) {
+            if (services_.FloatingApplicationId() == 0ULL) {
+                UpdateMessageEventLocked();
+                return;
+            }
+            if (std::find(messages.begin(), messages.end(), 60u) != messages.end()) {
+                UpdateMessageEventLocked();
+                return;
+            }
+        }
         if (msg == 0x01u) {
             in_foreground = true;
         } else if (msg == 0x02u) {
@@ -183,15 +203,17 @@ struct AppletLifecycleState {
         if (msg == 0x01u && handles_request_to_display) {
             messages.push_back(51u);  // AppletMessage::RequestToDisplay
         }
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
     }
 
     void EnableStartupLogoDisappeared() {
+        std::lock_guard lock(mutex);
         startup_logo_disappeared_pending = true;
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
     }
 
     void RequestForeground() {
+        std::lock_guard lock(mutex);
         const bool needs_fg = !foreground_requested || !in_foreground;
         foreground_requested = true;
         if (needs_fg) {
@@ -210,31 +232,42 @@ struct AppletLifecycleState {
                 }
             }
         }
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
     }
 
     bool TryReceiveMessage(u32& out_msg) {
-        if (!messages.empty()) {
+        std::lock_guard lock(mutex);
+        PurgeStaleFloatingLocked();
+        while (!messages.empty()) {
             out_msg = messages.front();
             messages.pop_front();
+            if (out_msg == 60u && services_.FloatingApplicationId() == 0ULL) {
+                continue;
+            }
             if (out_msg == 0x01u) {
                 foreground_acknowledged = true;
             }
-            UpdateMessageEvent();
+            UpdateMessageEventLocked();
             return true;
         }
         if (startup_logo_disappeared_pending) {
             startup_logo_disappeared_pending = false;
             out_msg = 95u;  // AppletMessage::StartupLogoDisappeared (FW 21.0+)
-            UpdateMessageEvent();
+            UpdateMessageEventLocked();
             return true;
         }
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
         return false;
     }
 
     void UpdateMessageEvent() {
+        std::lock_guard lock(mutex);
+        UpdateMessageEventLocked();
+    }
+
+    void UpdateMessageEventLocked() {
         if (!msg_event.writable) return;
+        PurgeStaleFloatingLocked();
         if (!messages.empty() || startup_logo_disappeared_pending) {
             msg_event.writable->Signal();
         } else {
@@ -243,13 +276,16 @@ struct AppletLifecycleState {
     }
 
     void SetHandlesRequestToDisplay(bool enable) {
+        std::lock_guard lock(mutex);
         handles_request_to_display = enable;
         if (enable) {
-            PushMessage(51u);  // AppletMessage::RequestToDisplay
+            messages.push_back(51u);  // AppletMessage::RequestToDisplay
+            UpdateMessageEventLocked();
         }
     }
 
     void NotifyReturnedToForeground() {
+        std::lock_guard lock(mutex);
         in_foreground = true;
         bool already_queued = false;
         for (u32 m : messages) {
@@ -264,9 +300,35 @@ struct AppletLifecycleState {
                 messages.push_back(51u);  // AppletMessage::RequestToDisplay
             }
         }
-        UpdateMessageEvent();
+        UpdateMessageEventLocked();
     }
 
+    void PushGeneralChannel(std::vector<u8> bytes) {
+        std::lock_guard lock(mutex);
+        general_channel.push_back(std::move(bytes));
+        if (general_channel_event.writable) {
+            general_channel_event.writable->Signal();
+        }
+    }
+
+    bool PopGeneralChannel(std::vector<u8>& out) {
+        std::lock_guard lock(mutex);
+        if (general_channel.empty()) {
+            if (general_channel_event.writable) {
+                general_channel_event.writable->Clear();
+            }
+            return false;
+        }
+        out = std::move(general_channel.front());
+        general_channel.pop_front();
+        if (general_channel.empty() && general_channel_event.writable) {
+            general_channel_event.writable->Clear();
+        }
+        return true;
+    }
+
+    HorizonServices& services_;
+    std::mutex mutex;
     bool is_application = true;
     bool in_foreground = true;
     bool foreground_requested = false;
@@ -331,10 +393,7 @@ public:
                 return ctx.PushCopyHandle(state_->sleep_lock_event.readable);
             case 20: {  // PushToGeneralChannel(IStorage)
                 if (auto bytes = ExtractStorageBytes(ctx, 0)) {
-                    state_->general_channel.push_back(std::move(*bytes));
-                    if (state_->general_channel_event.writable) {
-                        state_->general_channel_event.writable->Signal();
-                    }
+                    state_->PushGeneralChannel(std::move(*bytes));
                 }
                 return svc_result::kSuccess;
             }
@@ -632,6 +691,8 @@ public:
         std::mutex mutex;
         bool started = false;
         bool completed = false;
+        bool out_data_ever_pushed = false;
+        bool fallback_popped = false;
         u32 result = 0;
         std::deque<std::vector<u8>> out_data;
         KEventPair state_event;
@@ -680,6 +741,8 @@ public:
                     wait_->started = true;
                     if (lle) {
                         wait_->completed = false;
+                        wait_->out_data_ever_pushed = false;
+                        wait_->fallback_popped = false;
                         wait_->result = 0;
                         wait_->out_data.clear();
                         if (wait_->state_event.writable) wait_->state_event.writable->Clear();
@@ -700,6 +763,7 @@ public:
                             w->result = res;
                             for (auto& b : out_bufs) {
                                 w->out_data.push_back(std::move(b));
+                                w->out_data_ever_pushed = true;
                             }
                             w->completed = true;
                             if (!w->out_data.empty() && w->out_data_event.writable) {
@@ -754,9 +818,19 @@ public:
                         }
                         return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(data)));
                     }
-                }
-                if (auto data = services_.PopLibraryAppletOutData()) {
-                    return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
+                    if (auto data = services_.PopLibraryAppletOutData()) {
+                        wait_->out_data_ever_pushed = true;
+                        return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
+                    }
+                    // If the applet completed (e.g. unavailable, aborted, or dismissed via Home)
+                    // without ever pushing an OutData storage, provide one zeroed fallback storage
+                    // so callers like qlaunch do not abort on 0x480 (AM::NoStorage), then return
+                    // kNoDataInChannel on any subsequent PopOutData call.
+                    if (wait_->completed && !wait_->out_data_ever_pushed && !wait_->fallback_popped) {
+                        wait_->fallback_popped = true;
+                        return ctx.PushInterface(
+                            std::make_shared<AppletStorageService>(std::vector<u8>(0x100, 0)));
+                    }
                 }
                 if (services_.LleLibraryAppletsAvailable()) {
                     return am_result::kNoDataInChannel;
@@ -918,13 +992,9 @@ public:
             case 12:  // UnlockForeground
                 return svc_result::kSuccess;
             case 20: {  // PopFromGeneralChannel -> IStorage
-                if (state_->general_channel.empty()) {
+                std::vector<u8> data;
+                if (!state_->PopGeneralChannel(data)) {
                     return am_result::kNoDataInChannel;
-                }
-                auto data = std::move(state_->general_channel.front());
-                state_->general_channel.pop_front();
-                if (state_->general_channel.empty() && state_->general_channel_event.writable) {
-                    state_->general_channel_event.writable->Clear();
                 }
                 return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(data)));
             }
@@ -1562,7 +1632,7 @@ class ApplicationProxyService final : public IService {
 public:
     explicit ApplicationProxyService(HorizonServices& services)
         : services_(services),
-          state_(std::make_shared<AppletLifecycleState>(true)) {
+          state_(std::make_shared<AppletLifecycleState>(services, true)) {
         BindLifecycleToServices(services_, state_);
     }
     const char* Name() const override { return "IApplicationProxy"; }
@@ -1590,7 +1660,7 @@ class SystemAppletProxyService final : public IService {
 public:
     explicit SystemAppletProxyService(HorizonServices& services)
         : services_(services),
-          state_(std::make_shared<AppletLifecycleState>(false)) {
+          state_(std::make_shared<AppletLifecycleState>(services, false)) {
         BindLifecycleToServices(services_, state_);
         if (services_.FloatingApplicationId() != 0ULL) {
             // Game was launched externally (Open File / VGC card) before Home Menu booted.
@@ -1626,7 +1696,7 @@ class LibraryAppletProxyService final : public IService {
 public:
     explicit LibraryAppletProxyService(HorizonServices& services)
         : services_(services),
-          state_(std::make_shared<AppletLifecycleState>(false)) {
+          state_(std::make_shared<AppletLifecycleState>(services, false)) {
         BindLifecycleToServices(services_, state_);
     }
     const char* Name() const override { return "ILibraryAppletProxy"; }
@@ -1658,7 +1728,7 @@ class OverlayAppletProxyService final : public IService {
 public:
     explicit OverlayAppletProxyService(HorizonServices& services)
         : services_(services),
-          state_(std::make_shared<AppletLifecycleState>(false)) {
+          state_(std::make_shared<AppletLifecycleState>(services, false)) {
         BindLifecycleToServices(services_, state_);
     }
     const char* Name() const override { return "IOverlayAppletProxy"; }

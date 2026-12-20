@@ -514,7 +514,7 @@ export function App() {
           ref={inputFilesRef}
           type="file"
           id="input-files"
-          accept=".nso,.nsp,.wasm,.keys,.txt,.zip"
+          accept=".nso,.nsp,.xci,.wasm,.keys,.txt,.zip"
           multiple
           hidden
           onChange={(event) => handleFileInputChange(event.currentTarget)}
@@ -542,7 +542,7 @@ export function App() {
           id="input-folder"
           {...({ webkitdirectory: '' } as Record<string, string>)}
           multiple
-          accept=".nsp"
+          accept=".nsp,.xci"
           hidden
           onChange={(event) => handleFolderInputChange(event.currentTarget)}
         />

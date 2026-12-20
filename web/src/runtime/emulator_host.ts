@@ -1489,7 +1489,7 @@ export class EmulatorHost {
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.keys') || lower.endsWith('.txt')) {
         keyFiles.push(file);
-      } else if (lower.endsWith('.nsp')) {
+      } else if (lower.endsWith('.nsp') || lower.endsWith('.xci')) {
         nspFiles.push(file);
       } else if (lower.endsWith('.zip')) {
         zipFiles.push(file);
@@ -2240,10 +2240,11 @@ export class EmulatorHost {
 
       if (pfs0Header) {
         if (!this.#prodKeysText) {
-          this.#errorMessage = 'Add prod.keys before booting an NSP package.';
+          this.#errorMessage = 'Add prod.keys before booting an NSP or XCI package.';
           this.#appendLog('SYS', 'warn', this.#errorMessage);
           return;
         }
+        const isXci = file.name.toLowerCase().endsWith('.xci');
         this.#stagedNspPair = { baseFile: file, updateFile: null };
         void this.#withScanExtractor((extractor) =>
           this.#titleLibrary.registerSingleLoadedNsp(file, null, extractor),
@@ -2251,11 +2252,11 @@ export class EmulatorHost {
         this.#upsertModule({
           fileName: file.name,
           format: 'NSP',
-          buildIdHex: 'Base NSP',
+          buildIdHex: isXci ? 'Base XCI' : 'Base NSP',
           sizeBytes: file.size,
           status: 'loading',
           compileMs: null,
-          detail: 'Streaming Base NSP on demand',
+          detail: isXci ? 'Streaming XCI on demand' : 'Streaming Base NSP on demand',
         });
         await this.#bootSlot(
           'game',
@@ -2272,7 +2273,7 @@ export class EmulatorHost {
         return;
       }
 
-      this.#errorMessage = `${file.name} is not a recognized NSO0 or NSP (PFS0) binary.`;
+      this.#errorMessage = `${file.name} is not a recognized NSO0, NSP (PFS0), or XCI binary.`;
       this.#appendLog('SYS', 'error', this.#errorMessage);
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
@@ -2293,7 +2294,7 @@ export class EmulatorHost {
     options?: { keepHomeMenuAlive?: boolean },
   ): Promise<void> {
     if (!this.#prodKeysText) {
-      this.#errorMessage = 'Add prod.keys before booting an NSP package.';
+      this.#errorMessage = 'Add prod.keys before booting an NSP or XCI package.';
       this.#appendLog('SYS', 'warn', this.#errorMessage);
       this.#emitTelemetry();
       return;
@@ -4141,7 +4142,13 @@ export class EmulatorHost {
           const ql = this.#slots.get('qlaunch');
           if (ql && !ql.stopRequested && slot.programId !== 0n) {
             void this.#registerVgcTitlesOnEmulator(ql.emu).finally(() => {
-              if (this.#slots.get('qlaunch') === ql && !ql.stopRequested) {
+              if (
+                this.#slots.get('qlaunch') === ql &&
+                !ql.stopRequested &&
+                this.#slots.get('game') === slot &&
+                !slot.stopRequested &&
+                !slot.exited
+              ) {
                 ql.emu._wasmnx_emu_set_application_running?.(slot.programId, 1);
               }
             });

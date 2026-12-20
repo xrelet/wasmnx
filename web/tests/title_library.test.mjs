@@ -4,9 +4,11 @@ import test from 'node:test';
 import {
   TitleLibrary,
   base64ToBytes,
+  buildMetadataPfs0Slice,
   bytesToBase64,
   parseNspFileNameHint,
   parsePfs0Header,
+  readPfs0HeaderFromBlob,
 } from '../src/runtime/title_library.ts';
 
 function buildSyntheticPfs0(entries, omitPayload = false) {
@@ -427,4 +429,113 @@ test('TitleLibrary rejects update-only and DLC-only NSPs from single registratio
   }));
   assert.equal(res.insertedCount, 0);
   assert.equal(lib.getTitles().length, 0);
+});
+
+function buildSyntheticHfs0(entries) {
+  const encoder = new TextEncoder();
+  const encodedNames = entries.map((e) => encoder.encode(e.name));
+  let stringTableSize = 0;
+  for (const n of encodedNames) {
+    stringTableSize += n.byteLength + 1;
+  }
+  while (stringTableSize % 16 !== 0) stringTableSize += 1;
+  const entryTableOffset = 16;
+  const stringTableOffset = entryTableOffset + entries.length * 64;
+  const dataOffset = stringTableOffset + stringTableSize;
+  let payloadSize = 0;
+  for (const e of entries) payloadSize += e.data.byteLength;
+  const buf = new Uint8Array(dataOffset + payloadSize);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, 0x30534648, true); // "HFS0"
+  view.setUint32(4, entries.length, true);
+  view.setUint32(8, stringTableSize, true);
+  let strCursor = 0;
+  let relCursor = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    const nameBytes = encodedNames[i];
+    const base = entryTableOffset + i * 64;
+    view.setBigUint64(base, BigInt(relCursor), true);
+    view.setBigUint64(base + 8, BigInt(e.data.byteLength), true);
+    view.setUint32(base + 16, strCursor, true);
+    buf.set(nameBytes, stringTableOffset + strCursor);
+    buf[stringTableOffset + strCursor + nameBytes.byteLength] = 0;
+    strCursor += nameBytes.byteLength + 1;
+    buf.set(e.data, dataOffset + relCursor);
+    relCursor += e.data.byteLength;
+  }
+  return buf;
+}
+
+function buildSyntheticXci(secureEntries, keyAreaPrefix = 0) {
+  const secureHfs0 = buildSyntheticHfs0(secureEntries);
+  const rootHfs0 = buildSyntheticHfs0([
+    { name: 'update', data: new Uint8Array(16) },
+    { name: 'normal', data: new Uint8Array(16) },
+    { name: 'secure', data: secureHfs0 },
+  ]);
+  const hfs0Offset = 0xf000;
+  const buf = new Uint8Array(keyAreaPrefix + hfs0Offset + rootHfs0.byteLength);
+  const view = new DataView(buf.buffer);
+  view.setUint32(keyAreaPrefix + 0x100, 0x44414548, true); // "HEAD"
+  view.setBigUint64(keyAreaPrefix + 0x130, BigInt(hfs0Offset), true);
+  view.setBigUint64(keyAreaPrefix + 0x138, BigInt(256), true);
+  buf.set(rootHfs0, keyAreaPrefix + hfs0Offset);
+  return buf;
+}
+
+test('XCI header parsing, KeyArea prefix, filename hints, and VGC pairing with update NSP work cleanly', async () => {
+  const tid = '0100000000010000';
+  const updTid = '0100000000010800';
+  const hint = parseNspFileNameHint(`Super Mario Odyssey [${tid}][v0].xci`);
+  assert.equal(hint.baseTitleId, tid);
+  assert.equal(hint.isUpdate, false);
+  assert.equal(hint.name, 'Super Mario Odyssey');
+
+  const cnmtBytes = makeRawCnmt(tid, 0, 0x80);
+  const ncaBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
+
+  for (const prefix of [0, 0x1000]) {
+    const xciBytes = buildSyntheticXci(
+      [
+        { name: 'Application_0100000000010000.cnmt', data: cnmtBytes },
+        { name: '0123456789abcdef0123456789abcdef.nca', data: ncaBytes },
+      ],
+      prefix,
+    );
+    const xciFile = makeFakeFile(`Super Mario Odyssey [${tid}][v0].xci`, xciBytes);
+    const hdr = await readPfs0HeaderFromBlob(xciFile);
+    assert.ok(hdr);
+    assert.equal(hdr.entries.length, 2);
+    const ncaEntry = hdr.entries.find((e) => e.name.endsWith('.nca'));
+    assert.ok(ncaEntry);
+    const slicedNca = new Uint8Array(await xciFile.slice(ncaEntry.offset, ncaEntry.offset + ncaEntry.size).arrayBuffer());
+    assert.deepEqual(slicedNca, ncaBytes);
+
+    const sliceBytes = await buildMetadataPfs0Slice(xciFile, hdr);
+    assert.ok(sliceBytes && sliceBytes.byteLength > 0);
+  }
+
+  // Mount base .xci + update .nsp together in VGC library
+  const lib = new TitleLibrary();
+  await lib.init();
+  const xciBase = makeFakeFile(
+    `Super Mario Odyssey [${tid}][v0].xci`,
+    buildSyntheticXci([{ name: 'app.cnmt', data: cnmtBytes }]),
+    'Games/Super Mario Odyssey [0100000000010000][v0].xci',
+  );
+  const nspUpd = makeFakeFile(
+    `Super Mario Odyssey [${updTid}][v196608][UPD].nsp`,
+    buildSyntheticPfs0([{ name: 'upd.cnmt', data: makeRawCnmt(updTid, 196608, 0x81) }]).bytes,
+    'Games/Super Mario Odyssey [0100000000010800][v196608][UPD].nsp',
+  );
+  const mounted = await lib.mountFileList([xciBase, nspUpd], 'Games');
+  assert.equal(mounted.insertedCount, 1);
+  const rec = lib.getTitle(tid);
+  assert.ok(rec);
+  assert.equal(rec.fileName, xciBase.name);
+  assert.equal(rec.updateFileName, nspUpd.name);
+  const pair = await lib.readMountedNspPair(tid);
+  assert.equal(pair?.baseFile.name, xciBase.name);
+  assert.equal(pair?.updateFile?.name, nspUpd.name);
 });

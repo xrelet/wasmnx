@@ -1352,6 +1352,9 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             // intact for RetryPendingSvc after the host feeds the missing chunk.
             return svc_result::kSuccess;
         }
+        if (resp.result.IsFailure() && resp.result != am_result::kNoMessages) {
+            last_failed_ipc_ = LastFailedIpc{true, target->Name(), req.command_id, resp.result.raw};
+        }
         if (trace_ipc_) {
             u64 arg0 = req.raw_data.size() >= 8 ? req.ReadArgOr<u64>(0, 0)
                                                 : static_cast<u64>(req.ReadArgOr<u32>(0, 0));
@@ -1471,7 +1474,7 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
             memory_.ReadBytes(ctx->x[1], &result_code, sizeof(result_code));
         }
         const char* res_name = result_code != 0 ? KernelResultName(result_code) : nullptr;
-        char buf[320];
+        char buf[448];
         int n = std::snprintf(buf, sizeof(buf),
                               "[svcBreak] reason=0x%x pc=0x%llx lr=0x%llx result=0x%x%s%s%s",
                               reason,
@@ -1481,6 +1484,20 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
                               res_name ? " (" : "",
                               res_name ? res_name : "",
                               res_name ? ")" : "");
+        if (last_failed_ipc_.valid && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
+            const char* ipc_name = KernelResultName(last_failed_ipc_.result);
+            int m = std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                                  " | last_ipc: %s cmd=%u -> 0x%x%s%s%s",
+                                  last_failed_ipc_.service ? last_failed_ipc_.service : "?",
+                                  last_failed_ipc_.command_id,
+                                  last_failed_ipc_.result,
+                                  ipc_name ? " (" : "",
+                                  ipc_name ? ipc_name : "",
+                                  ipc_name ? ")" : "");
+            if (m > 0) {
+                n += std::min<int>(m, static_cast<int>(sizeof(buf) - static_cast<std::size_t>(n) - 1));
+            }
+        }
         if (last_failed_svc_.valid && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
             const char* last_name = KernelResultName(last_failed_svc_.result);
             std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),

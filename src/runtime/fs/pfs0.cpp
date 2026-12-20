@@ -35,6 +35,44 @@ struct Hfs0FileEntryRaw {
 static_assert(sizeof(Hfs0FileEntryRaw) == 64);
 
 constexpr u32 kHfs0Magic = 0x30534648u;  // "HFS0"
+constexpr u32 kXciHeadMagic = 0x44414548u;  // "HEAD"
+
+bool TryResolveXciSecurePartition(const std::shared_ptr<IStorage>& storage,
+                                  std::shared_ptr<IStorage>& out_secure) {
+    if (!storage || storage->GetSize() < 0x200) return false;
+
+    u64 head_base = 0;
+    u32 magic = 0;
+    if (storage->ReadObject(0x100, magic) && magic == kXciHeadMagic) {
+        head_base = 0;
+    } else if (storage->GetSize() >= 0x1200 &&
+               storage->ReadObject(0x1100, magic) && magic == kXciHeadMagic) {
+        head_base = 0x1000;
+    } else {
+        return false;
+    }
+
+    u64 hfs0_offset = 0;
+    if (!storage->ReadObject(head_base + 0x130, hfs0_offset)) return false;
+    const u64 root_off = head_base + hfs0_offset;
+    if (root_off < head_base + 0x200 || root_off + sizeof(Pfs0HeaderRaw) > storage->GetSize()) {
+        return false;
+    }
+
+    auto root_storage = std::make_shared<SubStorage>(storage, root_off, storage->GetSize() - root_off);
+    Pfs0 root_hfs0;
+    if (!root_hfs0.Open(root_storage)) return false;
+
+    if (auto secure = root_hfs0.OpenFile("secure")) {
+        out_secure = std::move(secure);
+        return true;
+    }
+    if (auto normal = root_hfs0.OpenFile("normal")) {
+        out_secure = std::move(normal);
+        return true;
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -53,6 +91,10 @@ bool Pfs0::Open(std::shared_ptr<IStorage> storage) {
     } else if (hdr.magic == kHfs0Magic) {
         is_hfs0 = true;
     } else {
+        std::shared_ptr<IStorage> xci_secure;
+        if (TryResolveXciSecurePartition(storage_, xci_secure)) {
+            return Open(std::move(xci_secure));
+        }
         return false;
     }
 

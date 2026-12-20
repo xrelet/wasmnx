@@ -172,6 +172,14 @@ private:
     };
     LastFailedSvc last_failed_svc_{};
 
+    struct LastFailedIpc {
+        bool valid = false;
+        const char* service = nullptr;
+        u32 command_id = 0;
+        u32 result = 0;
+    };
+    LastFailedIpc last_failed_ipc_{};
+
     struct PendingBlobSvc {
         Handle session_handle = kInvalidHandle;
         VAddr msg_buf_va = 0;

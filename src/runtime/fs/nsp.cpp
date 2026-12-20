@@ -131,8 +131,11 @@ bool ParseNso(std::string_view name, std::span<const u8> raw_nso, LoadedNso& out
     return true;
 }
 
-std::unique_ptr<Nca> NspPackage::FindProgramNca(const Pfs0& container, KeyStore& keys) {
-    // First parse all tickets (.tik) in the NSP so title keys are available
+std::unique_ptr<Nca> NspPackage::FindProgramNca(const Pfs0& container, KeyStore& keys,
+                                                std::unique_ptr<Nca>* out_bundled_patch) {
+    if (out_bundled_patch) out_bundled_patch->reset();
+
+    // First parse all tickets (.tik) in the container so title keys are available
     for (const auto& entry : container.Entries()) {
         if (EndsWith(entry.name, ".tik")) {
             auto st = container.OpenFile(entry);
@@ -147,37 +150,65 @@ std::unique_ptr<Nca> NspPackage::FindProgramNca(const Pfs0& container, KeyStore&
         }
     }
 
-    // Find the Program NCA (ContentType::Program, skip .cnmt.nca)
-    std::unique_ptr<Nca> best_program;
-    u64 best_size = 0;
+    // Find Program NCAs (skip .cnmt.nca). SuperXCIs can bundle both a Base Program NCA
+    // and a matching Patch/Update Program NCA in the same "secure" HFS0 partition.
+    std::unique_ptr<Nca> best_base;
+    u64 best_base_size = 0;
+    std::unique_ptr<Nca> best_patch;
+    u64 best_patch_size = 0;
     for (const auto& entry : container.Entries()) {
         if (!EndsWith(entry.name, ".nca") || EndsWith(entry.name, ".cnmt.nca")) continue;
         auto st = container.OpenFile(entry);
         if (!st) continue;
         auto nca = std::make_unique<Nca>();
         if (nca->Open(st, keys) && nca->ContentType() == NcaContentType::Program) {
-            if (entry.size > best_size) {
-                best_size = entry.size;
-                best_program = std::move(nca);
+            if (nca->IsPatch()) {
+                if (entry.size > best_patch_size) {
+                    best_patch_size = entry.size;
+                    best_patch = std::move(nca);
+                }
+            } else {
+                if (entry.size > best_base_size) {
+                    best_base_size = entry.size;
+                    best_base = std::move(nca);
+                }
             }
         }
     }
-    return best_program;
+
+    if (best_base) {
+        if (out_bundled_patch && best_patch &&
+            (best_patch->ProgramId() & ~0xFFFULL) == (best_base->ProgramId() & ~0xFFFULL)) {
+            *out_bundled_patch = std::move(best_patch);
+        }
+        return best_base;
+    }
+    return best_patch;
 }
 
 void NspPackage::InspectContentMeta(const Pfs0& container, KeyStore& keys,
                                     u8& out_meta_type, u64& out_title_id) {
     out_meta_type = 0;
     out_title_id = 0;
+    auto consider_cnmt = [&](const std::array<u8, 0x20>& hdr) {
+        u64 tid = 0;
+        std::memcpy(&tid, hdr.data(), sizeof(tid));
+        const u8 mtype = hdr[0x0C];
+        // Prefer Application (0x80) over Patch (0x81) / AddOnContent (0x82) in multi-content XCIs
+        if (out_meta_type == 0x80) return;
+        if (out_title_id == 0 || mtype == 0x80) {
+            out_title_id = tid;
+            out_meta_type = mtype;
+        }
+    };
     for (const auto& entry : container.Entries()) {
         if (EndsWith(entry.name, ".cnmt") && !EndsWith(entry.name, ".cnmt.nca") && entry.size >= 0x20) {
             auto st = container.OpenFile(entry);
             if (!st) continue;
             std::array<u8, 0x20> hdr{};
             if (st->Read(0, hdr.data(), hdr.size()) == hdr.size()) {
-                std::memcpy(&out_title_id, hdr.data(), sizeof(out_title_id));
-                out_meta_type = hdr[0x0C];
-                return;
+                consider_cnmt(hdr);
+                if (out_meta_type == 0x80) return;
             }
         }
     }
@@ -195,9 +226,8 @@ void NspPackage::InspectContentMeta(const Pfs0& container, KeyStore& keys,
             if (!mf) continue;
             std::array<u8, 0x20> hdr{};
             if (mf->Read(0, hdr.data(), hdr.size()) == hdr.size()) {
-                std::memcpy(&out_title_id, hdr.data(), sizeof(out_title_id));
-                out_meta_type = hdr[0x0C];
-                return;
+                consider_cnmt(hdr);
+                if (out_meta_type == 0x80) return;
             }
         }
     }
@@ -228,7 +258,7 @@ bool NspPackage::Open(std::shared_ptr<IStorage> storage, KeyStore& keys) {
     patch_program_nca_.reset();
 
     if (!pfs0_.Open(std::move(storage))) return false;
-    base_program_nca_ = FindProgramNca(pfs0_, keys);
+    base_program_nca_ = FindProgramNca(pfs0_, keys, &patch_program_nca_);
     InspectContentMeta(pfs0_, keys, base_meta_type_, base_meta_title_id_);
     if (!base_program_nca_) return false;
 

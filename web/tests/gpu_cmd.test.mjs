@@ -1333,6 +1333,28 @@ test('HidDriver writes Switch SharedMemory LIFO ring buffers and wraps at 17 sam
     assert.equal(view.getInt32(entry + 0x18, true), 32767);
     assert.equal(view.getUint32(entry + 0x28, true), HID_ATTR_IS_CONNECTED);
   }
+
+  // Verify WASD and face buttons have zero KeyA/KeyS conflicts
+  driver.setKeyStateForTest('KeyX', false);
+  driver.setKeyStateForTest('ArrowRight', false);
+  driver.setKeyStateForTest('KeyA', true);
+  driver.setKeyStateForTest('KeyS', true);
+  let snap = driver.poll();
+  assert.equal(snap.buttons, HidButton.DpadLeft | HidButton.DpadDown);
+  assert.equal(snap.stickLX, -32767);
+  assert.equal(snap.stickLY, -32767);
+  driver.setKeyStateForTest('KeyA', false);
+  driver.setKeyStateForTest('KeyS', false);
+  driver.setKeyStateForTest('KeyI', true);
+  driver.setKeyStateForTest('KeyJ', true);
+  snap = driver.poll();
+  assert.equal(snap.buttons, HidButton.X | HidButton.Y);
+  driver.setKeyStateForTest('KeyI', false);
+  driver.setKeyStateForTest('KeyJ', false);
+  driver.setKeyStateForTest('KeyC', true);
+  driver.setKeyStateForTest('KeyV', true);
+  snap = driver.poll();
+  assert.equal(snap.buttons, HidButton.X | HidButton.Y);
 });
 
 test('WebGpuExecutor defers pool buffers, ignores multi-GiB virtual/physical pools, clamps huge textures, and frees VRAM on resetGuestResources', () => {

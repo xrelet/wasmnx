@@ -555,13 +555,30 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
         }
     }
 
+    bool has_base_application = false;
+    u32 highest_matching_version = 0;
+    auto consider_cnmt_raw = [&](std::vector<u8> raw) {
+        if (raw.size() < 0x20) return;
+        const u8 mtype = raw[0x0C];
+        u32 ver = 0;
+        std::memcpy(&ver, raw.data() + 0x08, sizeof(ver));
+        if (ver > highest_matching_version) {
+            highest_matching_version = ver;
+        }
+        if (mtype == 0x80) {
+            has_base_application = true;
+            out.cnmt_raw = std::move(raw);
+            return;
+        }
+        if (out.cnmt_raw.empty()) {
+            out.cnmt_raw = std::move(raw);
+        }
+    };
+
     for (const auto& e : pfs0.Entries()) {
         if (ends_with(e.name, ".cnmt")) {
             if (auto cst = pfs0.OpenFile(e)) {
-                auto raw = cst->ReadAll();
-                if (raw.size() >= 0x20 && out.cnmt_raw.empty()) {
-                    out.cnmt_raw = std::move(raw);
-                }
+                consider_cnmt_raw(cst->ReadAll());
             }
             continue;
         }
@@ -577,11 +594,8 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
                 for (const auto& me : meta_pfs.Entries()) {
                     if (ends_with(me.name, ".cnmt")) {
                         if (auto mf = meta_pfs.OpenFile(me)) {
-                            auto raw = mf->ReadAll();
-                            if (raw.size() >= 0x20) {
-                                out.cnmt_raw = std::move(raw);
-                                break;
-                            }
+                            consider_cnmt_raw(mf->ReadAll());
+                            break;
                         }
                     }
                 }
@@ -590,15 +604,27 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
         }
 
         if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
-            if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
-            if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
-            if (nca.IsPatch()) out.is_update = true;
-            if (nca.IsDlc()) out.is_dlc = true;
+            if (!nca.IsPatch() && !nca.IsDlc()) {
+                has_base_application = true;
+                out.raw_title_id = nca.ProgramId();
+                out.title_id = nca.ProgramId() & ~0xFFFULL;
+                out.is_update = false;
+                out.is_dlc = false;
+            } else if (!has_base_application) {
+                if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
+                if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
+                if (nca.IsPatch()) out.is_update = true;
+                if (nca.IsDlc()) out.is_dlc = true;
+            }
         } else if (nca.ContentType() == runtime::fs::NcaContentType::Control) {
-            if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
-            if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
-            if (nca.IsPatch()) out.is_update = true;
-            if (nca.IsDlc()) out.is_dlc = true;
+            if (!has_base_application) {
+                if (out.raw_title_id == 0) out.raw_title_id = nca.ProgramId();
+                if (out.title_id == 0) out.title_id = nca.ProgramId() & ~0xFFFULL;
+                if (nca.IsPatch()) out.is_update = true;
+                if (nca.IsDlc()) out.is_dlc = true;
+            } else if (out.title_id == 0) {
+                out.title_id = nca.ProgramId() & ~0xFFFULL;
+            }
             auto rfs_st = nca.OpenRomFsStorage(nullptr);
             if (rfs_st) {
                 runtime::fs::RomFs romfs;
@@ -655,19 +681,19 @@ bool WasmNxEmulator::ExtractNspMetadataWithKeys(std::span<const u8> nsp_bytes,
                 out.title_id = cnmt_tid & ~0xFFFULL;
             }
         }
-        out.version = cnmt_ver;
-        if (meta_type == 0x81) {
+        out.version = std::max(cnmt_ver, highest_matching_version);
+        if (has_base_application || meta_type == 0x80) {
+            out.is_update = false;
+            out.is_dlc = false;
+        } else if (meta_type == 0x81) {
             out.is_update = true;
             out.is_dlc = false;
         } else if (meta_type == 0x82) {
             out.is_dlc = true;
             out.is_update = false;
-        } else if (meta_type == 0x80) {
-            out.is_update = false;
-            out.is_dlc = false;
         }
     }
-    if (out.raw_title_id != 0) {
+    if (!has_base_application && out.raw_title_id != 0) {
         const u64 low12 = out.raw_title_id & 0xFFFULL;
         if (low12 == 0x800ULL) {
             out.is_update = true;

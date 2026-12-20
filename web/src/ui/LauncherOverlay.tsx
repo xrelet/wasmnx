@@ -159,7 +159,7 @@ export function LauncherOverlay({
         <div class="launcher-head">
           <h1 class="launcher-title">Drop a Switch game or launch Home Menu</h1>
           <p class="launcher-copy">
-            Open an NSP or NSO file, mount a Game Folder for Virtual Game Cards, or launch Home Menu.
+            Open an NSP, XCI, or NSO file, mount a Game Folder for Virtual Game Cards, or launch Home Menu.
           </p>
         </div>
 

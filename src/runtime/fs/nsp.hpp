@@ -74,7 +74,8 @@ public:
     std::shared_ptr<IStorage> OpenRomFsStorage() const;
 
 private:
-    static std::unique_ptr<Nca> FindProgramNca(const Pfs0& container, KeyStore& keys);
+    static std::unique_ptr<Nca> FindProgramNca(const Pfs0& container, KeyStore& keys,
+                                               std::unique_ptr<Nca>* out_bundled_patch = nullptr);
     static void InspectContentMeta(const Pfs0& container, KeyStore& keys, u8& out_meta_type, u64& out_title_id);
 
     bool open_ = false;

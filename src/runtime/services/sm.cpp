@@ -574,12 +574,15 @@ void HorizonServices::SetRunningApplication(u64 title_id, bool running) {
     const bool was_running = running_application_active_.exchange(running, std::memory_order_acq_rel);
     running_application_id_.store(running ? title_id : 0ULL, std::memory_order_release);
     if (running && title_id != 0ULL) {
-        if (attached_application_id_.load(std::memory_order_acquire) != title_id) {
-            floating_application_id_.store(title_id, std::memory_order_release);
-            // Notify Home Menu via Horizon AM FloatingApplicationDetected (60) so qlaunch calls
-            // IApplicationCreator::PopFloatingApplicationForDevelopment (cmd=100) and attaches
-            // a live IApplicationAccessor for games started outside qlaunch (e.g. Open File / VGC).
-            PushAppletMessage(60u);
+        const u64 base_tid = title_id & ~0xFFFULL;
+        if (attached_application_id_.load(std::memory_order_acquire) != base_tid) {
+            const u64 prev_floating = floating_application_id_.exchange(title_id, std::memory_order_acq_rel);
+            // Notify Home Menu via Horizon AM FloatingApplicationDetected (60) once per pending
+            // floating application so qlaunch calls PopFloatingApplicationForDevelopment (cmd=100)
+            // without ever receiving a duplicate 60u that fails with 0x480 (AM::NoStorage).
+            if ((prev_floating & ~0xFFFULL) != base_tid) {
+                PushAppletMessage(60u);
+            }
         }
         return;
     }
