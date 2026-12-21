@@ -1,8 +1,11 @@
 #ifdef __EMSCRIPTEN__
 
 #include <emscripten.h>
+#include <pthread.h>
 #include <wasm_simd128.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +22,8 @@ namespace {
 std::unique_ptr<wasmnx::emulator::WasmNxEmulator> g_emu;
 wasmnx::emulator::TrampolineModule g_trampolines;
 std::string g_trampolines_json;
-std::vector<wasmnx::u8> g_last_gpu_stream;
+std::array<std::vector<wasmnx::u8>, 2> g_last_gpu_streams;
+std::atomic<uint32_t> g_last_gpu_bank{0};
 std::string g_last_log;
 std::vector<wasmnx::f32> g_audio_scratch;
 wasmnx::video::VideoJob g_active_video_job;
@@ -44,7 +48,10 @@ std::vector<wasmnx::u8> g_last_savedata_archive;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
 std::string g_last_settings_json;
-std::string g_last_exception;
+thread_local std::string g_last_exception;
+
+constexpr uint32_t kMaxCoreWorkers = 4;
+std::array<std::atomic<uint32_t>, kMaxCoreWorkers> g_core_worker_ready{};
 
 std::string EscapeJsonString(std::string_view s) {
     std::string out;
@@ -80,12 +87,41 @@ void RecordUnknownException(const char* op) {
     g_last_exception = std::string(op) + ": unknown C++ exception";
 }
 
-// JS hook writing biased PTEs directly into the external shared Memory 1 ("pt")
+// JS hook writing biased PTEs atomically into the external shared Memory 1 ("pt")
 EM_JS(void, js_write_pt_u64, (uint64_t page_index, uint64_t biased_pte), {
     if (Module._ptView) {
-        Module._ptView[Number(page_index)] = biased_pte;
+        Atomics.store(Module._ptView, Number(page_index), biased_pte);
     }
 });
+
+// Installed on each spawned Emscripten pthread Core Worker before unwinding into live JS event loop.
+EM_JS(void, js_core_worker_install_attach_hook, (uint32_t core_id), {
+    if (typeof self === 'undefined' || self.__wasmnxAttachHookInstalled) return;
+    self.__wasmnxAttachHookInstalled = true;
+    var origOnMessage = self.onmessage;
+    self.onmessage = function(e) {
+        if (e && e.data && e.data.cmd === 'wasmnx-core-attach') {
+            if (typeof globalThis.__wasmnxCoreWorkerAttach === 'function') {
+                globalThis.__wasmnxCoreWorkerAttach(Module, e.data, core_id);
+            }
+            return;
+        }
+        if (origOnMessage) return origOnMessage(e);
+    };
+});
+
+void* CoreWorkerThreadEntry(void* arg) {
+    const uint32_t core_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    wasmnx::runtime::HorizonKernel::SetCurrentWorkerCoreId(core_id);
+    js_core_worker_install_attach_hook(core_id);
+    if (core_id < kMaxCoreWorkers) {
+        g_core_worker_ready[core_id].store(1u, std::memory_order_release);
+    }
+    // Keep the Emscripten pthread worker alive on its own 2 MiB linear stack & TLS
+    // so it can execute JSPI guest fibers from its dedicated MessagePort event loop.
+    emscripten_exit_with_live_runtime();
+    return nullptr;
+}
 
 void EmscriptenPteMirror(void*, wasmnx::u64 page_index, wasmnx::u64 biased_pte) {
     js_write_pt_u64(page_index, biased_pte);
@@ -115,9 +151,14 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_create(uint64_t ram_bytes, uint32_t system_a
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
+    for (auto& ready : g_core_worker_ready) {
+        ready.store(0u, std::memory_order_release);
+    }
     g_trampolines = {};
     g_trampolines_json = {};
-    g_last_gpu_stream = {};
+    g_last_gpu_streams[0] = {};
+    g_last_gpu_streams[1] = {};
+    g_last_gpu_bank.store(0u, std::memory_order_release);
     g_last_log = {};
     g_audio_scratch = {};
     g_active_video_job = {};
@@ -292,6 +333,10 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_blob_pending() {
     return (g_emu && g_emu->HasPendingBlobRead()) ? 1 : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_blob_pending_ctx(wasmnx::abi::CpuContext* ctx) {
+    return (g_emu && ctx && g_emu->HasPendingBlobReadForThread(ctx->thread_id)) ? 1 : 0;
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_id() {
     return g_emu ? g_emu->BlobPendingId() : 0;
 }
@@ -302,6 +347,18 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_blob_pending_offset() {
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_size() {
     return g_emu ? g_emu->BlobPendingSize() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_id_ctx(wasmnx::abi::CpuContext* ctx) {
+    return (g_emu && ctx) ? g_emu->BlobPendingIdForThread(ctx->thread_id) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_blob_pending_offset_ctx(wasmnx::abi::CpuContext* ctx) {
+    return (g_emu && ctx) ? g_emu->BlobPendingOffsetForThread(ctx->thread_id) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_blob_pending_size_ctx(wasmnx::abi::CpuContext* ctx) {
+    return (g_emu && ctx) ? g_emu->BlobPendingSizeForThread(ctx->thread_id) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_blob_staging_ptr(uint32_t size) {
@@ -1182,6 +1239,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_dynamic_module_count() {
     return g_emu ? g_emu->PendingDynamicModuleCount() : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_unloaded_module_count() {
+    return g_emu ? g_emu->PendingUnloadedModuleCount() : 0;
+}
+
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_pop_pending_dynamic_module() {
     g_active_dyn_mod = {};
     g_active_dyn_mod_json.clear();
@@ -1226,12 +1287,30 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_pop_unloaded_dynamic_module() {
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_gpu_cmds() {
     if (!g_emu) return 0;
-    g_last_gpu_stream = g_emu->DrainGpuCommands();
-    return static_cast<uint32_t>(g_last_gpu_stream.size());
+    wasmnx::u32 bank = 0;
+    auto stream = g_emu->DrainGpuCommandsBank(bank);
+    const uint32_t sz = static_cast<uint32_t>(stream.size());
+    const uint32_t slot = bank & 1u;
+    g_last_gpu_streams[slot] = std::move(stream);
+    g_last_gpu_bank.store(slot, std::memory_order_release);
+    return sz;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_last_gpu_bank() {
+    return g_last_gpu_bank.load(std::memory_order_acquire);
 }
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_gpu_cmds_ptr() {
-    return g_last_gpu_stream.data();
+    const uint32_t slot = g_last_gpu_bank.load(std::memory_order_acquire) & 1u;
+    return g_last_gpu_streams[slot].data();
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_gpu_cmds_ptr_bank(uint32_t bank) {
+    return g_last_gpu_streams[bank & 1u].data();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_gpu_drain_complete(uint32_t bank) {
+    if (g_emu) g_emu->CompleteGpuDrain(bank & 1u);
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_audio_f32(uint32_t max_frames) {
@@ -1266,7 +1345,7 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_video_write_guest_bytes(uint64_t guest_va, c
     if (!g_emu || !src_ptr || size == 0) return 0;
     const bool ok = g_emu->Memory().WriteBytes(guest_va, src_ptr, size);
     if (ok) {
-        g_emu->Gpu().Runtime().MarkRangeDirtyFromHost(guest_va, size);
+        g_emu->MarkGpuRangeDirtyFromHost(guest_va, size);
     }
     return ok ? 1 : 0;
 }
@@ -1299,14 +1378,12 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bcn_encode_rgba8(uint32_t mode,
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {
-    return g_emu ? static_cast<uint32_t>(g_emu->Kernel().Logs().size()) : 0;
+    return g_emu ? g_emu->Kernel().LogCountSafe() : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_get_log(uint32_t idx) {
     if (!g_emu) return "";
-    const auto& logs = g_emu->Kernel().Logs();
-    if (idx >= logs.size()) return "";
-    g_last_log = logs[idx];
+    g_last_log = g_emu->Kernel().CopyLogSafe(idx);
     return g_last_log.c_str();
 }
 
@@ -1325,21 +1402,49 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_interpose_count() {
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_count() {
     if (!g_emu) return 0;
-    return static_cast<uint32_t>(g_emu->Kernel().Process().Threads().size());
+    return g_emu->Kernel().Process().ThreadCountSafe();
 }
 
 EMSCRIPTEN_KEEPALIVE void* wasmnx_emu_thread_ctx_ptr(uint32_t idx) {
     if (!g_emu) return nullptr;
-    const auto& threads = g_emu->Kernel().Process().Threads();
-    if (idx >= threads.size() || !threads[idx]) return nullptr;
-    return g_emu->Memory().GetCpuContext(threads[idx]->Slot());
+    auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
+    if (!t) return nullptr;
+    return g_emu->Memory().GetCpuContext(t->Slot());
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_state(uint32_t idx) {
     if (!g_emu) return 3;
-    const auto& threads = g_emu->Kernel().Process().Threads();
-    if (idx >= threads.size() || !threads[idx]) return 3;
-    return static_cast<uint32_t>(threads[idx]->State());
+    auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
+    if (!t) return 3;
+    return static_cast<uint32_t>(t->State());
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t wasmnx_emu_thread_ideal_core(uint32_t idx) {
+    if (!g_emu) return 0;
+    auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
+    if (!t) return 0;
+    return t->IdealCore();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_worker_core_id(uint32_t core_id) {
+    wasmnx::runtime::HorizonKernel::SetCurrentWorkerCoreId(core_id);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_spawn_core_worker(uint32_t core_id) {
+    if (core_id >= kMaxCoreWorkers) return 0;
+    g_core_worker_ready[core_id].store(0u, std::memory_order_release);
+    pthread_t tid{};
+    if (pthread_create(&tid, nullptr, &CoreWorkerThreadEntry,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(core_id))) != 0) {
+        return 0;
+    }
+    pthread_detach(tid);
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tid));
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_is_core_worker_ready(uint32_t core_id) {
+    if (core_id >= kMaxCoreWorkers) return 0;
+    return g_core_worker_ready[core_id].load(std::memory_order_acquire);
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_poll_scheduler(int expire_if_stalled) {

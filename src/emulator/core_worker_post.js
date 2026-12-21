@@ -1,0 +1,727 @@
+// WasmNX Multi-Core Emscripten PThread Core Worker runtime.
+// Bundled into wasmnx_emulator.mjs via --post-js. Only activates inside Emscripten
+// pthread workers spawned via wasmnx_emu_spawn_core_worker(core_id).
+
+if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
+  globalThis.__wasmnxCoreWorkerAttach = function attachWasmNxCoreWorker(mod, initMsg, coreId) {
+    const port = initMsg.port;
+    const workerCount = Math.max(1, initMsg.workerCount | 0);
+    const ptMem = initMsg.ptMem;
+    const trampMeta = initMsg.trampMeta;
+    const ctrl = new Int32Array(initMsg.coreWakeSab);
+
+    const CTRL_PAUSED = 4;
+    const CTRL_STOP = 5;
+    const CTRL_BARRIER = 6;
+    const CTRL_ACTIVE_FIBERS_BASE = 8;
+    const CTRL_BARRIER_ACK_BASE = 12;
+    const CTRL_THREAD_OWNER_BASE = 16;
+    const MAX_TRACKED_THREADS = 256;
+    const OFF_PC = 0x100;
+    const OFF_HALT_REASON = 0x114;
+
+    // Attach shared PageTable view so Emscripten's js_write_pt_u64 mirrors PTE updates
+    // atomically from this worker core too.
+    mod._ptView = new BigUint64Array(ptMem.buffer);
+    if (typeof mod._wasmnx_emu_set_worker_core_id === 'function') {
+      mod._wasmnx_emu_set_worker_core_id(coreId >>> 0);
+    }
+
+    // Emscripten sets closure variable `wasmMemory` on cmd==1 without updating Module.wasmMemory.
+    const ramMemory = mod.wasmMemory || wasmMemory;
+    mod.wasmMemory = ramMemory;
+
+    let cachedDv = new DataView(ramMemory.buffer);
+    let cachedI32 = new Int32Array(ramMemory.buffer);
+    const refreshViews = () => {
+      if (cachedDv.buffer !== ramMemory.buffer) {
+        cachedDv = new DataView(ramMemory.buffer);
+        cachedI32 = new Int32Array(ramMemory.buffer);
+      }
+    };
+    const readHaltReason = (ctxBig) => {
+      refreshViews();
+      return Atomics.load(cachedI32, (Number(ctxBig) + OFF_HALT_REASON) >>> 2);
+    };
+    const writeHaltReason = (ctxBig, value) => {
+      refreshViews();
+      Atomics.store(cachedI32, (Number(ctxBig) + OFF_HALT_REASON) >>> 2, value | 0);
+    };
+    const readPcBig = (ctxBig) => {
+      refreshViews();
+      return cachedDv.getBigUint64(Number(ctxBig) + OFF_PC, true);
+    };
+    const isStopped = () => stopRequested || Atomics.load(ctrl, CTRL_STOP) !== 0;
+    const isPaused = () => Atomics.load(ctrl, CTRL_PAUSED) !== 0;
+    const isBarrier = () => Atomics.load(ctrl, CTRL_BARRIER) !== 0;
+
+    const wakeAllCores = () => {
+      for (let c = 0; c < workerCount; c += 1) {
+        Atomics.add(ctrl, c, 1);
+        Atomics.notify(ctrl, c);
+      }
+    };
+
+    const presentHookIds = new Set();
+    if ((trampMeta.present_hook_id || 0) > 0) presentHookIds.add(trampMeta.present_hook_id);
+    if ((trampMeta.egl_swap_hook_id || 0) > 0) presentHookIds.add(trampMeta.egl_swap_hook_id);
+    if ((trampMeta.vk_present_hook_id || 0) > 0) presentHookIds.add(trampMeta.vk_present_hook_id);
+
+    const wa = WebAssembly;
+    const useJspi = typeof wa.Suspending === 'function' && typeof wa.promising === 'function';
+    if (!useJspi) {
+      port.postMessage({ type: 'init-error', coreId, error: 'Worker lacks WebAssembly JSPI support.' });
+      return;
+    }
+
+    let stopRequested = false;
+    let disposed = false;
+    let started = false;
+    let activeJspiTasks = 0;
+    let inWasmCount = 0;
+    let pumpScheduled = false;
+    let waitingWake = false;
+    let pollTimerId = 0;
+    let disposeTimerId = 0;
+    let sliceStartMs = performance.now();
+    let sliceCheckCounter = 0;
+    let nextRpcId = 1;
+
+    const parkedResolvers = new Map();
+    const ownedThreads = new Set();
+    const yieldWaiters = [];
+    const pendingRpcs = new Map();
+    const dynamicInstances = new Map();
+    let dispatchTable = null;
+    let envImports = null;
+    let promisingRun = null;
+
+    // Local MessageChannel for zero-delay macrotask yielding between local fibers
+    const macroChannel = new MessageChannel();
+    let macroQueue = [];
+    macroChannel.port1.onmessage = () => {
+      const batch = macroQueue;
+      macroQueue = [];
+      sliceStartMs = performance.now();
+      for (let i = 0; i < batch.length; i += 1) {
+        batch[i]();
+      }
+    };
+    const scheduleMacrotask = (fn) => {
+      macroQueue.push(fn);
+      if (macroQueue.length === 1) {
+        macroChannel.port2.postMessage(null);
+      }
+    };
+
+    const updateBarrierAck = () => {
+      Atomics.store(ctrl, CTRL_ACTIVE_FIBERS_BASE + coreId, inWasmCount);
+      if (isBarrier() && inWasmCount === 0) {
+        Atomics.store(ctrl, CTRL_BARRIER_ACK_BASE + coreId, 1);
+      } else if (!isBarrier()) {
+        Atomics.store(ctrl, CTRL_BARRIER_ACK_BASE + coreId, 0);
+      }
+    };
+
+    const suspendWithPromise = (makePromise, ctxBig) => {
+      inWasmCount = Math.max(0, inWasmCount - 1);
+      updateBarrierAck();
+      return makePromise().then(() => {
+        if (isStopped()) {
+          if (ctxBig !== undefined) {
+            writeHaltReason(ctxBig, 1);
+          }
+        }
+        inWasmCount += 1;
+        updateBarrierAck();
+      });
+    };
+
+    const sendRpc = (payload) => {
+      if (isStopped()) {
+        return Promise.resolve();
+      }
+      const reqId = nextRpcId++;
+      return new Promise((resolve) => {
+        pendingRpcs.set(reqId, resolve);
+        port.postMessage({ ...payload, coreId, reqId });
+      });
+    };
+
+    const yieldLocal = (ctxBig) => {
+      return suspendWithPromise(
+        () =>
+          new Promise((resolve) => {
+            if (isStopped()) {
+              resolve();
+              return;
+            }
+            if (isPaused() || isBarrier()) {
+              yieldWaiters.push(resolve);
+              armWakeWatcher();
+              return;
+            }
+            let done = false;
+            const resume = () => {
+              if (done) return;
+              done = true;
+              const idx = yieldWaiters.indexOf(resume);
+              if (idx >= 0) yieldWaiters.splice(idx, 1);
+              sliceStartMs = performance.now();
+              resolve();
+            };
+            yieldWaiters.push(resume);
+            scheduleMacrotask(resume);
+          }),
+        ctxBig,
+      );
+    };
+
+    const shouldYieldSlice = () => {
+      if (isPaused() || isBarrier()) return true;
+      sliceCheckCounter = (sliceCheckCounter + 1) & 63;
+      if (sliceCheckCounter !== 0) return false;
+      return performance.now() - sliceStartMs >= 8;
+    };
+
+    const findThreadIdx = (ctxBig) => {
+      const count = mod._wasmnx_emu_thread_count();
+      for (let i = 0; i < count; i += 1) {
+        if (mod._wasmnx_emu_thread_ctx_ptr(i) === ctxBig) {
+          return i;
+        }
+      }
+      return -1;
+    };
+
+    const ownerCoreForThread = (tIdx) => {
+      if (tIdx === 0) return 0;
+      const existing = Atomics.load(ctrl, CTRL_THREAD_OWNER_BASE + tIdx);
+      if (existing >= 0) return existing;
+      const ideal =
+        typeof mod._wasmnx_emu_thread_ideal_core === 'function'
+          ? mod._wasmnx_emu_thread_ideal_core(tIdx)
+          : 0;
+      const mapped = ideal >= 0 ? ideal : tIdx % 3;
+      return mapped % workerCount;
+    };
+
+    const formatError = (err) => {
+      if (err instanceof Error) return err.message || String(err);
+      try {
+        if (typeof err === 'object' && err !== null && typeof mod.getExceptionMessage === 'function') {
+          const msg = mod.getExceptionMessage(err);
+          if (Array.isArray(msg)) return msg.join(': ');
+          if (typeof msg === 'string' && msg) return msg;
+        }
+      } catch {}
+      return String(err);
+    };
+
+    const finalizeDisposal = () => {
+      if (disposed) return;
+      disposed = true;
+      if (pollTimerId) {
+        clearTimeout(pollTimerId);
+        pollTimerId = 0;
+      }
+      if (disposeTimerId) {
+        clearTimeout(disposeTimerId);
+        disposeTimerId = 0;
+      }
+      if (dispatchTable) {
+        for (let i = 0; i < dispatchTable.length; i += 1) {
+          if (dispatchTable.get(i) !== null) {
+            dispatchTable.set(i, null);
+          }
+        }
+        dispatchTable = null;
+      }
+      dynamicInstances.clear();
+      envImports = null;
+      promisingRun = null;
+      mod._ptView = undefined;
+      macroQueue = [];
+      macroChannel.port1.onmessage = null;
+      macroChannel.port1.close();
+      macroChannel.port2.close();
+      Atomics.store(ctrl, CTRL_ACTIVE_FIBERS_BASE + coreId, 0);
+      Atomics.store(ctrl, CTRL_BARRIER_ACK_BASE + coreId, 1);
+      try {
+        port.postMessage({ type: 'stopped', coreId });
+        port.close();
+      } catch {}
+    };
+
+    const wakeEverythingForStop = () => {
+      stopRequested = true;
+      const count = mod._wasmnx_emu_thread_count();
+      for (let i = 0; i < count; i += 1) {
+        if (ownedThreads.has(i) || Atomics.load(ctrl, CTRL_THREAD_OWNER_BASE + i) === coreId) {
+          const tCtx = mod._wasmnx_emu_thread_ctx_ptr(i);
+          if (tCtx) writeHaltReason(tCtx, 1);
+        }
+      }
+      for (const [tIdx, resolve] of parkedResolvers) {
+        const tCtx = mod._wasmnx_emu_thread_ctx_ptr(tIdx);
+        if (tCtx) writeHaltReason(tCtx, 1);
+        resolve();
+      }
+      parkedResolvers.clear();
+      const yw = yieldWaiters.splice(0, yieldWaiters.length);
+      for (let i = 0; i < yw.length; i += 1) yw[i]();
+      for (const [, resolve] of pendingRpcs) {
+        resolve();
+      }
+      pendingRpcs.clear();
+      if (activeJspiTasks === 0) {
+        finalizeDisposal();
+      } else if (!disposeTimerId) {
+        disposeTimerId = setTimeout(() => {
+          disposeTimerId = 0;
+          finalizeDisposal();
+        }, 200);
+      }
+    };
+
+    const launchFiber = (tIdx, ctxBig, isMain) => {
+      if (!promisingRun || isStopped()) return;
+      ownedThreads.add(tIdx);
+      activeJspiTasks += 1;
+      inWasmCount += 1;
+      updateBarrierAck();
+
+      void promisingRun(ctxBig)
+        .then(() => {
+          if (isMain) {
+            const hr = readHaltReason(ctxBig);
+            const finalPc = readPcBig(ctxBig);
+            port.postMessage({
+              type: 'main-exited',
+              coreId,
+              haltReason: hr,
+              finalPc: finalPc.toString(),
+              wasStopped: isStopped(),
+            });
+          }
+        })
+        .catch((err) => {
+          if (isStopped()) return;
+          const msg = formatError(err);
+          let rawDetail = '';
+          try {
+            if (typeof mod._wasmnx_emu_last_error === 'function' && typeof mod.UTF8ToString === 'function') {
+              rawDetail = mod.UTF8ToString(Number(mod._wasmnx_emu_last_error()));
+            }
+          } catch {}
+          const fullMsg =
+            rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
+              ? `${msg} (${rawDetail})`
+              : msg;
+          if (isMain) {
+            port.postMessage({
+              type: 'main-exited',
+              coreId,
+              haltReason: 2,
+              finalPc: readPcBig(ctxBig).toString(),
+              error: fullMsg,
+              wasStopped: false,
+            });
+          } else {
+            port.postMessage({
+              type: 'worker-trap',
+              coreId,
+              threadIdx: tIdx,
+              ctxBig: ctxBig.toString(),
+              error: fullMsg,
+            });
+          }
+        })
+        .finally(() => {
+          inWasmCount = Math.max(0, inWasmCount - 1);
+          activeJspiTasks = Math.max(0, activeJspiTasks - 1);
+          updateBarrierAck();
+          if (isStopped() && activeJspiTasks === 0) {
+            finalizeDisposal();
+          } else if (!isStopped()) {
+            schedulePump();
+          }
+        });
+    };
+
+    const armWakeWatcher = () => {
+      if (waitingWake || disposed || isStopped()) return;
+      const curSeq = Atomics.load(ctrl, coreId);
+      if (typeof Atomics.waitAsync === 'function') {
+        const res = Atomics.waitAsync(ctrl, coreId, curSeq);
+        if (!res.async) {
+          schedulePump();
+          return;
+        }
+        waitingWake = true;
+        void res.value.then(() => {
+          waitingWake = false;
+          if (isStopped()) {
+            wakeEverythingForStop();
+            return;
+          }
+          schedulePump();
+        });
+      } else {
+        waitingWake = true;
+        setTimeout(() => {
+          waitingWake = false;
+          if (isStopped()) {
+            wakeEverythingForStop();
+            return;
+          }
+          schedulePump();
+        }, 2);
+      }
+    };
+
+    const schedulePump = () => {
+      if (pumpScheduled || disposed) return;
+      if (isStopped()) {
+        wakeEverythingForStop();
+        return;
+      }
+      pumpScheduled = true;
+      scheduleMacrotask(pumpScheduler);
+    };
+
+    const pumpScheduler = () => {
+      pumpScheduled = false;
+      if (disposed) return;
+      if (isStopped()) {
+        wakeEverythingForStop();
+        return;
+      }
+      if (!started) {
+        armWakeWatcher();
+        return;
+      }
+      if (isPaused() || isBarrier()) {
+        updateBarrierAck();
+        armWakeWatcher();
+        return;
+      }
+
+      // Release any fibers parked on pause/barrier
+      if (yieldWaiters.length > 0) {
+        const yw = yieldWaiters.splice(0, yieldWaiters.length);
+        for (let i = 0; i < yw.length; i += 1) yw[i]();
+      }
+
+      const count = Math.min(MAX_TRACKED_THREADS, mod._wasmnx_emu_thread_count());
+      for (let i = 0; i < count; i += 1) {
+        if (ownedThreads.has(i)) continue;
+        if (mod._wasmnx_emu_thread_state(i) !== 1) continue;
+        if (ownerCoreForThread(i) !== coreId) continue;
+        // Atomically claim ownership so a thread can never be double-started across cores
+        const prev = Atomics.compareExchange(ctrl, CTRL_THREAD_OWNER_BASE + i, -1, coreId);
+        if (prev !== -1 && prev !== coreId) continue;
+        const tCtx = mod._wasmnx_emu_thread_ctx_ptr(i);
+        if (tCtx) {
+          launchFiber(i, tCtx, i === 0);
+        }
+      }
+
+      mod._wasmnx_emu_poll_scheduler(0);
+      let wokeAny = false;
+      for (const [tIdx, resolve] of Array.from(parkedResolvers.entries())) {
+        if (mod._wasmnx_emu_thread_state(tIdx) === 1) {
+          parkedResolvers.delete(tIdx);
+          const tCtx = mod._wasmnx_emu_thread_ctx_ptr(tIdx);
+          if (tCtx) writeHaltReason(tCtx, 0);
+          resolve();
+          wokeAny = true;
+        }
+      }
+
+      // If this core still has parked threads with finite timeouts (e.g. svcSleepThread(1ms)),
+      // schedule a short 2 ms timer so sub-frame timers don't wait 16.6 ms for VSync.
+      if (!wokeAny && parkedResolvers.size > 0 && inWasmCount === 0 && !pollTimerId) {
+        pollTimerId = setTimeout(() => {
+          pollTimerId = 0;
+          if (!disposed && !isStopped() && !isPaused() && !isBarrier()) {
+            mod._wasmnx_emu_poll_scheduler(0);
+            schedulePump();
+          }
+        }, 2);
+      }
+
+      armWakeWatcher();
+    };
+
+    // Build direct WASM-to-WASM envImports + JSPI Suspending wrappers for svc & interpose
+    const Suspending = wa.Suspending;
+    dispatchTable = new WebAssembly.Table({ initial: initMsg.totalSlots, element: 'anyfunc' });
+
+    envImports = {
+      ram: ramMemory,
+      pt: ptMem,
+      dispatch: dispatchTable,
+      svc: new Suspending((ctxBig, imm) => {
+        mod._wasmnx_host_svc(ctxBig, imm);
+        if (
+          imm === 0x09 ||
+          imm === 0x0a ||
+          imm === 0x11 ||
+          imm === 0x19 ||
+          imm === 0x1b ||
+          imm === 0x1c ||
+          imm === 0x1d ||
+          imm === 0x35
+        ) {
+          wakeAllCores();
+          schedulePump();
+        }
+        if (isStopped()) {
+          writeHaltReason(ctxBig, 1);
+          return undefined;
+        }
+
+        const maybePark = () => {
+          if (isStopped()) {
+            writeHaltReason(ctxBig, 1);
+            return undefined;
+          }
+          const hr = readHaltReason(ctxBig);
+          if (hr === 3) {
+            const tIdx = findThreadIdx(ctxBig);
+            return suspendWithPromise(
+              () =>
+                new Promise((resolve) => {
+                  if (tIdx >= 0) {
+                    parkedResolvers.set(tIdx, resolve);
+                  } else {
+                    resolve();
+                    return;
+                  }
+                  schedulePump();
+                }),
+              ctxBig,
+            );
+          }
+          if (shouldYieldSlice()) {
+            return yieldLocal(ctxBig);
+          }
+          return undefined;
+        };
+
+        if (imm === 0x21 || imm === 0x22) {
+          const hasDynUnload =
+            typeof mod._wasmnx_emu_pending_unloaded_module_count === 'function' &&
+            mod._wasmnx_emu_pending_unloaded_module_count() > 0;
+          const hasDynLoad =
+            typeof mod._wasmnx_emu_pending_dynamic_module_count === 'function' &&
+            mod._wasmnx_emu_pending_dynamic_module_count() > 0;
+          const hasBlob =
+            typeof mod._wasmnx_emu_blob_pending_ctx === 'function'
+              ? mod._wasmnx_emu_blob_pending_ctx(ctxBig) !== 0
+              : typeof mod._wasmnx_emu_blob_pending === 'function' &&
+                mod._wasmnx_emu_blob_pending() !== 0;
+          const hasVideo =
+            typeof mod._wasmnx_emu_video_pending_count === 'function' &&
+            mod._wasmnx_emu_video_pending_count() > 0;
+
+          if (hasDynUnload || hasDynLoad || hasBlob || hasVideo) {
+            return suspendWithPromise(
+              () =>
+                sendRpc({
+                  type: 'rpc',
+                  op: 'svc-post',
+                  ctxBig: ctxBig.toString(),
+                  hasDynLoad,
+                  hasBlob,
+                  hasVideo,
+                  checkUnload: hasDynUnload,
+                }),
+              ctxBig,
+            ).then(() => maybePark());
+          }
+        }
+
+        return maybePark();
+      }),
+      resolve_pc: mod._wasmnx_host_resolve_pc,
+      interpose: new Suspending((ctxBig, hookId) => {
+        if (hookId === 0xffff) {
+          if (isStopped()) {
+            writeHaltReason(ctxBig, 1);
+            return undefined;
+          }
+          if (isPaused() || isBarrier() || performance.now() - sliceStartMs >= 8) {
+            return yieldLocal(ctxBig);
+          }
+          return undefined;
+        }
+        mod._wasmnx_host_interpose(ctxBig, hookId);
+        if (isStopped()) {
+          writeHaltReason(ctxBig, 1);
+          return undefined;
+        }
+        const hasReadback =
+          typeof mod._wasmnx_emu_gpu_readback_count === 'function' &&
+          mod._wasmnx_emu_gpu_readback_count() > 0;
+        const isPresent = presentHookIds.has(hookId);
+        if (hasReadback || isPresent) {
+          return suspendWithPromise(
+            () =>
+              sendRpc({
+                type: isPresent ? 'present' : 'rpc',
+                op: hasReadback ? 'gpu-readback' : 'present',
+                hasReadback,
+                isPresent,
+              }),
+            ctxBig,
+          ).then(() => {
+            if (isStopped()) {
+              writeHaltReason(ctxBig, 1);
+              return undefined;
+            }
+            if (shouldYieldSlice()) {
+              return yieldLocal(ctxBig);
+            }
+            return undefined;
+          });
+        }
+        if (shouldYieldSlice()) {
+          return yieldLocal(ctxBig);
+        }
+        return undefined;
+      }),
+      mem_read_slow: mod._wasmnx_host_mem_read_slow,
+      mem_write_slow: mod._wasmnx_host_mem_write_slow,
+      mem_read_128: mod._wasmnx_host_mem_read_128,
+      mem_write_128: mod._wasmnx_host_mem_write_128,
+      excl_read: mod._wasmnx_host_excl_read,
+      excl_write: mod._wasmnx_host_excl_write,
+      excl_read_128: mod._wasmnx_host_excl_read_128,
+      excl_write_128: mod._wasmnx_host_excl_write_128,
+      excl_clear: mod._wasmnx_host_excl_clear,
+      get_cntpct: mod._wasmnx_host_get_cntpct,
+      data_cache_op: mod._wasmnx_host_data_cache_op,
+      exception: mod._wasmnx_host_exception_raised,
+      fallback_block: mod._wasmnx_host_fallback_block,
+      fp_helper: mod._wasmnx_host_fp_helper,
+      vec_helper: mod._wasmnx_host_vec_helper,
+    };
+
+    // MessagePort command handler (Main Thread -> Core Worker)
+    port.onmessage = async (ev) => {
+      const m = ev.data;
+      if (!m || typeof m !== 'object') return;
+      switch (m.type) {
+        case 'start': {
+          started = true;
+          if (coreId === 0 && m.mainCtxPtr) {
+            const mainCtx = BigInt(m.mainCtxPtr);
+            Atomics.store(ctrl, CTRL_THREAD_OWNER_BASE + 0, 0);
+            launchFiber(0, mainCtx, true);
+          }
+          schedulePump();
+          break;
+        }
+        case 'rpc-done': {
+          const resolve = pendingRpcs.get(m.reqId);
+          if (resolve) {
+            pendingRpcs.delete(m.reqId);
+            resolve();
+          }
+          break;
+        }
+        case 'wake': {
+          schedulePump();
+          break;
+        }
+        case 'install-nro': {
+          try {
+            if (dispatchTable && m.newTotalSlots > dispatchTable.length) {
+              dispatchTable.grow(m.newTotalSlots - dispatchTable.length + 256);
+            }
+            const insts = [];
+            for (let i = 0; i < m.modules.length; i += 1) {
+              const inst = await WebAssembly.instantiate(m.modules[i], { env: envImports });
+              insts.push(inst);
+              const entries = m.manifest[i];
+              for (let j = 0; j < entries.length; j += 1) {
+                const entry = entries[j];
+                const fn = inst.exports[entry.exportName];
+                if (typeof fn === 'function' && dispatchTable) {
+                  dispatchTable.set(entry.slot, fn);
+                }
+              }
+            }
+            dynamicInstances.set(m.baseVaKey, insts);
+            port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: true });
+          } catch (err) {
+            port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: false, error: formatError(err) });
+          }
+          break;
+        }
+        case 'unload-nro': {
+          if (dispatchTable) {
+            const end = Math.min(dispatchTable.length, m.slotStart + m.slotCount);
+            for (let s = m.slotStart; s < end; s += 1) {
+              dispatchTable.set(s, null);
+            }
+          }
+          dynamicInstances.delete(m.baseVaKey);
+          port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: true });
+          break;
+        }
+        case 'stop': {
+          wakeEverythingForStop();
+          break;
+        }
+      }
+    };
+
+    // Instantiate trampolines + guest NSO shards locally from pre-compiled WebAssembly.Module objects
+    (async () => {
+      try {
+        const trampInst = await WebAssembly.instantiate(initMsg.trampModule, { env: envImports });
+        for (let i = 0; i < trampMeta.entries.length; i += 1) {
+          const entry = trampMeta.entries[i];
+          const fn = trampInst.exports[entry.export];
+          if (typeof fn === 'function') {
+            dispatchTable.set(entry.slot, fn);
+          }
+        }
+
+        let entryInst = null;
+        for (let i = 0; i < initMsg.nsoModules.length; i += 1) {
+          const inst = await WebAssembly.instantiate(initMsg.nsoModules[i], { env: envImports });
+          if (initMsg.entryModuleIndex === i && !entryInst) {
+            entryInst = inst;
+          }
+          const manifest = initMsg.dispatchManifest[i];
+          if (manifest) {
+            for (let j = 0; j < manifest.length; j += 1) {
+              const entry = manifest[j];
+              const fn = inst.exports[entry.exportName];
+              if (typeof fn === 'function') {
+                dispatchTable.set(entry.slot, fn);
+              }
+            }
+          }
+        }
+        // Release strong references to incoming compiled modules once instantiated
+        initMsg.trampModule = null;
+        initMsg.nsoModules = null;
+        initMsg.dispatchManifest = null;
+
+        if (!entryInst || typeof entryInst.exports.run !== 'function') {
+          throw new Error('Recompiled entry WASM module does not export run(ctx).');
+        }
+        promisingRun = wa.promising(entryInst.exports.run);
+        armWakeWatcher();
+        port.postMessage({ type: 'ready', coreId });
+      } catch (err) {
+        port.postMessage({ type: 'init-error', coreId, error: formatError(err) });
+      }
+    })();
+  };
+}
