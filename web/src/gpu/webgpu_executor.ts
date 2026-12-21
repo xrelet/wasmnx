@@ -1504,11 +1504,12 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#ownsDevice = false;
     if (device.lost && typeof device.lost.then === 'function') {
       device.lost.then((info) => {
-        if (this.#device === device) {
-          this.#deviceLost = true;
-          this.#device = null;
-          this.#ownsDevice = false;
+        if (this.#device !== device || info.reason === 'destroyed') {
+          return;
         }
+        this.#deviceLost = true;
+        this.#device = null;
+        this.#ownsDevice = false;
         this.#reportError(`WebGPU device lost: ${info.message || info.reason}`);
       });
     }
