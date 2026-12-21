@@ -139,6 +139,17 @@ body {
   white-space: nowrap;
 }
 
+.topbar-title {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .state-readout {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -149,9 +160,7 @@ body {
   border-radius: var(--radius-sm);
   background: var(--bg-ground);
   white-space: nowrap;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
 .state-readout[data-state="running"],

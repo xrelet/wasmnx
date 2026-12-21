@@ -735,6 +735,7 @@ export function App() {
     const base = verPart ? `${fgName} ${verPart}` : fgName;
     return fgTid ? `${base} [${fgTid}]` : base;
   };
+  const guestTitle = isGuestActive ? formatGuestTitle() : null;
 
   let stateLabel = 'Idle';
   let stateAttr = 'idle';
@@ -744,14 +745,11 @@ export function App() {
   } else if (telemetry.bootProgress.active && !isGuestActive) {
     stateLabel = 'Booting';
     stateAttr = 'booting';
-  } else if (telemetry.paused && isGuestActive) {
-    stateLabel = `Paused · ${formatGuestTitle()}`;
-    stateAttr = 'paused';
   } else if (telemetry.paused && telemetry.runMode !== 'idle') {
     stateLabel = 'Paused';
     stateAttr = 'paused';
   } else if (isGuestActive) {
-    stateLabel = formatGuestTitle();
+    stateLabel = 'Running';
     stateAttr = 'running';
   } else if (telemetry.runMode === 'self-test-loop' || telemetry.runMode === 'self-test-static') {
     stateLabel = 'Self-Test';
@@ -889,6 +887,11 @@ export function App() {
         <div class="brand">
           <img class="brand-logo" src="/icons/icon.svg" alt="WasmNX" width={22} height={22} />
           {!hideWordmark && <span class="wordmark">WasmNX</span>}
+          {guestTitle && (
+            <span class="topbar-title" id="topbar-title" title={guestTitle}>
+              {guestTitle}
+            </span>
+          )}
           <span class="state-readout" id="topbar-state" data-state={stateAttr} title={stateLabel}>
             {stateLabel}
           </span>
