@@ -121,6 +121,8 @@ export interface AudrenStats {
 
 export class AudrenSink {
   #context: AudioContext | null = null;
+  #startPromise: Promise<void> | null = null;
+  #startGeneration = 0;
   #workletNode: AudioWorkletNode | null = null;
   #fallbackNode: ScriptProcessorNode | null = null;
   #gainNode: GainNode | null = null;
@@ -265,26 +267,58 @@ export class AudrenSink {
       }
       return;
     }
+    if (this.#startPromise) {
+      return this.#startPromise;
+    }
     if (typeof AudioContext === 'undefined') {
       return;
     }
 
-    const ctx = new AudioContext({ sampleRate: DEFAULT_SAMPLE_RATE, latencyHint: 'interactive' });
-    this.#gainNode = ctx.createGain();
-    this.#gainNode.gain.value = this.#volume;
-    this.#gainNode.connect(ctx.destination);
+    const gen = this.#startGeneration;
+    const pending = (async () => {
+      const ctx = new AudioContext({ sampleRate: DEFAULT_SAMPLE_RATE, latencyHint: 'interactive' });
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = this.#volume;
+      gainNode.connect(ctx.destination);
+      this.#gainNode = gainNode;
 
-    const workletAttached = await this.#attachWorklet(ctx);
-    if (!workletAttached) {
-      this.#attachFallbackNode(ctx);
-    }
+      const workletAttached = await this.#attachWorklet(ctx);
+      if (gen !== this.#startGeneration) {
+        if (this.#workletNode) {
+          this.#workletNode.disconnect();
+          this.#workletNode = null;
+        }
+        gainNode.disconnect();
+        if (this.#gainNode === gainNode) {
+          this.#gainNode = null;
+        }
+        try {
+          await ctx.close();
+        } catch {
+          // Ignore close faults on cancelled start.
+        }
+        return;
+      }
+      if (!workletAttached) {
+        this.#attachFallbackNode(ctx);
+      }
 
-    this.#context = ctx;
-    if (ctx.state === 'suspended') {
-      try {
-        await ctx.resume();
-      } catch {
-        // Browser autoplay policy may defer resume until user gesture.
+      this.#context = ctx;
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume();
+        } catch {
+          // Browser autoplay policy may defer resume until user gesture.
+        }
+      }
+    })();
+
+    this.#startPromise = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.#startPromise === pending) {
+        this.#startPromise = null;
       }
     }
   }
@@ -374,6 +408,7 @@ export class AudrenSink {
   }
 
   async stop(): Promise<void> {
+    this.#startGeneration += 1;
     if (this.#workletNode) {
       this.#workletNode.disconnect();
       this.#workletNode = null;
@@ -383,11 +418,15 @@ export class AudrenSink {
       this.#fallbackNode.disconnect();
       this.#fallbackNode = null;
     }
-    if (this.#context) {
-      await this.#context.close();
-      this.#context = null;
+    if (this.#gainNode) {
+      this.#gainNode.disconnect();
+      this.#gainNode = null;
     }
-    this.#gainNode = null;
+    if (this.#context) {
+      const ctx = this.#context;
+      this.#context = null;
+      await ctx.close();
+    }
     this.#ctrl[0] = 0;
     this.#ctrl[1] = 0;
   }

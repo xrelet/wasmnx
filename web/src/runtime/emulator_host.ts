@@ -17,8 +17,6 @@ import {
 } from './key_vault';
 import {
   CPU_CTX_OFFSETS,
-  GuestMemorySpace,
-  HID_SHMEM_OFFSET,
   parseNsoHeader,
   probeWasm64SharedMemory,
   probeWasmSimd,
@@ -834,7 +832,6 @@ export class EmulatorHost {
   #initDetail = 'Opening storage...';
   #initPercent = 12;
   #gpuInitSeq = 0;
-  #memory: GuestMemorySpace | null = null;
   #aotCache = new AotCache();
   #vault = new KeyVault();
   #titleLibrary = new TitleLibrary();
@@ -878,6 +875,7 @@ export class EmulatorHost {
   #touchDirty = false;
   #macrotaskChannel: MessageChannel | null = null;
   #macrotaskQueue: Array<() => void> = [];
+  #pendingTimers = new Set<number>();
   #pageHideHandler: (() => void) | null = null;
   #visibilityHandler: (() => void) | null = null;
 
@@ -1355,24 +1353,16 @@ export class EmulatorHost {
           this.#appendLog('SYS', 'warn', `Title library initialization skipped: ${this.#formatError(err)}`);
         }
 
-        this.#initDetail = 'Preparing guest memory...';
+        this.#initDetail = 'Preparing runtime...';
         this.#initPercent = 90;
         this.#emitTelemetry();
-        try {
-          this.#memory = new GuestMemorySpace(64, 512);
-          this.#hid.bindSharedMemory(this.#memory.ramMemory.buffer, HID_SHMEM_OFFSET);
-          this.#appendLog(
-            'SYS',
-            'info',
-            `Runtime initialized (${this.#capabilities.wasm64 ? 'WASM64 i64' : 'WASM32'}, ${
-              this.#capabilities.jspi ? 'JSPI fibers ready' : 'sync mode'
-            }, AOT cache=${this.#aotCache.getStorageBackend().toUpperCase()}).`,
-          );
-        } catch (err) {
-          const msg = this.#formatError(err);
-          this.#errorMessage = `Memory initialization failed: ${msg}`;
-          this.#appendLog('SYS', 'error', this.#errorMessage);
-        }
+        this.#appendLog(
+          'SYS',
+          'info',
+          `Runtime initialized (${this.#capabilities.wasm64 ? 'WASM64 i64' : 'WASM32'}, ${
+            this.#capabilities.jspi ? 'JSPI fibers ready' : 'sync mode'
+          }, AOT cache=${this.#aotCache.getStorageBackend().toUpperCase()}).`,
+        );
 
         this.#startVsyncLoop();
         if (
@@ -3947,6 +3937,32 @@ export class EmulatorHost {
     });
   }
 
+  #scheduleTimeout(fn: () => void, ms: number): number {
+    const id = window.setTimeout(() => {
+      this.#pendingTimers.delete(id);
+      fn();
+    }, ms);
+    this.#pendingTimers.add(id);
+    return id;
+  }
+
+  #clearPendingTimers(): void {
+    for (const id of this.#pendingTimers) {
+      window.clearTimeout(id);
+    }
+    this.#pendingTimers.clear();
+  }
+
+  #closeMacrotaskChannel(): void {
+    this.#macrotaskQueue = [];
+    if (this.#macrotaskChannel) {
+      this.#macrotaskChannel.port1.onmessage = null;
+      this.#macrotaskChannel.port1.close();
+      this.#macrotaskChannel.port2.close();
+      this.#macrotaskChannel = null;
+    }
+  }
+
   #scheduleMacrotask(fn: () => void): void {
     if (typeof MessageChannel !== 'undefined') {
       if (!this.#macrotaskChannel) {
@@ -4917,6 +4933,20 @@ export class EmulatorHost {
     }
     this.#wakeAllParked(slot, 1);
     slot.videoBridge.dispose();
+    if (slot.dispatchTable) {
+      for (let i = 0; i < slot.dispatchTable.length; i += 1) {
+        if (slot.dispatchTable.get(i) !== null) {
+          slot.dispatchTable.set(i, null);
+        }
+      }
+      slot.dispatchTable = null;
+    }
+    slot.envImports = null;
+    slot.runFn = null;
+    slot.dynamicModules.clear();
+    slot.startedThreads.clear();
+    slot.dynamicCompileChain = Promise.resolve();
+    slot.emu._ptView = undefined;
     this.#slots.delete(slotId);
     this.#gpu?.resetSlot(slotId);
     if (slotId === 'overlay') {
@@ -5030,7 +5060,7 @@ export class EmulatorHost {
           // On FW 23.6.0, qlaunch booted in OOBE mode may not re-enter the Home grid in-place
           // after starter exits; if 0 new frames present within 1500ms, cleanly relaunch qlaunch
           // (from hot AOT cache) with the newly persisted initialLaunchFlags + accounts.
-          window.setTimeout(() => {
+          this.#scheduleTimeout(() => {
             if (
               this.#foregroundSlotId !== 'qlaunch' ||
               this.#slots.get('qlaunch') !== caller ||
@@ -5125,7 +5155,7 @@ export class EmulatorHost {
         // which starter writes in response to this HOME press on SceneEndHome), fall back cleanly
         // to exiting the applet if it does not invoke ISelfController::Exit within 900ms.
         const targetSlotId = app.id;
-        window.setTimeout(() => {
+        this.#scheduleTimeout(() => {
           const live = this.#slots.get(targetSlotId);
           if (live !== app || app.exited) return;
           const isStarterStillIncomplete =
@@ -5149,7 +5179,7 @@ export class EmulatorHost {
           game.emu._wasmnx_emu_push_applet_message?.(20);
         }
         this.#resumeSlot(ql, [20]);
-        window.setTimeout(() => {
+        this.#scheduleTimeout(() => {
           if (this.#foregroundSlotId === 'game' && this.#slots.get('qlaunch') === ql && !ql.stopRequested && !ql.exited) {
             this.#switchForegroundSlot('qlaunch', false);
           }
@@ -5391,7 +5421,7 @@ export class EmulatorHost {
       if (ov && !ov.stopRequested) {
         this.#appendLog('SYS', 'info', 'Resident overlayDisp (Quick Settings) ready.');
         if (openAfterBoot) {
-          window.setTimeout(() => {
+          this.#scheduleTimeout(() => {
             if (this.#slots.get('overlay') === ov && !ov.stopRequested) {
               ov.emu._wasmnx_emu_push_applet_message?.(21);  // DetectLongPressingHomeButton
               this.#scheduleSlotPump(ov);
@@ -6214,11 +6244,19 @@ export class EmulatorHost {
       };
 
       const tCompileAll = performance.now();
-      await Promise.all(workers.map((worker) => runWorkerLoop(worker)));
-      if (silent) {
-        for (const w of workers) w.terminate();
-      } else {
-        this.#terminateWorkerPool();
+      try {
+        await Promise.all(workers.map((worker) => runWorkerLoop(worker)));
+      } finally {
+        if (silent) {
+          for (const w of workers) w.terminate();
+        } else {
+          this.#terminateWorkerPool();
+        }
+      }
+      // Drop raw NSO buffers immediately after compilation so they are never retained
+      // during WASM instantiation or inside #bootSlot's closure context.
+      tasks.length = 0;
+      if (!silent) {
         this.#recordPhaseTiming('compile_all', performance.now() - tCompileAll);
       }
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
@@ -6228,6 +6266,7 @@ export class EmulatorHost {
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
       const compiledMods = compiledSlots.filter((m): m is CompiledMod => Boolean(m));
+      compiledSlots.length = 0;
       let totalSlots = trampMeta.next_free_slot + 64;
       for (const cm of compiledMods) {
         totalSlots += cm.meta.functions.length;
@@ -6251,178 +6290,13 @@ export class EmulatorHost {
       if (!silent && this.#isBootCancelled(gen)) return;
 
       const dispatchTable = new WebAssembly.Table({ initial: totalSlots, element: 'anyfunc' });
-      let cachedDv = new DataView(emu.wasmMemory.buffer);
-      const getDv = (): DataView => {
-        if (cachedDv.buffer !== emu.wasmMemory.buffer) {
-          cachedDv = new DataView(emu.wasmMemory.buffer);
-        }
-        return cachedDv;
-      };
-      const wa = WebAssembly as unknown as WasmJspiNamespace;
-      const useJspi = typeof wa.Suspending === 'function' && typeof wa.promising === 'function';
-      const presentHookIds = new Set<number>();
-      if ((trampMeta.present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.present_hook_id!);
-      if ((trampMeta.egl_swap_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.egl_swap_hook_id!);
-      if ((trampMeta.vk_present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.vk_present_hook_id!);
-
-      const envImports: WebAssembly.ModuleImports = {
-        ram: emu.wasmMemory,
-        pt: ptMem,
-        dispatch: dispatchTable,
-        svc: emu._wasmnx_host_svc,
-        resolve_pc: emu._wasmnx_host_resolve_pc,
-        interpose: emu._wasmnx_host_interpose,
-        mem_read_slow: emu._wasmnx_host_mem_read_slow,
-        mem_write_slow: emu._wasmnx_host_mem_write_slow,
-        mem_read_128: emu._wasmnx_host_mem_read_128,
-        mem_write_128: emu._wasmnx_host_mem_write_128,
-        excl_read: emu._wasmnx_host_excl_read,
-        excl_write: emu._wasmnx_host_excl_write,
-        excl_read_128: emu._wasmnx_host_excl_read_128,
-        excl_write_128: emu._wasmnx_host_excl_write_128,
-        excl_clear: emu._wasmnx_host_excl_clear,
-        get_cntpct: emu._wasmnx_host_get_cntpct,
-        data_cache_op: emu._wasmnx_host_data_cache_op,
-        exception: emu._wasmnx_host_exception_raised,
-        fallback_block: emu._wasmnx_host_fallback_block,
-        fp_helper: emu._wasmnx_host_fp_helper,
-        vec_helper: emu._wasmnx_host_vec_helper,
-      };
-
-      if (useJspi && wa.Suspending) {
-        const Suspending = wa.Suspending;
-
-        envImports.svc = new Suspending((ctxBig: bigint, imm: number) => {
-          (emu._wasmnx_host_svc as (c: bigint, i: number) => void)(ctxBig, imm);
-          if (
-            imm === 0x09 ||
-            imm === 0x0a ||
-            imm === 0x11 ||
-            imm === 0x19 ||
-            imm === 0x1b ||
-            imm === 0x1c ||
-            imm === 0x1d ||
-            imm === 0x35
-          ) {
-            this.#scheduleSlotPump(slot);
-          }
-          const dv = getDv();
-          if (slot.stopRequested) {
-            dv.setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-            return undefined;
-          }
-          const maybePark = (): Promise<void> | undefined => {
-            const hr = getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
-            if (hr === 3) {
-              const tIdx = this.#findThreadIdx(slot, ctxBig);
-              return new Promise<void>((resolve) => {
-                slot.parkedResolvers.set(tIdx, resolve);
-                this.#scheduleSlotPump(slot);
-              });
-            }
-            if (this.#shouldYieldSlice(slot)) {
-              return this.#yieldToBrowser(slot);
-            }
-            return undefined;
-          };
-          if ((imm === 0x21 || imm === 0x22) && typeof emu._wasmnx_emu_pop_unloaded_dynamic_module === 'function') {
-            this.#drainUnloadedDynamicModules(slot);
-          }
-          if (
-            (imm === 0x21 || imm === 0x22) &&
-            typeof emu._wasmnx_emu_pending_dynamic_module_count === 'function' &&
-            emu._wasmnx_emu_pending_dynamic_module_count() > 0
-          ) {
-            return this.#compilePendingDynamicModules(slot).then(() => {
-              if (slot.stopRequested) {
-                if (this.#slots.get(slot.id) === slot) {
-                  getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-                }
-                return undefined;
-              }
-              return maybePark();
-            });
-          }
-          if (
-            (imm === 0x21 || imm === 0x22) &&
-            typeof emu._wasmnx_emu_blob_pending === 'function' &&
-            emu._wasmnx_emu_blob_pending() !== 0
-          ) {
-            return this.#drainPendingBlobSvc(slot, ctxBig).then(() => {
-              if (slot.stopRequested) {
-                if (this.#slots.get(slot.id) === slot) {
-                  getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-                }
-                return undefined;
-              }
-              if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
-                this.#gpu?.setActiveSlot(slot.id);
-                return slot.videoBridge
-                  .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
-                  .then(() => maybePark());
-              }
-              return maybePark();
-            });
-          }
-          if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
-            this.#gpu?.setActiveSlot(slot.id);
-            return slot.videoBridge
-              .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
-              .then(() => maybePark());
-          }
-          return maybePark();
-        }) as unknown as WebAssembly.ImportValue;
-
-        envImports.interpose = new Suspending((ctxBig: bigint, hookId: number) => {
-          if (hookId === 0xffff) {
-            if (slot.stopRequested) {
-              getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-              return undefined;
-            }
-            if (performance.now() - slot.sliceStartMs >= 8) {
-              return this.#yieldToBrowser(slot);
-            }
-            return undefined;
-          }
-          (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
-          if (slot.stopRequested) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-            return undefined;
-          }
-          if ((emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
-            return this.#drainGpuReadbacks(slot).then(() => {
-              if (slot.stopRequested) {
-                if (this.#slots.get(slot.id) === slot) {
-                  getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-                }
-                return undefined;
-              }
-              if (presentHookIds.has(hookId)) {
-                this.#drainSlotOutputs(slot);
-                return new Promise<void>((resolve) => {
-                  slot.frameWaiters.push(resolve);
-                  this.#scheduleSlotPump(slot);
-                });
-              }
-              if (this.#shouldYieldSlice(slot)) {
-                return this.#yieldToBrowser(slot);
-              }
-              return undefined;
-            });
-          }
-          if (presentHookIds.has(hookId)) {
-            this.#drainSlotOutputs(slot);
-            return new Promise<void>((resolve) => {
-              slot.frameWaiters.push(resolve);
-              this.#scheduleSlotPump(slot);
-            });
-          }
-          if (this.#shouldYieldSlice(slot)) {
-            return this.#yieldToBrowser(slot);
-          }
-          return undefined;
-        }) as unknown as WebAssembly.ImportValue;
-      }
+      const { envImports, useJspi, getDv } = this.#buildSlotEnvImports(
+        slot,
+        emu,
+        ptMem,
+        dispatchTable,
+        trampMeta,
+      );
 
       const trampRes = await WebAssembly.instantiate(trampBytes, { env: envImports });
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
@@ -6482,6 +6356,8 @@ export class EmulatorHost {
           }
         }
       }
+      compiledMods.length = 0;
+      guestInsts.length = 0;
 
       slot.dispatchTable = dispatchTable;
       slot.envImports = envImports;
@@ -6588,155 +6464,10 @@ export class EmulatorHost {
       );
       this.#emitTelemetry();
 
-      if (useJspi && wa.promising) {
-        const promisingRun = wa.promising(
-          entryInst.exports.run as (...args: never[]) => unknown,
-        ) as (ctx: bigint) => Promise<void>;
-        slot.runFn = (ctx: bigint) => {
-          void promisingRun(ctx).catch((err) => {
-            if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
-              return;
-            }
-            const msg = this.#formatError(err);
-            const rawDetail = slot.emu._wasmnx_emu_last_error
-              ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
-              : '';
-            const fullMsg =
-              rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
-                ? `${msg} (${rawDetail})`
-                : msg;
-            this.#appendLog(
-              'SYS',
-              'error',
-              `Worker thread trap (${target.name}, ctx=0x${ctx.toString(16)}): ${fullMsg}`,
-            );
-            if (!this.#errorMessage && slotId !== 'overlay') {
-              this.#errorMessage = `${target.name}: Worker thread trap: ${fullMsg}`;
-              this.#emitTelemetry();
-            }
-          });
-        };
-        slot.startedThreads.add(0);
-        void promisingRun(ctxPtr)
-          .then(() => {
-            this.#drainSlotOutputs(slot);
-            const stillOwned = this.#slots.get(slot.id) === slot;
-            const hr = stillOwned
-              ? getDv().getUint32(Number(ctxPtr) + CPU_CTX_OFFSETS.HALT_REASON, true)
-              : 1;
-            const finalPc = stillOwned
-              ? getDv().getBigUint64(Number(ctxPtr) + CPU_CTX_OFFSETS.PC, true)
-              : 0n;
-            const wasIntentionalStop = slot.stopRequested;
-            slot.stopRequested = true;
-            this.#wakeAllParked(slot, 1);
-            slot.activeThreadCount = 0;
-
-            let crashMsg: string | null = null;
-            if (!wasIntentionalStop) {
-              if (slot.lastGuestCrashLine) {
-                crashMsg = `${target.name}: ${this.#formatGuestCrash(slot.lastGuestCrashLine)}`;
-              } else if (hr === 2) {
-                crashMsg = `${target.name}: Guest hit svcBreak at PC=0x${finalPc.toString(16)}`;
-              } else if (hr === 4) {
-                crashMsg = `${target.name}: Guest memory access fault at PC=0x${finalPc.toString(16)}`;
-              } else if (hr === 5) {
-                crashMsg = `${target.name}: Unresolved guest PC 0x${finalPc.toString(16)}`;
-              } else if (hr === 6) {
-                crashMsg = `${target.name}: Unhandled guest CPU exception at PC=0x${finalPc.toString(16)}`;
-              }
-            }
-
-            if (slotId === 'overlay') {
-              this.#destroySlot('overlay');
-              if (crashMsg) {
-                this.#appendLog('SYS', 'warn', `overlayDisp stopped: ${crashMsg}`);
-              }
-              this.#emitTelemetry();
-              return;
-            }
-
-            if (crashMsg && !this.#errorMessage) {
-              this.#errorMessage = crashMsg;
-            }
-            this.#appendLog(
-              'SYS',
-              crashMsg ? 'error' : 'info',
-              `${target.name} main thread exited.`,
-            );
-            if (crashMsg && this.#devMode && this.#devAutoSendNso) {
-              void this.sendDevNsoCapture('auto-crash');
-            }
-
-            if ((slotId === 'applet' || slotId === 'subapplet') && stillOwned) {
-              this.#completeLibraryAppletExit(slot, crashMsg ? 1 : 0);
-              return;
-            }
-
-            if (slotId === 'game' && stillOwned) {
-              this.#destroySlot('game');
-              const ql = this.#slots.get('qlaunch');
-              if (!crashMsg && ql && !ql.stopRequested && !ql.exited) {
-                ql.emu._wasmnx_emu_set_application_running?.(0n, 0);
-                this.#switchForegroundSlot('qlaunch');
-                return;
-              }
-            } else if (stillOwned) {
-              this.#destroySlot(slot.id);
-            }
-
-            if (!this.#getForegroundSlot()) {
-              this.#runMode = 'idle';
-            }
-            this.#emitTelemetry();
-          })
-          .catch((err) => {
-            const msg = this.#formatError(err);
-            slot.stopRequested = true;
-            if (slotId === 'overlay') {
-              this.#destroySlot('overlay');
-              this.#appendLog('SYS', 'warn', `overlayDisp trap: ${msg}`);
-              this.#emitTelemetry();
-              return;
-            }
-            this.#errorMessage = msg;
-            this.#appendLog('SYS', 'error', `Guest execution trap (${target.name}): ${msg}`);
-            if (this.#devMode && this.#devAutoSendNso) {
-              void this.sendDevNsoCapture('auto-trap');
-            }
-            if ((slotId === 'applet' || slotId === 'subapplet') && slot.callerSlotId) {
-              this.#completeLibraryAppletExit(slot, 1);
-              return;
-            }
-            this.#destroySlot(slot.id);
-            if (!this.#getForegroundSlot()) {
-              this.#runMode = 'idle';
-            }
-            this.#emitTelemetry();
-          });
-      } else {
-        const syncRun = entryInst.exports.run as (ctx: bigint) => void;
-        slot.runFn = syncRun;
-        if (target.kind === 'nsp') {
-          this.#appendLog(
-            'SYS',
-            'warn',
-            'Browser lacks WebAssembly JSPI (Chrome 137+ recommended for multi-threaded NSPs); running single-thread step.',
-          );
-        }
-        try {
-          syncRun(ctxPtr);
-          this.#drainSlotOutputs(slot);
-          this.#appendLog('SYS', 'info', `${target.name} finished synchronous execution.`);
-        } catch (err) {
-          this.#errorMessage = this.#formatError(err);
-          this.#appendLog('SYS', 'error', `Guest execution trap: ${this.#errorMessage}`);
-        }
-        this.#destroySlot(slot.id);
-        if (!this.#getForegroundSlot()) {
-          this.#runMode = 'idle';
-        }
-        this.#emitTelemetry();
+      const targetName = target.name;
+      const targetKind = target.kind;
+      const entryRun = entryInst.exports.run as (...args: never[]) => unknown;
+      if (!this.#launchSlotEntry(slot, slotId, targetName, targetKind, entryRun, ctxPtr, useJspi, getDv)) {
         return;
       }
 
@@ -6744,7 +6475,7 @@ export class EmulatorHost {
       if (slotId === 'game' && this.#overlayLogoActive) {
         const logoAppId = slot.programId;
         const fallbackMs = slot.nacpLogoHandling === 1 ? 9000 : 1800;
-        window.setTimeout(() => {
+        this.#scheduleTimeout(() => {
           if (
             this.#overlayLogoActive &&
             this.#overlayLogoAppId === logoAppId &&
@@ -6778,6 +6509,356 @@ export class EmulatorHost {
     }
   }
 
+  #buildSlotEnvImports(
+    slot: GuestProcessSlot,
+    emu: WasmNxEmulatorModule,
+    ptMem: WebAssembly.Memory,
+    dispatchTable: WebAssembly.Table,
+    trampMeta: TrampolineMetadata,
+  ): {
+    envImports: WebAssembly.ModuleImports;
+    useJspi: boolean;
+    getDv: () => DataView;
+  } {
+    let cachedDv = new DataView(emu.wasmMemory.buffer);
+    const getDv = (): DataView => {
+      if (cachedDv.buffer !== emu.wasmMemory.buffer) {
+        cachedDv = new DataView(emu.wasmMemory.buffer);
+      }
+      return cachedDv;
+    };
+    const wa = WebAssembly as unknown as WasmJspiNamespace;
+    const useJspi = typeof wa.Suspending === 'function' && typeof wa.promising === 'function';
+    const presentHookIds = new Set<number>();
+    if ((trampMeta.present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.present_hook_id!);
+    if ((trampMeta.egl_swap_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.egl_swap_hook_id!);
+    if ((trampMeta.vk_present_hook_id ?? 0) > 0) presentHookIds.add(trampMeta.vk_present_hook_id!);
+
+    const envImports: WebAssembly.ModuleImports = {
+      ram: emu.wasmMemory,
+      pt: ptMem,
+      dispatch: dispatchTable,
+      svc: emu._wasmnx_host_svc,
+      resolve_pc: emu._wasmnx_host_resolve_pc,
+      interpose: emu._wasmnx_host_interpose,
+      mem_read_slow: emu._wasmnx_host_mem_read_slow,
+      mem_write_slow: emu._wasmnx_host_mem_write_slow,
+      mem_read_128: emu._wasmnx_host_mem_read_128,
+      mem_write_128: emu._wasmnx_host_mem_write_128,
+      excl_read: emu._wasmnx_host_excl_read,
+      excl_write: emu._wasmnx_host_excl_write,
+      excl_read_128: emu._wasmnx_host_excl_read_128,
+      excl_write_128: emu._wasmnx_host_excl_write_128,
+      excl_clear: emu._wasmnx_host_excl_clear,
+      get_cntpct: emu._wasmnx_host_get_cntpct,
+      data_cache_op: emu._wasmnx_host_data_cache_op,
+      exception: emu._wasmnx_host_exception_raised,
+      fallback_block: emu._wasmnx_host_fallback_block,
+      fp_helper: emu._wasmnx_host_fp_helper,
+      vec_helper: emu._wasmnx_host_vec_helper,
+    };
+
+    if (useJspi && wa.Suspending) {
+      const Suspending = wa.Suspending;
+
+      envImports.svc = new Suspending((ctxBig: bigint, imm: number) => {
+        (emu._wasmnx_host_svc as (c: bigint, i: number) => void)(ctxBig, imm);
+        if (
+          imm === 0x09 ||
+          imm === 0x0a ||
+          imm === 0x11 ||
+          imm === 0x19 ||
+          imm === 0x1b ||
+          imm === 0x1c ||
+          imm === 0x1d ||
+          imm === 0x35
+        ) {
+          this.#scheduleSlotPump(slot);
+        }
+        const dv = getDv();
+        if (slot.stopRequested) {
+          dv.setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          return undefined;
+        }
+        const maybePark = (): Promise<void> | undefined => {
+          const hr = getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
+          if (hr === 3) {
+            const tIdx = this.#findThreadIdx(slot, ctxBig);
+            return new Promise<void>((resolve) => {
+              slot.parkedResolvers.set(tIdx, resolve);
+              this.#scheduleSlotPump(slot);
+            });
+          }
+          if (this.#shouldYieldSlice(slot)) {
+            return this.#yieldToBrowser(slot);
+          }
+          return undefined;
+        };
+        if ((imm === 0x21 || imm === 0x22) && typeof emu._wasmnx_emu_pop_unloaded_dynamic_module === 'function') {
+          this.#drainUnloadedDynamicModules(slot);
+        }
+        if (
+          (imm === 0x21 || imm === 0x22) &&
+          typeof emu._wasmnx_emu_pending_dynamic_module_count === 'function' &&
+          emu._wasmnx_emu_pending_dynamic_module_count() > 0
+        ) {
+          return this.#compilePendingDynamicModules(slot).then(() => {
+            if (slot.stopRequested) {
+              if (this.#slots.get(slot.id) === slot) {
+                getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+              }
+              return undefined;
+            }
+            return maybePark();
+          });
+        }
+        if (
+          (imm === 0x21 || imm === 0x22) &&
+          typeof emu._wasmnx_emu_blob_pending === 'function' &&
+          emu._wasmnx_emu_blob_pending() !== 0
+        ) {
+          return this.#drainPendingBlobSvc(slot, ctxBig).then(() => {
+            if (slot.stopRequested) {
+              if (this.#slots.get(slot.id) === slot) {
+                getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+              }
+              return undefined;
+            }
+            if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
+              this.#gpu?.setActiveSlot(slot.id);
+              return slot.videoBridge
+                .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
+                .then(() => maybePark());
+            }
+            return maybePark();
+          });
+        }
+        if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
+          this.#gpu?.setActiveSlot(slot.id);
+          return slot.videoBridge
+            .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
+            .then(() => maybePark());
+        }
+        return maybePark();
+      }) as unknown as WebAssembly.ImportValue;
+
+      envImports.interpose = new Suspending((ctxBig: bigint, hookId: number) => {
+        if (hookId === 0xffff) {
+          if (slot.stopRequested) {
+            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+            return undefined;
+          }
+          if (performance.now() - slot.sliceStartMs >= 8) {
+            return this.#yieldToBrowser(slot);
+          }
+          return undefined;
+        }
+        (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
+        if (slot.stopRequested) {
+          getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          return undefined;
+        }
+        if ((emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
+          return this.#drainGpuReadbacks(slot).then(() => {
+            if (slot.stopRequested) {
+              if (this.#slots.get(slot.id) === slot) {
+                getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+              }
+              return undefined;
+            }
+            if (presentHookIds.has(hookId)) {
+              this.#drainSlotOutputs(slot);
+              return new Promise<void>((resolve) => {
+                slot.frameWaiters.push(resolve);
+                this.#scheduleSlotPump(slot);
+              });
+            }
+            if (this.#shouldYieldSlice(slot)) {
+              return this.#yieldToBrowser(slot);
+            }
+            return undefined;
+          });
+        }
+        if (presentHookIds.has(hookId)) {
+          this.#drainSlotOutputs(slot);
+          return new Promise<void>((resolve) => {
+            slot.frameWaiters.push(resolve);
+            this.#scheduleSlotPump(slot);
+          });
+        }
+        if (this.#shouldYieldSlice(slot)) {
+          return this.#yieldToBrowser(slot);
+        }
+        return undefined;
+      }) as unknown as WebAssembly.ImportValue;
+    }
+
+    return { envImports, useJspi, getDv };
+  }
+
+  #launchSlotEntry(
+    slot: GuestProcessSlot,
+    slotId: ProcessSlotId,
+    targetName: string,
+    targetKind: 'nso' | 'nsp' | 'applet',
+    entryRun: (...args: never[]) => unknown,
+    ctxPtr: bigint,
+    useJspi: boolean,
+    getDv: () => DataView,
+  ): boolean {
+    const wa = WebAssembly as unknown as WasmJspiNamespace;
+    if (useJspi && wa.promising) {
+      const promisingRun = wa.promising(entryRun) as (ctx: bigint) => Promise<void>;
+      slot.runFn = (ctx: bigint) => {
+        void promisingRun(ctx).catch((err) => {
+          if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
+            return;
+          }
+          const msg = this.#formatError(err);
+          const rawDetail = slot.emu._wasmnx_emu_last_error
+            ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
+            : '';
+          const fullMsg =
+            rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
+              ? `${msg} (${rawDetail})`
+              : msg;
+          this.#appendLog(
+            'SYS',
+            'error',
+            `Worker thread trap (${targetName}, ctx=0x${ctx.toString(16)}): ${fullMsg}`,
+          );
+          if (!this.#errorMessage && slotId !== 'overlay') {
+            this.#errorMessage = `${targetName}: Worker thread trap: ${fullMsg}`;
+            this.#emitTelemetry();
+          }
+        });
+      };
+      slot.startedThreads.add(0);
+      void promisingRun(ctxPtr)
+        .then(() => {
+          this.#drainSlotOutputs(slot);
+          const stillOwned = this.#slots.get(slot.id) === slot;
+          const hr = stillOwned
+            ? getDv().getUint32(Number(ctxPtr) + CPU_CTX_OFFSETS.HALT_REASON, true)
+            : 1;
+          const finalPc = stillOwned
+            ? getDv().getBigUint64(Number(ctxPtr) + CPU_CTX_OFFSETS.PC, true)
+            : 0n;
+          const wasIntentionalStop = slot.stopRequested;
+          slot.stopRequested = true;
+          this.#wakeAllParked(slot, 1);
+          slot.activeThreadCount = 0;
+
+          let crashMsg: string | null = null;
+          if (!wasIntentionalStop) {
+            if (slot.lastGuestCrashLine) {
+              crashMsg = `${targetName}: ${this.#formatGuestCrash(slot.lastGuestCrashLine)}`;
+            } else if (hr === 2) {
+              crashMsg = `${targetName}: Guest hit svcBreak at PC=0x${finalPc.toString(16)}`;
+            } else if (hr === 4) {
+              crashMsg = `${targetName}: Guest memory access fault at PC=0x${finalPc.toString(16)}`;
+            } else if (hr === 5) {
+              crashMsg = `${targetName}: Unresolved guest PC 0x${finalPc.toString(16)}`;
+            } else if (hr === 6) {
+              crashMsg = `${targetName}: Unhandled guest CPU exception at PC=0x${finalPc.toString(16)}`;
+            }
+          }
+
+          if (slotId === 'overlay') {
+            this.#destroySlot('overlay');
+            if (crashMsg) {
+              this.#appendLog('SYS', 'warn', `overlayDisp stopped: ${crashMsg}`);
+            }
+            this.#emitTelemetry();
+            return;
+          }
+
+          if (crashMsg && !this.#errorMessage) {
+            this.#errorMessage = crashMsg;
+          }
+          this.#appendLog(
+            'SYS',
+            crashMsg ? 'error' : 'info',
+            `${targetName} main thread exited.`,
+          );
+          if (crashMsg && this.#devMode && this.#devAutoSendNso) {
+            void this.sendDevNsoCapture('auto-crash');
+          }
+
+          if ((slotId === 'applet' || slotId === 'subapplet') && stillOwned) {
+            this.#completeLibraryAppletExit(slot, crashMsg ? 1 : 0);
+            return;
+          }
+
+          if (slotId === 'game' && stillOwned) {
+            this.#destroySlot('game');
+            const ql = this.#slots.get('qlaunch');
+            if (!crashMsg && ql && !ql.stopRequested && !ql.exited) {
+              ql.emu._wasmnx_emu_set_application_running?.(0n, 0);
+              this.#switchForegroundSlot('qlaunch');
+              return;
+            }
+          } else if (stillOwned) {
+            this.#destroySlot(slot.id);
+          }
+
+          if (!this.#getForegroundSlot()) {
+            this.#runMode = 'idle';
+          }
+          this.#emitTelemetry();
+        })
+        .catch((err) => {
+          const msg = this.#formatError(err);
+          slot.stopRequested = true;
+          if (slotId === 'overlay') {
+            this.#destroySlot('overlay');
+            this.#appendLog('SYS', 'warn', `overlayDisp trap: ${msg}`);
+            this.#emitTelemetry();
+            return;
+          }
+          this.#errorMessage = msg;
+          this.#appendLog('SYS', 'error', `Guest execution trap (${targetName}): ${msg}`);
+          if (this.#devMode && this.#devAutoSendNso) {
+            void this.sendDevNsoCapture('auto-trap');
+          }
+          if ((slotId === 'applet' || slotId === 'subapplet') && slot.callerSlotId) {
+            this.#completeLibraryAppletExit(slot, 1);
+            return;
+          }
+          this.#destroySlot(slot.id);
+          if (!this.#getForegroundSlot()) {
+            this.#runMode = 'idle';
+          }
+          this.#emitTelemetry();
+        });
+      return true;
+    } else {
+      const syncRun = entryRun as (ctx: bigint) => void;
+      slot.runFn = syncRun;
+      if (targetKind === 'nsp') {
+        this.#appendLog(
+          'SYS',
+          'warn',
+          'Browser lacks WebAssembly JSPI (Chrome 137+ recommended for multi-threaded NSPs); running single-thread step.',
+        );
+      }
+      try {
+        syncRun(ctxPtr);
+        this.#drainSlotOutputs(slot);
+        this.#appendLog('SYS', 'info', `${targetName} finished synchronous execution.`);
+      } catch (err) {
+        this.#errorMessage = this.#formatError(err);
+        this.#appendLog('SYS', 'error', `Guest execution trap: ${this.#errorMessage}`);
+      }
+      this.#destroySlot(slot.id);
+      if (!this.#getForegroundSlot()) {
+        this.#runMode = 'idle';
+      }
+      this.#emitTelemetry();
+      return false;
+    }
+  }
+
   #findThreadIdx(slot: GuestProcessSlot, ctxBig: bigint): number {
     const emu = slot.emu;
     const count = emu._wasmnx_emu_thread_count();
@@ -6795,7 +6876,7 @@ export class EmulatorHost {
     }
     slot.pumpScheduled = true;
     if (performance.now() - slot.sliceStartMs >= 8) {
-      setTimeout(() => {
+      this.#scheduleTimeout(() => {
         slot.sliceStartMs = performance.now();
         this.#pumpSlotScheduler(slot);
       }, 0);
@@ -6845,7 +6926,7 @@ export class EmulatorHost {
         }
       }
       if (!anyActive) {
-        setTimeout(() => {
+        this.#scheduleTimeout(() => {
           if (
             this.#slots.get(slot.id) !== slot ||
             !this.#isSlotRunnable(slot) ||
@@ -7378,11 +7459,18 @@ export class EmulatorHost {
       this.#loadingMessage = null;
     }
     this.stopGuestThreads();
+    this.#loadedModules = this.#loadedModules.filter((m) => m.format === 'FW');
+    for (const listener of this.#moduleListeners) {
+      listener(this.#loadedModules);
+    }
     this.#runMode = 'idle';
     this.#paused = false;
     this.#fps = 0;
     this.#selfTestPhase = 0;
     this.#errorMessage = null;
+    this.#lastLogKey = '';
+    this.#lastLogBase = '';
+    this.#lastLogRepeat = 0;
     void this.#audio.stop();
     this.#appendLog('SYS', 'info', 'Runtime state reset.');
     this.#emitTelemetry();
@@ -7390,6 +7478,8 @@ export class EmulatorHost {
 
   stopGuestThreads(): void {
     this.#stopBackgroundPrewarm();
+    this.#clearPendingTimers();
+    this.#macrotaskQueue = [];
     this.#pendingAppletSwitch = false;
     this.#activeWebApplet = null;
     this.#overlayOpen = false;
@@ -7405,6 +7495,7 @@ export class EmulatorHost {
     this.#captureLastForeground = null;
     this.#captureLastApplication = null;
     this.#captureCallerApplet = null;
+    this.#devCapturedNsos = [];
     this.#gpu?.setPartialSlot(null, false);
     this.#gpu?.setOverlaySlot(null, false);
     this.#gpu?.resetGuestResources();
@@ -7599,7 +7690,7 @@ export class EmulatorHost {
     if (idx >= 0) {
       this.#loadedModules[idx] = info;
     } else {
-      this.#loadedModules = [info, ...this.#loadedModules];
+      this.#loadedModules = [info, ...this.#loadedModules].slice(0, 64);
     }
     for (const listener of this.#moduleListeners) {
       listener(this.#loadedModules);
@@ -7678,6 +7769,7 @@ export class EmulatorHost {
     this.#bootGeneration += 1;
     this.#terminateWorkerPool();
     this.stopGuestThreads();
+    this.#closeMacrotaskChannel();
     this.#unsubSettings?.();
     this.#unsubSettings = null;
     this.#settingsStore.destroy();
@@ -7701,5 +7793,16 @@ export class EmulatorHost {
       this.#gpu.destroy();
       this.#gpu = null;
     }
+    this.#firmwareZipBytes = null;
+    this.#preloadedFirmware = null;
+    this.#stagedNspPair = null;
+    this.#devCapturedNsos = [];
+    this.#loadedModules = [];
+    this.#logs = [];
+    this.#aotCachedEntries = [];
+    this.#saveSummaries = [];
+    this.#telemetryListeners.clear();
+    this.#logListeners.clear();
+    this.#moduleListeners.clear();
   }
 }

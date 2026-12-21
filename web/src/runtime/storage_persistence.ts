@@ -87,9 +87,14 @@ export function registerPwaServiceWorker(): void {
   if (!window.isSecureContext) {
     return;
   }
-  window.addEventListener('load', () => {
+  const register = (): void => {
     void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
       // Service worker registration is optional (e.g., blocked by private browsing settings).
     });
-  });
+  };
+  if (typeof document !== 'undefined' && document.readyState === 'complete') {
+    register();
+  } else {
+    window.addEventListener('load', register, { once: true });
+  }
 }

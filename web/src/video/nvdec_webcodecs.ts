@@ -890,5 +890,8 @@ export class NvdecWebCodecsBridge {
     }
     this.#decoders.clear();
     this.#readbackCanvas = null;
+    this.#nv12RawScratch = new Uint8Array(0);
+    this.#nv12LumaScratch = new Uint8Array(0);
+    this.#nv12ChromaScratch = new Uint8Array(0);
   }
 }

@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/gpu_cmd.test.mjs tests/nvdec_webcodecs.test.mjs tests/key_vault.test.mjs tests/save_store.test.mjs tests/save_archive.test.mjs tests/system_settings.test.mjs tests/title_library.test.mjs tests/webgl2_backend.test.mjs tests/compat_db.test.mjs tests/tab_lock.test.mjs"
+    "test": "node --test tests/gpu_cmd.test.mjs tests/nvdec_webcodecs.test.mjs tests/key_vault.test.mjs tests/save_store.test.mjs tests/save_archive.test.mjs tests/system_settings.test.mjs tests/title_library.test.mjs tests/webgl2_backend.test.mjs tests/compat_db.test.mjs tests/tab_lock.test.mjs tests/lifecycle_cleanup.test.mjs"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.58",

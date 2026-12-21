@@ -4782,11 +4782,21 @@ export class WebGl2Executor implements GpuExecutor {
     for (const slot of this.#slots.values()) {
       this.#destroySlotGlResources(gl, slot);
     }
+    if (gl && this.#copyBufferScratch) {
+      gl.deleteBuffer(this.#copyBufferScratch);
+    }
+    this.#copyBufferScratch = null;
+    this.#copyBufferScratchSize = 0;
+    this.#uploadScratch = new Uint8Array(0);
+    this.#texUploadScratch = new Uint8Array(0);
+    this.#currentGuestRam = null;
     this.#slots.clear();
     const defaultSlot = this.#createEmptySlot('default');
     this.#slots.set('default', defaultSlot);
     this.#loadSlot(defaultSlot);
     this.#foregroundSlotId = 'default';
+    this.#partialSlotId = null;
+    this.#partialVisible = false;
     this.#overlaySlotId = null;
     this.#overlayVisible = false;
     this.#activeFbo = null;
@@ -4918,6 +4928,10 @@ export class WebGl2Executor implements GpuExecutor {
     this.#videoFbo = null;
     this.#videoTempTex = null;
     this.#enabledAttribs.clear();
+    this.#uploadScratch = new Uint8Array(0);
+    this.#texUploadScratch = new Uint8Array(0);
+    this.#currentGuestRam = null;
+    this.#bcnEncoder = null;
     this.#gl = null;
   }
 }

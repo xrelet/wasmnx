@@ -1161,6 +1161,9 @@ export class WebGpuExecutor implements GpuExecutor {
   #maxTextureDim3D = 2048;
   #maxTextureArrayLayers = 256;
   #deviceLost = false;
+  #ownsDevice = false;
+  #errorListenerDevice: GPUDevice | null = null;
+  #uncapturedErrorHandler: ((event: Event) => void) | null = null;
   #currentGuestRam: Uint8Array | null = null;
   #streamSeq = 0;
   #lastError: string | null = null;
@@ -1368,6 +1371,13 @@ export class WebGpuExecutor implements GpuExecutor {
 
     const ctx = this.#canvas.getContext('webgpu');
     if (!ctx) {
+      if (typeof device.destroy === 'function') {
+        try {
+          device.destroy();
+        } catch {
+          // Ignore cleanup errors on failed canvas context acquisition.
+        }
+      }
       this.#lastError = 'Failed to acquire WebGPU canvas context.';
       throw new Error(this.#lastError);
     }
@@ -1385,7 +1395,24 @@ export class WebGpuExecutor implements GpuExecutor {
     );
     const desc = parts.length > 0 ? parts.join(' / ') : 'WebGPU Adapter';
 
-    return this.initializeWithDevice(device, ctx, canvasFormat, desc);
+    const stats = this.initializeWithDevice(device, ctx, canvasFormat, desc);
+    this.#ownsDevice = true;
+    return stats;
+  }
+
+  #detachErrorListener(): void {
+    if (
+      this.#errorListenerDevice &&
+      this.#uncapturedErrorHandler &&
+      typeof this.#errorListenerDevice.removeEventListener === 'function'
+    ) {
+      this.#errorListenerDevice.removeEventListener(
+        'uncapturederror',
+        this.#uncapturedErrorHandler,
+      );
+    }
+    this.#errorListenerDevice = null;
+    this.#uncapturedErrorHandler = null;
   }
 
   initializeWithDevice(
@@ -1394,21 +1421,27 @@ export class WebGpuExecutor implements GpuExecutor {
     canvasFormat: GPUTextureFormat = 'bgra8unorm',
     adapterDescription = 'WebGPU Device',
   ): GpuExecutorStats {
+    this.#detachErrorListener();
+    this.#ownsDevice = false;
     if (device.lost && typeof device.lost.then === 'function') {
       device.lost.then((info) => {
         if (this.#device === device) {
           this.#deviceLost = true;
           this.#device = null;
+          this.#ownsDevice = false;
         }
         this.#reportError(`WebGPU device lost: ${info.message || info.reason}`);
       });
     }
     if (typeof device.addEventListener === 'function') {
-      device.addEventListener('uncapturederror', (event) => {
+      const handler = (event: Event): void => {
         const errEvent = event as GPUUncapturedErrorEvent;
         const msg = errEvent.error?.message ?? String(errEvent.error ?? 'Unknown WebGPU error');
         this.#reportError(msg);
-      });
+      };
+      this.#errorListenerDevice = device;
+      this.#uncapturedErrorHandler = handler;
+      device.addEventListener('uncapturederror', handler);
     }
 
     this.#device = device;
@@ -1828,6 +1861,10 @@ export class WebGpuExecutor implements GpuExecutor {
       this.#endActiveRenderPass();
       this.#flushDeferredDestroys();
       this.#saveActiveSlot();
+      this.#deferredUploadCopies.length = 0;
+      this.#activeEncoderUsesStaging = false;
+      this.#bufferUploadStagingCursor = 0;
+      this.#encoderTouchedPools.clear();
     }
     const slot = this.#slots.get(slotId);
     if (slot) {
@@ -1900,6 +1937,23 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#slots.clear();
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
+    this.#copyBufferScratch?.destroy();
+    this.#copyBufferScratch = null;
+    this.#copyBufferScratchCapacity = 0;
+    for (const entry of this.#rwStorageScratch.values()) {
+      entry.buffer.destroy();
+    }
+    this.#rwStorageScratch.clear();
+    this.#captureTargetTex?.destroy();
+    this.#captureTargetTex = null;
+    this.#captureTargetWidth = 0;
+    this.#captureTargetHeight = 0;
+    this.#uploadScratch = new Uint8Array(0);
+    this.#texUploadScratch = new Uint8Array(0);
+    this.#deferredUploadCopies.length = 0;
+    this.#activeEncoderUsesStaging = false;
+    this.#encoderTouchedPools.clear();
+    this.#currentGuestRam = null;
     const defaultSlot = this.#createEmptySlot('default');
     this.#slots.set('default', defaultSlot);
     this.#loadSlot(defaultSlot);
@@ -4306,6 +4360,12 @@ export class WebGpuExecutor implements GpuExecutor {
       streamToSlot,
       dummyVertexSlot,
     };
+    if (this.#renderPipelines.size >= 4096) {
+      const oldestKey = this.#renderPipelines.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#renderPipelines.delete(oldestKey);
+      }
+    }
     this.#renderPipelines.set(key, entry);
     return entry;
   }
@@ -5454,6 +5514,12 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         layout: 'auto',
         compute: { module: cs.module, entryPoint: 'main' },
       });
+      if (this.#computePipelines.size >= 1024) {
+        const oldestKey = this.#computePipelines.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.#computePipelines.delete(oldestKey);
+        }
+      }
       this.#computePipelines.set(cpKey, pipeline);
     }
 
@@ -6177,6 +6243,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
   }
 
   destroy(): void {
+    this.#detachErrorListener();
     this.#endActiveRenderPass();
     this.#flushDeferredDestroys();
     this.#saveActiveSlot();
@@ -6239,12 +6306,37 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     this.#blitPipeline = null;
     this.#blitAlphaPipeline = null;
     this.#captureBlitPipeline = null;
+    this.#blitSampler = null;
+    this.#defaultSampler = null;
+    this.#dummyComparisonSampler = null;
+    this.#videoBlitModule = null;
     this.#dummyNoopFragmentModule = null;
     this.#depthResolveModule = null;
     this.#depthResolvePipeline = null;
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
     this.#videoBlitPipelines.clear();
+    this.#uploadScratch = new Uint8Array(0);
+    this.#texUploadScratch = new Uint8Array(0);
+    this.#currentGuestRam = null;
+    this.#bcnEncoder = null;
     this.#selfTestInitialized = false;
+    if (this.#context && typeof this.#context.unconfigure === 'function') {
+      try {
+        this.#context.unconfigure();
+      } catch {
+        // Ignore unconfigure errors on detached canvases.
+      }
+    }
+    if (this.#ownsDevice && this.#device && typeof this.#device.destroy === 'function') {
+      try {
+        this.#device.destroy();
+      } catch {
+        // Ignore device destroy errors if already lost.
+      }
+    }
+    this.#device = null;
+    this.#context = null;
+    this.#ownsDevice = false;
   }
 }
