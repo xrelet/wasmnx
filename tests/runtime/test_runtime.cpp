@@ -4170,6 +4170,164 @@ void TestHidNpadConditionAndRoDynamicLoader() {
     std::printf("  PASS\n");
 }
 
+void TestViSharedSurfacesAndSystemBufferSharing() {
+    std::printf("[Test 16] VI Shared Surfaces (8225, 8250..8258), AM SystemBufferSharing (41..43, 20..27), nvmap...\n");
+
+    // 1. Verify Application profile returns kNotSupported for ISelfController::IsSystemBufferSharingEnabled (cmd 41)
+    {
+        GuestMemory app_mem(32ULL * 1024 * 1024);
+        HorizonKernel app_kernel(app_mem, 0x01009AA000FAA000ULL);
+        HorizonServices app_services(app_kernel, ServiceProfile::Application);
+        Handle th = kInvalidHandle;
+        CHECK(app_kernel.CreateThread(abi::kCodeRegionBase, 0, abi::kStackRegionBase + 0x10000, 44, 0, th).IsSuccess());
+        abi::CpuContext* actx = app_mem.GetCpuContext(0);
+        VAddr app_heap = 0;
+        CHECK(app_mem.SetHeapSize(0x200000ULL, app_heap).IsSuccess());
+        Handle sm_h = ConnectSm(app_kernel, actx);
+        Handle oe_h = GetService(app_kernel, actx, sm_h, "appletOE");
+        ParsedIpcResponse resp{};
+        CHECK(SendIpc(app_kernel, actx, oe_h, IpcRequestBuilder().SetCommand(0).SetSendPid(true).Push<u64>(0)
+                          .AddCopyHandle(kCurrentProcessHandle), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle proxy_h = resp.move_handles[0];
+        CHECK(SendIpc(app_kernel, actx, proxy_h, IpcRequestBuilder().SetCommand(1), resp));
+        Handle self_h = resp.move_handles[0];
+        CHECK(SendIpc(app_kernel, actx, self_h, IpcRequestBuilder().SetCommand(41), resp));
+        CHECK(resp.result == am_result::kNotSupported);
+    }
+
+    // 2. Verify SystemApplet profile enables System Buffer Sharing end-to-end
+    GuestMemory mem(64ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100000000001007ULL);
+    HorizonServices services(kernel, ServiceProfile::SystemApplet);
+    Handle th = kInvalidHandle;
+    CHECK(kernel.CreateThread(abi::kCodeRegionBase, 0, abi::kStackRegionBase + 0x10000, 44, 0, th).IsSuccess());
+    abi::CpuContext* ctx = mem.GetCpuContext(0);
+    VAddr heap_base = 0;
+    CHECK(mem.SetHeapSize(0x400000ULL, heap_base).IsSuccess());
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    Handle ae_h = GetService(kernel, ctx, sm_h, "appletAE");
+    Handle vis_h = GetService(kernel, ctx, sm_h, "vi:s");
+    ParsedIpcResponse resp{};
+
+    CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(201).SetSendPid(true).Push<u64>(0), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle lib_proxy = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(1), resp));
+    Handle self_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(4), resp));
+    Handle disp_h = resp.move_handles[0];
+
+    // ISelfController cmds 41, 42, 43
+    CHECK(SendIpc(kernel, ctx, self_h, IpcRequestBuilder().SetCommand(41), resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, self_h, IpcRequestBuilder().SetCommand(42), resp));
+    u64 buf_id = 0, layer_id = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, buf_id) && resp.ReadOut(8, layer_id));
+    CHECK(buf_id == 1 && layer_id == 1);
+    CHECK(SendIpc(kernel, ctx, self_h, IpcRequestBuilder().SetCommand(43), resp));
+    u64 buf_id2 = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, buf_id2) && buf_id2 == buf_id);
+
+    // vi:s -> IApplicationDisplayService -> ISystemDisplayService
+    CHECK(SendIpc(kernel, ctx, vis_h, IpcRequestBuilder().SetCommand(1).Push<u32>(0), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle app_disp = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, app_disp, IpcRequestBuilder().SetCommand(101), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle sys_disp = resp.move_handles[0];
+
+    // Cmd 8225 GetSharedBufferMemoryHandleId -> nvmap_id, size, 0x188B SharedMemoryPoolLayout
+    const VAddr layout_va = heap_base + 0x10000;
+    CHECK(SendIpc(kernel, ctx, sys_disp,
+                  IpcRequestBuilder().SetCommand(8225).SetSendPid(true)
+                      .Push<u64>(buf_id).Push<u64>(0x80)
+                      .AddRecvBuffer(layout_va, 0x188),
+                  resp));
+    i32 nvmap_id = 0;
+    u64 pool_sz = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, nvmap_id) && resp.ReadOut(8, pool_sz));
+    CHECK(nvmap_id > 0 && pool_sz == HorizonServices::kSharedTotalSize);
+
+    i32 num_slots = 0;
+    CHECK(mem.ReadBytes(layout_va, &num_slots, 4) && num_slots == 5);
+    u64 slot4_off = 0, slot4_sz = 0;
+    i32 slot4_w = 0, slot4_h = 0;
+    CHECK(mem.ReadBytes(layout_va + 8 + 4 * 0x18 + 0, &slot4_off, 8));
+    CHECK(mem.ReadBytes(layout_va + 8 + 4 * 0x18 + 8, &slot4_sz, 8));
+    CHECK(mem.ReadBytes(layout_va + 8 + 4 * 0x18 + 16, &slot4_w, 4));
+    CHECK(mem.ReadBytes(layout_va + 8 + 4 * 0x18 + 20, &slot4_h, 4));
+    CHECK(slot4_off == 4ULL * 0x3C0000ULL && slot4_sz == 0x3C0000ULL && slot4_w == 1280 && slot4_h == 720);
+
+    // Verify /dev/nvmap FromId + Param(Size) resolves the shared buffer
+    i32 handle_from_id = 0;
+    CHECK(services.Video().NvMap().FromId(nvmap_id, handle_from_id) == video::kNvResultSuccess);
+    i32 nvmap_sz = 0;
+    CHECK(services.Video().NvMap().Param(handle_from_id, video::NvMapHandleParam::Size, nvmap_sz) == video::kNvResultSuccess);
+    CHECK(static_cast<u64>(nvmap_sz) == pool_sz);
+
+    // Cmds 8250, 8252, 8256, 8254 (alternates slots 3 and 4), 8255, 8257, 8258, 8253, 8251
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8250).SetSendPid(true).Push<u64>(layer_id).Push<u64>(0x80), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8252).Push<u64>(layer_id), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8256).Push<u64>(layer_id), resp));
+    CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8254).Push<u64>(layer_id), resp));
+    CHECK(resp.result.IsSuccess() && resp.raw_data.size() >= 0x40);
+    i32 slots_out[4]{};
+    i64 target_slot1 = -1;
+    std::memcpy(slots_out, resp.raw_data.data() + 0x24, sizeof(slots_out));
+    CHECK(resp.ReadOut(0x38, target_slot1));
+    CHECK(slots_out[0] == 3 && slots_out[1] == 4 && slots_out[2] == -1 && target_slot1 == 3);
+
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8254).Push<u64>(layer_id), resp));
+    i64 target_slot2 = -1;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0x38, target_slot2) && target_slot2 == 4);
+
+    // Cmd 8257 FillSharedFrameBufferColor on slot 3 (red = 0xFF, green = 0x11, blue = 0x22, alpha = 0xFF)
+    VAddr dirty_va = 0;
+    u64 dirty_sz = 0;
+    services.SetHostRamDirtyCallback([&](VAddr va, u64 sz) { dirty_va = va; dirty_sz = sz; });
+    CHECK(SendIpc(kernel, ctx, sys_disp,
+                  IpcRequestBuilder().SetCommand(8257)
+                      .Push<u32>(0xFFu).Push<u32>(0x11u).Push<u32>(0x22u).Push<u32>(0xFFu)
+                      .Push<u64>(layer_id).Push<i64>(3),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(dirty_va == services.SharedBufferGuestVa() + 3ULL * 0x3C0000ULL && dirty_sz == 0x3C0000ULL);
+    u32 filled_px = 0;
+    CHECK(mem.ReadBytes(dirty_va, &filled_px, 4) && filled_px == 0xFF2211FFu);
+
+    // Cmd 8255 PresentSharedFrameBuffer & Cmd 8258 CancelSharedFrameBuffer
+    const u64 frames_before = services.QueuedFramesCount();
+    IpcRequestBuilder pres;
+    pres.SetCommand(8255);
+    for (int i = 0; i < 16; ++i) pres.Push<u32>(0);  // 0x40B fence+crop+transform+interval+pad
+    pres.Push<u64>(layer_id).Push<i64>(3);
+    CHECK(SendIpc(kernel, ctx, sys_disp, pres, resp) && resp.result.IsSuccess());
+    CHECK(services.QueuedFramesCount() == frames_before + 1);
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8258).Push<u64>(layer_id).Push<i64>(4), resp) && resp.result.IsSuccess());
+
+    // IDisplayController cmds 22, 24, 26 write Tegra block-linear swizzled capture into slots 0, 1, 2
+    std::vector<u8> cap(HorizonServices::kCaptureImageBytes, 0);
+    // Pixel (0, 0) = (0xAA, 0xBB, 0xCC, 0xFF) maps to GOB 0 offset 0 in block-linear layout
+    cap[0] = 0xAA; cap[1] = 0xBB; cap[2] = 0xCC; cap[3] = 0xFF;
+    services.SetCaptureImage(2u, cap);  // CallerApplet -> pool slot 2
+    CHECK(SendIpc(kernel, ctx, disp_h, IpcRequestBuilder().SetCommand(26), resp));
+    u8 was_written = 0;
+    i32 cap_slot = -1;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, was_written) && resp.ReadOut(4, cap_slot));
+    CHECK(was_written == 1u && cap_slot == 2);
+    u8 slot2_px[4]{};
+    CHECK(mem.ReadBytes(services.SharedBufferGuestVa() + 2ULL * 0x3C0000ULL, slot2_px, 4));
+    CHECK(slot2_px[0] == 0xAA && slot2_px[1] == 0xBB && slot2_px[2] == 0xCC && slot2_px[3] == 0xFF);
+
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8253).Push<u64>(layer_id), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, sys_disp, IpcRequestBuilder().SetCommand(8251).Push<u64>(layer_id), resp) && resp.result.IsSuccess());
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4188,6 +4346,7 @@ int main() {
     TestMultiSessionAudioOutMixer();
     TestCaptureBuffersObserverThumbnailsAndRomFsIndex();
     TestHidNpadConditionAndRoDynamicLoader();
+    TestViSharedSurfacesAndSystemBufferSharing();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

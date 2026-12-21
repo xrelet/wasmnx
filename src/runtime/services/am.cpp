@@ -547,15 +547,19 @@ public:
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             }
-            case 41:  // IsSystemBufferSharingEnabled -> return NotSupported so applets use standard ManagedDisplayLayer + NVN Window
-                return am_result::kNotSupported;
+            case 41:  // IsSystemBufferSharingEnabled -> enabled for system/library applets
+                return services_.EnsureSharedBufferSession();
             case 42: {  // GetSystemSharedLayerHandle -> (u64 buffer_id, u64 layer_id)
-                ctx.resp.Push<u64>(1);
-                ctx.resp.Push<u64>(1);
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                ctx.resp.Push<u64>(services_.SharedBufferId());
+                ctx.resp.Push<u64>(services_.SharedLayerId());
                 return svc_result::kSuccess;
             }
             case 43: {  // GetSystemSharedBufferHandle -> u64 buffer_id
-                ctx.resp.Push<u64>(1);
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                ctx.resp.Push<u64>(services_.SharedBufferId());
                 return svc_result::kSuccess;
             }
             case 44: {  // CreateManagedDisplaySeparableLayer -> u64 disp_id, u64 rec_id
@@ -694,16 +698,43 @@ public:
             case 12:  // AcquireLastForegroundCaptureBuffer
             case 14:  // AcquireCallerAppletCaptureBuffer
                 return am_result::kNotSupported;
-            case 22:  // AcquireLastApplicationCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
-            case 24:  // AcquireLastForegroundCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
-            case 26:  // AcquireCallerAppletCaptureSharedBuffer -> (bool was_written, s32 layer_idx)
-                ctx.resp.Push<u8>(1);
+            case 22: {  // AcquireLastApplicationCaptureSharedBuffer -> (bool was_written, s32 slot_idx=0)
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                const bool written = services_.WriteSharedCaptureSlot(0u, 1u, 0u);
+                ctx.resp.Push<u8>(written ? 1u : 0u);
                 ctx.resp.PushZero(3);
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
-            case 20:  // ClearCaptureBuffer
-                services_.ClearCaptureImages();
+            }
+            case 24: {  // AcquireLastForegroundCaptureSharedBuffer -> (bool was_written, s32 slot_idx=1)
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                const bool written = services_.WriteSharedCaptureSlot(1u, 0u, 1u);
+                ctx.resp.Push<u8>(written ? 1u : 0u);
+                ctx.resp.PushZero(3);
+                ctx.resp.Push<i32>(1);
                 return svc_result::kSuccess;
+            }
+            case 26: {  // AcquireCallerAppletCaptureSharedBuffer -> (bool was_written, s32 slot_idx=2)
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                const bool written = services_.WriteSharedCaptureSlot(2u, 2u, 0u);
+                ctx.resp.Push<u8>(written ? 1u : 0u);
+                ctx.resp.PushZero(3);
+                ctx.resp.Push<i32>(2);
+                return svc_result::kSuccess;
+            }
+            case 20: {  // ClearCaptureBuffer(bool unk0 @ 0, i32 slot_idx @ 4, u32 rgba_color @ 8)
+                const i32 slot_idx = ctx.req.ReadArgOr<i32>(4, -1);
+                const u32 rgba_color = ctx.req.ReadArgOr<u32>(8, 0u);
+                if (services_.SharedBufferEnabled() && slot_idx >= 0 && slot_idx < 3) {
+                    services_.FillSharedBufferSlotColor(slot_idx, rgba_color);
+                } else {
+                    services_.ClearCaptureImages();
+                }
+                return svc_result::kSuccess;
+            }
             case 8:   // TakeScreenShotOfOwnLayer
             case 11:  // ReleaseLastApplicationCaptureBuffer
             case 13:  // ReleaseLastForegroundCaptureBuffer

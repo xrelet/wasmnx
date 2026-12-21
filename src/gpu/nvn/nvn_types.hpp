@@ -510,18 +510,20 @@ inline constexpr u64 kDevDepthMode    = 0x04;
 inline constexpr u64 kDevFlags        = 0x08;
 
 // NVNmemoryPoolBuilder (64B opaque)
-inline constexpr u64 kPoolBuilderFlags   = 0x04;
-inline constexpr u64 kPoolBuilderDevice  = 0x08;
-inline constexpr u64 kPoolBuilderStorage = 0x10;
-inline constexpr u64 kPoolBuilderSize    = 0x18;
+inline constexpr u64 kPoolBuilderFlags        = 0x04;
+inline constexpr u64 kPoolBuilderDevice       = 0x08;
+inline constexpr u64 kPoolBuilderStorage      = 0x10;
+inline constexpr u64 kPoolBuilderSize         = 0x18;
+inline constexpr u64 kPoolBuilderNativeHandle = 0x20;
 // NVNmemoryPool (0x100B opaque)
-inline constexpr u64 kPoolType       = 0x00;
-inline constexpr u64 kPoolDevice     = 0x08;
-inline constexpr u64 kPoolFlags      = 0x10;
-inline constexpr u64 kPoolGpuAddr    = 0x18;
-inline constexpr u64 kPoolStorage    = 0x30;
-inline constexpr u64 kPoolSize       = 0x38;
-inline constexpr u64 kPoolHostId     = 0x40;
+inline constexpr u64 kPoolType         = 0x00;
+inline constexpr u64 kPoolDevice       = 0x08;
+inline constexpr u64 kPoolFlags        = 0x10;
+inline constexpr u64 kPoolGpuAddr      = 0x18;
+inline constexpr u64 kPoolStorage      = 0x30;
+inline constexpr u64 kPoolSize         = 0x38;
+inline constexpr u64 kPoolHostId       = 0x40;
+inline constexpr u64 kPoolNativeHandle = 0x58;
 
 // NVNbufferBuilder (64B opaque)
 inline constexpr u64 kBufBuilderDevice = 0x00;

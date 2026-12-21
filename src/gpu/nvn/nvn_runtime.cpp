@@ -135,6 +135,7 @@ void NvnRuntime::MarkRangeDirtyFromHost(VAddr guest_va, u64 size) {
             tex.host_video_owned = false;
             tex.gpu_rendered = false;
             tex.dirty_from_uncached_bind = false;
+            tex.last_upload_hash = 0;
             tex.dirty_upload = true;
         }
     }
@@ -343,11 +344,27 @@ void NvnRuntime::MemoryPoolBuilderSetDefaults(const GuestMemCallbacks& mem, VAdd
     mem.Write<i32>(builder + nvn_off::kPoolBuilderFlags, kNvnPoolCpuNoAccess | kNvnPoolGpuCached);
     mem.Write<u64>(builder + nvn_off::kPoolBuilderStorage, 0);
     mem.Write<u64>(builder + nvn_off::kPoolBuilderSize, 0);
+    mem.Write<u32>(builder + nvn_off::kPoolBuilderNativeHandle, 0);
 }
 
 void NvnRuntime::MemoryPoolBuilderSetStorage(const GuestMemCallbacks& mem, VAddr builder, VAddr memory, u64 size) {
     mem.Write<u64>(builder + nvn_off::kPoolBuilderStorage, memory);
     mem.Write<u64>(builder + nvn_off::kPoolBuilderSize, size);
+    mem.Write<u32>(builder + nvn_off::kPoolBuilderNativeHandle, 0);
+}
+
+void NvnRuntime::MemoryPoolBuilderSetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr builder, u32 handle) {
+    mem.Write<u64>(builder + nvn_off::kPoolBuilderStorage, 0);
+    mem.Write<u64>(builder + nvn_off::kPoolBuilderSize, 0);
+    mem.Write<u32>(builder + nvn_off::kPoolBuilderNativeHandle, handle);
+}
+
+u32 NvnRuntime::MemoryPoolBuilderGetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr builder) {
+    return mem.Read<u32>(builder + nvn_off::kPoolBuilderNativeHandle);
+}
+
+u32 NvnRuntime::MemoryPoolGetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr pool) {
+    return mem.Read<u32>(pool + nvn_off::kPoolNativeHandle);
 }
 
 void NvnRuntime::MemoryPoolBuilderSetFlags(const GuestMemCallbacks& mem, VAddr builder, i32 flags) {
@@ -372,9 +389,22 @@ i32 NvnRuntime::MemoryPoolBuilderGetFlags(const GuestMemCallbacks& mem, VAddr bu
 
 i32 NvnRuntime::MemoryPoolInitialize(const GuestMemCallbacks& mem, VAddr pool, VAddr builder) {
     const i32 flags = NormalizePoolFlags(mem.Read<i32>(builder + nvn_off::kPoolBuilderFlags));
-    const VAddr storage = mem.Read<u64>(builder + nvn_off::kPoolBuilderStorage);
-    const u64 size = mem.Read<u64>(builder + nvn_off::kPoolBuilderSize);
+    VAddr storage = mem.Read<u64>(builder + nvn_off::kPoolBuilderStorage);
+    u64 size = mem.Read<u64>(builder + nvn_off::kPoolBuilderSize);
+    const u32 native_handle = mem.Read<u32>(builder + nvn_off::kPoolBuilderNativeHandle);
     const VAddr device = mem.Read<u64>(builder + nvn_off::kPoolBuilderDevice);
+
+    bool is_shared = false;
+    if (native_handle != 0 && storage == 0 && resolve_nvmap_cb_) {
+        VAddr resolved_va = 0;
+        u64 resolved_sz = 0;
+        if (resolve_nvmap_cb_(native_handle, resolved_va, resolved_sz) &&
+            resolved_va != 0 && resolved_sz != 0) {
+            storage = resolved_va;
+            size = resolved_sz;
+            is_shared = true;
+        }
+    }
 
     mem.WriteZeroes(pool, 0x100);
 
@@ -383,6 +413,7 @@ i32 NvnRuntime::MemoryPoolInitialize(const GuestMemCallbacks& mem, VAddr pool, V
     info.guest_pool_obj = pool;
     info.size = size;
     info.flags = flags;
+    info.is_shared_buffer = is_shared;
 
     if (flags & kNvnPoolVirtual) {
         if (storage != 0 || size == 0 || (size & 0xFFFFULL) != 0) return 0;
@@ -419,6 +450,9 @@ i32 NvnRuntime::MemoryPoolInitialize(const GuestMemCallbacks& mem, VAddr pool, V
     mem.Write<u64>(pool + nvn_off::kPoolGpuAddr, info.gpu_va);
     mem.Write<u64>(pool + nvn_off::kPoolSize, size);
     mem.Write<u32>(pool + nvn_off::kPoolHostId, info.pool_id);
+    if (native_handle != 0) {
+        mem.Write<u32>(pool + nvn_off::kPoolNativeHandle, native_handle);
+    }
 
     pools_[info.pool_id] = info;
     const PAddr initial_ram_off =
@@ -862,6 +896,9 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
         info.swizzle[i] = static_cast<u8>(mem.Read<i32>(builder + nvn_off::kTexBuilderSwizzle + i * 4));
     }
 
+    const bool from_shared_pool =
+        (pool_id != 0 && pools_.count(pool_id) != 0 && pools_.at(pool_id).is_shared_buffer);
+
     // Copy packaged data if provided
     const VAddr pkg = mem.Read<u64>(builder + nvn_off::kTexBuilderPkgData);
     if (pkg != 0 && cpu_va != 0 && storage_size > 0) {
@@ -870,9 +907,11 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
             mem.WriteBytes(cpu_va, tmp.data(), tmp.size());
             info.dirty_upload = true;
         }
-    } else if (cpu_va != 0 && storage_size > 0 && (flags & kNvnTexFlagDisplay) == 0) {
-        // Pre-populated memory pools (e.g. BNTX archives in CPU_NO_ACCESS | GPU_CACHED pools
-        // used by qlaunch and nn::gfx titles) already hold swizzled texels in unified RAM.
+    } else if (cpu_va != 0 && storage_size > 0 &&
+               (from_shared_pool || (flags & kNvnTexFlagDisplay) == 0)) {
+        // Pre-populated memory pools (e.g. BNTX archives and VI shared-buffer capture slots)
+        // already hold swizzled texels in unified RAM. Presentation slots are cleared when
+        // bound as render targets in SetRenderTargets.
         info.dirty_upload = true;
         info.initial_pool_upload = true;
     }
@@ -3478,6 +3517,24 @@ i32 NvnRuntime::WindowAcquireTexture(const GuestMemCallbacks& mem, VAddr window,
         idx = w->acquire_cursor % w->num_active_textures;
         w->acquire_cursor = (w->acquire_cursor + 1) % w->num_active_textures;
     }
+    // System Buffer Sharing SharedNativeWindow ("_wnd" at +0x00 and "_bfr" at +0x180):
+    // map pending shared pool slot at +0x158 through slot_map[16] at +0x118, then reset
+    // +0x158 to -1 and zero the 0x24-byte fence at +0x15C so the next AcquireSharedFrameBuffer
+    // assertion (*(i32*)(nw + 0x158) < 0) succeeds.
+    if (w && w->native_window != 0 &&
+        mem.Read<u32>(w->native_window + 0x00) == 0x5F776E64u &&
+        mem.Read<u32>(w->native_window + 0x180) == 0x5F626672u) {
+        const i32 pending = mem.Read<i32>(w->native_window + 0x158);
+        if (pending >= 0 && pending < 16) {
+            const i32 mapped = mem.Read<i32>(
+                w->native_window + 0x118 + static_cast<u64>(pending) * 4ULL);
+            if (mapped >= 0 && mapped < w->num_textures) {
+                idx = mapped;
+            }
+            mem.Write<i32>(w->native_window + 0x158, -1);
+            mem.WriteZeroes(w->native_window + 0x15C, 0x24);
+        }
+    }
     if (sync != 0) {
         mem.Write<i32>(sync + nvn_off::kSyncType, 1);  // Signaled immediately
     }
@@ -3521,6 +3578,32 @@ i32 NvnRuntime::SyncInitialize(const GuestMemCallbacks& mem, VAddr sync, VAddr d
     mem.Write<u32>(sync + nvn_off::kSyncQueue, 0);
     mem.Write<u32>(sync + nvn_off::kSyncValLo, 0);
     mem.Write<u64>(sync + nvn_off::kSyncValue, 0);
+    return 1;
+}
+
+i32 NvnRuntime::SyncInitializeFromNvRmSyncNVX(const GuestMemCallbacks& mem, VAddr sync, VAddr device, VAddr) {
+    const u32 sync_id = next_sync_id_++;
+    mem.WriteZeroes(sync, 0x40);
+    mem.Write<u64>(sync + nvn_off::kSyncDevice, device);
+    mem.Write<i32>(sync + nvn_off::kSyncType, 5);  // Signaled NvRmSync
+    mem.Write<u32>(sync + nvn_off::kSyncHostId, sync_id);
+    return 1;
+}
+
+VAddr NvnRuntime::SyncGetNvRmSyncNVX(const GuestMemCallbacks&, VAddr) {
+    return 0;
+}
+
+i32 NvnRuntime::SyncGetSyncpointsCountNVX(const GuestMemCallbacks& mem, VAddr, VAddr out_count) {
+    if (out_count != 0) mem.Write<i32>(out_count, 0);
+    return 1;
+}
+
+i32 NvnRuntime::SyncGetSyncpointsNVX(const GuestMemCallbacks&, VAddr, VAddr, i32) {
+    return 1;
+}
+
+i32 NvnRuntime::SyncSetSyncpointsNVX(const GuestMemCallbacks&, VAddr, VAddr, i32) {
     return 1;
 }
 

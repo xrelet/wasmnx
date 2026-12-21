@@ -437,6 +437,16 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
         return tex_id;
     });
 
+    gpu_.Runtime().SetResolveNvMapCallback([this](u32 handle, VAddr& out_va, u64& out_size) -> bool {
+        video::NvMapEntry entry{};
+        if (!services_.Video().NvMap().GetEntry(static_cast<i32>(handle), entry) || !entry.allocated) {
+            return false;
+        }
+        out_va = entry.guest_va;
+        out_size = entry.size;
+        return out_va != 0 && out_size != 0;
+    });
+
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
     services_.SetRoModuleCallbacks(
         [this](runtime::HorizonServices::DynamicNroModuleInfo&& info) {

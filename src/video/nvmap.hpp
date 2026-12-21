@@ -163,6 +163,7 @@ public:
     u32 HandleIoctl(u32 ioctl_cmd, u8* args, std::size_t args_size);
 
     // Direct C++ helpers (also used by Host1x channel MapCommandBuffer / Submit & unit tests)
+    i32 RegisterPreallocatedBuffer(VAddr guest_va, u32 size, u32 align = 0x10000u);
     u32 Create(u32 size, i32& out_handle);
     u32 FromId(i32 id, i32& out_handle);
     u32 Alloc(i32 handle, i32 heap_mask, i32 flags, i32 align, i64 kind, VAddr address);

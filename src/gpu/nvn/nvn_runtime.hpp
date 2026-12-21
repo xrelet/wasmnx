@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -97,6 +98,7 @@ struct NvnPoolInfo {
     u64 size = 0;
     i32 flags = 0;
     bool is_virtual = false;
+    bool is_shared_buffer = false;
     bool cpu_mapped = false;
     bool phys_contiguous = false;
     struct DirtyRange { u64 offset; u64 size; };
@@ -360,6 +362,9 @@ public:
     void MemoryPoolBuilderSetDevice(const GuestMemCallbacks& mem, VAddr builder, VAddr device);
     void MemoryPoolBuilderSetDefaults(const GuestMemCallbacks& mem, VAddr builder);
     void MemoryPoolBuilderSetStorage(const GuestMemCallbacks& mem, VAddr builder, VAddr memory, u64 size);
+    void MemoryPoolBuilderSetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr builder, u32 handle);
+    u32  MemoryPoolBuilderGetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr builder);
+    u32  MemoryPoolGetNativeHandleNVX(const GuestMemCallbacks& mem, VAddr pool);
     void MemoryPoolBuilderSetFlags(const GuestMemCallbacks& mem, VAddr builder, i32 flags);
     VAddr MemoryPoolBuilderGetDevice(const GuestMemCallbacks& mem, VAddr builder);
     VAddr MemoryPoolBuilderGetMemory(const GuestMemCallbacks& mem, VAddr builder);
@@ -633,8 +638,17 @@ public:
 
     // ---- Sync & Event ----
     i32   SyncInitialize(const GuestMemCallbacks& mem, VAddr sync, VAddr device);
+    i32   SyncInitializeFromNvRmSyncNVX(const GuestMemCallbacks& mem, VAddr sync, VAddr device, VAddr nvrm_sync);
+    VAddr SyncGetNvRmSyncNVX(const GuestMemCallbacks& mem, VAddr sync);
+    i32   SyncGetSyncpointsCountNVX(const GuestMemCallbacks& mem, VAddr sync, VAddr out_count);
+    i32   SyncGetSyncpointsNVX(const GuestMemCallbacks& mem, VAddr sync, VAddr out_syncpoints, i32 count);
+    i32   SyncSetSyncpointsNVX(const GuestMemCallbacks& mem, VAddr sync, VAddr syncpoints, i32 count);
     void  SyncFinalize(const GuestMemCallbacks& mem, VAddr sync);
     i32   SyncWait(const GuestMemCallbacks& mem, VAddr sync, u64 timeout_ns);
+
+    // Optional /dev/nvmap native handle resolver for NVX system buffer sharing
+    using ResolveNvMapCallback = std::function<bool(u32 handle, VAddr& out_va, u64& out_size)>;
+    void SetResolveNvMapCallback(ResolveNvMapCallback cb) { resolve_nvmap_cb_ = std::move(cb); }
 
     void  EventBuilderSetDefaults(const GuestMemCallbacks& mem, VAddr builder);
     void  EventBuilderSetStorage(const GuestMemCallbacks& mem, VAddr builder, VAddr pool, u64 offset);
@@ -743,6 +757,7 @@ private:
     std::unordered_map<u32, CompiledWgslShader> compiled_shaders_;
     std::unordered_map<u32, VertexShaderSource> vs_sources_;
     std::unordered_map<u32, u32> vs_neg_y_variants_;
+    ResolveNvMapCallback resolve_nvmap_cb_;
 };
 
 }  // namespace wasmnx::gpu

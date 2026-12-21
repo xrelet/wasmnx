@@ -366,14 +366,39 @@ public:
     static constexpr std::size_t kCaptureImageBytes = 1280u * 720u * 4u;
     void SetCaptureImage(u32 kind, std::span<const u8> rgba) {
         if (kind >= 3u) return;
-        std::lock_guard lock(applet_mutex_);
-        if (rgba.empty()) {
-            capture_images_[kind].clear();
-            return;
+        {
+            std::lock_guard lock(applet_mutex_);
+            if (rgba.empty()) {
+                capture_images_[kind].clear();
+            } else {
+                const std::size_t take = std::min(rgba.size(), kCaptureImageBytes);
+                capture_images_[kind].assign(rgba.data(), rgba.data() + take);
+            }
         }
-        const std::size_t take = std::min(rgba.size(), kCaptureImageBytes);
-        capture_images_[kind].assign(rgba.data(), rgba.data() + take);
+        RefreshSharedCaptureSlotForKind(kind);
     }
+
+    // VI System Buffer Sharing & Shared Surfaces (ISystemDisplayService 8225, 8250..8258 + ISelfController 41..43)
+    static constexpr u32 kSharedSlotWidth = 1280u;
+    static constexpr u32 kSharedSlotHeight = 720u;
+    static constexpr u32 kSharedSlotAlignedHeight = 768u;
+    static constexpr u32 kSharedSlotSize = kSharedSlotWidth * kSharedSlotAlignedHeight * 4u;  // 0x3C0000 (3.75 MiB)
+    static constexpr u32 kSharedCaptureSlotCount = 3u;  // 0=LastApp, 1=LastFg, 2=CallerApplet
+    static constexpr u32 kSharedPresentSlotCount = 2u;  // 3, 4 = presentation double-buffer
+    static constexpr u32 kSharedTotalSlots = kSharedCaptureSlotCount + kSharedPresentSlotCount;
+    static constexpr u32 kSharedTotalSize = kSharedTotalSlots * kSharedSlotSize;  // 0x12C0000 (18.75 MiB)
+
+    Result EnsureSharedBufferSession();
+    bool SharedBufferEnabled() const;
+    u64 SharedBufferId() const;
+    u64 SharedLayerId() const;
+    i32 SharedBufferNvMapId() const;
+    VAddr SharedBufferGuestVa() const;
+    i64 AcquireNextSharedPresentSlot();
+    KEventPair& SharedBufferAcquirableEvent();
+    bool WriteSharedCaptureSlot(u32 pool_slot, u32 primary_kind, u32 fallback_kind);
+    bool FillSharedBufferSlotColor(i64 slot_index, u32 rgba32);
+    void RefreshSharedCaptureSlotForKind(u32 capture_kind);
     std::vector<u8> CopyCaptureImage(u32 kind) const {
         if (kind >= 3u) return {};
         std::lock_guard lock(applet_mutex_);
@@ -832,6 +857,18 @@ private:
     KEventPair buffer_free_event_;
     std::vector<std::function<void()>> vsync_hooks_;
     std::atomic<u64> queued_frames_{0};
+
+    struct SharedBufferSessionState {
+        bool enabled = false;
+        u64 buffer_id = 1;
+        u64 layer_id = 1;
+        VAddr guest_va = 0;
+        i32 nvmap_id = 0;
+        u32 next_present_idx = 0;
+        KEventPair acquirable_event;
+    };
+    mutable std::mutex shared_buf_mutex_;
+    SharedBufferSessionState shared_buf_;
 
     AudioRingBuffer audio_ring_;
     std::atomic<u32> host_audio_buffered_frames_{0};

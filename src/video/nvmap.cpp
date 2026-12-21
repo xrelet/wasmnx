@@ -107,6 +107,24 @@ bool DeviceMemoryMapper::WriteDeviceBytes(u64 device_addr, const void* src, std:
 // ============================================================================
 NvMapManager::NvMapManager(DeviceMemoryMapper& mapper) : mapper_(mapper) {}
 
+i32 NvMapManager::RegisterPreallocatedBuffer(VAddr guest_va, u32 size, u32 align) {
+    if (guest_va == 0 || size == 0) return 0;
+    std::lock_guard lock(mutex_);
+    const u32 aligned = AlignUpU32(size, kPageSize);
+    const i32 handle = next_handle_++;
+    NvMapEntry entry{};
+    entry.handle = handle;
+    entry.id = handle;
+    entry.guest_va = guest_va;
+    entry.size = aligned;
+    entry.align = std::max(align, kPageSize);
+    entry.kind = 0xFEu;  // Generic_16BX2 (Tegra block-linear)
+    entry.refcount = 2;  // System-pinned so guest Free() never removes the shared buffer
+    entry.allocated = true;
+    entries_[handle] = entry;
+    return handle;
+}
+
 u32 NvMapManager::Create(u32 size, i32& out_handle) {
     if (size == 0) {
         out_handle = 0;

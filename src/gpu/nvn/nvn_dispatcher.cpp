@@ -578,6 +578,16 @@ void NvnDispatcher::RegisterAllExports() {
         }
     }
 
+    // Register private NVX extensions AFTER the 535-entry canonical table so existing hook IDs never shift.
+    NVN_FN("nvnMemoryPoolBuilderSetNativeHandleNVX", MemoryPoolBuilderSetNativeHandleNVX);
+    NVN_FN("nvnMemoryPoolBuilderGetNativeHandleNVX", MemoryPoolBuilderGetNativeHandleNVX);
+    NVN_FN("nvnMemoryPoolGetNativeHandleNVX", MemoryPoolGetNativeHandleNVX);
+    NVN_FN("nvnSyncInitializeFromNvRmSyncNVX", SyncInitializeFromNvRmSyncNVX);
+    NVN_FN("nvnSyncGetNvRmSyncNVX", SyncGetNvRmSyncNVX);
+    NVN_FN("nvnSyncGetSyncpointsCountNVX", SyncGetSyncpointsCountNVX);
+    NVN_FN("nvnSyncGetSyncpointsNVX", SyncGetSyncpointsNVX);
+    NVN_FN("nvnSyncSetSyncpointsNVX", SyncSetSyncpointsNVX);
+
 #undef NVN_CUSTOM
 #undef NVN_FIELD
 #undef NVN_RET1

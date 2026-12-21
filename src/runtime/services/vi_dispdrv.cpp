@@ -331,8 +331,85 @@ struct ViDisplayModeInfo {
 };
 static_assert(sizeof(ViDisplayModeInfo) == 0x10);
 
+struct SharedMemorySlot {
+    u64 buffer_offset = 0;
+    u64 size = 0;
+    i32 width = 0;
+    i32 height = 0;
+};
+static_assert(sizeof(SharedMemorySlot) == 0x18);
+
+struct SharedMemoryPoolLayout {
+    i32 num_slots = 0;
+    u32 pad = 0;
+    std::array<SharedMemorySlot, 16> slots{};
+};
+static_assert(sizeof(SharedMemoryPoolLayout) == 0x188);
+
+struct SharedNvFence {
+    i32 id = -1;
+    u32 value = 0;
+};
+static_assert(sizeof(SharedNvFence) == 0x08);
+
+struct SharedAndroidFence {
+    u32 num_fences = 0;
+    std::array<SharedNvFence, 4> fences{};
+};
+static_assert(sizeof(SharedAndroidFence) == 0x24);
+
+// Exact Tegra X1 Block Linear swizzle for 1280x720 RGBA8 (gob_y=16, 80 GOBs wide x 90 GOBs tall = 0x3C0000 B).
+void SwizzleRgba8_1280x720_Gob16(const u8* linear_src, std::size_t linear_sz, u8* bl_dst) {
+    constexpr u32 kW = HorizonServices::kSharedSlotWidth;
+    constexpr u32 kH = HorizonServices::kSharedSlotHeight;
+    constexpr u32 kRowStride = kW * 4u;             // 5120 B
+    constexpr u32 kGobStride = 64u;
+    constexpr u32 kGobHeight = 8u;
+    constexpr u32 kGobSize = 512u;
+    constexpr u32 kGobY = 16u;                      // 16 GOBs per block row = 128 lines
+    constexpr u32 kGobsX = kRowStride / kGobStride; // 80
+    constexpr u32 kGobsY = kH / kGobHeight;         // 90
+    constexpr u32 kGobXStep = kGobSize * kGobY;     // 8192 B
+    constexpr u32 kRobSize = kGobXStep * kGobsX;    // 655360 B (6 * 655360 = 0x3C0000)
+
+    std::memset(bl_dst, 0, HorizonServices::kSharedSlotSize);
+    if (!linear_src || linear_sz == 0) return;
+
+    for (u32 yh = 0; yh < kGobsY; ++yh) {
+        const std::size_t y_bl_base =
+            static_cast<std::size_t>(yh >> 4) * kRobSize +
+            static_cast<std::size_t>(yh & 15u) * kGobSize;
+        const std::size_t y_lin_base = static_cast<std::size_t>(yh * kGobHeight) * kRowStride;
+        for (u32 gx = 0; gx < kGobsX; ++gx) {
+            u8* gob = bl_dst + y_bl_base + static_cast<std::size_t>(gx) * kGobXStep;
+            const std::size_t x_lin_base = y_lin_base + static_cast<std::size_t>(gx) * kGobStride;
+            for (u32 y = 0; y < kGobHeight; ++y) {
+                const std::size_t row_off = x_lin_base + static_cast<std::size_t>(y) * kRowStride;
+                if (row_off + kGobStride > linear_sz) continue;
+                const u8* src_row = linear_src + row_off;
+                const std::size_t y_off = ((y >> 1) * 64u) + ((y & 1u) * 16u);
+                std::memcpy(gob + y_off + 0u,   src_row + 0u,  16u);
+                std::memcpy(gob + y_off + 32u,  src_row + 16u, 16u);
+                std::memcpy(gob + y_off + 256u, src_row + 32u, 16u);
+                std::memcpy(gob + y_off + 288u, src_row + 48u, 16u);
+            }
+        }
+    }
+}
+
+u8 DecodeSharedColorChannel(u32 raw) {
+    if (raw == 0u) return 0u;
+    if (raw <= 255u) return static_cast<u8>(raw);
+    f32 f = 0.0f;
+    std::memcpy(&f, &raw, sizeof(f));
+    if (f <= 0.0f) return 0u;
+    if (f >= 1.0f) return 255u;
+    return static_cast<u8>(f * 255.0f + 0.5f);
+}
+
 class SystemDisplayService final : public IService {
 public:
+    explicit SystemDisplayService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "ISystemDisplayService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -398,12 +475,86 @@ public:
                 ctx.resp.Push<u32>(1);
                 return svc_result::kSuccess;
             }
+            case 8225: {  // GetSharedBufferMemoryHandleId(u64 buffer_id @ 0, u64 aruid @ 8) -> (i32 nvmap_id, u64 size, OutBuf Layout)
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                SharedMemoryPoolLayout layout{};
+                layout.num_slots = static_cast<i32>(HorizonServices::kSharedTotalSlots);
+                for (u32 i = 0; i < HorizonServices::kSharedTotalSlots; ++i) {
+                    layout.slots[i].buffer_offset =
+                        static_cast<u64>(i) * HorizonServices::kSharedSlotSize;
+                    layout.slots[i].size = HorizonServices::kSharedSlotSize;
+                    layout.slots[i].width = static_cast<i32>(HorizonServices::kSharedSlotWidth);
+                    layout.slots[i].height = static_cast<i32>(HorizonServices::kSharedSlotHeight);
+                }
+                if (ctx.OutBufferSize(0) >= sizeof(layout)) {
+                    ctx.WriteOutBuffer(&layout, sizeof(layout), 0);
+                } else if (ctx.OutAutoBufferSize(0) >= sizeof(layout)) {
+                    ctx.WriteOutAutoBuffer(&layout, sizeof(layout), 0);
+                }
+                ctx.resp.Push<i32>(services_.SharedBufferNvMapId());
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u64>(HorizonServices::kSharedTotalSize);
+                return svc_result::kSuccess;
+            }
+            case 8250:  // OpenSharedLayer(u64 layer_id @ 0, u64 aruid @ 8)
+            case 8251:  // CloseSharedLayer(u64 layer_id @ 0)
+            case 8252:  // ConnectSharedLayer(u64 layer_id @ 0)
+            case 8253:  // DisconnectSharedLayer(u64 layer_id @ 0)
+                return svc_result::kSuccess;
+            case 8254: {  // AcquireSharedFrameBuffer(u64 layer_id @ 0) -> (AndroidFence 0x24B, i32 slots[4], pad4, i64 target_slot)
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                SharedAndroidFence fence{};
+                fence.num_fences = 0;
+                for (auto& f : fence.fences) {
+                    f.id = -1;
+                    f.value = 0;
+                }
+                const std::array<i32, 4> slots = {3, 4, -1, -1};
+                const i64 target_slot = services_.AcquireNextSharedPresentSlot();
+                ctx.resp.Push(fence);
+                ctx.resp.Push(slots);
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<i64>(target_slot);
+                return svc_result::kSuccess;
+            }
+            case 8255: {  // PresentSharedFrameBuffer(AndroidFence, CropRect, transform, swap_interval, pad, layer_id, slot_index)
+                services_.IncrementQueuedFrames();
+                auto& ev = services_.SharedBufferAcquirableEvent();
+                if (ev.writable) ev.writable->Signal();
+                return svc_result::kSuccess;
+            }
+            case 8256: {  // GetSharedFrameBufferAcquirableEvent(u64 layer_id @ 0) -> CopyHandle
+                Result r = services_.EnsureSharedBufferSession();
+                if (r.IsFailure()) return r;
+                return ctx.PushCopyHandle(services_.SharedBufferAcquirableEvent().readable);
+            }
+            case 8257: {  // FillSharedFrameBufferColor(u32/f32 r, g, b, a, u64 layer_id, i64 slot_index)
+                const u8 r = DecodeSharedColorChannel(ctx.req.ReadArgOr<u32>(0x00, 0));
+                const u8 g = DecodeSharedColorChannel(ctx.req.ReadArgOr<u32>(0x04, 0));
+                const u8 b = DecodeSharedColorChannel(ctx.req.ReadArgOr<u32>(0x08, 0));
+                const u8 a = DecodeSharedColorChannel(ctx.req.ReadArgOr<u32>(0x0C, 255));
+                const i64 slot_index = ctx.req.ReadArgOr<i64>(0x18, -1);
+                const u32 rgba32 = static_cast<u32>(r) |
+                                   (static_cast<u32>(g) << 8) |
+                                   (static_cast<u32>(b) << 16) |
+                                   (static_cast<u32>(a) << 24);
+                services_.FillSharedBufferSlotColor(slot_index, rgba32);
+                return svc_result::kSuccess;
+            }
+            case 8258: {  // CancelSharedFrameBuffer(u64 layer_id, i64 slot_index)
+                auto& ev = services_.SharedBufferAcquirableEvent();
+                if (ev.writable) ev.writable->Signal();
+                return svc_result::kSuccess;
+            }
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
+    HorizonServices& services_;
     u64 next_layer_id_ = 1;
 };
 
@@ -459,7 +610,7 @@ public:
             case 103:  // GetIndirectDisplayTransactionService
                 return ctx.PushInterface(std::make_shared<HosBinderDriverService>(services_));
             case 101:  // GetSystemDisplayService
-                return ctx.PushInterface(std::make_shared<SystemDisplayService>());
+                return ctx.PushInterface(std::make_shared<SystemDisplayService>(services_));
             case 102:  // GetManagerDisplayService
                 return ctx.PushInterface(std::make_shared<ManagerDisplayService>());
             case 1000: {  // ListDisplays -> (u64 count, OutBuf DisplayInfo[])
@@ -562,6 +713,158 @@ void RegisterViAndBinderServices(HorizonKernel& kernel, HorizonServices& service
     if (services.AllowSystemAppletServices()) {
         kernel.RegisterService("vi:m", [&services]() { return std::make_shared<ViRootService>("vi:m", services); });
         kernel.RegisterService("vi:s", [&services]() { return std::make_shared<ViRootService>("vi:s", services); });
+    }
+}
+
+Result HorizonServices::EnsureSharedBufferSession() {
+    if (!AllowSystemAppletServices()) {
+        return am_result::kNotSupported;
+    }
+    bool newly_created = false;
+    {
+        std::lock_guard lock(shared_buf_mutex_);
+        if (shared_buf_.enabled) {
+            return svc_result::kSuccess;
+        }
+        VAddr va = 0;
+        Result fr = kernel_.Memory().FindFreeRange(
+            abi::kAliasRegionBase, abi::kAliasRegionSize,
+            kSharedTotalSize, 0x10000ULL, va);
+        if (fr.IsFailure()) {
+            return fr;
+        }
+        Result mr = kernel_.Memory().MapDemandZeroPages(
+            va, kSharedTotalSize, MemoryState::Io, MemoryPermission::ReadWrite);
+        if (mr.IsFailure()) {
+            return mr;
+        }
+        const i32 nvmap_id = Video().NvMap().RegisterPreallocatedBuffer(va, kSharedTotalSize, 0x10000u);
+        if (nvmap_id <= 0) {
+            kernel_.Memory().UnmapPages(va, kSharedTotalSize);
+            return svc_result::kOutOfResource;
+        }
+        shared_buf_.enabled = true;
+        shared_buf_.buffer_id = 1;
+        shared_buf_.layer_id = 1;
+        shared_buf_.guest_va = va;
+        shared_buf_.nvmap_id = nvmap_id;
+        shared_buf_.next_present_idx = 0;
+        shared_buf_.acquirable_event = KEventPair::Create(true);  // Starts signaled
+        newly_created = true;
+    }
+    if (newly_created) {
+        // Seed capture slots with any already-provided capture frames (or clean dark backdrop).
+        WriteSharedCaptureSlot(0u, 1u, 0u);  // LastApplication
+        WriteSharedCaptureSlot(1u, 0u, 1u);  // LastForeground
+        WriteSharedCaptureSlot(2u, 2u, 0u);  // CallerApplet
+    }
+    return svc_result::kSuccess;
+}
+
+bool HorizonServices::SharedBufferEnabled() const {
+    std::lock_guard lock(shared_buf_mutex_);
+    return shared_buf_.enabled;
+}
+
+u64 HorizonServices::SharedBufferId() const {
+    std::lock_guard lock(shared_buf_mutex_);
+    return shared_buf_.buffer_id;
+}
+
+u64 HorizonServices::SharedLayerId() const {
+    std::lock_guard lock(shared_buf_mutex_);
+    return shared_buf_.layer_id;
+}
+
+i32 HorizonServices::SharedBufferNvMapId() const {
+    std::lock_guard lock(shared_buf_mutex_);
+    return shared_buf_.nvmap_id;
+}
+
+VAddr HorizonServices::SharedBufferGuestVa() const {
+    std::lock_guard lock(shared_buf_mutex_);
+    return shared_buf_.guest_va;
+}
+
+i64 HorizonServices::AcquireNextSharedPresentSlot() {
+    std::lock_guard lock(shared_buf_mutex_);
+    const u32 slot = kSharedCaptureSlotCount + (shared_buf_.next_present_idx % kSharedPresentSlotCount);
+    shared_buf_.next_present_idx = (shared_buf_.next_present_idx + 1u) % kSharedPresentSlotCount;
+    return static_cast<i64>(slot);
+}
+
+KEventPair& HorizonServices::SharedBufferAcquirableEvent() {
+    std::lock_guard lock(shared_buf_mutex_);
+    if (!shared_buf_.acquirable_event.readable) {
+        shared_buf_.acquirable_event = KEventPair::Create(true);
+    }
+    return shared_buf_.acquirable_event;
+}
+
+bool HorizonServices::WriteSharedCaptureSlot(u32 pool_slot, u32 primary_kind, u32 fallback_kind) {
+    if (pool_slot >= kSharedCaptureSlotCount) return false;
+    VAddr base_va = 0;
+    {
+        std::lock_guard lock(shared_buf_mutex_);
+        if (!shared_buf_.enabled || shared_buf_.guest_va == 0) return false;
+        base_va = shared_buf_.guest_va;
+    }
+    const VAddr slot_va = base_va + static_cast<u64>(pool_slot) * kSharedSlotSize;
+    std::vector<u8> linear = CopyCaptureImage(primary_kind);
+    if (linear.empty() && fallback_kind != primary_kind) {
+        linear = CopyCaptureImage(fallback_kind);
+    }
+    std::vector<u8> swizzled(kSharedSlotSize);
+    if (!linear.empty()) {
+        SwizzleRgba8_1280x720_Gob16(linear.data(), linear.size(), swizzled.data());
+    } else {
+        // Uniform dark slate fallback (#181C24FF) — invariant under Tegra block-linear swizzle.
+        const u32 dark_px = 0xFF241C18u;
+        for (std::size_t off = 0; off < kSharedSlotSize; off += 4) {
+            std::memcpy(swizzled.data() + off, &dark_px, 4);
+        }
+    }
+    if (!kernel_.Memory().WriteBytes(slot_va, swizzled.data(), swizzled.size())) {
+        return false;
+    }
+    NotifyHostRamWrite(slot_va, kSharedSlotSize);
+    return true;
+}
+
+bool HorizonServices::FillSharedBufferSlotColor(i64 slot_index, u32 rgba32) {
+    if (slot_index < 0 || static_cast<u64>(slot_index) >= kSharedTotalSlots) return false;
+    VAddr base_va = 0;
+    {
+        std::lock_guard lock(shared_buf_mutex_);
+        if (!shared_buf_.enabled || shared_buf_.guest_va == 0) return false;
+        base_va = shared_buf_.guest_va;
+    }
+    const VAddr slot_va = base_va + static_cast<u64>(slot_index) * kSharedSlotSize;
+    std::vector<u8> buf(kSharedSlotSize);
+    for (std::size_t off = 0; off < kSharedSlotSize; off += 4) {
+        std::memcpy(buf.data() + off, &rgba32, 4);
+    }
+    if (!kernel_.Memory().WriteBytes(slot_va, buf.data(), buf.size())) {
+        return false;
+    }
+    NotifyHostRamWrite(slot_va, kSharedSlotSize);
+    return true;
+}
+
+void HorizonServices::RefreshSharedCaptureSlotForKind(u32 capture_kind) {
+    if (!SharedBufferEnabled()) return;
+    // Map capture kind -> shared buffer pool slot:
+    //   kind 0 (LastForeground)  -> pool slot 1 (and fallback for slot 0/2 when empty)
+    //   kind 1 (LastApplication) -> pool slot 0
+    //   kind 2 (CallerApplet)    -> pool slot 2
+    if (capture_kind == 0u) {
+        WriteSharedCaptureSlot(1u, 0u, 1u);
+        if (CopyCaptureImage(2u).empty()) WriteSharedCaptureSlot(2u, 2u, 0u);
+        if (CopyCaptureImage(1u).empty()) WriteSharedCaptureSlot(0u, 1u, 0u);
+    } else if (capture_kind == 1u) {
+        WriteSharedCaptureSlot(0u, 1u, 0u);
+    } else if (capture_kind == 2u) {
+        WriteSharedCaptureSlot(2u, 2u, 0u);
     }
 }
 
