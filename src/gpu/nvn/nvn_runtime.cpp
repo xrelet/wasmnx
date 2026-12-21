@@ -2378,11 +2378,24 @@ void NvnRuntime::CommandBufferBindUniformBuffer(const GuestMemCallbacks& mem, VA
 }
 
 void NvnRuntime::CommandBufferBindUniformBuffers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers) {
+    if (count <= 0 || buffers == 0) return;
     for (i32 i = 0; i < count; ++i) {
         const u64 addr = mem.Read<u64>(buffers + static_cast<u64>(i) * 16ULL);
         const u64 sz = mem.Read<u64>(buffers + static_cast<u64>(i) * 16ULL + 8ULL);
         CommandBufferBindUniformBuffer(mem, cmd_buf, stage, first + i, addr, sz);
     }
+}
+
+void NvnRuntime::CommandBufferBindUniformBuffersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || count <= 0 || buffers == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::BindUniformBuffersDeferred;
+    c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
+    c.u1 = static_cast<u32>(first);
+    c.u2 = static_cast<u32>(count);
+    c.a0 = buffers;
+    cb->active_list->commands.push_back(std::move(c));
 }
 
 void NvnRuntime::CommandBufferBindStorageBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 buffer, u64 size) {
@@ -2398,11 +2411,24 @@ void NvnRuntime::CommandBufferBindStorageBuffer(const GuestMemCallbacks& mem, VA
 }
 
 void NvnRuntime::CommandBufferBindStorageBuffers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers) {
+    if (count <= 0 || buffers == 0) return;
     for (i32 i = 0; i < count; ++i) {
         const u64 addr = mem.Read<u64>(buffers + static_cast<u64>(i) * 16ULL);
         const u64 sz = mem.Read<u64>(buffers + static_cast<u64>(i) * 16ULL + 8ULL);
         CommandBufferBindStorageBuffer(mem, cmd_buf, stage, first + i, addr, sz);
     }
+}
+
+void NvnRuntime::CommandBufferBindStorageBuffersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || count <= 0 || buffers == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::BindStorageBuffersDeferred;
+    c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
+    c.u1 = static_cast<u32>(first);
+    c.u2 = static_cast<u32>(count);
+    c.a0 = buffers;
+    cb->active_list->commands.push_back(std::move(c));
 }
 
 void NvnRuntime::CommandBufferBindTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle) {
@@ -2417,9 +2443,22 @@ void NvnRuntime::CommandBufferBindTexture(const GuestMemCallbacks& mem, VAddr cm
 }
 
 void NvnRuntime::CommandBufferBindTextures(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    if (count <= 0 || handles == 0) return;
     for (i32 i = 0; i < count; ++i) {
         CommandBufferBindTexture(mem, cmd_buf, stage, first + i, mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL));
     }
+}
+
+void NvnRuntime::CommandBufferBindTexturesDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || count <= 0 || handles == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::BindTexturesDeferred;
+    c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
+    c.u1 = static_cast<u32>(first);
+    c.u2 = static_cast<u32>(count);
+    c.a0 = handles;
+    cb->active_list->commands.push_back(std::move(c));
 }
 
 void NvnRuntime::CommandBufferBindSeparateTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle) {
@@ -2433,6 +2472,25 @@ void NvnRuntime::CommandBufferBindSeparateTexture(const GuestMemCallbacks& mem, 
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::CommandBufferBindSeparateTextures(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    if (count <= 0 || handles == 0) return;
+    for (i32 i = 0; i < count; ++i) {
+        CommandBufferBindSeparateTexture(mem, cmd_buf, stage, first + i, mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL));
+    }
+}
+
+void NvnRuntime::CommandBufferBindSeparateTexturesDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || count <= 0 || handles == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::BindSeparateTexturesDeferred;
+    c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
+    c.u1 = static_cast<u32>(first);
+    c.u2 = static_cast<u32>(count);
+    c.a0 = handles;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferBindSeparateSampler(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording) return;
@@ -2441,6 +2499,25 @@ void NvnRuntime::CommandBufferBindSeparateSampler(const GuestMemCallbacks& mem, 
     c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
     c.u1 = static_cast<u32>(index);
     c.a0 = handle;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferBindSeparateSamplers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    if (count <= 0 || handles == 0) return;
+    for (i32 i = 0; i < count; ++i) {
+        CommandBufferBindSeparateSampler(mem, cmd_buf, stage, first + i, mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL));
+    }
+}
+
+void NvnRuntime::CommandBufferBindSeparateSamplersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || count <= 0 || handles == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::BindSeparateSamplersDeferred;
+    c.u0 = static_cast<u32>(NvnStageToGpuStage(stage));
+    c.u1 = static_cast<u32>(first);
+    c.u2 = static_cast<u32>(count);
+    c.a0 = handles;
     cb->active_list->commands.push_back(std::move(c));
 }
 
@@ -3414,6 +3491,23 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 }
                 break;
             }
+            case RecordedOp::BindUniformBuffersDeferred: {
+                const u32 count = std::min<u32>(cmd.u2, 32u);
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 addr = mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 16ULL);
+                    const u64 req_sz = mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 16ULL + 8ULL);
+                    if (auto res = ResolveGpuAddress(addr)) {
+                        const u64 sz = req_sz > 0 ? req_sz : res->max_size;
+                        if (sz > 0) {
+                            const u64 upload_sz = std::min<u64>(res->max_size, (sz + 3ULL) & ~3ULL);
+                            EnsureBufferSliceUploaded(mem, *res, upload_sz);
+                        }
+                        const u32 cbuf_bank = (cmd.u1 + i) + 3u;
+                        cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cbuf_bank, res->pool_id, res->offset, sz);
+                    }
+                }
+                break;
+            }
             case RecordedOp::BindStorageBuffer: {
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u64 sz = cmd.a1 > 0 ? cmd.a1 : res->max_size;
@@ -3429,88 +3523,128 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 }
                 break;
             }
+            case RecordedOp::BindStorageBuffersDeferred: {
+                const u32 count = std::min<u32>(cmd.u2, 32u);
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 addr = mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 16ULL);
+                    const u64 req_sz = mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 16ULL + 8ULL);
+                    if (auto res = ResolveGpuAddress(addr)) {
+                        const u64 sz = req_sz > 0 ? req_sz : res->max_size;
+                        if (sz > 0) {
+                            const u64 upload_sz = std::min<u64>(res->max_size, (sz + 3ULL) & ~3ULL);
+                            EnsureBufferSliceUploaded(mem, *res, upload_sz);
+                            if (auto pit = pools_.find(res->pool_id); pit != pools_.end()) {
+                                pit->second.MarkGpuWritten(res->offset, upload_sz);
+                                pit->second.InvalidateCpuSlices(res->offset, upload_sz);
+                            }
+                        }
+                        cmd_writer_.EmitBindBuffer(GpuCmdOp::BindStorageBuffer, cmd.u0, cmd.u1 + i, res->pool_id, res->offset, sz);
+                    }
+                }
+                break;
+            }
             case RecordedOp::SetTexturePool:
                 st.active_tex_pool_id = cmd.u0;
                 break;
             case RecordedOp::SetSamplerPool:
                 st.active_samp_pool_id = cmd.u0;
                 break;
-            case RecordedOp::BindTexture: {
-                const u32 tex_slot = static_cast<u32>(cmd.a0 & 0xFFFFFu);
-                const u32 samp_slot = static_cast<u32>((cmd.a0 >> 20) & 0xFFFu);
-                u32 tex_id = 0, samp_id = 0;
-                if (auto tp = tex_pools_.find(st.active_tex_pool_id); tp != tex_pools_.end()) {
-                    if (auto ti = tp->second.slot_to_resource_id.find(tex_slot); ti != tp->second.slot_to_resource_id.end()) {
-                        tex_id = ti->second;
-                    }
-                }
-                if (auto sp = samp_pools_.find(st.active_samp_pool_id); sp != samp_pools_.end()) {
-                    if (auto si = sp->second.slot_to_resource_id.find(samp_slot); si != sp->second.slot_to_resource_id.end()) {
-                        samp_id = si->second;
-                    }
-                }
-                if (auto tit = textures_.find(tex_id);
-                    tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
-                    tit->second.last_uncached_check_seq != submit_seq_) {
-                    if (auto pit = pools_.find(tit->second.pool_id);
-                        pit != pools_.end() &&
-                        (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
-                        (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
-                        pit->second.cpu_va != 0 &&
-                        (pit->second.cpu_mapped || tit->second.is_pitch ||
-                         tit->second.storage_size <= (4ULL << 20))) {
-                        tit->second.last_uncached_check_seq = submit_seq_;
-                        if (!tit->second.dirty_upload) {
-                            tit->second.dirty_from_uncached_bind = true;
+            case RecordedOp::BindTexture:
+            case RecordedOp::BindTexturesDeferred: {
+                const bool deferred = (cmd.op == RecordedOp::BindTexturesDeferred);
+                const u32 count = deferred ? std::min<u32>(cmd.u2, 64u) : 1u;
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 handle = deferred ? mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 8ULL) : cmd.a0;
+                    const u32 tex_slot = static_cast<u32>(handle & 0xFFFFFu);
+                    const u32 samp_slot = static_cast<u32>((handle >> 20) & 0xFFFu);
+                    u32 tex_id = 0, samp_id = 0;
+                    if (auto tp = tex_pools_.find(st.active_tex_pool_id); tp != tex_pools_.end()) {
+                        if (auto ti = tp->second.slot_to_resource_id.find(tex_slot); ti != tp->second.slot_to_resource_id.end()) {
+                            tex_id = ti->second;
                         }
-                        MarkTextureDirty(tit->second);
                     }
-                }
-                cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1, tex_id, samp_id);
-                break;
-            }
-            case RecordedOp::BindSeparateTexture: {
-                const u32 tex_slot = static_cast<u32>(cmd.a0 & 0xFFFFFu);
-                u32 tex_id = 0;
-                if (auto tp = tex_pools_.find(st.active_tex_pool_id); tp != tex_pools_.end()) {
-                    if (auto ti = tp->second.slot_to_resource_id.find(tex_slot); ti != tp->second.slot_to_resource_id.end()) {
-                        tex_id = ti->second;
-                    }
-                }
-                if (auto tit = textures_.find(tex_id);
-                    tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
-                    tit->second.last_uncached_check_seq != submit_seq_) {
-                    if (auto pit = pools_.find(tit->second.pool_id);
-                        pit != pools_.end() &&
-                        (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
-                        (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
-                        pit->second.cpu_va != 0 &&
-                        (pit->second.cpu_mapped || tit->second.is_pitch ||
-                         tit->second.storage_size <= (4ULL << 20))) {
-                        tit->second.last_uncached_check_seq = submit_seq_;
-                        if (!tit->second.dirty_upload) {
-                            tit->second.dirty_from_uncached_bind = true;
+                    if (auto sp = samp_pools_.find(st.active_samp_pool_id); sp != samp_pools_.end()) {
+                        if (auto si = sp->second.slot_to_resource_id.find(samp_slot); si != sp->second.slot_to_resource_id.end()) {
+                            samp_id = si->second;
                         }
-                        MarkTextureDirty(tit->second);
                     }
-                }
-                if (cmd.u0 < kNvnStageCount && cmd.u1 < 32) {
-                    st.sep_textures[cmd.u0][cmd.u1] = tex_id;
-                    cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1, tex_id, st.sep_samplers[cmd.u0][cmd.u1]);
+                    if (auto tit = textures_.find(tex_id);
+                        tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
+                        tit->second.last_uncached_check_seq != submit_seq_) {
+                        if (auto pit = pools_.find(tit->second.pool_id);
+                            pit != pools_.end() &&
+                            (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                            (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                            pit->second.cpu_va != 0 &&
+                            (pit->second.cpu_mapped || tit->second.is_pitch ||
+                             tit->second.storage_size <= (4ULL << 20))) {
+                            tit->second.last_uncached_check_seq = submit_seq_;
+                            if (!tit->second.dirty_upload) {
+                                tit->second.dirty_from_uncached_bind = true;
+                            }
+                            MarkTextureDirty(tit->second);
+                        }
+                    }
+                    cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1 + i, tex_id, samp_id);
                 }
                 break;
             }
-            case RecordedOp::BindSeparateSampler: {
-                const u32 samp_slot = static_cast<u32>((cmd.a0 >> 20) & 0xFFFu);
-                u32 samp_id = 0;
-                if (auto sp = samp_pools_.find(st.active_samp_pool_id); sp != samp_pools_.end()) {
-                    if (auto si = sp->second.slot_to_resource_id.find(samp_slot); si != sp->second.slot_to_resource_id.end()) {
-                        samp_id = si->second;
+            case RecordedOp::BindSeparateTexture:
+            case RecordedOp::BindSeparateTexturesDeferred: {
+                const bool deferred = (cmd.op == RecordedOp::BindSeparateTexturesDeferred);
+                const u32 count = deferred ? std::min<u32>(cmd.u2, 64u) : 1u;
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 handle = deferred ? mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 8ULL) : cmd.a0;
+                    const u32 tex_slot = static_cast<u32>(handle & 0xFFFFFu);
+                    u32 tex_id = 0;
+                    if (auto tp = tex_pools_.find(st.active_tex_pool_id); tp != tex_pools_.end()) {
+                        if (auto ti = tp->second.slot_to_resource_id.find(tex_slot); ti != tp->second.slot_to_resource_id.end()) {
+                            tex_id = ti->second;
+                        }
+                    }
+                    if (auto tit = textures_.find(tex_id);
+                        tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
+                        tit->second.last_uncached_check_seq != submit_seq_) {
+                        if (auto pit = pools_.find(tit->second.pool_id);
+                            pit != pools_.end() &&
+                            (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                            (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                            pit->second.cpu_va != 0 &&
+                            (pit->second.cpu_mapped || tit->second.is_pitch ||
+                             tit->second.storage_size <= (4ULL << 20))) {
+                            tit->second.last_uncached_check_seq = submit_seq_;
+                            if (!tit->second.dirty_upload) {
+                                tit->second.dirty_from_uncached_bind = true;
+                            }
+                            MarkTextureDirty(tit->second);
+                        }
+                    }
+                    const u32 dst_slot = cmd.u1 + i;
+                    if (cmd.u0 < kNvnStageCount && dst_slot < 32) {
+                        st.sep_textures[cmd.u0][dst_slot] = tex_id;
+                        cmd_writer_.EmitBindTextureSampler(cmd.u0, dst_slot, tex_id, st.sep_samplers[cmd.u0][dst_slot]);
                     }
                 }
-                if (cmd.u0 < kNvnStageCount && cmd.u1 < 32) {
-                    st.sep_samplers[cmd.u0][cmd.u1] = samp_id;
-                    cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1, st.sep_textures[cmd.u0][cmd.u1], samp_id);
+                break;
+            }
+            case RecordedOp::BindSeparateSampler:
+            case RecordedOp::BindSeparateSamplersDeferred: {
+                const bool deferred = (cmd.op == RecordedOp::BindSeparateSamplersDeferred);
+                const u32 count = deferred ? std::min<u32>(cmd.u2, 64u) : 1u;
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 handle = deferred ? mem.Read<u64>(cmd.a0 + static_cast<u64>(i) * 8ULL) : cmd.a0;
+                    const u32 samp_slot = static_cast<u32>((handle >> 20) & 0xFFFu);
+                    u32 samp_id = 0;
+                    if (auto sp = samp_pools_.find(st.active_samp_pool_id); sp != samp_pools_.end()) {
+                        if (auto si = sp->second.slot_to_resource_id.find(samp_slot); si != sp->second.slot_to_resource_id.end()) {
+                            samp_id = si->second;
+                        }
+                    }
+                    const u32 dst_slot = cmd.u1 + i;
+                    if (cmd.u0 < kNvnStageCount && dst_slot < 32) {
+                        st.sep_samplers[cmd.u0][dst_slot] = samp_id;
+                        cmd_writer_.EmitBindTextureSampler(cmd.u0, dst_slot, st.sep_textures[cmd.u0][dst_slot], samp_id);
+                    }
                 }
                 break;
             }

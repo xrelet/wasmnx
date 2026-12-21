@@ -36,10 +36,15 @@ enum class RecordedOp : u16 {
     BindVertexStreamState,
     BindVertexBuffer,
     BindUniformBuffer,
+    BindUniformBuffersDeferred,
     BindStorageBuffer,
+    BindStorageBuffersDeferred,
     BindTexture,
+    BindTexturesDeferred,
     BindSeparateTexture,
+    BindSeparateTexturesDeferred,
     BindSeparateSampler,
+    BindSeparateSamplersDeferred,
     SetTexturePool,
     SetSamplerPool,
     SetRenderTargets,
@@ -605,12 +610,19 @@ public:
     void CommandBufferBindVertexBuffers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr buffers);
     void CommandBufferBindUniformBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 buffer, u64 size);
     void CommandBufferBindUniformBuffers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers);
+    void CommandBufferBindUniformBuffersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers);
     void CommandBufferBindStorageBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 buffer, u64 size);
     void CommandBufferBindStorageBuffers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers);
+    void CommandBufferBindStorageBuffersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr buffers);
     void CommandBufferBindTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle);
     void CommandBufferBindTextures(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
+    void CommandBufferBindTexturesDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
     void CommandBufferBindSeparateTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle);
+    void CommandBufferBindSeparateTextures(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
+    void CommandBufferBindSeparateTexturesDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
     void CommandBufferBindSeparateSampler(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 index, u64 handle);
+    void CommandBufferBindSeparateSamplers(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
+    void CommandBufferBindSeparateSamplersDeferred(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 stage, i32 first, i32 count, VAddr handles);
     void CommandBufferSetTexturePool(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex_pool);
     void CommandBufferSetSamplerPool(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr samp_pool);
     void CommandBufferSetRenderTargets(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_colors, VAddr colors, VAddr color_views, VAddr depth, VAddr depth_view);
