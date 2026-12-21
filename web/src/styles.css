@@ -2653,6 +2653,25 @@ body {
   overflow: hidden;
 }
 
+.tab-lock-dialog {
+  max-width: 460px;
+  height: auto;
+}
+
+.tab-lock-body {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: var(--hz-bg);
+}
+
+.tab-lock-desc {
+  font-size: 13.5px;
+  line-height: 1.5;
+  margin: 0;
+}
+
 .sysmodal-header {
   display: flex;
   align-items: center;

@@ -53,15 +53,18 @@ test('TabInstanceLock detects concurrent tab via navigator.locks and supports ta
     removeEventListener() {},
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
   };
 
-  try {
-    let tab1Yielded = false;
-    const lock1 = new TabInstanceLock(() => {
-      tab1Yielded = true;
-    });
-    const lock2 = new TabInstanceLock();
+  const lock1 = new TabInstanceLock(undefined, 60);
+  let tab2Yielded = false;
+  const lock2 = new TabInstanceLock(() => {
+    tab2Yielded = true;
+  }, 60);
+  const lock3 = new TabInstanceLock(undefined, 60);
 
+  try {
     lock1.start();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(lock1.getState(), 'active');
@@ -70,15 +73,33 @@ test('TabInstanceLock detects concurrent tab via navigator.locks and supports ta
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(lock2.getState(), 'conflict');
 
-    lock2.requestTakeover();
-    await new Promise((r) => setTimeout(r, 240));
-    assert.equal(tab1Yielded, true);
-    assert.equal(lock1.getState(), 'taken-over');
+    // Simulate silent crash of tab1 (OS kills tab -> browser drops Web Lock & closes its channel
+    // without firing beforeunload / posting BroadcastChannel 'released'):
+    // lock2's periodic recheck must automatically acquire the lock and dismiss conflict.
+    channels[0].close();
+    heldLocks.delete('wasmnx-emulator-instance-v1');
+    await new Promise((r) => setTimeout(r, 140));
     assert.equal(lock2.getState(), 'active');
 
+    // Takeover from lock3 cleanly stops lock2 and hands control to lock3.
+    lock3.start();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(lock3.getState(), 'conflict');
+
+    lock3.requestTakeover();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(tab2Yielded, true);
+    assert.equal(lock2.getState(), 'taken-over');
+    assert.equal(lock3.getState(), 'active');
+
+    // Once lock3 closes, lock2 auto-recovers from 'taken-over' -> 'active' on its own.
+    lock3.dispose();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(lock2.getState(), 'active');
+  } finally {
     lock1.dispose();
     lock2.dispose();
-  } finally {
+    lock3.dispose();
     globalThis.BroadcastChannel = prevBC;
     if (prevNav !== undefined) {
       Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });

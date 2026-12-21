@@ -19,7 +19,7 @@ export function TabLockModal({ state, onRetry, onTakeover }: TabLockModalProps) 
       aria-modal="true"
       aria-labelledby="tab-lock-title"
     >
-      <div class="sysmodal" style={{ maxWidth: '460px', height: 'auto' }}>
+      <div class="sysmodal-shell tab-lock-dialog">
         <header class="sysmodal-header">
           <div class="sysmodal-title" id="tab-lock-title">
             {state === 'taken-over'
@@ -27,14 +27,11 @@ export function TabLockModal({ state, onRetry, onTakeover }: TabLockModalProps) 
               : 'Another WasmNX Tab Is Open'}
           </div>
         </header>
-        <div
-          class="sysmodal-body"
-          style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}
-        >
-          <p class="sys-meta" style={{ fontSize: '13.5px', lineHeight: 1.5, margin: 0 }}>
+        <div class="tab-lock-body">
+          <p class="sys-meta tab-lock-desc">
             {state === 'taken-over'
-              ? 'Another browser tab took over the active WasmNX session and this tab was stopped to prevent conflicting save data or cache writes.'
-              : 'Another browser tab is already running WasmNX. Running two instances simultaneously can corrupt save data, settings, or cached modules.'}
+              ? 'Another browser tab took over the active WasmNX session and this tab was stopped to prevent conflicting save data or cache writes. This dialog closes automatically once the other tab is closed.'
+              : 'Another browser tab is already running WasmNX. Running two instances simultaneously can corrupt save data, settings, or cached modules. This dialog closes automatically once the other tab is closed.'}
           </p>
           <div class="sys-actions" style={{ justifyContent: 'flex-end' }}>
             <button type="button" class="btn" id="btn-tab-lock-retry" onClick={onRetry}>
