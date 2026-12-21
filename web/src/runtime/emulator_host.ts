@@ -385,9 +385,14 @@ interface WasmNxEmulatorModule {
   stringToUTF8(str: string, outPtr: number, maxBytes: number): void;
   lengthBytesUTF8(str: string): number;
   getExceptionMessage?: (ex: unknown) => [string, string];
+  PThread?: {
+    terminateRuntime?: () => void;
+    terminateAllThreads?: () => void;
+  };
 
   _wasmnx_emu_create(ramBytes: bigint, serviceProfile: number): number;
   _wasmnx_emu_destroy(): void;
+  _wasmnx_emu_release_boot_scratch?(): void;
   _wasmnx_emu_program_id?(): bigint;
   _wasmnx_emu_savedata_dirty?(): number;
   _wasmnx_emu_export_savedata_size?(): number;
@@ -3052,10 +3057,12 @@ export class EmulatorHost {
         if (!state.emu) {
           const loaded = await this.#loadEmulatorModule();
           if (typeof loaded._wasmnx_emu_extract_nsp_metadata !== 'function') {
+            this.#disposeEmulatorModule(loaded);
             state.unavailable = true;
             return null;
           }
           if (loaded._wasmnx_emu_create(16n * 1024n * 1024n, 0) !== 1) {
+            this.#disposeEmulatorModule(loaded);
             state.unavailable = true;
             return null;
           }
@@ -3091,11 +3098,7 @@ export class EmulatorHost {
       return await fn(extractor);
     } finally {
       if (state.emu) {
-        try {
-          state.emu._wasmnx_emu_destroy();
-        } catch {
-          // Ignore teardown faults on temporary metadata runtime.
-        }
+        this.#disposeEmulatorModule(state.emu);
         state.emu = null;
       }
     }
@@ -3445,10 +3448,9 @@ export class EmulatorHost {
       } catch {
         return { displayTitle: null, displayVersion: null };
       } finally {
-        try {
-          emu?._wasmnx_emu_destroy();
-        } catch {
-          // Ignore probe cleanup errors.
+        if (emu) {
+          this.#disposeEmulatorModule(emu);
+          emu = null;
         }
       }
     };
@@ -3963,25 +3965,46 @@ export class EmulatorHost {
     }
   }
 
+  #disposeEmulatorModule(emu: WasmNxEmulatorModule | null | undefined): void {
+    if (!emu) return;
+    emu._ptView = undefined;
+    try {
+      emu._wasmnx_emu_destroy();
+    } catch {
+      // Ignore teardown faults on aborted runtimes.
+    }
+    try {
+      emu.PThread?.terminateRuntime?.();
+    } catch {
+      // Ignore PThread teardown faults if runtime already exited.
+    }
+  }
+
+  #ensureMacrotaskChannel(): MessageChannel {
+    if (!this.#macrotaskChannel) {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        const batch = this.#macrotaskQueue;
+        this.#macrotaskQueue = [];
+        const now = performance.now();
+        for (const slot of this.#slots.values()) {
+          slot.sliceStartMs = now;
+        }
+        for (const task of batch) {
+          task();
+        }
+      };
+      this.#macrotaskChannel = channel;
+    }
+    return this.#macrotaskChannel;
+  }
+
   #scheduleMacrotask(fn: () => void): void {
     if (typeof MessageChannel !== 'undefined') {
-      if (!this.#macrotaskChannel) {
-        this.#macrotaskChannel = new MessageChannel();
-        this.#macrotaskChannel.port1.onmessage = () => {
-          const batch = this.#macrotaskQueue;
-          this.#macrotaskQueue = [];
-          const now = performance.now();
-          for (const slot of this.#slots.values()) {
-            slot.sliceStartMs = now;
-          }
-          for (const task of batch) {
-            task();
-          }
-        };
-      }
+      const channel = this.#ensureMacrotaskChannel();
       this.#macrotaskQueue.push(fn);
       if (this.#macrotaskQueue.length === 1) {
-        this.#macrotaskChannel.port2.postMessage(null);
+        channel.port2.postMessage(null);
       }
     } else {
       setTimeout(() => {
@@ -4958,11 +4981,7 @@ export class EmulatorHost {
     if (this.#foregroundSlotId === slotId) {
       this.#foregroundSlotId = null;
     }
-    try {
-      slot.emu._wasmnx_emu_destroy();
-    } catch {
-      // Ignore teardown faults on aborted runtimes.
-    }
+    this.#disposeEmulatorModule(slot.emu);
   }
 
   #resumeCallerAfterAppletAbort(callerSlotId: ProcessSlotId): void {
@@ -5536,7 +5555,10 @@ export class EmulatorHost {
     const ptView = new BigUint64Array(ptMem.buffer);
 
     const emu = await this.#loadEmulatorModule();
-    if (!silent && this.#isBootCancelled(gen)) return;
+    if (!silent && this.#isBootCancelled(gen)) {
+      this.#disposeEmulatorModule(emu);
+      return;
+    }
     emu._ptView = ptView;
 
     const lowEndRam = this.#settingsStore.getSnapshot().resolved.lowEndMode;
@@ -5567,6 +5589,7 @@ export class EmulatorHost {
     const tCreate = performance.now();
     if (emu._wasmnx_emu_create(ramSize, serviceProfile) !== 1) {
       const reason = this.#emuLastError(emu, 'runtime creation failed');
+      this.#disposeEmulatorModule(emu);
       throw new Error(`wasmnx_emu_create failed: ${reason}`);
     }
     if (this.#verboseTrace) {
@@ -6062,6 +6085,10 @@ export class EmulatorHost {
         }
       }
 
+      // Release raw NSO copies & trampoline staging inside the WASM heap immediately
+      // now that JS holds the copies needed for AOT workers.
+      emu._wasmnx_emu_release_boot_scratch?.();
+
       // Schedule largest NSOs first (LPT) so huge modules like `main` start immediately
       // while smaller modules compile in parallel underneath them.
       const taskOrder = tasks
@@ -6071,7 +6098,7 @@ export class EmulatorHost {
       const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
       const lowEnd = this.#settingsStore.getSnapshot().resolved.lowEndMode;
       const maxWorkers =
-        lowEnd || maxNsoBytes > 20 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(6, hwThreads);
+        lowEnd || maxNsoBytes > 8 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(3, hwThreads);
       const poolSize = silent ? 1 : Math.min(Math.max(1, tasks.length), Math.max(1, maxWorkers));
 
       updateProgress(
@@ -6301,28 +6328,29 @@ export class EmulatorHost {
       const trampRes = await WebAssembly.instantiate(trampBytes, { env: envImports });
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
+      // Instantiate guest WASM64 shards sequentially to avoid multi-GiB peak V8 Liftoff/TurboFan
+      // compilation spikes when loading large sharded AAA games.
       let instantiatedCount = 0;
-      const guestInsts = await Promise.all(
-        compiledMods.map(async (cm) => {
-          const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
-          cm.wasmBytes = new ArrayBuffer(0);
-          instantiatedCount += 1;
-          if (!silent && !this.#isBootCancelled(gen) && this.#slots.get(slotId) === slot) {
-            if (moduleProgress[cm.taskIdx]) {
-              moduleProgress[cm.taskIdx] = { ...moduleProgress[cm.taskIdx]!, stage: 'ready' };
-            }
-            const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
-            updateProgress({
-              phase: 'instantiating',
-              detail: `Instantiated ${instantiatedCount}/${compiledMods.length} WASM64 modules`,
-              percent: Math.min(96, pct),
-              modules: moduleProgress,
-            });
+      const guestInsts: WebAssembly.Instance[] = [];
+      for (const cm of compiledMods) {
+        const res = await WebAssembly.instantiate(cm.wasmBytes, { env: envImports });
+        cm.wasmBytes = new ArrayBuffer(0);
+        guestInsts.push(res.instance);
+        instantiatedCount += 1;
+        if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
+        if (!silent) {
+          if (moduleProgress[cm.taskIdx]) {
+            moduleProgress[cm.taskIdx] = { ...moduleProgress[cm.taskIdx]!, stage: 'ready' };
           }
-          return res.instance;
-        }),
-      );
-      if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
+          const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
+          updateProgress({
+            phase: 'instantiating',
+            detail: `Instantiated ${instantiatedCount}/${compiledMods.length} WASM64 modules`,
+            percent: Math.min(96, pct),
+            modules: moduleProgress,
+          });
+        }
+      }
 
       const trampInst = trampRes.instance;
       for (const entry of trampMeta.entries) {
@@ -7479,7 +7507,7 @@ export class EmulatorHost {
   stopGuestThreads(): void {
     this.#stopBackgroundPrewarm();
     this.#clearPendingTimers();
-    this.#macrotaskQueue = [];
+    this.#closeMacrotaskChannel();
     this.#pendingAppletSwitch = false;
     this.#activeWebApplet = null;
     this.#overlayOpen = false;

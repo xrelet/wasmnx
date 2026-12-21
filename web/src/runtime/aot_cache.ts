@@ -196,6 +196,15 @@ export class AotCache {
   async listEntries(): Promise<AotCacheEntryMeta[]> {
     await this.init();
 
+    const stripMeta = (m: AotCacheEntryMeta): AotCacheEntryMeta => ({
+      cacheKey: m.cacheKey,
+      buildIdHex: m.buildIdHex,
+      moduleName: m.moduleName,
+      recompilerVersion: m.recompilerVersion,
+      byteLength: m.byteLength,
+      savedAtIso: m.savedAtIso,
+    });
+
     if (this.#backend === 'opfs' && this.#opfsDir) {
       const entries: AotCacheEntryMeta[] = [];
       const dir = this.#opfsDir as FileSystemDirectoryHandle & {
@@ -207,7 +216,7 @@ export class AotCache {
         }
         try {
           const file = await (handle as FileSystemFileHandle).getFile();
-          entries.push(JSON.parse(await file.text()) as AotCacheEntryMeta);
+          entries.push(stripMeta(JSON.parse(await file.text()) as AotCacheEntryMeta));
         } catch {
           // Skip unreadable sidecar entries.
         }
@@ -221,13 +230,13 @@ export class AotCache {
         const req = tx.objectStore(IDB_STORE).getAll();
         req.onsuccess = () => {
           const rows = req.result as Array<{ meta: AotCacheEntryMeta }>;
-          resolve(rows.map((r) => r.meta));
+          resolve(rows.map((r) => stripMeta(r.meta)));
         };
         req.onerror = () => reject(req.error);
       });
     }
 
-    return Array.from(this.#memoryStore.values(), (entry) => entry.meta);
+    return Array.from(this.#memoryStore.values(), (entry) => stripMeta(entry.meta));
   }
 
   async clear(): Promise<void> {

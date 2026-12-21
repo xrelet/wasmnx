@@ -163,6 +163,9 @@ public:
     // every NVN proc & libc hook, and register their synthetic PCs in pc_to_slot_.
     TrampolineModule BuildInterposeTrampolines();
 
+    // Free raw NSO & boot-only scratch buffers once the host has extracted them for AOT compilation.
+    void ReleaseBootScratch();
+
     // Recompile loaded NSO index [0..ModuleCount()-1] to WASM64
     const LoadedRecompiledModule* RecompileModule(u32 module_index,
                                                   bool interpose_libc = false);

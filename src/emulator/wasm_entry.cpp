@@ -141,6 +141,14 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_emu.reset();
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_release_boot_scratch() {
+    g_trampolines = {};
+    g_trampolines_json = {};
+    if (g_emu) {
+        g_emu->ReleaseBootScratch();
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_program_id() {
     return g_emu ? g_emu->Kernel().Process().ProgramId() : 0;
 }

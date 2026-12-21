@@ -494,6 +494,16 @@ WasmNxEmulator::~WasmNxEmulator() {
     kernel_.SetBlobCoordinator(nullptr);
 }
 
+void WasmNxEmulator::ReleaseBootScratch() {
+    for (auto& m : modules_) {
+        std::vector<u8>{}.swap(m.raw_nso_bytes);
+    }
+    std::vector<std::vector<u8>>{}.swap(streamed_raw_nsos_);
+    std::vector<u8>{}.swap(streamed_cur_nso_raw_);
+    std::vector<u8>{}.swap(loaded_logo_png_);
+    std::vector<u8>{}.swap(loaded_logo_gif_);
+}
+
 bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text) {
     if (!prod_keys_text.empty()) {
         keys_.LoadProdKeysText(prod_keys_text);

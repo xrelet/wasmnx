@@ -21,15 +21,18 @@ GuestMemory::GuestMemory(u64 ram_bytes) {
     // Ensure at least 2 MiB so reserved metadata + guest pages fit
     ram_size_ = std::max<u64>(ram_bytes, abi::kGuestPhysAllocBase + abi::kPageSize * 256);
     ram_size_ = (ram_size_ + abi::kPageMask) & ~abi::kPageMask;
-    // Use calloc so freshly grown OS/WASM64 linear memory stays lazily zero-paged with minimal RSS.
+    // Allocate without eagerly touching all 2 GiB so untouched virtual pages stay zero-RSS
+    // in WASM64/OS memory. Zero the 1 MiB reserved prefix; every guest physical page handed
+    // out by AllocatePhysicalPages / MaterializeDemandZeroLocked is explicitly zeroed on demand.
     const std::size_t alloc_bytes = static_cast<std::size_t>(ram_size_ + abi::kPageSize);
-    owned_ram_raw_ = static_cast<u8*>(std::calloc(1, alloc_bytes));
+    owned_ram_raw_ = static_cast<u8*>(std::malloc(alloc_bytes));
     if (!owned_ram_raw_) {
         throw std::bad_alloc();
     }
     const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(owned_ram_raw_);
     const std::uintptr_t aligned_addr = (raw_addr + abi::kPageMask) & ~static_cast<std::uintptr_t>(abi::kPageMask);
     ram_ = reinterpret_cast<u8*>(aligned_addr);
+    std::memset(ram_, 0, abi::kGuestPhysAllocBase);
 
     pt_entries_ = abi::kPageTableEntries;
     owned_pt_.resize(static_cast<std::size_t>(pt_entries_), 0);
