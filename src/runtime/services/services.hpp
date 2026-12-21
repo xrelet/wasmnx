@@ -385,6 +385,19 @@ public:
             img.clear();
         }
     }
+    void SetHostRamDirtyCallback(std::function<void(VAddr, u64)> cb) {
+        std::lock_guard lock(applet_mutex_);
+        host_ram_dirty_cb_ = std::move(cb);
+    }
+    void NotifyHostRamWrite(VAddr guest_va, u64 size) const {
+        if (guest_va == 0 || size == 0) return;
+        std::function<void(VAddr, u64)> cb;
+        {
+            std::lock_guard lock(applet_mutex_);
+            cb = host_ram_dirty_cb_;
+        }
+        if (cb) cb(guest_va, size);
+    }
 
     // Per-(Uid, ApplicationId) save-data thumbnails for acc:su/u0/u1 cmds 110..113
     struct SaveThumbnailKey {
@@ -803,6 +816,7 @@ private:
     std::atomic<bool> bg_auto_suspend_{true};
     std::atomic<bool> out_of_focus_suspend_{false};
     std::array<std::vector<u8>, 3> capture_images_;
+    std::function<void(VAddr, u64)> host_ram_dirty_cb_;
     std::map<SaveThumbnailKey, std::vector<u8>> save_thumbnails_;
     std::atomic<u32> caller_applet_id_{3};
     std::atomic<u64> caller_program_id_{0x0100000000001000ULL};

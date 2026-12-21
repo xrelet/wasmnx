@@ -3609,6 +3609,215 @@ void TestMultiSessionAudioOutMixer() {
     std::printf("  PASS\n");
 }
 
+void TestCaptureBuffersObserverThumbnailsAndRomFsIndex() {
+    std::printf("[Test 14] DisplayController captures, OutOfFocus policy, IApplicationObserver, SaveDataThumbnail, RomFS O(1) index...\n");
+    GuestMemory mem(32ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100000000001000ULL);
+    HorizonServices services(kernel, ServiceProfile::SystemApplet);
+
+    Handle main_h = kInvalidHandle;
+    CHECK(kernel.CreateThread(abi::kCodeRegionBase, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h).IsSuccess());
+    abi::CpuContext* ctx = mem.GetCpuContext(0);
+    ctx->x[1] = 0x800000ULL;  // 8 MiB heap (fits 3.5 MiB capture image)
+    kernel.DispatchSvc(ctx, 0x01);  // svcSetHeapSize
+    CHECK(ctx->x[0] == 0);
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    Handle ae_h = GetService(kernel, ctx, sm_h, "appletAE");
+    ParsedIpcResponse resp{};
+
+    // 1. OpenLibraryAppletProxy -> DisplayController + SelfController + LibraryAppletCreator
+    CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(201).SetSendPid(true).Push<u64>(0), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle lib_proxy = resp.move_handles[0];
+
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(4), resp));  // GetDisplayController
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle disp_h = resp.move_handles[0];
+
+    VAddr cap_va = abi::kHeapRegionBase + 0x10000;
+    VAddr dirty_va = 0;
+    u64 dirty_sz = 0;
+    services.SetHostRamDirtyCallback([&](VAddr va, u64 sz) {
+        dirty_va = va;
+        dirty_sz = sz;
+    });
+
+    // Push a distinct pattern into CallerApplet capture slot (kind = 2) and read via cmd 7
+    std::vector<u8> pat(HorizonServices::kCaptureImageBytes, 0);
+    for (std::size_t i = 0; i < 64; i += 4) {
+        pat[i + 0] = 0xDE;
+        pat[i + 1] = 0xAD;
+        pat[i + 2] = 0xBE;
+        pat[i + 3] = 0xFF;
+    }
+    services.SetCaptureImage(2, pat);
+    CHECK(SendIpc(kernel, ctx, disp_h,
+                  IpcRequestBuilder().SetCommand(7).AddRecvBuffer(cap_va, HorizonServices::kCaptureImageBytes),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    u8 was_written = 0;
+    CHECK(resp.ReadOut(0, was_written) && was_written == 1);
+    CHECK(dirty_va == cap_va && dirty_sz == HorizonServices::kCaptureImageBytes);
+    u8 sample[4]{};
+    CHECK(mem.ReadBytes(cap_va, sample, 4));
+    CHECK(sample[0] == 0xDE && sample[1] == 0xAD && sample[2] == 0xBE && sample[3] == 0xFF);
+
+    // ClearCaptureBuffer (cmd 20) restores fallback #181C24
+    CHECK(SendIpc(kernel, ctx, disp_h, IpcRequestBuilder().SetCommand(20), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, disp_h,
+                  IpcRequestBuilder().SetCommand(5).AddRecvBuffer(cap_va, 64),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(mem.ReadBytes(cap_va, sample, 4));
+    CHECK(sample[0] == 0x18 && sample[1] == 0x1C && sample[2] == 0x24 && sample[3] == 0xFF);
+
+    // 2. ISelfController focus-suspend policy (cmds 13 & 16) + ILibraryAppletAccessor cmd 50
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(1), resp));
+    Handle self_h = resp.move_handles[0];
+    CHECK(services.FocusSuspendMask() == 2u);  // default: bg suspend on, out-of-focus suspend off
+    CHECK(SendIpc(kernel, ctx, self_h, IpcRequestBuilder().SetCommand(16).Push<u8>(1), resp) && resp.result.IsSuccess());
+    CHECK(services.FocusSuspendMask() == 3u);
+    CHECK(SendIpc(kernel, ctx, self_h,
+                  IpcRequestBuilder().SetCommand(13).Push<u8>(1).Push<u8>(1).Push<u8>(0), resp) &&
+          resp.result.IsSuccess());
+    CHECK(services.FocusSuspendMask() == 0u);  // disabling bg suspend also disables out-of-focus suspend
+    CHECK(SendIpc(kernel, ctx, self_h,
+                  IpcRequestBuilder().SetCommand(13).Push<u8>(1).Push<u8>(0).Push<u8>(1), resp) &&
+          resp.result.IsSuccess());
+    CHECK(services.FocusSuspendMask() == 2u);
+
+    services.SetLleLibraryAppletsAvailable(true);
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(11), resp));
+    Handle creator_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, creator_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0x11).Push<u32>(1), resp));
+    Handle la_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, la_h, IpcRequestBuilder().SetCommand(50).Push<u8>(1), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, la_h, IpcRequestBuilder().SetCommand(10), resp) && resp.result.IsSuccess());
+    auto pending = services.PopPendingLibraryAppletRequest();
+    CHECK(pending.has_value());
+    CHECK(pending->applet_id == 0x11u && pending->mode == 1u && pending->suspend_caller_out_of_focus);
+
+    // 3. appletAE cmd 450 (ISystemProcessCommonFunctions) -> cmd 1 (IApplicationObserver)
+    services.SetRunningApplication(0x01009AA000FAA000ULL, true);
+    CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(450), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle spcf_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, spcf_h, IpcRequestBuilder().SetCommand(1), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle obs_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, obs_h, IpcRequestBuilder().SetCommand(1), resp));
+    CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+    CHECK(SendIpc(kernel, ctx, obs_h, IpcRequestBuilder().SetCommand(2), resp));
+    CHECK(resp.result == am_result::kNoDataInChannel);
+    CHECK(SendIpc(kernel, ctx, obs_h, IpcRequestBuilder().SetCommand(20), resp));
+    u64 obs_app_id = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, obs_app_id) && obs_app_id == 0x01009AA000FAA000ULL);
+    CHECK(SendIpc(kernel, ctx, obs_h, IpcRequestBuilder().SetCommand(30), resp));
+    u32 obs_focus = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, obs_focus) && obs_focus == 1u);
+
+    // 4. acc:su SaveDataThumbnail cmds 110..113
+    Handle acc_h = GetService(kernel, ctx, sm_h, "acc:su");
+    const auto uid = services.DefaultUserId();
+    const u64 app_a = 0x01009AA000FAA000ULL;
+    const u64 app_b = 0x01002B30028F6000ULL;
+    VAddr thumb_in = abi::kHeapRegionBase + 0x400000;
+    VAddr thumb_out = abi::kHeapRegionBase + 0x410000;
+    std::vector<u8> thumb_bytes(256, 0x5Au);
+    thumb_bytes[0] = 0x11; thumb_bytes[255] = 0xEE;
+    CHECK(mem.WriteBytes(thumb_in, thumb_bytes.data(), thumb_bytes.size()));
+
+    // Absent -> GetSaveDataThumbnailExistence == 0, LoadSaveDataThumbnail == kSaveDataThumbnailEmpty
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(113).Push(uid).Push<u64>(app_a), resp));
+    u8 exists = 9;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, exists) && exists == 0);
+    CHECK(SendIpc(kernel, ctx, acc_h,
+                  IpcRequestBuilder().SetCommand(112).Push(uid).Push<u64>(app_a).AddRecvBuffer(thumb_out, 256),
+                  resp));
+    CHECK(resp.result == acc_result::kSaveDataThumbnailEmpty);
+
+    // Store for app_a -> exists for app_a, still empty for app_b
+    CHECK(SendIpc(kernel, ctx, acc_h,
+                  IpcRequestBuilder().SetCommand(110).Push(uid).Push<u64>(app_a).AddSendBuffer(thumb_in, 256),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(113).Push(uid).Push<u64>(app_a), resp));
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, exists) && exists == 1);
+    CHECK(SendIpc(kernel, ctx, acc_h,
+                  IpcRequestBuilder().SetCommand(112).Push(uid).Push<u64>(app_a).AddRecvBuffer(thumb_out, 256),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    std::vector<u8> loaded(256, 0);
+    CHECK(mem.ReadBytes(thumb_out, loaded.data(), loaded.size()));
+    CHECK(loaded == thumb_bytes);
+    CHECK(SendIpc(kernel, ctx, acc_h,
+                  IpcRequestBuilder().SetCommand(112).Push(uid).Push<u64>(app_b).AddRecvBuffer(thumb_out, 256),
+                  resp));
+    CHECK(resp.result == acc_result::kSaveDataThumbnailEmpty);
+
+    // Clear for app_a -> empty again
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(111).Push(uid).Push<u64>(app_a), resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(113).Push(uid).Push<u64>(app_a), resp));
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, exists) && exists == 0);
+
+    // 5. RomFs O(1) hash index on synthetic RomFS image
+    {
+        auto push_le32 = [](std::vector<u8>& v, u32 x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<u8>((x >> (i * 8)) & 0xFF));
+        };
+        auto push_le64 = [](std::vector<u8>& v, u64 x) {
+            for (int i = 0; i < 8; ++i) v.push_back(static_cast<u8>((x >> (i * 8)) & 0xFF));
+        };
+        const u32 kInv = 0xFFFFFFFFu;
+        std::vector<u8> dirs;
+        // Root dir at 0: parent=0, sibling=inv, child_dir=24, first_file=inv, hash=inv, name_len=0
+        push_le32(dirs, 0); push_le32(dirs, kInv); push_le32(dirs, 24);
+        push_le32(dirs, kInv); push_le32(dirs, kInv); push_le32(dirs, 0);
+        // Child dir "Content" at 24: parent=0, sibling=inv, child_dir=inv, first_file=0, hash=inv, name_len=7
+        push_le32(dirs, 0); push_le32(dirs, kInv); push_le32(dirs, kInv);
+        push_le32(dirs, 0); push_le32(dirs, kInv); push_le32(dirs, 7);
+        for (char c : std::string_view("Content")) dirs.push_back(static_cast<u8>(c));
+        while (dirs.size() % 4 != 0) dirs.push_back(0);
+
+        std::vector<u8> files;
+        // File "hello.bin" at 0: parent=24, sibling=inv, offset=0, size=5, hash=inv, name_len=9
+        push_le32(files, 24); push_le32(files, kInv);
+        push_le64(files, 0); push_le64(files, 5);
+        push_le32(files, kInv); push_le32(files, 9);
+        for (char c : std::string_view("hello.bin")) files.push_back(static_cast<u8>(c));
+        while (files.size() % 4 != 0) files.push_back(0);
+
+        const u64 hdr_sz = 0x50;
+        const u64 dir_off = hdr_sz;
+        const u64 file_off = dir_off + dirs.size();
+        const u64 data_off = (file_off + files.size() + 0xFu) & ~0xFULL;
+        std::vector<u8> img(static_cast<std::size_t>(data_off + 5), 0);
+        auto wr64 = [&](std::size_t o, u64 v) { std::memcpy(img.data() + o, &v, 8); };
+        wr64(0x00, hdr_sz);
+        wr64(0x18, dir_off); wr64(0x20, dirs.size());
+        wr64(0x38, file_off); wr64(0x40, files.size());
+        wr64(0x48, data_off);
+        std::memcpy(img.data() + dir_off, dirs.data(), dirs.size());
+        std::memcpy(img.data() + file_off, files.data(), files.size());
+        std::memcpy(img.data() + data_off, "WORLD", 5);
+
+        fs::RomFs romfs;
+        CHECK(romfs.Open(std::make_shared<fs::MemoryStorage>(std::move(img))));
+        CHECK(romfs.FindDirectory("/").has_value());
+        CHECK(romfs.FindDirectory("/Content/").has_value());
+        auto f = romfs.FindFile("/Content//hello.bin");
+        CHECK(f.has_value() && f->size == 5);
+        auto st = romfs.OpenFile("/Content/hello.bin");
+        CHECK(st != nullptr);
+        auto data = st->ReadAll();
+        CHECK(data.size() == 5 && std::memcmp(data.data(), "WORLD", 5) == 0);
+    }
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3625,6 +3834,7 @@ int main() {
     TestSaveDataPersistenceAndMultiProcessAm();
     TestBleHwopusAndPalmaServices();
     TestMultiSessionAudioOutMixer();
+    TestCaptureBuffersObserverThumbnailsAndRomFsIndex();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

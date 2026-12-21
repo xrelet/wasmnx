@@ -210,6 +210,52 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
         }
     }
 
+    // 3. Copy-capture 0x384000-byte (1280x720 RGBA8) buffer allocation parent-heap redirect:
+    // Because FW 20+/23.6.0 applets initialize each CaptureManager slot's sub-heap to only 0x5E8
+    // bytes (metadata only, expecting shared buffers), the copy-capture path's 0x384000-byte
+    // allocation OOMs and leaves the capture buffer NULL and NVN texture handle at 0xFFFFFFFF.
+    // Walk two sead::Heap::mParent (+0x40) hops from the slot sub-heap to the applet root heap
+    // (free() already passes NULL so HeapMgr::findContainHeap releases from the matching heap).
+    for (size_t off = 0; off + 32 <= nso.text.size(); off += 4) {
+        u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+        std::memcpy(&w0, nso.text.data() + off + 0, 4);
+        std::memcpy(&w1, nso.text.data() + off + 4, 4);
+        std::memcpy(&w2, nso.text.data() + off + 8, 4);
+        std::memcpy(&w3, nso.text.data() + off + 12, 4);
+        std::memcpy(&w4, nso.text.data() + off + 16, 4);
+        std::memcpy(&w5, nso.text.data() + off + 20, 4);
+        std::memcpy(&w6, nso.text.data() + off + 24, 4);
+        std::memcpy(&w7, nso.text.data() + off + 28, 4);
+        if ((w0 & 0xFFC0001Fu) == 0xF9400000u &&   // ldr  x0, [xN, #imm]
+            w1 == 0x52880001u &&                   // mov  w1, #0x4000
+            w2 == 0x72A00701u &&                   // movk w1, #0x38, lsl #16 (0x384000)
+            w3 == 0x52820002u &&                   // mov  w2, #0x1000
+            w4 == 0x2A1F03E3u &&                   // mov  w3, wzr
+            (w5 & 0xFFFFFFE0u) == 0x52880000u &&   // mov  wR, #0x4000
+            (w6 & 0xFFFFFFE0u) == 0x72A00700u &&   // movk wR, #0x38, lsl #16
+            (w5 & 0x1Fu) == (w6 & 0x1Fu) &&
+            (w7 & 0xFC000000u) == 0x94000000u) {   // bl   <alloc>
+            const u32 r = w5 & 0x1Fu;
+            if (r >= 19u && r <= 28u) {
+                const u32 new_w1 = 0xF9402000u;        // ldr  x0, [x0, #0x40] (parent heap)
+                const u32 new_w2 = 0xF9402000u;        // ldr  x0, [x0, #0x40] (root heap)
+                const u32 new_w3 = 0x52880001u;        // mov  w1, #0x4000
+                const u32 new_w4 = 0x72A00701u;        // movk w1, #0x38, lsl #16
+                const u32 new_w5 = 0x52820002u;        // mov  w2, #0x1000
+                const u32 new_w6 = 0x2A0103E0u | r;    // mov  wR, w1
+                std::memcpy(nso.text.data() + off + 4,  &new_w1, 4);
+                std::memcpy(nso.text.data() + off + 8,  &new_w2, 4);
+                std::memcpy(nso.text.data() + off + 12, &new_w3, 4);
+                std::memcpy(nso.text.data() + off + 16, &new_w4, 4);
+                std::memcpy(nso.text.data() + off + 20, &new_w5, 4);
+                std::memcpy(nso.text.data() + off + 24, &new_w6, 4);
+                tag29 ^= 0x5Cu;
+                patched = true;
+                break;
+            }
+        }
+    }
+
     if (!patched) return;
 
     // Rebuild uncompressed NSO0 and mutate build_id so both in-process RecompileModule and
@@ -268,6 +314,10 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     gpu_mem_cb_.translate_fn = &GpuMemTranslate;
     gpu_.Runtime().EnableUploadStaging(32ULL * 1024 * 1024);
     gles_.EnableUploadStaging(4ULL * 1024 * 1024);
+
+    services_.SetHostRamDirtyCallback([this](VAddr guest_va, u64 size) {
+        gpu_.Runtime().MarkRangeDirtyFromHost(guest_va, size);
+    });
 
     services_.Video().SetFindNvnTextureCallback([this](VAddr guest_va) -> u32 {
         const u32 tex_id = gpu_.Runtime().FindTextureIdAtGuestVa(guest_va);

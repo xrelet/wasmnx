@@ -719,10 +719,10 @@ public:
 
 private:
     void WriteCaptureBuffer(IpcContext& ctx, u32 primary_kind, u32 fallback_kind) const {
-        const u64 cap = ctx.OutAutoBufferSize(0);
-        if (cap == 0) return;
+        const auto out_desc = ctx.GetOutAutoDesc(0);
+        if (out_desc.address == 0 || out_desc.size == 0) return;
         const std::size_t write_sz =
-            static_cast<std::size_t>(std::min<u64>(cap, HorizonServices::kCaptureImageBytes));
+            static_cast<std::size_t>(std::min<u64>(out_desc.size, HorizonServices::kCaptureImageBytes));
         std::vector<u8> img = services_.CopyCaptureImage(primary_kind);
         if (img.empty() && fallback_kind != primary_kind) {
             img = services_.CopyCaptureImage(fallback_kind);
@@ -732,6 +732,7 @@ private:
                 img.resize(write_sz, 0xFFu);
             }
             ctx.WriteOutAutoBuffer(img.data(), write_sz, 0);
+            services_.NotifyHostRamWrite(out_desc.address, write_sz);
             return;
         }
         std::vector<u8> buf(write_sz, 0);
@@ -742,6 +743,7 @@ private:
             buf[i + 3] = 0xFF;
         }
         ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
+        services_.NotifyHostRamWrite(out_desc.address, write_sz);
     }
 
     HorizonServices& services_;
@@ -2022,6 +2024,68 @@ private:
     HorizonServices& services_;
 };
 
+class ApplicationObserverService final : public IService {
+public:
+    explicit ApplicationObserverService(HorizonServices& services)
+        : services_(services),
+          notify_event_(KEventPair::Create("IApplicationObserver::Notify")) {}
+    const char* Name() const override { return "IApplicationObserver"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 1:  // GetNotificationMessageEvent -> CopyHandle
+                return ctx.PushCopyHandle(notify_event_.readable);
+            case 2:  // PopMessage -> u32
+                return am_result::kNoDataInChannel;
+            case 10: {  // GetApplicationControlProperty -> OutAutoBuffer(0x4000)
+                const u64 app_id = ActiveMainApplicationId(services_, ctx.kernel);
+                if (const auto* title = services_.FindTitle(app_id); title && title->nacp_raw.size() == 0x4000) {
+                    ctx.WriteOutAutoBuffer(title->nacp_raw.data(), title->nacp_raw.size(), 0);
+                } else {
+                    auto nacp = HorizonServices::BuildDefaultNacp("WasmNX Title", "WasmNX", "1.0.0", app_id);
+                    ctx.WriteOutAutoBuffer(nacp.data(), nacp.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 20: {  // GetCurrentApplicationId -> u64
+                ctx.resp.Push<u64>(ActiveMainApplicationId(services_, ctx.kernel));
+                return svc_result::kSuccess;
+            }
+            case 30: {  // GetApplicationFocusState -> u32
+                const u32 state = services_.IsApplicationRunning()
+                    ? static_cast<u32>(services_.CurrentFocusState())
+                    : 0u;
+                ctx.resp.Push<u32>(state);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+    KEventPair notify_event_;
+};
+
+class SystemProcessCommonFunctionsService final : public IService {
+public:
+    explicit SystemProcessCommonFunctionsService(HorizonServices& services) : services_(services) {}
+    const char* Name() const override { return "ISystemProcessCommonFunctions"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 1:  // GetApplicationObserver (19.0.0+) -> IApplicationObserver
+                return ctx.PushInterface(std::make_shared<ApplicationObserverService>(services_));
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    HorizonServices& services_;
+};
+
 class AllSystemAppletProxiesService final : public IService {
 public:
     explicit AllSystemAppletProxiesService(HorizonServices& services) : services_(services) {}
@@ -2045,8 +2109,9 @@ public:
                 return ctx.PushInterface(std::make_shared<ApplicationProxyService>(services_));
             case 400:  // OpenSelfLibraryAppletCreatorForDevelop
                 return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
-            case 410:  // GetSystemAppletControllerForDebug
             case 450:  // GetSystemProcessCommonFunctions
+                return ctx.PushInterface(std::make_shared<SystemProcessCommonFunctionsService>(services_));
+            case 410:  // GetSystemAppletControllerForDebug
             case 460:  // GetAppletAlternativeFunctions
                 return ctx.PushInterface(std::make_shared<AppletCommonFunctionsService>(services_));
             default:
