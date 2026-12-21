@@ -124,6 +124,7 @@ inline constexpr Result kOutOfSessions            {result_module::kAudio, 5};
 namespace acc_result {
 inline constexpr Result kUserNotFound             {result_module::kAccount, 100};
 inline constexpr Result kUserListFull             {result_module::kAccount, 101};
+inline constexpr Result kSaveDataThumbnailEmpty   {result_module::kAccount, 150};
 }  // namespace acc_result
 
 // NS results (module 16)

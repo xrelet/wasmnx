@@ -118,6 +118,7 @@ struct InstalledTitleEntry {
 struct PendingLibraryAppletRequest {
     u32 applet_id = 0;
     u32 mode = 0;
+    bool suspend_caller_out_of_focus = false;
     std::vector<std::vector<u8>> in_data_buffers;
 };
 
@@ -339,6 +340,86 @@ public:
     void PushAppletMessage(u32 msg);
     u8 CurrentFocusState() const { return current_focus_state_.load(std::memory_order_acquire); }
     void SetCurrentFocusState(u8 state) { current_focus_state_.store(state, std::memory_order_release); }
+
+    // Focus handling / suspend policy (ISelfController cmds 13 & 16):
+    // bit 0 = suspend in OutOfFocus (default false), bit 1 = suspend in Background (default true).
+    void SetFocusHandlingMode(bool notify_focus, bool notify_bg, bool bg_auto_suspend) {
+        focus_notify_enabled_.store(notify_focus, std::memory_order_release);
+        bg_notify_enabled_.store(notify_bg, std::memory_order_release);
+        bg_auto_suspend_.store(bg_auto_suspend, std::memory_order_release);
+        if (!bg_auto_suspend) {
+            out_of_focus_suspend_.store(false, std::memory_order_release);
+        }
+    }
+    void SetOutOfFocusSuspendingEnabled(bool enabled) {
+        out_of_focus_suspend_.store(enabled, std::memory_order_release);
+    }
+    u32 FocusSuspendMask() const {
+        u32 mask = 0;
+        if (out_of_focus_suspend_.load(std::memory_order_acquire)) mask |= 1u;
+        if (bg_auto_suspend_.load(std::memory_order_acquire)) mask |= 2u;
+        return mask;
+    }
+
+    // Real display capture buffers (1280x720x4 = 0x384000 bytes linear RGBA8)
+    // kind: 0 = LastForeground, 1 = LastApplication, 2 = CallerApplet
+    static constexpr std::size_t kCaptureImageBytes = 1280u * 720u * 4u;
+    void SetCaptureImage(u32 kind, std::span<const u8> rgba) {
+        if (kind >= 3u) return;
+        std::lock_guard lock(applet_mutex_);
+        if (rgba.empty()) {
+            capture_images_[kind].clear();
+            return;
+        }
+        const std::size_t take = std::min(rgba.size(), kCaptureImageBytes);
+        capture_images_[kind].assign(rgba.data(), rgba.data() + take);
+    }
+    std::vector<u8> CopyCaptureImage(u32 kind) const {
+        if (kind >= 3u) return {};
+        std::lock_guard lock(applet_mutex_);
+        return capture_images_[kind];
+    }
+    void ClearCaptureImages() {
+        std::lock_guard lock(applet_mutex_);
+        for (auto& img : capture_images_) {
+            img.clear();
+        }
+    }
+
+    // Per-(Uid, ApplicationId) save-data thumbnails for acc:su/u0/u1 cmds 110..113
+    struct SaveThumbnailKey {
+        std::array<u8, 16> uid{};
+        u64 app_id = 0;
+        bool operator<(const SaveThumbnailKey& o) const {
+            if (app_id != o.app_id) return app_id < o.app_id;
+            return uid < o.uid;
+        }
+    };
+    void StoreSaveDataThumbnail(const std::array<u8, 16>& uid, u64 app_id, std::span<const u8> data) {
+        std::lock_guard lock(settings_mutex_);
+        if (data.empty()) {
+            save_thumbnails_.erase(SaveThumbnailKey{uid, app_id});
+            return;
+        }
+        save_thumbnails_[SaveThumbnailKey{uid, app_id}].assign(data.begin(), data.end());
+    }
+    void ClearSaveDataThumbnail(const std::array<u8, 16>& uid, u64 app_id) {
+        std::lock_guard lock(settings_mutex_);
+        save_thumbnails_.erase(SaveThumbnailKey{uid, app_id});
+    }
+    bool HasSaveDataThumbnail(const std::array<u8, 16>& uid, u64 app_id) const {
+        std::lock_guard lock(settings_mutex_);
+        auto it = save_thumbnails_.find(SaveThumbnailKey{uid, app_id});
+        return it != save_thumbnails_.end() && !it->second.empty();
+    }
+    std::optional<std::vector<u8>> LoadSaveDataThumbnail(const std::array<u8, 16>& uid, u64 app_id) const {
+        std::lock_guard lock(settings_mutex_);
+        auto it = save_thumbnails_.find(SaveThumbnailKey{uid, app_id});
+        if (it == save_thumbnails_.end() || it->second.empty()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
 
     void SetCallerAppletIdentity(u32 applet_id, u64 program_id);
     u32 CallerAppletId() const { return caller_applet_id_.load(std::memory_order_acquire); }
@@ -717,6 +798,12 @@ private:
     std::vector<std::function<bool()>> app_exit_sinks_;
     std::deque<HostWindowEvent> host_window_events_;
     std::atomic<u8> current_focus_state_{1};
+    std::atomic<bool> focus_notify_enabled_{false};
+    std::atomic<bool> bg_notify_enabled_{false};
+    std::atomic<bool> bg_auto_suspend_{true};
+    std::atomic<bool> out_of_focus_suspend_{false};
+    std::array<std::vector<u8>, 3> capture_images_;
+    std::map<SaveThumbnailKey, std::vector<u8>> save_thumbnails_;
     std::atomic<u32> caller_applet_id_{3};
     std::atomic<u64> caller_program_id_{0x0100000000001000ULL};
     std::atomic<u64> running_application_id_{0};

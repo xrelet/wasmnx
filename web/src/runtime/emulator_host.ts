@@ -520,6 +520,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_caller_applet_identity?(appletId: number, programId: bigint): void;
   _wasmnx_emu_pop_pending_applet?(): number;
   _wasmnx_emu_pending_applet_mode?(): number;
+  _wasmnx_emu_pending_applet_suspend_caller?(): number;
+  _wasmnx_emu_focus_suspend_mask?(): number;
+  _wasmnx_emu_set_capture_image?(kind: number, ptr: bigint, size: number): void;
   _wasmnx_emu_pending_applet_in_data_count?(): number;
   _wasmnx_emu_pending_applet_in_data_ptr?(idx: number): bigint;
   _wasmnx_emu_pending_applet_in_data_size?(idx: number): number;
@@ -554,6 +557,14 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_video_write_guest_bytes(guestVa: bigint, srcPtr: bigint, size: number): number;
   _wasmnx_emu_gpu_readback_count?(): number;
   _wasmnx_emu_gpu_pop_readback_json?(): bigint;
+  _wasmnx_bcn_encode_rgba8?(
+    mode: number,
+    rgbaPtr: bigint,
+    width: number,
+    height: number,
+    outPtr: bigint,
+    outCap: number,
+  ): number;
   _wasmnx_emu_log_count(): number;
   _wasmnx_emu_get_log(idx: number): bigint;
   _wasmnx_emu_last_error(): bigint;
@@ -611,6 +622,12 @@ interface GuestProcessSlot {
   isApplication: boolean;
   isOverlay: boolean;
   callerSlotId: ProcessSlotId | null;
+  libraryAppletMode: number;
+  suspendCallerOutOfFocus: boolean;
+  bcnInPtr: number;
+  bcnInCap: number;
+  bcnOutPtr: number;
+  bcnOutCap: number;
   emu: WasmNxEmulatorModule;
   ptMem: WebAssembly.Memory;
   runFn: ((ctx: bigint) => void) | null;
@@ -625,7 +642,10 @@ interface GuestProcessSlot {
   activeThreadCount: number;
   frameWaiters: Array<() => void>;
   sliceStartMs: number;
+  lastPaintYieldMs: number;
   sliceCheckCounter: number;
+  lastBlobReadId: number;
+  lastBlobReadEnd: bigint;
   activeBlobs: Array<Blob | null>;
   inFlightBlobReads: Map<string, Promise<Uint8Array>>;
   lastGuestCrashLine: string | null;
@@ -810,6 +830,11 @@ export class EmulatorHost {
 
   #slots = new Map<ProcessSlotId, GuestProcessSlot>();
   #foregroundSlotId: ProcessSlotId | null = null;
+  #partialAppletSlotId: ProcessSlotId | null = null;
+  #bcnEncodeSlot: GuestProcessSlot | null = null;
+  #captureLastForeground: Uint8Array | null = null;
+  #captureLastApplication: Uint8Array | null = null;
+  #captureCallerApplet: Uint8Array | null = null;
   #overlayOpen = false;
   #overlayComposited = false;
   #overlayBooting = false;
@@ -929,6 +954,7 @@ export class EmulatorHost {
       }
     }
     this.#pushSettingsToAllSlots();
+    this.#syncGpuAstcRecompression();
     this.#emitTelemetry();
     return snap;
   }
@@ -936,6 +962,7 @@ export class EmulatorHost {
   resetSystemSettings(): SystemSettingsSnapshot {
     const snap = this.#settingsStore.resetToBrowserDefaults();
     this.#pushSettingsToAllSlots();
+    this.#syncGpuAstcRecompression();
     this.#emitTelemetry();
     return snap;
   }
@@ -1355,6 +1382,7 @@ export class EmulatorHost {
 
     const executor = this.#createGpuExecutor(canvas, backend);
     this.#gpu = executor;
+    this.#syncGpuAstcRecompression();
     this.#errorMessage = null;
     this.#emitTelemetry();
 
@@ -2788,6 +2816,8 @@ export class EmulatorHost {
       callerSlotId?: ProcessSlotId | null;
       callerAppletId?: number;
       callerProgramId?: bigint;
+      libraryAppletMode?: number;
+      suspendCallerOutOfFocus?: boolean;
       keepExistingSlots?: boolean;
     },
   ): Promise<void> {
@@ -2876,6 +2906,13 @@ export class EmulatorHost {
     const immersive =
       keepExisting && this.#runMode === 'guest' && this.#getForegroundSlot() !== null;
 
+    if (slotId !== 'overlay') {
+      const outgoing = this.#getForegroundSlot();
+      if (outgoing && outgoing.id !== slotId) {
+        await this.#captureOutgoingSlot(outgoing, Boolean(options?.callerSlotId));
+      }
+    }
+
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
     const fwSubtitle = this.#vault.getSummary().firmwareDisplayTitle ?? null;
@@ -2909,6 +2946,8 @@ export class EmulatorHost {
           callerSlotId: options?.callerSlotId ?? null,
           callerAppletId: options?.callerAppletId,
           callerProgramId: options?.callerProgramId,
+          libraryAppletMode: options?.libraryAppletMode ?? 0,
+          suspendCallerOutOfFocus: options?.suspendCallerOutOfFocus ?? false,
         },
         gen,
         startedAtMs,
@@ -3833,11 +3872,23 @@ export class EmulatorHost {
   }
 
   #yieldToBrowser(slot?: GuestProcessSlot): Promise<void> {
-    return new Promise((resolve) => {
-      // setTimeout(0) gives the browser an explicit chance to paint and handle input events.
-      setTimeout(() => {
-        if (slot) {
+    const now = performance.now();
+    // Avoid Chromium's 4 ms clamped setTimeout(0) delay on cooperative fiber yields;
+    // yield via MessageChannel macrotask (~0.05 ms) and reserve setTimeout(0) for periodic browser paints.
+    if (slot && now - slot.lastPaintYieldMs < 24) {
+      return new Promise((resolve) => {
+        this.#scheduleMacrotask(() => {
           slot.sliceStartMs = performance.now();
+          resolve();
+        });
+      });
+    }
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        const t = performance.now();
+        if (slot) {
+          slot.sliceStartMs = t;
+          slot.lastPaintYieldMs = t;
         }
         resolve();
       }, 0);
@@ -4066,14 +4117,27 @@ export class EmulatorHost {
 
   async #drainPendingBlobSvc(slot: GuestProcessSlot, ctxBig: bigint): Promise<void> {
     const emu = slot.emu;
+    const BLOCK_SIZE = 1024 * 1024;
+    const SEQ_READAHEAD_BLOCKS = 4;
     let blobId = emu._wasmnx_emu_blob_pending_id!();
     let offset = emu._wasmnx_emu_blob_pending_offset!();
     let size = emu._wasmnx_emu_blob_pending_size!();
 
     while (!slot.stopRequested && this.#slots.get(slot.id) === slot) {
+      const blob = slot.activeBlobs[blobId] ?? null;
+      const isSequential =
+        blob !== null &&
+        slot.lastBlobReadId === blobId &&
+        offset >= slot.lastBlobReadEnd &&
+        offset <= slot.lastBlobReadEnd + BigInt(BLOCK_SIZE);
+      const readSize =
+        isSequential && size === BLOCK_SIZE && blob
+          ? Math.min(BLOCK_SIZE * SEQ_READAHEAD_BLOCKS, Math.max(size, blob.size - Number(offset)))
+          : size;
+
       let chunk: Uint8Array;
       try {
-        chunk = await this.#readBlobSlice(slot, blobId, offset, size);
+        chunk = await this.#readBlobSlice(slot, blobId, offset, readSize);
       } catch (err) {
         this.#appendLog('SVC', 'error', `Streamed RomFS read failed: ${this.#formatError(err)}`);
         break;
@@ -4089,7 +4153,20 @@ export class EmulatorHost {
         );
         break;
       }
-      this.#feedBlobChunk(emu, blobId, offset, chunk);
+
+      // Feed all 1 MiB blocks from the super-chunk so subsequent sequential reads hit cache immediately.
+      for (let rel = 0; rel < chunk.byteLength; rel += BLOCK_SIZE) {
+        const blkLen = Math.min(BLOCK_SIZE, chunk.byteLength - rel);
+        this.#feedBlobChunk(
+          emu,
+          blobId,
+          offset + BigInt(rel),
+          chunk.subarray(rel, rel + blkLen),
+        );
+      }
+      slot.lastBlobReadId = blobId;
+      slot.lastBlobReadEnd = offset + BigInt(chunk.byteLength);
+
       const retried = emu._wasmnx_emu_retry_pending_svc!(ctxBig);
       if (retried === 0 || emu._wasmnx_emu_blob_pending!() === 0) {
         break;
@@ -4250,6 +4327,108 @@ export class EmulatorHost {
     return `${buffers.length} ${kind}: ${parts.join(', ')}`;
   }
 
+  #syncGpuAstcRecompression(): void {
+    if (!this.#gpu) return;
+    const mode = this.#settingsStore.getSnapshot().resolved.astcRecompression;
+    this.#gpu.setAstcRecompression(mode, (targetFmt, rgba, width, height) =>
+      this.#encodeRgba8ToBcn(targetFmt, rgba, width, height),
+    );
+  }
+
+  #encodeRgba8ToBcn(
+    mode: 'bc3' | 'bc7',
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+  ): Uint8Array | null {
+    const slot =
+      (this.#bcnEncodeSlot && !this.#bcnEncodeSlot.stopRequested ? this.#bcnEncodeSlot : null) ??
+      this.#getForegroundSlot() ??
+      Array.from(this.#slots.values()).find((s) => !s.stopRequested) ??
+      null;
+    if (!slot) return null;
+    const encodeFn = slot.emu._wasmnx_bcn_encode_rgba8;
+    if (typeof encodeFn !== 'function') return null;
+
+    const blocksX = (width + 3) >> 2;
+    const blocksY = (height + 3) >> 2;
+    const outBytes = blocksX * blocksY * 16;
+    if (outBytes <= 0 || rgba.byteLength < width * height * 4) return null;
+
+    const emu = slot.emu;
+    if (slot.bcnInCap < rgba.byteLength) {
+      if (slot.bcnInPtr !== 0) emu._free(slot.bcnInPtr);
+      const nextCap = Math.max(rgba.byteLength, 256 * 1024);
+      slot.bcnInPtr = emu._malloc(nextCap);
+      slot.bcnInCap = slot.bcnInPtr !== 0 ? nextCap : 0;
+    }
+    if (slot.bcnOutCap < outBytes) {
+      if (slot.bcnOutPtr !== 0) emu._free(slot.bcnOutPtr);
+      const nextCap = Math.max(outBytes, 64 * 1024);
+      slot.bcnOutPtr = emu._malloc(nextCap);
+      slot.bcnOutCap = slot.bcnOutPtr !== 0 ? nextCap : 0;
+    }
+    if (slot.bcnInPtr === 0 || slot.bcnOutPtr === 0) {
+      return null;
+    }
+
+    new Uint8Array(emu.wasmMemory.buffer, slot.bcnInPtr, rgba.byteLength).set(rgba);
+    const written = encodeFn(
+      mode === 'bc7' ? 2 : 1,
+      BigInt(slot.bcnInPtr),
+      width,
+      height,
+      BigInt(slot.bcnOutPtr),
+      outBytes,
+    );
+    if (written !== outBytes) {
+      return null;
+    }
+    return new Uint8Array(emu.wasmMemory.buffer, slot.bcnOutPtr, written).slice();
+  }
+
+  async #captureOutgoingSlot(
+    slot: GuestProcessSlot | null,
+    isLibraryAppletCaller: boolean,
+  ): Promise<void> {
+    if (!slot || slot.stopRequested || slot.exited || !this.#gpu || !this.#gpu.isReady) {
+      return;
+    }
+    const rgba = await this.#gpu.capturePresentedFrameRgba(slot.id, 1280, 720);
+    if (!rgba || rgba.byteLength === 0) {
+      return;
+    }
+    this.#captureLastForeground = rgba;
+    if (slot.isApplication) {
+      this.#captureLastApplication = rgba;
+    }
+    if (isLibraryAppletCaller) {
+      this.#captureCallerApplet = rgba;
+    }
+  }
+
+  #pushCaptureImagesToSlot(slot: GuestProcessSlot): void {
+    const fn = slot.emu._wasmnx_emu_set_capture_image;
+    if (typeof fn !== 'function' || slot.stopRequested) {
+      return;
+    }
+    const pairs: Array<[number, Uint8Array | null]> = [
+      [0, this.#captureLastForeground],
+      [1, this.#captureLastApplication],
+      [2, this.#captureCallerApplet],
+    ];
+    for (const [kind, data] of pairs) {
+      if (!data || data.byteLength === 0) continue;
+      const ptr = this.#allocBytes(slot.emu, data);
+      if (ptr === 0) continue;
+      try {
+        fn(kind, BigInt(ptr), data.byteLength);
+      } finally {
+        slot.emu._free(ptr);
+      }
+    }
+  }
+
   #suspendSlot(slot: GuestProcessSlot, sendBackgroundMessage = false): void {
     if (slot.stopRequested) return;
     slot.suspended = true;
@@ -4340,11 +4519,26 @@ export class EmulatorHost {
     if (!target || target.stopRequested || target.exited) return;
     const prev = this.#getForegroundSlot();
     if (prev && prev.id !== targetId) {
-      this.#suspendSlot(prev, true);
+      void this.#captureOutgoingSlot(prev, false).then(() => {
+        if (this.#slots.get(targetId) === target && !target.stopRequested) {
+          this.#pushCaptureImagesToSlot(target);
+        }
+      });
+      prev.emu._wasmnx_emu_set_focus_state?.(prev.isApplication ? 3 : 2);
+      const prevSuspendMask = prev.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
+      if (!prev.isApplication || (prevSuspendMask & 2) !== 0) {
+        this.#suspendSlot(prev, true);
+      } else {
+        prev.emu._wasmnx_emu_push_applet_message?.(15);
+      }
     }
+    this.#partialAppletSlotId = null;
+    this.#gpu?.setPartialSlot(null, false);
     this.#foregroundSlotId = targetId;
     this.#gpu?.setForegroundSlot(targetId);
     this.#gpu?.compositeNow();
+    target.emu._wasmnx_emu_set_focus_state?.(1);
+    this.#pushCaptureImagesToSlot(target);
     // When triggered by AM (IHomeMenuFunctions::RequestToGetForeground / LockForeground),
     // AM has already queued ChangeIntoForeground (1) + RequestToDisplay (51) on qlaunch.
     const msgs =
@@ -4352,7 +4546,9 @@ export class EmulatorHost {
         ? fromAmEvent
           ? []
           : [1]
-        : [1, 15];
+        : target.suspended
+          ? [1, 15]
+          : [15];
     this.#resumeSlot(target, msgs);
     this.#emitTelemetry();
   }
@@ -4387,6 +4583,17 @@ export class EmulatorHost {
     slot.stopRequested = true;
     slot.activeBlobs = [];
     slot.inFlightBlobReads.clear();
+    slot.bcnInPtr = 0;
+    slot.bcnInCap = 0;
+    slot.bcnOutPtr = 0;
+    slot.bcnOutCap = 0;
+    if (this.#bcnEncodeSlot === slot) {
+      this.#bcnEncodeSlot = null;
+    }
+    if (this.#partialAppletSlotId === slotId) {
+      this.#partialAppletSlotId = null;
+      this.#gpu?.setPartialSlot(null, false);
+    }
     this.#wakeAllParked(slot, 1);
     slot.videoBridge.dispose();
     this.#slots.delete(slotId);
@@ -4412,10 +4619,13 @@ export class EmulatorHost {
     if (!caller || caller.stopRequested || caller.exited) return;
     caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
     caller.emu._wasmnx_emu_complete_library_applet?.(0);
+    this.#partialAppletSlotId = null;
+    this.#gpu?.setPartialSlot(null, false);
     this.#foregroundSlotId = caller.id;
     this.#gpu?.setForegroundSlot(caller.id);
     this.#gpu?.compositeNow();
-    this.#resumeSlot(caller, [1]);
+    caller.emu._wasmnx_emu_set_focus_state?.(1);
+    this.#resumeSlot(caller, caller.isApplication && !caller.suspended ? [15] : [1, 15]);
     this.#emitTelemetry();
   }
 
@@ -4534,12 +4744,18 @@ export class EmulatorHost {
           }
         }
         caller.emu._wasmnx_emu_complete_library_applet?.(result >>> 0);
+        this.#partialAppletSlotId = null;
+        this.#gpu?.setPartialSlot(null, false);
         this.#foregroundSlotId = caller.id;
         this.#gpu?.setForegroundSlot(caller.id);
         this.#gpu?.compositeNow();
+        caller.emu._wasmnx_emu_set_focus_state?.(1);
         // qlaunch requests ChangeIntoForeground via IHomeMenuFunctions::LockForeground right after
-        // ILibraryAppletAccessor::GetResult; Applications expect ChangeIntoForeground + FocusStateChanged immediately.
-        this.#resumeSlot(caller, caller.id === 'qlaunch' ? [] : [1, 15]);
+        // ILibraryAppletAccessor::GetResult; Applications expect FocusStateChanged (and
+        // ChangeIntoForeground when previously suspended).
+        const resumeMsgs =
+          caller.id === 'qlaunch' ? [] : caller.suspended ? [1, 15] : [15];
+        this.#resumeSlot(caller, resumeMsgs);
         this.#appendLog(
           'SYS',
           'info',
@@ -4890,6 +5106,8 @@ export class EmulatorHost {
           callerSlotId?: ProcessSlotId | null;
           callerAppletId?: number;
           callerProgramId?: bigint;
+          libraryAppletMode?: number;
+          suspendCallerOutOfFocus?: boolean;
         },
     gen: number,
     startedAtMs: number,
@@ -5025,6 +5243,13 @@ export class EmulatorHost {
       isApplication: target.kind !== 'applet',
       isOverlay: slotId === 'overlay',
       callerSlotId: target.kind === 'applet' ? (target.callerSlotId ?? null) : null,
+      libraryAppletMode: target.kind === 'applet' ? (target.libraryAppletMode ?? 0) : 0,
+      suspendCallerOutOfFocus:
+        target.kind === 'applet' ? Boolean(target.suspendCallerOutOfFocus) : false,
+      bcnInPtr: 0,
+      bcnInCap: 0,
+      bcnOutPtr: 0,
+      bcnOutCap: 0,
       emu,
       ptMem,
       runFn: null,
@@ -5039,7 +5264,10 @@ export class EmulatorHost {
       activeThreadCount: 0,
       frameWaiters: [],
       sliceStartMs: performance.now(),
+      lastPaintYieldMs: performance.now(),
       sliceCheckCounter: 0,
+      lastBlobReadId: -1,
+      lastBlobReadEnd: 0n,
       activeBlobs: target.kind === 'nsp' ? [target.baseNsp, target.updateNsp] : [],
       inFlightBlobReads: new Map(),
       lastGuestCrashLine: null,
@@ -5735,7 +5963,9 @@ export class EmulatorHost {
             imm === 0x11 ||
             imm === 0x19 ||
             imm === 0x1b ||
-            imm === 0x1d
+            imm === 0x1c ||
+            imm === 0x1d ||
+            imm === 0x35
           ) {
             this.#scheduleSlotPump(slot);
           }
@@ -5914,13 +6144,36 @@ export class EmulatorHost {
       const entryPc = emu._wasmnx_emu_entry_pc();
       getDv().setBigUint64(Number(ctxPtr) + CPU_CTX_OFFSETS.PC, entryPc, true);
 
-      // Update foreground / background / overlay routing
+      // Update foreground / background / partial / overlay routing
       if (slotId === 'overlay') {
         this.#gpu.setOverlaySlot('overlay', false);
       } else {
+        this.#pushCaptureImagesToSlot(slot);
         const prevFg = this.#getForegroundSlot();
+        const isLibApplet = slotId === 'applet' || slotId === 'subapplet';
+        const isPartialMode =
+          isLibApplet && (slot.libraryAppletMode === 1 || slot.libraryAppletMode === 3);
+        let keepPrevVisibleUnderPartial = false;
+
         if (prevFg && prevFg.id !== slotId) {
-          this.#suspendSlot(prevFg, slotId === 'game' || slotId === 'applet' || slotId === 'subapplet');
+          if (isLibApplet && prevFg.isApplication) {
+            // Retail Horizon OS transitions applications under a library applet to OutOfFocus (2),
+            // keeping them running unless they opted in via ISelfController::SetOutOfFocusSuspendingEnabled
+            // or ILibraryAppletAccessor::SetOutOfFocusApplicationSuspendingEnabled.
+            const prevSuspendMask = prevFg.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
+            const shouldSuspendApp =
+              slot.suspendCallerOutOfFocus || (prevSuspendMask & 1) !== 0;
+            prevFg.emu._wasmnx_emu_set_focus_state?.(2);
+            if (shouldSuspendApp) {
+              this.#suspendSlot(prevFg, true);
+            } else {
+              prevFg.emu._wasmnx_emu_push_applet_message?.(15); // FocusStateChanged
+              keepPrevVisibleUnderPartial = isPartialMode;
+            }
+          } else {
+            prevFg.emu._wasmnx_emu_set_focus_state?.(prevFg.isApplication ? 3 : 2);
+            this.#suspendSlot(prevFg, slotId === 'game' || isLibApplet);
+          }
         }
         if (slotId === 'game') {
           // If the user already has at least one profile and directly launches a game,
@@ -5951,7 +6204,15 @@ export class EmulatorHost {
           }
         }
         this.#foregroundSlotId = slotId;
-        this.#gpu.setForegroundSlot(slotId);
+        if (keepPrevVisibleUnderPartial && prevFg) {
+          this.#partialAppletSlotId = slotId;
+          this.#gpu.setForegroundSlot(prevFg.id);
+          this.#gpu.setPartialSlot(slotId, true);
+        } else {
+          this.#partialAppletSlotId = null;
+          this.#gpu.setPartialSlot(null, false);
+          this.#gpu.setForegroundSlot(slotId);
+        }
         this.#runMode = 'guest';
         this.#paused = false;
         this.#bootProgress = createIdleBootProgress();
@@ -5973,7 +6234,28 @@ export class EmulatorHost {
           entryInst.exports.run as (...args: never[]) => unknown,
         ) as (ctx: bigint) => Promise<void>;
         slot.runFn = (ctx: bigint) => {
-          void promisingRun(ctx);
+          void promisingRun(ctx).catch((err) => {
+            if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
+              return;
+            }
+            const msg = this.#formatError(err);
+            const rawDetail = slot.emu._wasmnx_emu_last_error
+              ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
+              : '';
+            const fullMsg =
+              rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
+                ? `${msg} (${rawDetail})`
+                : msg;
+            this.#appendLog(
+              'SYS',
+              'error',
+              `Worker thread trap (${target.name}, ctx=0x${ctx.toString(16)}): ${fullMsg}`,
+            );
+            if (!this.#errorMessage && slotId !== 'overlay') {
+              this.#errorMessage = `${target.name}: Worker thread trap: ${fullMsg}`;
+              this.#emitTelemetry();
+            }
+          });
         };
         slot.startedThreads.add(0);
         void promisingRun(ctxPtr)
@@ -6172,7 +6454,6 @@ export class EmulatorHost {
     const emu = slot.emu;
     const count = emu._wasmnx_emu_thread_count();
     slot.activeThreadCount = count;
-    const dv = new DataView(emu.wasmMemory.buffer);
 
     for (let i = 0; i < count; i += 1) {
       if (slot.startedThreads.has(i)) continue;
@@ -6184,6 +6465,7 @@ export class EmulatorHost {
     }
 
     emu._wasmnx_emu_poll_scheduler(0);
+    const dv = new DataView(emu.wasmMemory.buffer);
     let wokeAny = false;
     for (const [tIdx, resolve] of Array.from(slot.parkedResolvers.entries())) {
       if (emu._wasmnx_emu_thread_state(tIdx) === 1) {
@@ -6245,12 +6527,15 @@ export class EmulatorHost {
       const gpuPtr = Number(emu._wasmnx_emu_gpu_cmds_ptr());
       const ramBytes = new Uint8Array(emu.wasmMemory.buffer);
       try {
+        this.#bcnEncodeSlot = slot;
         this.#gpu.setActiveSlot(slot.id);
         this.#gpu.executeStream(emu.wasmMemory.buffer, ramBytes, gpuPtr, gpuBytes);
       } catch (err) {
         const msg = this.#formatError(err);
         const backendLabel = this.#gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
         this.#appendLog('GPU', 'error', `${backendLabel} executeStream fault (${slot.id}): ${msg}`);
+      } finally {
+        this.#bcnEncodeSlot = null;
       }
     }
   }
@@ -6577,6 +6862,8 @@ export class EmulatorHost {
     ) {
       const appletId = emu._wasmnx_emu_pop_pending_applet();
       if (appletId !== 0) {
+        const appletMode = emu._wasmnx_emu_pending_applet_mode?.() ?? 0;
+        const suspendCaller = (emu._wasmnx_emu_pending_applet_suspend_caller?.() ?? 0) !== 0;
         const targetApplet = HORIZON_APPLET_ID_MAP[appletId];
         const inData: Uint8Array[] = [];
         if (
@@ -6602,13 +6889,15 @@ export class EmulatorHost {
           this.#appendLog(
             'SYS',
             'info',
-            `Launching library applet ${targetApplet.label} from ${slot.name} (id=0x${appletId.toString(16)}, ${this.#formatAppletBuffersSummary(inData, targetApplet.programId, 'InData')}).`,
+            `Launching library applet ${targetApplet.label} from ${slot.name} (id=0x${appletId.toString(16)}, mode=${appletMode}, ${this.#formatAppletBuffersSummary(inData, targetApplet.programId, 'InData')}).`,
           );
           void this.bootFirmwareApplet(targetApplet.programId, targetApplet.label, {
             callerInData: inData,
             callerSlotId: slot.id,
             callerAppletId: slot.isApplication ? 1 : 3,
             callerProgramId: slot.programId || HOME_MENU_PROGRAM_ID,
+            libraryAppletMode: appletMode,
+            suspendCallerOutOfFocus: suspendCaller,
             keepExistingSlots: true,
           });
         } else {
@@ -6753,6 +7042,11 @@ export class EmulatorHost {
       this.#destroySlot(slotId);
     }
     this.#foregroundSlotId = null;
+    this.#partialAppletSlotId = null;
+    this.#captureLastForeground = null;
+    this.#captureLastApplication = null;
+    this.#captureCallerApplet = null;
+    this.#gpu?.setPartialSlot(null, false);
     this.#gpu?.setOverlaySlot(null, false);
     this.#gpu?.resetGuestResources();
   }
@@ -6796,24 +7090,35 @@ export class EmulatorHost {
     return merged;
   }
 
-  #mixAndFlushAudio(fg: GuestProcessSlot | null, ov: GuestProcessSlot | null): void {
+  #mixAndFlushAudio(
+    fg: GuestProcessSlot | null,
+    ov: GuestProcessSlot | null,
+    caller: GuestProcessSlot | null = null,
+  ): void {
     const fgPcm = this.#drainSlotAudioPcm(fg, true);
+    const callerPcm =
+      caller && caller !== fg && !caller.suspended ? this.#drainSlotAudioPcm(caller, true) : null;
     const ovPcm = this.#drainSlotAudioPcm(ov, this.#overlayOpen || this.#overlayComposited);
 
-    if (fgPcm && ovPcm) {
-      const len = Math.max(fgPcm.length, ovPcm.length);
-      const mixed = new Float32Array(len);
-      for (let i = 0; i < len; i += 1) {
-        const a = i < fgPcm.length ? fgPcm[i]! : 0;
-        const b = i < ovPcm.length ? ovPcm[i]! : 0;
-        mixed[i] = Math.max(-1, Math.min(1, a + b));
-      }
-      this.#audio.writeInterleavedPcm(mixed);
-    } else if (fgPcm) {
-      this.#audio.writeInterleavedPcm(fgPcm);
-    } else if (ovPcm) {
-      this.#audio.writeInterleavedPcm(ovPcm);
+    const active = [fgPcm, callerPcm, ovPcm].filter((b): b is Float32Array => b !== null);
+    if (active.length === 0) return;
+    if (active.length === 1) {
+      this.#audio.writeInterleavedPcm(active[0]!);
+      return;
     }
+    let maxLen = 0;
+    for (const buf of active) {
+      if (buf.length > maxLen) maxLen = buf.length;
+    }
+    const mixed = new Float32Array(maxLen);
+    for (let i = 0; i < maxLen; i += 1) {
+      let sum = 0;
+      for (const buf of active) {
+        if (i < buf.length) sum += buf[i]!;
+      }
+      mixed[i] = Math.max(-1, Math.min(1, sum));
+    }
+    this.#audio.writeInterleavedPcm(mixed);
   }
 
   #startVsyncLoop(): void {
@@ -6824,75 +7129,81 @@ export class EmulatorHost {
     this.#lastFrameTime = this.#fpsWindowStart;
 
     const tick = (now: number): void => {
-      const dtSec = Math.min(0.1, Math.max(0, (now - this.#lastFrameTime) / 1000));
-      this.#lastFrameTime = now;
+      try {
+        const dtSec = Math.min(0.1, Math.max(0, (now - this.#lastFrameTime) / 1000));
+        this.#lastFrameTime = now;
 
-      const pad = this.#hid.poll();
-      if (pad.homePressed) {
-        if (this.#gamepadHomeDownAtMs === null) {
-          this.#gamepadHomeDownAtMs = now;
+        const pad = this.#hid.poll();
+        if (pad.homePressed) {
+          if (this.#gamepadHomeDownAtMs === null) {
+            this.#gamepadHomeDownAtMs = now;
+            this.#gamepadHomeLongFired = false;
+          } else if (!this.#gamepadHomeLongFired && now - this.#gamepadHomeDownAtMs >= 650) {
+            this.#gamepadHomeLongFired = true;
+            this.pressHomeLong();
+          }
+        } else if (this.#gamepadHomeDownAtMs !== null) {
+          const wasLong = this.#gamepadHomeLongFired;
+          this.#gamepadHomeDownAtMs = null;
           this.#gamepadHomeLongFired = false;
-        } else if (!this.#gamepadHomeLongFired && now - this.#gamepadHomeDownAtMs >= 650) {
-          this.#gamepadHomeLongFired = true;
-          this.pressHomeLong();
-        }
-      } else if (this.#gamepadHomeDownAtMs !== null) {
-        const wasLong = this.#gamepadHomeLongFired;
-        this.#gamepadHomeDownAtMs = null;
-        this.#gamepadHomeLongFired = false;
-        if (!wasLong) {
-          this.pressHomeShort();
-        }
-      }
-
-      if (this.#runMode === 'guest' && !this.#paused) {
-        const fg = this.#getForegroundSlot();
-        const ov = this.#slots.get('overlay') ?? null;
-        const ql = this.#slots.get('qlaunch') ?? null;
-
-        if (fg && !fg.stopRequested && !fg.suspended && !fg.exited) {
-          this.#tickActiveSlot(fg, pad, !this.#overlayOpen);
-        }
-        // Step a suspended caller (e.g. game running swkbd TextCheckCallback) while interactive-awake
-        if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId) {
-          const caller = this.#slots.get(fg.callerSlotId) ?? null;
-          if (caller && caller !== fg && caller !== ql && this.#isSlotRunnable(caller)) {
-            this.#tickActiveSlot(caller, pad, false);
-            this.#bridgeInteractiveAppletChannels(fg);
+          if (!wasLong) {
+            this.pressHomeShort();
           }
         }
-        // Allow background qlaunch to process AM messages (e.g. DetectShortPressingHomeButton
-        // or FloatingApplicationDetected) while woken temporarily.
-        if (ql && ql !== fg && this.#isSlotRunnable(ql)) {
-          this.#tickActiveSlot(ql, pad, false);
-          if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId === 'qlaunch') {
-            this.#bridgeInteractiveAppletChannels(fg);
+
+        if (this.#runMode === 'guest' && !this.#paused) {
+          const fg = this.#getForegroundSlot();
+          const ov = this.#slots.get('overlay') ?? null;
+          const ql = this.#slots.get('qlaunch') ?? null;
+          let activeCaller: GuestProcessSlot | null = null;
+
+          if (fg && !fg.stopRequested && !fg.suspended && !fg.exited) {
+            this.#tickActiveSlot(fg, pad, !this.#overlayOpen);
+          }
+          // Step caller underneath a library applet while active in OutOfFocus (or interactive-awake)
+          if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId) {
+            const caller = this.#slots.get(fg.callerSlotId) ?? null;
+            if (caller && caller !== fg && caller !== ql && this.#isSlotRunnable(caller)) {
+              activeCaller = caller;
+              this.#tickActiveSlot(caller, pad, false);
+              this.#bridgeInteractiveAppletChannels(fg);
+            }
+          }
+          // Allow background qlaunch to process AM messages (e.g. DetectShortPressingHomeButton
+          // or FloatingApplicationDetected) while woken temporarily.
+          if (ql && ql !== fg && this.#isSlotRunnable(ql)) {
+            this.#tickActiveSlot(ql, pad, false);
+            if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId === 'qlaunch') {
+              this.#bridgeInteractiveAppletChannels(fg);
+            }
+          }
+          if (ov && !ov.stopRequested && !ov.suspended && !ov.exited) {
+            this.#tickActiveSlot(ov, pad, this.#overlayOpen);
+          }
+          this.#mixAndFlushAudio(fg, ov, activeCaller);
+        } else if (this.#runMode === 'self-test-loop' && !this.#paused && this.#gpu?.isReady) {
+          this.#selfTestPhase = (this.#selfTestPhase + dtSec * 1.1) % (Math.PI * 2);
+          try {
+            this.#gpu.setActiveSlot('default');
+            this.#gpu.setForegroundSlot('default');
+            this.#gpu.runSelfTest(this.#selfTestPhase);
+            this.#countPresentedFrame();
+          } catch (err) {
+            this.#errorMessage = this.#formatError(err);
+            this.#runMode = 'idle';
+            this.#appendLog('GPU', 'error', this.#errorMessage);
           }
         }
-        if (ov && !ov.stopRequested && !ov.suspended && !ov.exited) {
-          this.#tickActiveSlot(ov, pad, this.#overlayOpen);
-        }
-        this.#mixAndFlushAudio(fg, ov);
-      } else if (this.#runMode === 'self-test-loop' && !this.#paused && this.#gpu?.isReady) {
-        this.#selfTestPhase = (this.#selfTestPhase + dtSec * 1.1) % (Math.PI * 2);
-        try {
-          this.#gpu.setActiveSlot('default');
-          this.#gpu.setForegroundSlot('default');
-          this.#gpu.runSelfTest(this.#selfTestPhase);
-          this.#countPresentedFrame();
-        } catch (err) {
-          this.#errorMessage = this.#formatError(err);
-          this.#runMode = 'idle';
-          this.#appendLog('GPU', 'error', this.#errorMessage);
-        }
-      }
 
-      const elapsed = now - this.#fpsWindowStart;
-      if (elapsed >= 500) {
-        this.#fps = Math.round((this.#fpsFrameAccum * 1000) / elapsed);
-        this.#fpsFrameAccum = 0;
-        this.#fpsWindowStart = now;
-        this.#emitTelemetry();
+        const elapsed = now - this.#fpsWindowStart;
+        if (elapsed >= 500) {
+          this.#fps = Math.round((this.#fpsFrameAccum * 1000) / elapsed);
+          this.#fpsFrameAccum = 0;
+          this.#fpsWindowStart = now;
+          this.#emitTelemetry();
+        }
+      } catch (err) {
+        this.#appendLog('SYS', 'error', `VSync tick fault: ${this.#formatError(err)}`);
       }
 
       this.#rafId = requestAnimationFrame(tick);

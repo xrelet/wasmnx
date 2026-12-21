@@ -510,7 +510,6 @@ public:
             case 11:  // SetOperationModeChangedNotification
             case 12:  // SetPerformanceModeChangedNotification
             case 14:  // SetRestartMessageEnabled
-            case 16:  // SetOutOfFocusSuspendingEnabled
             case 19:  // SetAlbumImageOrientation
             case 51:  // ApproveToDisplay
             case 62:  // SetIdleTimeDetectionExtension
@@ -521,6 +520,11 @@ public:
             case 120: // SaveCurrentScreenshot
             case 130: // SetRecordVolumeMuted
                 return svc_result::kSuccess;
+            case 16: {  // SetOutOfFocusSuspendingEnabled(bool enabled)
+                const bool enabled = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                services_.SetOutOfFocusSuspendingEnabled(enabled);
+                return svc_result::kSuccess;
+            }
             case 50: {  // SetHandlesRequestToDisplay(bool enable)
                 const bool enable = ctx.req.ReadArgOr<u8>(0, 0) != 0;
                 if (state_) {
@@ -529,6 +533,10 @@ public:
                 return svc_result::kSuccess;
             }
             case 13: {  // SetFocusHandlingMode(bool notify, bool background, bool suspend)
+                const bool notify_focus = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                const bool notify_bg = ctx.req.ReadArgOr<u8>(1, 0) != 0;
+                const bool bg_suspend = ctx.req.ReadArgOr<u8>(2, 1) != 0;
+                services_.SetFocusHandlingMode(notify_focus, notify_bg, bg_suspend);
                 if (state_) state_->UpdateMessageEvent();
                 return svc_result::kSuccess;
             }
@@ -654,19 +662,31 @@ private:
 
 class DisplayControllerService final : public IService {
 public:
+    explicit DisplayControllerService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "IDisplayController"; }
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:   // GetLastForegroundCaptureImage
+                WriteCaptureBuffer(ctx, 0, 1);
+                return svc_result::kSuccess;
             case 2:   // GetLastApplicationCaptureImage
-            case 3: { // GetCallerAppletCaptureImage
-                FillDarkCaptureBuffer(ctx);
+                WriteCaptureBuffer(ctx, 1, 0);
+                return svc_result::kSuccess;
+            case 3:   // GetCallerAppletCaptureImage
+                WriteCaptureBuffer(ctx, 2, 0);
+                return svc_result::kSuccess;
+            case 5: { // GetLastForegroundCaptureImageEx -> bool was_written
+                WriteCaptureBuffer(ctx, 0, 1);
+                ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             }
-            case 5:   // GetLastForegroundCaptureImageEx -> bool was_written
-            case 6:   // GetLastApplicationCaptureImageEx -> bool was_written
+            case 6: { // GetLastApplicationCaptureImageEx -> bool was_written
+                WriteCaptureBuffer(ctx, 1, 0);
+                ctx.resp.Push<u8>(1);
+                return svc_result::kSuccess;
+            }
             case 7: { // GetCallerAppletCaptureImageEx -> bool was_written
-                FillDarkCaptureBuffer(ctx);
+                WriteCaptureBuffer(ctx, 2, 0);
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             }
@@ -681,11 +701,13 @@ public:
                 ctx.resp.PushZero(3);
                 ctx.resp.Push<i32>(0);
                 return svc_result::kSuccess;
+            case 20:  // ClearCaptureBuffer
+                services_.ClearCaptureImages();
+                return svc_result::kSuccess;
             case 8:   // TakeScreenShotOfOwnLayer
             case 11:  // ReleaseLastApplicationCaptureBuffer
             case 13:  // ReleaseLastForegroundCaptureBuffer
             case 15:  // ReleaseCallerAppletCaptureBuffer
-            case 20:  // ClearCaptureBuffer
             case 23:  // ReleaseLastApplicationCaptureSharedBuffer
             case 25:  // ReleaseLastForegroundCaptureSharedBuffer
             case 27:  // ReleaseCallerAppletCaptureSharedBuffer
@@ -696,10 +718,22 @@ public:
     }
 
 private:
-    static void FillDarkCaptureBuffer(IpcContext& ctx) {
+    void WriteCaptureBuffer(IpcContext& ctx, u32 primary_kind, u32 fallback_kind) const {
         const u64 cap = ctx.OutAutoBufferSize(0);
         if (cap == 0) return;
-        const std::size_t write_sz = static_cast<std::size_t>(std::min<u64>(cap, 1280ULL * 720ULL * 4ULL));
+        const std::size_t write_sz =
+            static_cast<std::size_t>(std::min<u64>(cap, HorizonServices::kCaptureImageBytes));
+        std::vector<u8> img = services_.CopyCaptureImage(primary_kind);
+        if (img.empty() && fallback_kind != primary_kind) {
+            img = services_.CopyCaptureImage(fallback_kind);
+        }
+        if (!img.empty()) {
+            if (img.size() < write_sz) {
+                img.resize(write_sz, 0xFFu);
+            }
+            ctx.WriteOutAutoBuffer(img.data(), write_sz, 0);
+            return;
+        }
         std::vector<u8> buf(write_sz, 0);
         for (std::size_t i = 0; i + 4 <= write_sz; i += 4) {
             buf[i + 0] = 0x18;
@@ -709,6 +743,8 @@ private:
         }
         ctx.WriteOutAutoBuffer(buf.data(), buf.size(), 0);
     }
+
+    HorizonServices& services_;
 };
 
 class LibraryAppletAccessorService final : public IService {
@@ -761,6 +797,7 @@ public:
                 PendingLibraryAppletRequest req{};
                 req.applet_id = applet_id_;
                 req.mode = mode_;
+                req.suspend_caller_out_of_focus = suspend_caller_out_of_focus_;
                 req.in_data_buffers = pushed_in_data_;
                 const bool lle = services_.LleLibraryAppletsAvailable() && applet_id_ != 0;
                 {
@@ -836,6 +873,10 @@ public:
             case 30: {  // GetResult
                 std::lock_guard lock(wait_->mutex);
                 return Result{wait_->result};
+            }
+            case 50: {  // SetOutOfFocusApplicationSuspendingEnabled(bool enabled)
+                suspend_caller_out_of_focus_ = ctx.req.ReadArgOr<u8>(0, 0) != 0;
+                return svc_result::kSuccess;
             }
             case 60:  // PresetLibraryAppletGpuTimeSliceZero
             case 90:  // Cmd90 (20.0.0+)
@@ -925,6 +966,7 @@ private:
     HorizonServices& services_;
     u32 applet_id_ = 0;
     u32 mode_ = 0;
+    bool suspend_caller_out_of_focus_ = false;
     std::vector<std::vector<u8>> pushed_in_data_;
     std::shared_ptr<SharedWaitState> wait_;
 };
@@ -1849,7 +1891,7 @@ public:
             case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
             case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
-            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
+            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>(services_));
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<ApplicationFunctionsService>(services_));
@@ -1882,7 +1924,7 @@ public:
             case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
             case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
-            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
+            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>(services_));
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<HomeMenuFunctionsService>(services_, state_));
@@ -1914,7 +1956,7 @@ public:
             case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
             case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
-            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
+            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>(services_));
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<LibraryAppletSelfAccessorService>(services_));
@@ -1946,7 +1988,7 @@ public:
             case 1:    return ctx.PushInterface(std::make_shared<SelfControllerService>(services_, state_));
             case 2:    return ctx.PushInterface(std::make_shared<WindowControllerService>(services_));
             case 3:    return ctx.PushInterface(std::make_shared<AudioControllerService>());
-            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>());
+            case 4:    return ctx.PushInterface(std::make_shared<DisplayControllerService>(services_));
             case 10:   return ctx.PushInterface(std::make_shared<ProcessWindingControllerService>(services_));
             case 11:   return ctx.PushInterface(std::make_shared<LibraryAppletCreatorService>(services_));
             case 20:   return ctx.PushInterface(std::make_shared<OverlayFunctionsService>(services_));

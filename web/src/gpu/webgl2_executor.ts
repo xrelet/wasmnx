@@ -14,6 +14,8 @@ import {
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
 import {
+  type AstcRecompressMode,
+  type BcnEncodeFn,
   type GpuBackendKind,
   type GpuErrorCallback,
   type GpuExecutor,
@@ -167,6 +169,7 @@ interface GlTextureEntry {
   swizzle: NvnSwizzleQuad | null;
   swizzleToRgba8: boolean;
   decodeAstcToRgba8: boolean;
+  recompressAstcToBcn: 'bc3' | 'bc7' | null;
   depthClearGen: number;
   stencilClearGen: number;
   syncedDepthClearGen: number;
@@ -672,8 +675,12 @@ export class WebGl2Executor implements GpuExecutor {
   #slots = new Map<string, GlProcessSlot>();
   #activeSlotId = 'default';
   #foregroundSlotId = 'default';
+  #partialSlotId: string | null = null;
+  #partialVisible = false;
   #overlaySlotId: string | null = null;
   #overlayVisible = false;
+  #astcRecompressMode: AstcRecompressMode = 'bc7';
+  #bcnEncoder: BcnEncodeFn | null = null;
 
   #pools = new Map<number, GlPoolEntry>();
   #textures = new Map<number, GlTextureEntry>();
@@ -1218,9 +1225,19 @@ export class WebGl2Executor implements GpuExecutor {
     this.#foregroundSlotId = slotId;
   }
 
+  setPartialSlot(slotId: string | null, visible: boolean): void {
+    this.#partialSlotId = slotId;
+    this.#partialVisible = visible && slotId !== null;
+  }
+
   setOverlaySlot(slotId: string | null, visible: boolean): void {
     this.#overlaySlotId = slotId;
     this.#overlayVisible = visible && slotId !== null;
+  }
+
+  setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void {
+    this.#astcRecompressMode = mode;
+    this.#bcnEncoder = encoder;
   }
 
   resetSlot(slotId: string): void {
@@ -2276,6 +2293,38 @@ export class WebGl2Executor implements GpuExecutor {
           (!this.#extRgtc &&
             (guestFormat === GpuFormat.BC4RUnorm || guestFormat === GpuFormat.BC5RGUnorm));
         const decodeAstc = fmtInfo.astc !== undefined && (!this.#extAstc || swizzle !== null);
+        const canRecompressDims =
+          target !== GpuTextureTarget.Tex1D &&
+          target !== GpuTextureTarget.Tex3D &&
+          width >= 4 &&
+          height >= 4 &&
+          (width & 3) === 0 &&
+          (height & 3) === 0;
+        let recompressAstcToBcn: 'bc3' | 'bc7' | null = null;
+        let recompressGlInternalFormat = 0;
+        if (
+          decodeAstc &&
+          fmtInfo.astc &&
+          canRecompressDims &&
+          this.#astcRecompressMode !== 'off' &&
+          this.#bcnEncoder !== null
+        ) {
+          const isSrgbAstc = fmtInfo.astc.srgb;
+          if (this.#astcRecompressMode === 'bc7' && this.#extBptc) {
+            recompressAstcToBcn = 'bc7';
+            recompressGlInternalFormat = isSrgbAstc
+              ? this.#extBptc.COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT
+              : this.#extBptc.COMPRESSED_RGBA_BPTC_UNORM_EXT;
+          } else if (
+            this.#extS3tc &&
+            (!isSrgbAstc || this.#extS3tcSrgb !== null)
+          ) {
+            recompressAstcToBcn = 'bc3';
+            recompressGlInternalFormat = isSrgbAstc
+              ? this.#extS3tcSrgb!.COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT
+              : this.#extS3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT;
+          }
+        }
         const isSwizzledSrgb =
           guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb;
         const spec = swizzleToRgba8
@@ -2292,21 +2341,35 @@ export class WebGl2Executor implements GpuExecutor {
               isSrgb: isSwizzledSrgb,
               renderable: true,
             }
-          : decodeAstc && fmtInfo.astc
+          : recompressAstcToBcn && fmtInfo.astc
             ? {
-                internalFormat: fmtInfo.astc.srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8,
+                internalFormat: recompressGlInternalFormat,
                 format: gl.RGBA,
                 type: gl.UNSIGNED_BYTE,
-                isCompressed: false,
+                isCompressed: true,
                 isFallbackCompressed: false,
                 isDepth: false,
                 isStencil: false,
                 isInteger: false,
                 isBgraSwizzle: false,
                 isSrgb: fmtInfo.astc.srgb,
-                renderable: true,
+                renderable: false,
               }
-            : this.#resolveGlFormat(gl, guestFormat);
+            : decodeAstc && fmtInfo.astc
+              ? {
+                  internalFormat: fmtInfo.astc.srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8,
+                  format: gl.RGBA,
+                  type: gl.UNSIGNED_BYTE,
+                  isCompressed: false,
+                  isFallbackCompressed: false,
+                  isDepth: false,
+                  isStencil: false,
+                  isInteger: false,
+                  isBgraSwizzle: false,
+                  isSrgb: fmtInfo.astc.srgb,
+                  renderable: true,
+                }
+              : this.#resolveGlFormat(gl, guestFormat);
         const glTarget =
           target === GpuTextureTarget.TexCube
             ? gl.TEXTURE_CUBE_MAP
@@ -2407,6 +2470,7 @@ export class WebGl2Executor implements GpuExecutor {
           swizzle,
           swizzleToRgba8,
           decodeAstcToRgba8: decodeAstc,
+          recompressAstcToBcn,
           depthClearGen: 0,
           stencilClearGen: 0,
           syncedDepthClearGen: 0,
@@ -2523,10 +2587,22 @@ export class WebGl2Executor implements GpuExecutor {
             tex.swizzle,
             bytesPerRow,
           );
-          bytesPerRow = mipW * 4;
-          outBpb = 4;
-          outBlocksX = mipW;
-          outBlocksY = mipH;
+          if (tex.recompressAstcToBcn && this.#bcnEncoder) {
+            const encoded = this.#bcnEncoder(tex.recompressAstcToBcn, data, mipW, mipH);
+            if (!encoded) {
+              return;
+            }
+            data = encoded;
+            outBlocksX = Math.ceil(mipW / 4);
+            outBlocksY = Math.ceil(mipH / 4);
+            outBpb = 16;
+            bytesPerRow = outBlocksX * 16;
+          } else {
+            bytesPerRow = mipW * 4;
+            outBpb = 4;
+            outBlocksX = mipW;
+            outBlocksY = mipH;
+          }
         } else if (fmtInfo.softwareConvert) {
           const tightRow = mipW * fmtInfo.bytesPerBlock;
           if (!isBlockLinear && bytesPerRow > tightRow) {
@@ -2585,8 +2661,8 @@ export class WebGl2Executor implements GpuExecutor {
         gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
 
         if (tex.spec.isCompressed) {
-          const compW = blocksX * fmtInfo.blockWidth;
-          const compH = blocksY * fmtInfo.blockHeight;
+          const compW = tex.recompressAstcToBcn !== null ? mipW : blocksX * fmtInfo.blockWidth;
+          const compH = tex.recompressAstcToBcn !== null ? mipH : blocksY * fmtInfo.blockHeight;
           if (tex.glTarget === gl.TEXTURE_CUBE_MAP) {
             const face = gl.TEXTURE_CUBE_MAP_POSITIVE_X + Math.min(5, arrayLayer);
             gl.compressedTexSubImage2D(
@@ -3122,7 +3198,7 @@ export class WebGl2Executor implements GpuExecutor {
         const o = GPU_CMD_OFFSETS.CopyBufferToTexture;
         const srcPool = this.#pools.get(view.getUint32(base + o.srcPool, true));
         const dstTex = this.#textures.get(view.getUint32(base + o.dstTex, true));
-        if (!srcPool || !dstTex || dstTex.spec.isDepth || dstTex.spec.isCompressed) return;
+        if (!srcPool || !dstTex || dstTex.spec.isDepth || (dstTex.spec.isCompressed && dstTex.recompressAstcToBcn === null)) return;
         const srcBuf = this.#ensurePoolBuffer(gl, srcPool, guestRam);
         if (!srcBuf) return;
         const srcOff = toSafeNumber(view.getBigUint64(base + o.srcOff, true));
@@ -3201,17 +3277,33 @@ export class WebGl2Executor implements GpuExecutor {
             gl.bindTexture(gl.TEXTURE_2D, dstTex.texture);
             gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
             gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-            gl.texSubImage2D(
-              gl.TEXTURE_2D,
-              mip,
-              x,
-              y,
-              w,
-              h,
-              dstTex.spec.format,
-              dstTex.spec.type,
-              this.#typedTexUploadView(dstTex.spec.type, expanded),
-            );
+            if (dstTex.recompressAstcToBcn && this.#bcnEncoder) {
+              const encoded = this.#bcnEncoder(dstTex.recompressAstcToBcn, expanded, w, h);
+              if (encoded) {
+                gl.compressedTexSubImage2D(
+                  gl.TEXTURE_2D,
+                  mip,
+                  x,
+                  y,
+                  w,
+                  h,
+                  dstTex.spec.internalFormat,
+                  encoded,
+                );
+              }
+            } else {
+              gl.texSubImage2D(
+                gl.TEXTURE_2D,
+                mip,
+                x,
+                y,
+                w,
+                h,
+                dstTex.spec.format,
+                dstTex.spec.type,
+                this.#typedTexUploadView(dstTex.spec.type, expanded),
+              );
+            }
             if (mip > dstTex.highestUploadedMip) {
               dstTex.highestUploadedMip = mip;
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, mip);
@@ -4285,13 +4377,20 @@ export class WebGl2Executor implements GpuExecutor {
       return false;
     }
     const fg = this.#resolveSlotPresentTexture(gl, this.#foregroundSlotId);
+    const partial =
+      this.#partialVisible &&
+      this.#partialSlotId !== null &&
+      this.#partialSlotId !== this.#foregroundSlotId
+        ? this.#resolveSlotPresentTexture(gl, this.#partialSlotId)
+        : null;
     const ov =
       this.#overlayVisible &&
       this.#overlaySlotId !== null &&
-      this.#overlaySlotId !== this.#foregroundSlotId
+      this.#overlaySlotId !== this.#foregroundSlotId &&
+      this.#overlaySlotId !== this.#partialSlotId
         ? this.#resolveSlotPresentTexture(gl, this.#overlaySlotId)
         : null;
-    if (!fg && !ov) {
+    if (!fg && !partial && !ov) {
       return false;
     }
 
@@ -4314,6 +4413,13 @@ export class WebGl2Executor implements GpuExecutor {
 
     if (fg) {
       this.#blitSlotToDefaultFbo(gl, fg.slot, fg.src);
+    }
+    if (partial) {
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+      this.#blitSlotToDefaultFbo(gl, partial.slot, partial.src);
+      gl.disable(gl.BLEND);
     }
     if (ov) {
       gl.enable(gl.BLEND);
@@ -4351,11 +4457,15 @@ export class WebGl2Executor implements GpuExecutor {
     activeSlot.lastPresentedCropH = cropH;
 
     const isForeground = this.#activeSlotId === this.#foregroundSlotId;
+    const isVisiblePartial =
+      this.#partialVisible &&
+      this.#partialSlotId !== null &&
+      this.#activeSlotId === this.#partialSlotId;
     const isVisibleOverlay =
       this.#overlayVisible &&
       this.#overlaySlotId !== null &&
       this.#activeSlotId === this.#overlaySlotId;
-    if (!isForeground && !isVisibleOverlay) {
+    if (!isForeground && !isVisiblePartial && !isVisibleOverlay) {
       return;
     }
 
@@ -4682,6 +4792,66 @@ export class WebGl2Executor implements GpuExecutor {
       gl.colorMask(true, true, true, true);
       gl.clearColor(0.04, 0.05, 0.06, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+  }
+
+  async capturePresentedFrameRgba(
+    slotId: string,
+    width = 1280,
+    height = 720,
+  ): Promise<Uint8Array | null> {
+    const gl = this.#gl;
+    if (!gl || this.#contextLost || !this.#blitProgram || width <= 0 || height <= 0) {
+      return null;
+    }
+    if (slotId === this.#activeSlotId) {
+      this.#saveActiveSlot();
+    }
+    const resolved = this.#resolveSlotPresentTexture(gl, slotId);
+    if (!resolved) {
+      return null;
+    }
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    if (!tex || !fbo) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      return null;
+    }
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        return null;
+      }
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.BLEND);
+      gl.colorMask(true, true, true, true);
+      gl.viewport(0, 0, width, height);
+      gl.useProgram(this.#blitProgram);
+      gl.bindVertexArray(this.#blitVao);
+      const savedFlip = resolved.slot.lastPresentedFlipY;
+      resolved.slot.lastPresentedFlipY = !savedFlip;
+      this.#blitSlotToDefaultFbo(gl, resolved.slot, resolved.src);
+      resolved.slot.lastPresentedFlipY = savedFlip;
+      gl.bindVertexArray(null);
+      const out = new Uint8Array(width * height * 4);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+      return out;
+    } catch {
+      return null;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.#fboDirty = true;
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
     }
   }
 

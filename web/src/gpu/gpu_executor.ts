@@ -1,4 +1,11 @@
 export type GpuBackendKind = 'webgpu' | 'webgl2';
+export type AstcRecompressMode = 'off' | 'bc3' | 'bc7';
+export type BcnEncodeFn = (
+  mode: 'bc3' | 'bc7',
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+) => Uint8Array | null;
 
 export interface VideoCropRect {
   x: number;
@@ -43,7 +50,9 @@ export interface GpuExecutor {
   ensureDeviceReady(): Promise<boolean>;
   setActiveSlot(slotId: string): void;
   setForegroundSlot(slotId: string): void;
+  setPartialSlot(slotId: string | null, visible: boolean): void;
   setOverlaySlot(slotId: string | null, visible: boolean): void;
+  setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void;
   resetSlot(slotId: string): void;
   compositeNow(): void;
   resetGuestResources(): void;
@@ -70,6 +79,11 @@ export interface GpuExecutor {
     height: number,
     mipLevel: number,
     arrayLayer: number,
+  ): Promise<Uint8Array | null>;
+  capturePresentedFrameRgba(
+    slotId: string,
+    width?: number,
+    height?: number,
   ): Promise<Uint8Array | null>;
   runSelfTest(phaseRadians?: number): GpuExecutorStats;
   destroy(): void;

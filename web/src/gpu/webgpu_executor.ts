@@ -16,6 +16,8 @@ import {
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
 import {
+  type AstcRecompressMode,
+  type BcnEncodeFn,
   type GpuBackendKind,
   type GpuErrorCallback,
   type GpuExecutor,
@@ -713,6 +715,7 @@ interface TextureEntry {
   swizzleToRgba8: boolean;
   swizzleToRgba16f: FloatSwizzleSourceKind | null;
   decodeAstcToRgba8: boolean;
+  recompressAstcToBcn: 'bc3' | 'bc7' | null;
   promoteRg11b10ToRgba16f: boolean;
   depthClearGen: number;
   stencilClearGen: number;
@@ -1162,8 +1165,12 @@ export class WebGpuExecutor implements GpuExecutor {
   #slots = new Map<string, ProcessGpuSlot>();
   #activeSlotId = 'default';
   #foregroundSlotId = 'default';
+  #partialSlotId: string | null = null;
+  #partialVisible = false;
   #overlaySlotId: string | null = null;
   #overlayVisible = false;
+  #astcRecompressMode: AstcRecompressMode = 'bc7';
+  #bcnEncoder: BcnEncodeFn | null = null;
 
   #pools = new Map<number, PoolEntry>();
   #textures = new Map<number, TextureEntry>();
@@ -1190,13 +1197,22 @@ export class WebGpuExecutor implements GpuExecutor {
   #dummyTexture2DView: GPUTextureView | null = null;
   #dummyExtraTextures: GPUTexture[] = [];
   #dummyTextureViews = new Map<string, GPUTextureView>();
+  #blitModule: GPUShaderModule | null = null;
   #blitPipeline: GPURenderPipeline | null = null;
   #blitAlphaPipeline: GPURenderPipeline | null = null;
+  #captureBlitPipeline: GPURenderPipeline | null = null;
+  #captureTargetTex: GPUTexture | null = null;
+  #captureTargetWidth = 0;
+  #captureTargetHeight = 0;
   #blitUniformBuffer: GPUBuffer | null = null;
+  #partialBlitUniformBuffer: GPUBuffer | null = null;
   #overlayBlitUniformBuffer: GPUBuffer | null = null;
+  #captureBlitUniformBuffer: GPUBuffer | null = null;
   #blitSampler: GPUSampler | null = null;
   #blitParamsScratch = new Float32Array(4);
+  #partialBlitParamsScratch = new Float32Array(4);
   #overlayBlitParamsScratch = new Float32Array(4);
+  #captureBlitParamsScratch = new Float32Array(4);
   #videoBlitModule: GPUShaderModule | null = null;
   #videoBlitUniformBuffer: GPUBuffer | null = null;
   #videoBlitPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
@@ -1515,6 +1531,17 @@ export class WebGpuExecutor implements GpuExecutor {
       label: 'wasmnx-present-blit',
       code: BLIT_WGSL,
     });
+    this.#blitModule = blitModule;
+    this.#partialBlitUniformBuffer = device.createBuffer({
+      label: 'wasmnx-partial-blit-uniform',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.#captureBlitUniformBuffer = device.createBuffer({
+      label: 'wasmnx-capture-blit-uniform',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
 
     this.#blitPipeline = device.createRenderPipeline({
       label: 'wasmnx-present-blit-pipeline',
@@ -1763,9 +1790,19 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#foregroundSlotId = slotId;
   }
 
+  setPartialSlot(slotId: string | null, visible: boolean): void {
+    this.#partialSlotId = slotId;
+    this.#partialVisible = visible && slotId !== null;
+  }
+
   setOverlaySlot(slotId: string | null, visible: boolean): void {
     this.#overlaySlotId = slotId;
     this.#overlayVisible = visible && slotId !== null;
+  }
+
+  setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void {
+    this.#astcRecompressMode = mode;
+    this.#bcnEncoder = encoder;
   }
 
   resetSlot(slotId: string): void {
@@ -1849,6 +1886,8 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#slots.set('default', defaultSlot);
     this.#loadSlot(defaultSlot);
     this.#foregroundSlotId = 'default';
+    this.#partialSlotId = null;
+    this.#partialVisible = false;
     this.#overlaySlotId = null;
     this.#overlayVisible = false;
     this.#boundPipelineKey = '';
@@ -2212,6 +2251,20 @@ export class WebGpuExecutor implements GpuExecutor {
             : null;
         const decodeAstc =
           fmtInfo.astc !== undefined && (!this.#supportsAstc || swizzle !== null);
+        const recompressAstcToBcn: 'bc3' | 'bc7' | null =
+          decodeAstc &&
+          fmtInfo.astc !== undefined &&
+          this.#supportsBc &&
+          this.#astcRecompressMode !== 'off' &&
+          this.#bcnEncoder !== null &&
+          target !== GpuTextureTarget.Tex1D &&
+          target !== GpuTextureTarget.Tex3D &&
+          width >= 4 &&
+          height >= 4 &&
+          (width & 3) === 0 &&
+          (height & 3) === 0
+            ? this.#astcRecompressMode
+            : null;
         const unsupportedCompressed =
           !swizzleToRgba8 &&
           !swizzleToRgba16f &&
@@ -2222,15 +2275,23 @@ export class WebGpuExecutor implements GpuExecutor {
           ? guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb
             ? 'rgba8unorm-srgb'
             : 'rgba8unorm'
-          : decodeAstc && fmtInfo.astc
-            ? fmtInfo.astc.srgb
-              ? 'rgba8unorm-srgb'
-              : 'rgba8unorm'
-            : swizzleToRgba16f
-              ? 'rgba16float'
-              : unsupportedCompressed
-                ? 'rgba8unorm'
-                : fmtInfo.webgpuFormat;
+          : recompressAstcToBcn && fmtInfo.astc
+            ? recompressAstcToBcn === 'bc7'
+              ? fmtInfo.astc.srgb
+                ? 'bc7-rgba-unorm-srgb'
+                : 'bc7-rgba-unorm'
+              : fmtInfo.astc.srgb
+                ? 'bc3-rgba-unorm-srgb'
+                : 'bc3-rgba-unorm'
+            : decodeAstc && fmtInfo.astc
+              ? fmtInfo.astc.srgb
+                ? 'rgba8unorm-srgb'
+                : 'rgba8unorm'
+              : swizzleToRgba16f
+                ? 'rgba16float'
+                : unsupportedCompressed
+                  ? 'rgba8unorm'
+                  : fmtInfo.webgpuFormat;
         if (webgpuFormat === 'depth32float-stencil8' && !this.#supportsDepth32FloatStencil8) {
           webgpuFormat = 'depth24plus-stencil8';
         }
@@ -2266,7 +2327,11 @@ export class WebGpuExecutor implements GpuExecutor {
                   : Math.min(layers, this.#maxTextureArrayLayers);
 
         const isCompressed =
-          !swizzleToRgba8 && !decodeAstc && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
+          recompressAstcToBcn !== null ||
+          (!swizzleToRgba8 && !decodeAstc && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined);
+        const allocBlockW = recompressAstcToBcn !== null ? 4 : fmtInfo.blockWidth;
+        const allocBlockH = recompressAstcToBcn !== null ? 4 : fmtInfo.blockHeight;
+        const allocBytesPerBlock = recompressAstcToBcn !== null ? 16 : fmtInfo.bytesPerBlock;
         const maxDimX =
           dimension === '1d'
             ? this.#maxTextureDim1D
@@ -2276,7 +2341,7 @@ export class WebGpuExecutor implements GpuExecutor {
         const maxDimY = dimension === '3d' ? this.#maxTextureDim3D : this.#maxTextureDim2D;
         let texWidth = Math.min(
           maxDimX,
-          isCompressed ? Math.ceil(width / fmtInfo.blockWidth) * fmtInfo.blockWidth : width,
+          isCompressed ? Math.ceil(width / allocBlockW) * allocBlockW : width,
         );
         let texHeight =
           dimension === '1d'
@@ -2284,12 +2349,12 @@ export class WebGpuExecutor implements GpuExecutor {
             : Math.min(
                 maxDimY,
                 isCompressed
-                  ? Math.ceil(height / fmtInfo.blockHeight) * fmtInfo.blockHeight
+                  ? Math.ceil(height / allocBlockH) * allocBlockH
                   : height,
               );
         let depthOrArrayLayers = Math.max(1, rawDepthOrLayers);
         const estBytesPerTexel = isCompressed
-          ? fmtInfo.bytesPerBlock / (fmtInfo.blockWidth * fmtInfo.blockHeight)
+          ? allocBytesPerBlock / (allocBlockW * allocBlockH)
           : promoteRg11b10ToRgba16f || swizzleToRgba16f !== null
             ? 8
             : Math.max(4, fmtInfo.bytesPerBlock);
@@ -2300,19 +2365,19 @@ export class WebGpuExecutor implements GpuExecutor {
           if (depthOrArrayLayers > 1 && target !== GpuTextureTarget.TexCube) {
             depthOrArrayLayers = Math.max(1, depthOrArrayLayers >> 1);
           } else {
-            texWidth = Math.max(fmtInfo.blockWidth, (texWidth >> 1) - ((texWidth >> 1) % fmtInfo.blockWidth));
+            texWidth = Math.max(allocBlockW, (texWidth >> 1) - ((texWidth >> 1) % allocBlockW));
             if (dimension !== '1d') {
               texHeight = Math.max(
-                fmtInfo.blockHeight,
-                (texHeight >> 1) - ((texHeight >> 1) % fmtInfo.blockHeight),
+                allocBlockH,
+                (texHeight >> 1) - ((texHeight >> 1) % allocBlockH),
               );
             }
           }
         }
         if (isCompressed) {
-          texWidth = Math.max(fmtInfo.blockWidth, Math.floor(texWidth / fmtInfo.blockWidth) * fmtInfo.blockWidth);
+          texWidth = Math.max(allocBlockW, Math.floor(texWidth / allocBlockW) * allocBlockW);
           if (dimension !== '1d') {
-            texHeight = Math.max(fmtInfo.blockHeight, Math.floor(texHeight / fmtInfo.blockHeight) * fmtInfo.blockHeight);
+            texHeight = Math.max(allocBlockH, Math.floor(texHeight / allocBlockH) * allocBlockH);
           }
         }
         const maxMipLevels =
@@ -2413,6 +2478,7 @@ export class WebGpuExecutor implements GpuExecutor {
           swizzleToRgba8,
           swizzleToRgba16f,
           decodeAstcToRgba8: decodeAstc,
+          recompressAstcToBcn,
           promoteRg11b10ToRgba16f,
           depthClearGen: 0,
           stencilClearGen: 0,
@@ -2503,6 +2569,8 @@ export class WebGpuExecutor implements GpuExecutor {
           bytesPerRow = blocksX * fmtInfo.bytesPerBlock;
         }
 
+        let outBlockW = isCompressed ? fmtInfo.blockWidth : 1;
+        let outBlockH = isCompressed ? fmtInfo.blockHeight : 1;
         let outBpb = fmtInfo.bytesPerBlock;
         let outBlocksX = blocksX;
         let outBlocksY = blocksY;
@@ -2527,6 +2595,8 @@ export class WebGpuExecutor implements GpuExecutor {
           outBpb = 4;
           outBlocksX = mipW;
           outBlocksY = mipH;
+          outBlockW = 1;
+          outBlockH = 1;
         } else if (tex.decodeAstcToRgba8 && fmtInfo.astc) {
           data = decodeAstcToRgba8(
             data,
@@ -2538,10 +2608,26 @@ export class WebGpuExecutor implements GpuExecutor {
             tex.swizzle,
             bytesPerRow,
           );
-          bytesPerRow = mipW * 4;
-          outBpb = 4;
-          outBlocksX = mipW;
-          outBlocksY = mipH;
+          if (tex.recompressAstcToBcn && this.#bcnEncoder) {
+            const encoded = this.#bcnEncoder(tex.recompressAstcToBcn, data, mipW, mipH);
+            if (!encoded) {
+              return;
+            }
+            data = encoded;
+            outBlocksX = Math.ceil(mipW / 4);
+            outBlocksY = Math.ceil(mipH / 4);
+            outBpb = 16;
+            bytesPerRow = outBlocksX * 16;
+            outBlockW = 4;
+            outBlockH = 4;
+          } else {
+            bytesPerRow = mipW * 4;
+            outBpb = 4;
+            outBlocksX = mipW;
+            outBlocksY = mipH;
+            outBlockW = 1;
+            outBlockH = 1;
+          }
         } else if (tex.swizzleToRgba16f && tex.swizzle) {
           data = expandFloatToSwizzledRgba16f(
             data,
@@ -2608,14 +2694,12 @@ export class WebGpuExecutor implements GpuExecutor {
         if (needBytes > data.byteLength) {
           uploadView.fill(0, data.byteLength, needBytes);
         }
-        const copyW = isCompressed
-          ? blocksX * fmtInfo.blockWidth
-          : mipW;
+        const copyW = outBlockW > 1 ? outBlocksX * outBlockW : mipW;
         const copyH =
           tex.target === GpuTextureTarget.Tex1D
             ? 1
-            : isCompressed
-              ? blocksY * fmtInfo.blockHeight
+            : outBlockH > 1
+              ? outBlocksY * outBlockH
               : mipH;
         device.queue.writeTexture(
           { texture: tex.texture, mipLevel, origin: { x: 0, y: 0, z: arrayLayer } },
@@ -3129,17 +3213,25 @@ export class WebGpuExecutor implements GpuExecutor {
           if (srcRamOff >= 0 && srcRamOff + tightTotalBytes <= guestRam.byteLength) {
             this.#flushEncoderBeforeQueueWrite(device);
             const isCompressed =
-              !dstTex.swizzleToRgba8 &&
-              !dstTex.decodeAstcToRgba8 &&
-              !dstTex.isFallbackCompressed &&
-              fmtInfo.requiresFeature !== undefined;
-            const copyW = isCompressed ? blocksX * fmtInfo.blockWidth : w;
+              dstTex.recompressAstcToBcn !== null ||
+              (!dstTex.swizzleToRgba8 &&
+                !dstTex.decodeAstcToRgba8 &&
+                !dstTex.isFallbackCompressed &&
+                fmtInfo.requiresFeature !== undefined);
+            const copyW =
+              dstTex.recompressAstcToBcn !== null
+                ? Math.ceil(w / 4) * 4
+                : isCompressed
+                  ? blocksX * fmtInfo.blockWidth
+                  : w;
             const copyH =
               dstTex.target === GpuTextureTarget.Tex1D
                 ? 1
-                : isCompressed
-                  ? blocksY * fmtInfo.blockHeight
-                  : h;
+                : dstTex.recompressAstcToBcn !== null
+                  ? Math.ceil(h / 4) * 4
+                  : isCompressed
+                    ? blocksY * fmtInfo.blockHeight
+                    : h;
 
             for (let slice = 0; slice < d; slice += 1) {
               const sliceStart = srcRamOff + slice * tightSliceBytes;
@@ -3192,8 +3284,18 @@ export class WebGpuExecutor implements GpuExecutor {
                   dstTex.swizzle,
                   srcRowBytes,
                 );
-                outBpr = w * 4;
-                outRows = h;
+                if (dstTex.recompressAstcToBcn && this.#bcnEncoder) {
+                  const encoded = this.#bcnEncoder(dstTex.recompressAstcToBcn, data, w, h);
+                  if (!encoded) {
+                    continue;
+                  }
+                  data = encoded;
+                  outBpr = Math.ceil(w / 4) * 16;
+                  outRows = Math.ceil(h / 4);
+                } else {
+                  outBpr = w * 4;
+                  outRows = h;
+                }
               } else if (dstTex.swizzleToRgba16f && dstTex.swizzle) {
                 data = expandFloatToSwizzledRgba16f(
                   data,
@@ -5213,13 +5315,20 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     const fg = this.#resolveSlotPresentTexture(this.#foregroundSlotId);
+    const partial =
+      this.#partialVisible &&
+      this.#partialSlotId !== null &&
+      this.#partialSlotId !== this.#foregroundSlotId
+        ? this.#resolveSlotPresentTexture(this.#partialSlotId)
+        : null;
     const ov =
       this.#overlayVisible &&
       this.#overlaySlotId !== null &&
-      this.#overlaySlotId !== this.#foregroundSlotId
+      this.#overlaySlotId !== this.#foregroundSlotId &&
+      this.#overlaySlotId !== this.#partialSlotId
         ? this.#resolveSlotPresentTexture(this.#overlaySlotId)
         : null;
-    if (!fg && !ov) {
+    if (!fg && !partial && !ov) {
       return false;
     }
 
@@ -5239,6 +5348,25 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         entries: [
           { binding: 0, resource: { buffer: blitUniformBuffer } },
           { binding: 1, resource: fg.view },
+          { binding: 2, resource: blitSampler },
+        ],
+      });
+    }
+
+    let partialBindGroup: GPUBindGroup | null = null;
+    if (partial && blitAlphaPipeline && this.#partialBlitUniformBuffer) {
+      this.#writeBlitUvParams(
+        device,
+        this.#partialBlitUniformBuffer,
+        this.#partialBlitParamsScratch,
+        partial.slot,
+        partial.src,
+      );
+      partialBindGroup = device.createBindGroup({
+        layout: blitAlphaPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.#partialBlitUniformBuffer } },
+          { binding: 1, resource: partial.view },
           { binding: 2, resource: blitSampler },
         ],
       });
@@ -5281,6 +5409,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       pass.setBindGroup(0, fgBindGroup);
       pass.draw(3, 1, 0, 0);
     }
+    if (partialBindGroup && blitAlphaPipeline) {
+      pass.setPipeline(blitAlphaPipeline);
+      pass.setBindGroup(0, partialBindGroup);
+      pass.draw(3, 1, 0, 0);
+    }
     if (ovBindGroup && blitAlphaPipeline) {
       pass.setPipeline(blitAlphaPipeline);
       pass.setBindGroup(0, ovBindGroup);
@@ -5321,11 +5454,15 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     activeSlot.lastPresentedCropH = cropH;
 
     const isForeground = this.#activeSlotId === this.#foregroundSlotId;
+    const isVisiblePartial =
+      this.#partialVisible &&
+      this.#partialSlotId !== null &&
+      this.#activeSlotId === this.#partialSlotId;
     const isVisibleOverlay =
       this.#overlayVisible &&
       this.#overlaySlotId !== null &&
       this.#activeSlotId === this.#overlaySlotId;
-    if (!isForeground && !isVisibleOverlay) {
+    if (!isForeground && !isVisiblePartial && !isVisibleOverlay) {
       return;
     }
 
@@ -5691,6 +5828,138 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
   }
 
+  async capturePresentedFrameRgba(
+    slotId: string,
+    width = 1280,
+    height = 720,
+  ): Promise<Uint8Array | null> {
+    const device = this.#device;
+    if (
+      !device ||
+      this.#deviceLost ||
+      !this.#blitModule ||
+      !this.#blitSampler ||
+      !this.#captureBlitUniformBuffer ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return null;
+    }
+    if (slotId === this.#activeSlotId) {
+      this.#saveActiveSlot();
+    }
+    const resolved = this.#resolveSlotPresentTexture(slotId);
+    if (!resolved) {
+      return null;
+    }
+    if (!this.#captureBlitPipeline) {
+      this.#captureBlitPipeline = device.createRenderPipeline({
+        label: 'wasmnx-capture-blit-rgba8',
+        layout: 'auto',
+        vertex: { module: this.#blitModule, entryPoint: 'vs_main' },
+        fragment: {
+          module: this.#blitModule,
+          entryPoint: 'fs_main',
+          targets: [{ format: 'rgba8unorm' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
+    if (
+      !this.#captureTargetTex ||
+      this.#captureTargetWidth !== width ||
+      this.#captureTargetHeight !== height
+    ) {
+      this.#captureTargetTex?.destroy();
+      this.#captureTargetTex = device.createTexture({
+        label: 'wasmnx-capture-target',
+        size: { width, height, depthOrArrayLayers: 1 },
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      this.#captureTargetWidth = width;
+      this.#captureTargetHeight = height;
+    }
+
+    const tightBpr = width * 4;
+    const alignedBpr = (tightBpr + 255) & ~255;
+    const stagingSize = alignedBpr * height;
+    const mapReadUsage = (GPUBufferUsage.MAP_READ ?? 0x0001) | GPUBufferUsage.COPY_DST;
+    const mapModeRead = globalThis.GPUMapMode?.READ ?? 0x0001;
+    let staging: GPUBuffer | null = null;
+    let mapped = false;
+    try {
+      this.#endActiveRenderPass();
+      this.#writeBlitUvParams(
+        device,
+        this.#captureBlitUniformBuffer,
+        this.#captureBlitParamsScratch,
+        resolved.slot,
+        resolved.src,
+      );
+      const bindGroup = device.createBindGroup({
+        layout: this.#captureBlitPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.#captureBlitUniformBuffer } },
+          { binding: 1, resource: resolved.view },
+          { binding: 2, resource: this.#blitSampler },
+        ],
+      });
+      staging = device.createBuffer({
+        label: 'wasmnx-capture-staging',
+        size: stagingSize,
+        usage: mapReadUsage,
+      });
+      const enc = device.createCommandEncoder({ label: 'wasmnx-capture-enc' });
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: this.#captureTargetTex.createView(),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+          },
+        ],
+      });
+      pass.setPipeline(this.#captureBlitPipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+      enc.copyTextureToBuffer(
+        { texture: this.#captureTargetTex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        { buffer: staging, offset: 0, bytesPerRow: alignedBpr, rowsPerImage: height },
+        { width, height, depthOrArrayLayers: 1 },
+      );
+      device.queue.submit([enc.finish()]);
+      await staging.mapAsync(mapModeRead);
+      mapped = true;
+      const src = new Uint8Array(staging.getMappedRange(0, stagingSize));
+      const out = new Uint8Array(tightBpr * height);
+      if (alignedBpr === tightBpr) {
+        out.set(src.subarray(0, out.byteLength));
+      } else {
+        for (let row = 0; row < height; row += 1) {
+          const srcOff = row * alignedBpr;
+          out.set(src.subarray(srcOff, srcOff + tightBpr), row * tightBpr);
+        }
+      }
+      return out;
+    } catch {
+      return null;
+    } finally {
+      if (staging) {
+        if (mapped) {
+          try {
+            staging.unmap();
+          } catch {
+            // Ignore unmap errors on device loss.
+          }
+        }
+        staging.destroy();
+      }
+    }
+  }
+
   destroy(): void {
     this.#endActiveRenderPass();
     this.#flushDeferredDestroys();
@@ -5703,6 +5972,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     this.#slots.set('default', defaultSlot);
     this.#loadSlot(defaultSlot);
     this.#foregroundSlotId = 'default';
+    this.#partialSlotId = null;
+    this.#partialVisible = false;
     this.#overlaySlotId = null;
     this.#overlayVisible = false;
     for (const tex of this.#dummyExtraTextures) {
@@ -5718,7 +5989,10 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     this.#rwStorageScratch.clear();
     this.#blitUniformBuffer?.destroy();
+    this.#partialBlitUniformBuffer?.destroy();
     this.#overlayBlitUniformBuffer?.destroy();
+    this.#captureBlitUniformBuffer?.destroy();
+    this.#captureTargetTex?.destroy();
     this.#videoBlitUniformBuffer?.destroy();
     this.#dummyExtraTextures = [];
     this.#dummyTextureViews.clear();
@@ -5734,10 +6008,17 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     this.#copyBufferScratch = null;
     this.#copyBufferScratchCapacity = 0;
     this.#blitUniformBuffer = null;
+    this.#partialBlitUniformBuffer = null;
     this.#overlayBlitUniformBuffer = null;
+    this.#captureBlitUniformBuffer = null;
+    this.#captureTargetTex = null;
+    this.#captureTargetWidth = 0;
+    this.#captureTargetHeight = 0;
     this.#videoBlitUniformBuffer = null;
+    this.#blitModule = null;
     this.#blitPipeline = null;
     this.#blitAlphaPipeline = null;
+    this.#captureBlitPipeline = null;
     this.#dummyNoopFragmentModule = null;
     this.#depthResolveModule = null;
     this.#depthResolvePipeline = null;

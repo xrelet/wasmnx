@@ -12,6 +12,7 @@
 
 #include "common/abi.hpp"
 #include "emulator/emulator.hpp"
+#include "gpu/texture/bcn_encoder.hpp"
 
 namespace {
 
@@ -760,6 +761,23 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_mode() {
     return g_pending_applet_req.mode;
 }
 
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_pending_applet_suspend_caller() {
+    return g_pending_applet_req.suspend_caller_out_of_focus ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_focus_suspend_mask() {
+    return g_emu ? g_emu->Services().FocusSuspendMask() : 2u;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_capture_image(uint32_t kind, const uint8_t* rgba, uint32_t size) {
+    if (!g_emu) return;
+    if (!rgba || size == 0) {
+        g_emu->Services().SetCaptureImage(kind, {});
+    } else {
+        g_emu->Services().SetCaptureImage(kind, {rgba, size});
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_in_data_count() {
     return static_cast<uint32_t>(g_pending_applet_req.in_data_buffers.size());
 }
@@ -1064,6 +1082,19 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_gpu_pop_readback_json() {
     return g_active_gpu_readback_json.c_str();
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bcn_encode_rgba8(uint32_t mode,
+                                                      const uint8_t* rgba_ptr,
+                                                      uint32_t width,
+                                                      uint32_t height,
+                                                      uint8_t* out_ptr,
+                                                      uint32_t out_cap) {
+    if (!rgba_ptr || !out_ptr || width == 0 || height == 0 || out_cap == 0) {
+        return 0;
+    }
+    const auto fmt = static_cast<wasmnx::gpu::BcnRecompressFormat>(mode);
+    return wasmnx::gpu::EncodeRgba8ToBcn(rgba_ptr, width, height, fmt, out_ptr, out_cap);
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {
     return g_emu ? static_cast<uint32_t>(g_emu->Kernel().Logs().size()) : 0;
 }
@@ -1170,7 +1201,18 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_get_settings_json() {
 // Wired directly into recompiled NSO .wasm `env` imports — ZERO JS crossing!
 // ============================================================================
 EMSCRIPTEN_KEEPALIVE void wasmnx_host_svc(wasmnx::abi::CpuContext* ctx, uint32_t imm) {
-    if (g_emu) g_emu->HandleSvc(ctx, imm);
+    if (!g_emu) return;
+    try {
+        g_emu->HandleSvc(ctx, imm);
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_host_svc", e);
+        g_emu->Kernel().AppendLog(std::string("[host] svc exception: ") + e.what());
+        if (ctx) ctx->halt_reason = static_cast<wasmnx::u32>(wasmnx::abi::HaltReason::Break);
+    } catch (...) {
+        RecordUnknownException("wasmnx_host_svc");
+        g_emu->Kernel().AppendLog("[host] unknown svc exception");
+        if (ctx) ctx->halt_reason = static_cast<wasmnx::u32>(wasmnx::abi::HaltReason::Break);
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t wasmnx_host_resolve_pc(uint64_t pc) {
@@ -1178,7 +1220,18 @@ EMSCRIPTEN_KEEPALIVE int32_t wasmnx_host_resolve_pc(uint64_t pc) {
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_host_interpose(wasmnx::abi::CpuContext* ctx, uint32_t hook_id) {
-    if (g_emu) g_emu->HandleInterpose(ctx, hook_id);
+    if (!g_emu) return;
+    try {
+        g_emu->HandleInterpose(ctx, hook_id);
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_host_interpose", e);
+        g_emu->Kernel().AppendLog(std::string("[host] interpose exception: ") + e.what());
+        if (ctx) ctx->halt_reason = static_cast<wasmnx::u32>(wasmnx::abi::HaltReason::Break);
+    } catch (...) {
+        RecordUnknownException("wasmnx_host_interpose");
+        g_emu->Kernel().AppendLog("[host] unknown interpose exception");
+        if (ctx) ctx->halt_reason = static_cast<wasmnx::u32>(wasmnx::abi::HaltReason::Break);
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_mem_read_slow(wasmnx::abi::CpuContext* ctx, uint64_t va, uint32_t size) {

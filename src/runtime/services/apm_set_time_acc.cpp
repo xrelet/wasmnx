@@ -2617,16 +2617,58 @@ public:
             case 105: {  // CheckNetworkServiceAvailabilityAsync -> IAsyncContext
                 return ctx.PushInterface(std::make_shared<AccountAsyncContextService>());
             }
-            case 110:  // StoreSaveDataThumbnail
-            case 111:  // ClearSaveDataThumbnail
-            case 112:  // LoadSaveDataThumbnail
+            case 110: {  // StoreSaveDataThumbnail(Uid, [ApplicationId], InBuffer data)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                const u64 app_id = (is_system_service_ && ctx.req.raw_data.size() >= 24)
+                    ? ctx.req.ReadArgOr<u64>(16, 0)
+                    : ctx.kernel.Process().ProgramId();
+                auto bytes = ctx.ReadInBuffer(0);
+                if (bytes.empty()) bytes = ctx.ReadInAutoBuffer(0);
+                if (!HorizonServices::IsZeroUid(q) && !bytes.empty()) {
+                    services_.StoreSaveDataThumbnail(q, app_id, bytes);
+                }
+                return svc_result::kSuccess;
+            }
+            case 111: {  // ClearSaveDataThumbnail(Uid, [ApplicationId])
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                const u64 app_id = (is_system_service_ && ctx.req.raw_data.size() >= 24)
+                    ? ctx.req.ReadArgOr<u64>(16, 0)
+                    : ctx.kernel.Process().ProgramId();
+                services_.ClearSaveDataThumbnail(q, app_id);
+                return svc_result::kSuccess;
+            }
+            case 112: {  // LoadSaveDataThumbnail(Uid, ApplicationId) -> (u32 actual_size, OutBuffer)
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                const u64 app_id = ctx.req.ReadArgOr<u64>(16, 0);
+                auto data = services_.LoadSaveDataThumbnail(q, app_id);
+                if (!data || data->empty()) {
+                    return acc_result::kSaveDataThumbnailEmpty;
+                }
+                const u64 cap = ctx.OutBufferSize(0) > 0 ? ctx.OutBufferSize(0) : ctx.OutAutoBufferSize(0);
+                const u32 to_write = static_cast<u32>(std::min<u64>(data->size(), cap));
+                if (to_write > 0) {
+                    if (ctx.OutBufferSize(0) > 0) {
+                        ctx.WriteOutBuffer(data->data(), to_write, 0);
+                    } else {
+                        ctx.WriteOutAutoBuffer(data->data(), to_write, 0);
+                    }
+                }
+                ctx.resp.Push<u32>(to_write);
+                return svc_result::kSuccess;
+            }
+            case 113: {  // GetSaveDataThumbnailExistence(Uid, ApplicationId) -> bool
+                std::array<u8, 16> q{};
+                ctx.req.ReadArg(0, q);
+                const u64 app_id = ctx.req.ReadArgOr<u64>(16, 0);
+                ctx.resp.Push<u8>(services_.HasSaveDataThumbnail(q, app_id) ? 1u : 0u);
+                return svc_result::kSuccess;
+            }
             case 160:  // InitializeApplicationInfoV2
             case 299:  // SuspendBackgroundDaemon
                 return svc_result::kSuccess;
-            case 113: {  // GetSaveDataThumbnailExistence -> bool
-                ctx.resp.Push<u8>(0);
-                return svc_result::kSuccess;
-            }
             case 130:  // LoadOpenContext
                 return ctx.PushInterface(std::make_shared<AccountManagerService>("IManagerForApplication"));
             case 140: {  // acc:u0 InitializeApplicationInfoRestricted; acc:u1/su ListQualifiedUsers
