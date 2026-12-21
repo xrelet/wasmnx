@@ -1160,6 +1160,8 @@ export class WebGpuExecutor implements GpuExecutor {
   #maxTextureDim2D = 8192;
   #maxTextureDim3D = 2048;
   #maxTextureArrayLayers = 256;
+  #maxColorAttachments = 8;
+  #maxColorAttachmentBytesPerSample = 32;
   #deviceLost = false;
   #ownsDevice = false;
   #errorListenerDevice: GPUDevice | null = null;
@@ -1362,11 +1364,26 @@ export class WebGpuExecutor implements GpuExecutor {
       requiredFeatures.push('depth-clip-control');
     }
 
+    const requiredLimits: Record<string, number> | undefined = adapter.limits
+      ? {
+          maxVertexBuffers: Math.min(16, adapter.limits.maxVertexBuffers),
+          ...(typeof adapter.limits.maxColorAttachments === 'number'
+            ? { maxColorAttachments: Math.min(8, adapter.limits.maxColorAttachments) }
+            : {}),
+          ...(typeof adapter.limits.maxColorAttachmentBytesPerSample === 'number'
+            ? {
+                maxColorAttachmentBytesPerSample: Math.min(
+                  128,
+                  adapter.limits.maxColorAttachmentBytesPerSample,
+                ),
+              }
+            : {}),
+        }
+      : undefined;
+
     const device = await adapter.requestDevice({
       requiredFeatures,
-      requiredLimits: adapter.limits
-        ? { maxVertexBuffers: Math.min(16, adapter.limits.maxVertexBuffers) }
-        : undefined,
+      requiredLimits,
     });
 
     const ctx = this.#canvas.getContext('webgpu');
@@ -1470,6 +1487,11 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#maxTextureDim2D = Math.max(256, device.limits?.maxTextureDimension2D ?? 8192);
     this.#maxTextureDim3D = Math.max(64, device.limits?.maxTextureDimension3D ?? 2048);
     this.#maxTextureArrayLayers = Math.max(16, device.limits?.maxTextureArrayLayers ?? 256);
+    this.#maxColorAttachments = Math.max(1, Math.min(8, device.limits?.maxColorAttachments ?? 8));
+    this.#maxColorAttachmentBytesPerSample = Math.max(
+      16,
+      device.limits?.maxColorAttachmentBytesPerSample ?? 32,
+    );
     if (device.features && typeof device.features.has === 'function') {
       this.#supportsBc = this.#supportsBc || device.features.has('texture-compression-bc');
       this.#supportsAstc = this.#supportsAstc || device.features.has('texture-compression-astc');
@@ -3606,13 +3628,45 @@ export class WebGpuExecutor implements GpuExecutor {
     return { view: tex.attachmentView, format: tex.webgpuFormat };
   }
 
+  #colorAttachmentByteCost(format: GPUTextureFormat): { bytes: number; align: number } {
+    switch (format) {
+      case 'r8unorm':
+      case 'r8uint':
+      case 'r8sint':
+        return { bytes: 1, align: 1 };
+      case 'rg8unorm':
+      case 'rg8uint':
+      case 'rg8sint':
+      case 'r16uint':
+      case 'r16sint':
+      case 'r16float':
+        return { bytes: 2, align: 2 };
+      case 'rgba32float':
+      case 'rgba32uint':
+      case 'rgba32sint':
+        return { bytes: 16, align: 4 };
+      case 'rg11b10ufloat':
+      case 'rgba16float':
+      case 'rgba16uint':
+      case 'rgba16sint':
+      case 'rg32float':
+      case 'rg32uint':
+      case 'rg32sint':
+        return { bytes: 8, align: 4 };
+      default:
+        return { bytes: 4, align: 4 };
+    }
+  }
+
   #resolveActiveAttachments(): ResolvedAttachments {
     const colorTextures: Array<TextureEntry | null> = [];
     let passW = 0;
     let passH = 0;
     let hasAny = false;
+    let bytesPerSampleUsed = 0;
+    const maxColors = Math.min(this.#rtState.colorCount, this.#maxColorAttachments);
 
-    for (let i = 0; i < this.#rtState.colorCount; i += 1) {
+    for (let i = 0; i < maxColors; i += 1) {
       const tex = this.#textures.get(this.#rtState.colorTexIds[i] ?? 0);
       if (!tex || !tex.attachmentView || tex.isDepth) {
         colorTextures.push(null);
@@ -3625,6 +3679,16 @@ export class WebGpuExecutor implements GpuExecutor {
         colorTextures.push(null);
         continue;
       }
+      const resolvedFmt =
+        this.#resolveColorAttachment(tex, this.#rtState.colorViewFormats[i] ?? 0)?.format ??
+        tex.webgpuFormat;
+      const cost = this.#colorAttachmentByteCost(resolvedFmt);
+      const aligned = (bytesPerSampleUsed + cost.align - 1) & ~(cost.align - 1);
+      if (aligned + cost.bytes > this.#maxColorAttachmentBytesPerSample) {
+        colorTextures.push(null);
+        continue;
+      }
+      bytesPerSampleUsed = aligned + cost.bytes;
       colorTextures.push(tex);
       hasAny = true;
     }

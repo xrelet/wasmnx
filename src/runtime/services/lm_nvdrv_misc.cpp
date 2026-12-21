@@ -1889,6 +1889,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     reg_priv("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
     reg_priv("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
     reg_priv("friend:s", []() { return std::make_shared<FriendFactoryService>("friend:s"); });
+    reg_priv("friend:v", []() { return std::make_shared<FriendFactoryService>("friend:v"); });
     reg_priv("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
     reg_priv("prepo:a2", []() { return std::make_shared<GenericStubService>("prepo:a2"); });
     reg_priv("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });

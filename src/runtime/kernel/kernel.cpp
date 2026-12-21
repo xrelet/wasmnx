@@ -1542,7 +1542,7 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
             memory_.ReadBytes(ctx->x[1], &result_code, sizeof(result_code));
         }
         const char* res_name = result_code != 0 ? KernelResultName(result_code) : nullptr;
-        char buf[448];
+        char buf[640];
         int n = std::snprintf(buf, sizeof(buf),
                               "[svcBreak] reason=0x%x pc=0x%llx lr=0x%llx result=0x%x%s%s%s",
                               reason,
@@ -1552,6 +1552,27 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
                               res_name ? " (" : "",
                               res_name ? res_name : "",
                               res_name ? ")" : "");
+        if (ctx->x[29] != 0 && (ctx->x[29] & 7ULL) == 0 && n > 0 &&
+            static_cast<std::size_t>(n) + 24 < sizeof(buf)) {
+            VAddr fp = ctx->x[29];
+            bool wrote_bt = false;
+            for (int depth = 0; depth < 6 && fp != 0 && (fp & 7ULL) == 0; ++depth) {
+                u64 frame[2] = {0, 0};
+                if (!memory_.ReadBytes(fp, frame, sizeof(frame))) break;
+                const u64 next_fp = frame[0];
+                const u64 ret_lr = frame[1];
+                if (ret_lr == 0) break;
+                int m = std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                                      "%s0x%llx",
+                                      wrote_bt ? "," : " | bt=",
+                                      static_cast<unsigned long long>(ret_lr));
+                if (m <= 0) break;
+                wrote_bt = true;
+                n += std::min<int>(m, static_cast<int>(sizeof(buf) - static_cast<std::size_t>(n) - 1));
+                if (next_fp <= fp || next_fp - fp > 0x100000ULL) break;
+                fp = next_fp;
+            }
+        }
         if (last_terminate_result_ != 0 && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
             const u32 term_mod = last_terminate_result_ & 0x1FFu;
             const u32 term_desc = (last_terminate_result_ >> 9) & 0x1FFFu;

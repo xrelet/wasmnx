@@ -2895,6 +2895,11 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
 
     // Privileged System Applet / SAC-gated services
     reg_priv("ns:am2",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:ec",   [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:rid",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:ro",   [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:rt",   [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:web",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
     reg_priv("ns:su",   []() { return std::make_shared<NsSystemUpdateService>(); });
     reg_priv("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
     reg_priv("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
