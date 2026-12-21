@@ -79,6 +79,13 @@ struct RecordedCommand {
 
 struct NvnCommandList {
     std::vector<RecordedCommand> commands;
+    u32 cmd_pool_id = 0;
+    u64 cmd_start = 0;
+    u64 cmd_end = 0;
+    u64 ctrl_start = 0;
+    u64 ctrl_end = 0;
+    u64 last_used_seq = 0;
+    u64 approx_bytes = 0;
 };
 
 struct NvnPoolInfo {
@@ -199,6 +206,7 @@ struct NvnProgramHost {
 
 struct NvnCommandBufferHost {
     VAddr device = 0;
+    u32 cmd_pool_id = 0;
     u64 cmd_start = 0, cmd_cur = 0, cmd_end = 0;
     u64 ctrl_start = 0, ctrl_cur = 0, ctrl_end = 0;
     VAddr mem_callback = 0;
@@ -677,6 +685,22 @@ private:
     std::vector<std::vector<u8>> overflow_staging_pending_;
     std::vector<std::vector<u8>> overflow_staging_drained_;
     size_t overflow_slab_cursor_ = 0;
+public:
+    u64 RecordedCommandListCount() const { return recorded_lists_.size(); }
+    u64 RecordedCommandListBytes() const { return recorded_lists_bytes_; }
+
+private:
+    void ReclaimRecordedListsForCommandRange(u32 pool_id, u64 start, u64 end);
+    void ReclaimRecordedListsForControlRange(u64 start, u64 end);
+    void ReclaimRecordedListsForPool(u32 pool_id);
+    void EnforceRecordedListsBudget();
+    static u64 EstimateCommandListBytes(const NvnCommandList& list);
+
+    static constexpr std::size_t kMaxRecordedLists = 4096;
+    static constexpr u64 kMaxRecordedListBytes = 64ULL * 1024 * 1024;
+    u64 recorded_list_lru_seq_ = 1;
+    u64 recorded_lists_bytes_ = 0;
+
     std::array<i32, 105> device_info_ = kNvnDeviceInfoValues;
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero

@@ -430,6 +430,7 @@ i32 NvnRuntime::MemoryPoolInitialize(const GuestMemCallbacks& mem, VAddr pool, V
 void NvnRuntime::MemoryPoolFinalize(const GuestMemCallbacks& mem, VAddr pool) {
     const u32 pool_id = mem.Read<u32>(pool + nvn_off::kPoolHostId);
     if (pool_id != 0) {
+        ReclaimRecordedListsForPool(pool_id);
         pools_.erase(pool_id);
         cmd_writer_.EmitDestroyBufferPool(pool_id);
     }
@@ -1801,8 +1802,94 @@ void NvnRuntime::CommandBufferFinalize(const GuestMemCallbacks& mem, VAddr cmd_b
     }
 }
 
-void NvnRuntime::CommandBufferAddCommandMemory(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr, u64 offset, u64 size) {
+u64 NvnRuntime::EstimateCommandListBytes(const NvnCommandList& list) {
+    u64 total = sizeof(NvnCommandList) + list.commands.capacity() * sizeof(RecordedCommand);
+    for (const auto& c : list.commands) {
+        total += c.words.capacity() * sizeof(u32);
+        total += c.bytes.capacity();
+        total += c.handles.capacity() * sizeof(u64);
+        total += c.label.capacity();
+    }
+    return total;
+}
+
+void NvnRuntime::ReclaimRecordedListsForCommandRange(u32 pool_id, u64 start, u64 end) {
+    if (pool_id == 0 || end <= start || recorded_lists_.empty()) return;
+    for (auto it = recorded_lists_.begin(); it != recorded_lists_.end();) {
+        const auto& l = it->second;
+        if (l && l->cmd_pool_id == pool_id && l->cmd_end > l->cmd_start &&
+            l->cmd_start < end && start < l->cmd_end) {
+            recorded_lists_bytes_ = (recorded_lists_bytes_ > l->approx_bytes)
+                ? (recorded_lists_bytes_ - l->approx_bytes) : 0;
+            it = recorded_lists_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void NvnRuntime::ReclaimRecordedListsForControlRange(u64 start, u64 end) {
+    if (start == 0 || end <= start || recorded_lists_.empty()) return;
+    for (auto it = recorded_lists_.begin(); it != recorded_lists_.end();) {
+        const auto& l = it->second;
+        if (l && l->ctrl_end > l->ctrl_start &&
+            l->ctrl_start < end && start < l->ctrl_end) {
+            recorded_lists_bytes_ = (recorded_lists_bytes_ > l->approx_bytes)
+                ? (recorded_lists_bytes_ - l->approx_bytes) : 0;
+            it = recorded_lists_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void NvnRuntime::ReclaimRecordedListsForPool(u32 pool_id) {
+    if (pool_id == 0 || recorded_lists_.empty()) return;
+    for (auto it = recorded_lists_.begin(); it != recorded_lists_.end();) {
+        const auto& l = it->second;
+        if (l && l->cmd_pool_id == pool_id) {
+            recorded_lists_bytes_ = (recorded_lists_bytes_ > l->approx_bytes)
+                ? (recorded_lists_bytes_ - l->approx_bytes) : 0;
+            it = recorded_lists_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void NvnRuntime::EnforceRecordedListsBudget() {
+    if (recorded_lists_.size() <= kMaxRecordedLists &&
+        recorded_lists_bytes_ <= kMaxRecordedListBytes) {
+        return;
+    }
+    const std::size_t target_count = (kMaxRecordedLists * 3u) / 4u;
+    const u64 target_bytes = (kMaxRecordedListBytes * 3ULL) / 4ULL;
+    std::vector<std::pair<u64, u64>> order;
+    order.reserve(recorded_lists_.size());
+    for (const auto& [handle, list] : recorded_lists_) {
+        order.emplace_back(list ? list->last_used_seq : 0ULL, handle);
+    }
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [seq, handle] : order) {
+        (void)seq;
+        if (recorded_lists_.size() <= target_count && recorded_lists_bytes_ <= target_bytes) {
+            break;
+        }
+        auto it = recorded_lists_.find(handle);
+        if (it != recorded_lists_.end()) {
+            const u64 b = it->second ? it->second->approx_bytes : 0ULL;
+            recorded_lists_bytes_ = (recorded_lists_bytes_ > b) ? (recorded_lists_bytes_ - b) : 0ULL;
+            recorded_lists_.erase(it);
+        }
+    }
+}
+
+void NvnRuntime::CommandBufferAddCommandMemory(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr pool, u64 offset, u64 size) {
     if (auto* cb = GetCmdBuf(mem, cmd_buf)) {
+        const u32 pool_id = pool != 0 ? mem.Read<u32>(pool + nvn_off::kPoolHostId) : 0u;
+        ReclaimRecordedListsForCommandRange(pool_id, offset, offset + size);
+        cb->cmd_pool_id = pool_id;
         cb->cmd_start = offset;
         cb->cmd_cur = offset;
         cb->cmd_end = offset + size;
@@ -1811,6 +1898,7 @@ void NvnRuntime::CommandBufferAddCommandMemory(const GuestMemCallbacks& mem, VAd
 
 void NvnRuntime::CommandBufferAddControlMemory(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr memory, u64 size) {
     if (auto* cb = GetCmdBuf(mem, cmd_buf)) {
+        ReclaimRecordedListsForControlRange(memory, memory + size);
         cb->ctrl_start = memory;
         cb->ctrl_cur = memory;
         cb->ctrl_end = memory + size;
@@ -1837,8 +1925,18 @@ u64 NvnRuntime::CommandBufferEndRecording(const GuestMemCallbacks& mem, VAddr cm
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording || !cb->active_list) return 0;
     const u64 handle = next_cmd_handle_++;
-    recorded_lists_[handle] = std::move(cb->active_list);
+    auto list = std::move(cb->active_list);
+    list->cmd_pool_id = cb->cmd_pool_id;
+    list->cmd_start = cb->cmd_start;
+    list->cmd_end = cb->cmd_end;
+    list->ctrl_start = cb->ctrl_start;
+    list->ctrl_end = cb->ctrl_end;
+    list->last_used_seq = ++recorded_list_lru_seq_;
+    list->approx_bytes = EstimateCommandListBytes(*list);
+    recorded_lists_bytes_ += list->approx_bytes;
+    recorded_lists_[handle] = std::move(list);
     cb->recording = false;
+    EnforceRecordedListsBudget();
     return handle;
 }
 
@@ -3223,6 +3321,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 for (u64 h : cmd.handles) {
                     auto it = recorded_lists_.find(h);
                     if (it != recorded_lists_.end() && it->second) {
+                        it->second->last_used_seq = ++recorded_list_lru_seq_;
                         ExecuteCommandList(mem, queue, *it->second, depth + 1);
                     }
                 }
@@ -3254,6 +3353,7 @@ void NvnRuntime::QueueSubmitCommands(const GuestMemCallbacks& mem, VAddr queue, 
         const u64 h = mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL);
         auto it = recorded_lists_.find(h);
         if (it != recorded_lists_.end() && it->second) {
+            it->second->last_used_seq = ++recorded_list_lru_seq_;
             ExecuteCommandList(mem, *q, *it->second, 0);
         }
     }

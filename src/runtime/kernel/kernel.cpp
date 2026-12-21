@@ -992,12 +992,25 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         memory_.Write<u32>(mutex_addr, 0u);
     }
 
-    // Step 2: If timeout == 0, re-acquire mutex and return TimedOut
+    // Step 2: If timeout == 0, re-acquire mutex (blocking if contended) and return TimedOut
     if (timeout_ns == 0) {
         u32 cur = 0;
         memory_.Read<u32>(mutex_addr, cur);
         if (cur == 0) {
             memory_.Write<u32>(mutex_addr, tag);
+            ctx->x[0] = svc_result::kTimedOut.raw;
+            ClearCallerRegs(ctx, 1);
+            return;
+        }
+        if (auto self = CurrentThread(ctx)) {
+            memory_.Write<u32>(mutex_addr, cur | kHandleWaitMask);
+            self->SetWaitingMutexAddr(mutex_addr);
+            self->SetState(ThreadState::Waiting);
+            mutex_waiters_[mutex_addr].push_back(self);
+            ctx->x[0] = svc_result::kTimedOut.raw;
+            ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+            ClearCallerRegs(ctx, 1);
+            return;
         }
         ctx->x[0] = svc_result::kTimedOut.raw;
         ClearCallerRegs(ctx, 1);
