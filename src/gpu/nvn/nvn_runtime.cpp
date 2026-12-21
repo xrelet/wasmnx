@@ -2926,13 +2926,15 @@ void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const R
                             mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
                     }
                     cmd_writer_.EmitUploadBufferData(res.pool_id, res.offset, upload_sz, ram_off);
-                    if (pool.uploaded_cpu_slices.size() >= 4096 && sit == pool.uploaded_cpu_slices.end()) {
+                    pool.InvalidateCpuSlices(res.offset, upload_sz);
+                    if (pool.uploaded_cpu_slices.size() >= 4096) {
                         pool.uploaded_cpu_slices.clear();
                     }
                     pool.uploaded_cpu_slices[skey] = {submit_seq_, h, pool.cpu_flush_epoch};
                     return;
                 }
             }
+            pool.InvalidateCpuSlices(res.offset, upload_sz);
         }
         const PAddr ram_off = StageOrResolveGuestRange(
             mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
@@ -2969,6 +2971,7 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
                     mem, pool.cpu_va != 0 ? pool.cpu_va + dr.offset : 0, dr.size,
                     pool.guest_ram_offset + dr.offset, /*force_snapshot*/ dr.size <= (1ULL << 20));
                 cmd_writer_.EmitUploadBufferData(pid, dr.offset, dr.size, ram_off);
+                pool.InvalidateCpuSlices(dr.offset, dr.size);
             }
             pool.dirty_ranges.clear();
         }

@@ -4832,6 +4832,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     const group0KeyParts: string[] = [];
     let group0AllowCache = true;
     const rwWritebacks: RwStorageWriteback[] = [];
+    const touchedPoolRanges: Array<{ poolId: number; start: number; end: number }> = [];
 
     // Track GPUBuffers bound with read-only usages in this synchronization scope so writable
     // storage buffers never alias Uniform / Storage(read-only) / Vertex / Index on the same buffer.
@@ -4882,7 +4883,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           MAX_UNIFORM_BINDING_BYTES,
           Math.max(alignUp16(rawSize), minBytes),
         );
-        this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
+        touchedPoolRanges.push({
+          poolId: binding.poolId,
+          start: binding.offset,
+          end: binding.offset + Math.max(rawSize, desiredSize),
+        });
 
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           readOnlyBuffers.add(poolBuf);
@@ -4937,7 +4942,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           this.#maxStorageBufferBindingSize,
           Math.max(alignUp4(rawSize), minBytes),
         );
-        this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
+        touchedPoolRanges.push({
+          poolId: binding.poolId,
+          start: binding.offset,
+          end: binding.offset + Math.max(rawSize, desiredSize),
+        });
 
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           readOnlyBuffers.add(poolBuf);
@@ -4997,7 +5006,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         this.#maxStorageBufferBindingSize,
         Math.max(alignUp4(rawSize), minBytes),
       );
-      this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
+      touchedPoolRanges.push({
+        poolId: binding.poolId,
+        start: binding.offset,
+        end: binding.offset + Math.max(rawSize, desiredSize),
+      });
       const canBindDirect =
         (binding.offset & 255) === 0 && desiredSize <= avail && !readOnlyBuffers.has(poolBuf);
 
@@ -5038,6 +5051,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         group0KeyParts.push(`srw${req.binding}:${clampedSize}`);
         group0AllowCache = false;
       }
+    }
+
+    for (let i = 0; i < touchedPoolRanges.length; i += 1) {
+      const r = touchedPoolRanges[i];
+      this.#markPoolRangeTouched(r.poolId, r.start, r.end);
     }
 
     const group1Entries: GPUBindGroupEntry[] = [];
