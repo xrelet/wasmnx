@@ -4862,6 +4862,10 @@ export class WebGl2Executor implements GpuExecutor {
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+      // Force opaque alpha on display captures (qlaunch uses RT destination alpha as a UI clip mask).
+      for (let i = 3; i < out.byteLength; i += 4) {
+        out[i] = 255;
+      }
       return out;
     } catch {
       return null;

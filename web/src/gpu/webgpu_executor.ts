@@ -913,6 +913,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   return textureSample(src_tex, src_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
 }
+
+@fragment
+fn fs_main_opaque(in: VsOut) -> @location(0) vec4<f32> {
+  let c = textureSample(src_tex, src_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+  return vec4<f32>(c.rgb, 1.0);
+}
 `;
 
 const EXTERNAL_VIDEO_BLIT_WGSL = /* wgsl */ `
@@ -1624,7 +1630,7 @@ export class WebGpuExecutor implements GpuExecutor {
       },
       fragment: {
         module: blitModule,
-        entryPoint: 'fs_main',
+        entryPoint: 'fs_main_opaque',
         targets: [{ format: this.#canvasFormat }],
       },
       primitive: {
@@ -6205,7 +6211,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         vertex: { module: this.#blitModule, entryPoint: 'vs_main' },
         fragment: {
           module: this.#blitModule,
-          entryPoint: 'fs_main',
+          entryPoint: 'fs_main_opaque',
           targets: [{ format: 'rgba8unorm' }],
         },
         primitive: { topology: 'triangle-list' },
