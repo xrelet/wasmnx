@@ -280,8 +280,11 @@ private:
                 // The ASL stores a loop's header block just before its Loop
                 // node. Its phi assignments run on every trip through the loop.
                 if (i + 1 < nodes.size() && nodes[i + 1].type == Loop) {
+                    const u32 lid = loop_counter++;
+                    Line(format("var wasmnx_loop_{}: u32 = 0u;", lid));
                     Line("loop {");
                     ++indent;
+                    Line(format("wasmnx_loop_{0} += 1u; if (wasmnx_loop_{0} > 65536u) {{ break; }}", lid));
                 }
                 EmitBlock(*data.block);
                 break;
@@ -327,6 +330,7 @@ private:
     std::vector<u8> hoisted;
     std::unordered_map<const IR::Block*, std::vector<std::pair<const Inst*, IR::Value>>> incoming;
     size_t indent = 1;
+    u32 loop_counter = 0;
     bool conditional_exit{};
     std::string body;
     std::string return_statement = "return;";

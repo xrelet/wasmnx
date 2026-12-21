@@ -151,6 +151,7 @@ enum class GpuFormat : u32 {
     ASTC10x10Srgb   = 91,
     ASTC12x10Srgb   = 92,
     ASTC12x12Srgb   = 93,
+    RGB10A2Snorm    = 94,
 };
 
 enum class GpuTopology : u32 {

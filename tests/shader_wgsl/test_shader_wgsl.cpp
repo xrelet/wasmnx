@@ -93,6 +93,29 @@ void Run(const std::filesystem::path& out_dir) {
               {"@fragment", "@group(1) @binding(0)", "@group(1) @binding(1)",
                "@group(1) @binding(2)", "@group(1) @binding(3)", "textureSample(tex0, samp0",
                "textureSampleLevel(tex1, samp1", "result.color0.w"});
+    // Sparse NVN texture slots: word 0x10 (byte 0x40 -> slot 4 -> @binding(8,9)) and
+    // word 0x1e (byte 0x78 -> slot 11 -> @binding(22,23)).
+    {
+        auto sparse_frag = Binary({
+            0xe0000007cff7ff07, // IPA R7, a[0x7c]
+            0x5080000000470707, // MUFU.RCP R7, R7
+            0xe04000080077ff04, // IPA.MUL R4, a[0x80], R7
+            0xe04000084077ff05, // IPA.MUL R5, a[0x84], R7
+            0xc0380107aff70400, // TEX R0, R4, RZ, 0x10 (byte 0x40 = slot 4), 2D, RGBA
+            0xc0b801e7aff70408, // TEX.LZ R8, R4, RZ, 0x1e (byte 0x78 = slot 11), 2D, RGBA
+            0x5c68000000870000, // FMUL R0, R0, R8
+            0x5c68000000970101, // FMUL R1, R1, R9
+            0x5c68000000a70202, // FMUL R2, R2, R10
+            0x5c68000000b70303, // FMUL R3, R3, R11
+            kExit,
+        }, kFragmentHeader);
+        sparse_frag[0x17] = 0x80;
+        sparse_frag[0x18] = 0x0a;
+        sparse_frag[0x48] = 0x0f;
+        Translate(out_dir, "fragment_sparse_tex", sparse_frag, 1, 0, 0, {64, 120},
+                  {"@group(1) @binding(8) var tex0:", "@group(1) @binding(9) var samp0:",
+                   "@group(1) @binding(22) var tex1:", "@group(1) @binding(23) var samp1:"});
+    }
     Translate(out_dir, "conditional", ConditionalFragment(), 1, 0, 0, {},
               {"@interpolate(flat)", "@builtin(frag_depth)", "@builtin(sample_mask)",
                "if (", "incoming_", "1065353216u", "4294967295u"});
@@ -106,7 +129,7 @@ void Run(const std::filesystem::path& out_dir) {
               {"@compute @workgroup_size(32, 1, 1)", "@builtin(local_invocation_id)",
                "@builtin(workgroup_id)", "@group(0) @binding(0)", "@group(0) @binding(16)",
                "var<storage, read_write>", "sb0["}, compute);
-    Translate(out_dir, "loop", LoopCompute(), 2, 1, 1, {}, {"loop {", "incoming_", "break;", "sb0["}, compute);
+    Translate(out_dir, "loop", LoopCompute(), 2, 1, 1, {}, {"wasmnx_loop_0", "loop {", "incoming_", "break;", "sb0["}, compute);
     Translate(out_dir, "local", LocalCompute(), 2, 3, 1, {},
               {"@binding(1)", "cb1: array<vec4<u32>, 4096>", "local_mem: array<u32, 2>", "extractBits"},
               {.workgroup_size = {32, 1, 1}, .compute_local_memory_size = 8});
@@ -117,7 +140,7 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "shared_atomic", SharedAtomicCompute(), 2, 1, 1, {},
               {"var<workgroup> scratch: array<atomic<u32>", "atomicAdd(&scratch["}, compute);
     Translate(out_dir, "sparse", SparseCompute(), 2, 1, 128, {},
-              {"@group(0) @binding(23)", "extractBits(bitcast<i32>", "atomicCompareExchangeWeak", "insertBits"});
+              {"@group(0) @binding(23)", "extractBits(bitcast<i32>", "wasmnx_cas_iter", "atomicCompareExchangeWeak", "insertBits"});
     Translate(out_dir, "warp", WarpCompute(), 2, 1, 1, {},
               {"@builtin(local_invocation_index)", "ballot(thread_id,", "shuffle(thread_id,"},
               {.workgroup_size = {48, 1, 1}});

@@ -169,7 +169,7 @@ inline constexpr std::array<NvnFormatInfo, 161> kNvnFormatTable = {{
     {0x04, 8, 1, 1, 0, GpuFormat::RGBA16Unorm},                                             // 102 RGBA16_I2F
     {0x04, 16, 1, 1, 0, GpuFormat::RGBA32Uint},                                             // 103 RGBA32_UI2F
     {0x04, 16, 1, 1, 0, GpuFormat::RGBA32Uint},                                             // 104 RGBA32_I2F
-    {0x04, 4, 1, 1, 0, GpuFormat::RGB10A2Unorm},                                            // 105 RGB10A2SN
+    {0x04, 4, 1, 1, 0, GpuFormat::RGB10A2Snorm},                                            // 105 RGB10A2SN
     {0x04, 4, 1, 1, kNvnFormatFlagsInteger, GpuFormat::RGB10A2Unorm},                       // 106 RGB10A2I
     {0x04, 4, 1, 1, 0, GpuFormat::RGB10A2Unorm},                                            // 107 RGB10A2_UI2F
     {0x04, 4, 1, 1, 0, GpuFormat::RGB10A2Unorm},                                            // 108 RGB10A2_I2F

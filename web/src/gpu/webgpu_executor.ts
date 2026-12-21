@@ -507,16 +507,22 @@ function replaceWgslTypeScalar(wgslType: string, target: WgslScalarKind): string
   return wgslType;
 }
 
+export interface VertexFormatPatch {
+  location: number;
+  targetScalar: WgslScalarKind;
+  unpack?: 'snorm10x3a2';
+}
+
 export function patchVertexShaderForVertexFormats(
   wgsl: string,
-  mismatches: ReadonlyArray<{ location: number; targetScalar: WgslScalarKind }>,
+  mismatches: ReadonlyArray<VertexFormatPatch>,
 ): string | null {
   if (mismatches.length === 0) {
     return null;
   }
-  const byLoc = new Map<number, WgslScalarKind>();
+  const byLoc = new Map<number, VertexFormatPatch>();
   for (const m of mismatches) {
-    byLoc.set(m.location, m.targetScalar);
+    byLoc.set(m.location, m);
   }
   const entryRe =
     /@vertex(?:\s+@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\s+fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/;
@@ -544,8 +550,8 @@ export function patchVertexShaderForVertexFormats(
       return rawParam;
     }
     const loc = Number(locMatch[1]);
-    const targetScalar = byLoc.get(loc);
-    if (!targetScalar) {
+    const patch = byLoc.get(loc);
+    if (!patch) {
       return rawParam;
     }
     const declMatch = rawParam.match(
@@ -557,11 +563,31 @@ export function patchVertexShaderForVertexFormats(
     const attrsPrefix = declMatch[1]!;
     const paramName = declMatch[2]!;
     const origType = declMatch[3]!.trim();
-    const patchedType = replaceWgslTypeScalar(origType, targetScalar);
+    const syntheticName = `wasmnx_vi_${loc}`;
+    if (patch.unpack === 'snorm10x3a2') {
+      const normType = origType.replace(/\s+/g, '');
+      let swiz = '';
+      if (normType === 'vec3<f32>' || normType === 'vec3f') swiz = '.xyz';
+      else if (normType === 'vec2<f32>' || normType === 'vec2f') swiz = '.xy';
+      else if (normType === 'f32') swiz = '.x';
+      else if (normType !== 'vec4<f32>' && normType !== 'vec4f') return rawParam;
+      changed = true;
+      preamble.push(
+        `  let wasmnx_vi_s_${loc}: i32 = bitcast<i32>(${syntheticName});`,
+        `  let wasmnx_vi_u_${loc}: vec4<f32> = vec4<f32>(`,
+        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 0u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 10u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 20u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 30u, 2u)), -1.0f, 1.0f),`,
+        `  );`,
+        `  let ${paramName}: ${origType} = wasmnx_vi_u_${loc}${swiz};`,
+      );
+      return `${attrsPrefix}${syntheticName}: u32`;
+    }
+    const patchedType = replaceWgslTypeScalar(origType, patch.targetScalar);
     if (patchedType === origType) {
       return rawParam;
     }
-    const syntheticName = `wasmnx_vi_${loc}`;
     changed = true;
     preamble.push(`  let ${paramName}: ${origType} = bitcast<${origType}>(${syntheticName});`);
     return `${attrsPrefix}${syntheticName}: ${patchedType}`;
@@ -4546,7 +4572,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     device: GPUDevice,
     vs: ShaderEntry,
     fs: ShaderEntry | undefined,
-    vertexFormatMismatches: ReadonlyArray<{ location: number; targetScalar: WgslScalarKind }>,
+    vertexFormatMismatches: ReadonlyArray<VertexFormatPatch>,
   ): GPUShaderModule {
     const missing: WgslStageLocationInfo[] = [];
     const interpUpdates: Array<{ location: number; interpolateAttr: string }> = [];
@@ -4571,7 +4597,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     const patchKey = [
       ...missing.map((m) => `+${m.location}:${m.wgslType}:${m.interpolateAttr}`),
       ...interpUpdates.map((u) => `~${u.location}:${u.interpolateAttr}`),
-      ...vertexFormatMismatches.map((v) => `v${v.location}:${v.targetScalar}`),
+      ...vertexFormatMismatches.map((v) =>
+        v.unpack ? `u${v.location}:${v.unpack}` : `v${v.location}:${v.targetScalar}`,
+      ),
     ].join(',');
     const cached = vs.patchedVariants.get(patchKey);
     if (cached) {
@@ -4696,12 +4724,16 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
 
     const attribsByStream = new Map<number, GPUVertexAttribute[]>();
     const usedLocations = new Set<number>();
+    const snorm10Locations = new Set<number>();
     for (const attrib of this.#vertexAttribs) {
       if (attrib.location < 0 || attrib.location >= maxVA) {
         continue;
       }
       if (usedLocations.has(attrib.location)) {
         continue;
+      }
+      if (attrib.format === GpuFormat.RGB10A2Snorm) {
+        snorm10Locations.add(attrib.location);
       }
       const format = gpuFormatToVertexFormat(attrib.format);
       const fmtAlign = Math.min(4, vertexFormatByteSize(format));
@@ -4946,13 +4978,22 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       ps.cullMode === 1 ? 'front' : ps.cullMode === 2 ? 'back' : 'none';
     const frontFace: GPUFrontFace = ps.frontFace === 1 ? 'cw' : 'ccw';
 
-    // Reconcile WebGPU vertex attribute scalar base types (uint*/sint* vs WGSL vec4<f32>).
+    // Reconcile WebGPU vertex attribute scalar base types (uint*/sint* vs WGSL vec4<f32>)
+    // and unpack signed 10-10-10-2 normalized attributes (NVN_FORMAT_RGB10A2SN).
     const vsInputByLoc = new Map(vs.vertexInputs.map((inp) => [inp.location, inp]));
-    const vertexFormatMismatches: Array<{ location: number; targetScalar: WgslScalarKind }> = [];
+    const vertexFormatMismatches: VertexFormatPatch[] = [];
     for (const vb of vertexBuffers) {
       for (const attr of vb.attributes) {
         const inp = vsInputByLoc.get(attr.shaderLocation);
         if (!inp) continue;
+        if (snorm10Locations.has(attr.shaderLocation)) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: 'u32',
+            unpack: 'snorm10x3a2',
+          });
+          continue;
+        }
         const expectedScalar = vertexFormatScalarKind(attr.format);
         const shaderScalar = wgslTypeScalarKind(inp.wgslType);
         if (expectedScalar !== shaderScalar) {

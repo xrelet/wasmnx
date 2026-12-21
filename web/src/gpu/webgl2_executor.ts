@@ -565,6 +565,8 @@ function mapVertexAttribFormat(
       return { size: 4, type: gl.HALF_FLOAT, normalized: false, integer: false };
     case GpuFormat.RGB10A2Unorm:
       return { size: 4, type: gl.UNSIGNED_INT_2_10_10_10_REV, normalized: true, integer: false };
+    case GpuFormat.RGB10A2Snorm:
+      return { size: 4, type: gl.INT_2_10_10_10_REV, normalized: true, integer: false };
     case GpuFormat.R32Float:
       return { size: 1, type: gl.FLOAT, normalized: false, integer: false };
     case GpuFormat.R32Uint:
