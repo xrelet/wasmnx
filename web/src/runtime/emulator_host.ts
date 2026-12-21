@@ -5869,12 +5869,17 @@ export class EmulatorHost {
               if (manifest.applets['0100000000001043']) wanted.add(manifest.applets['0100000000001043']);
               if (manifest.applets['0100000000001042']) wanted.add(manifest.applets['0100000000001042']);
             }
-            if (isWebKitAppletProgramId(target.programId)) {
+            const isWebKitTarget = isWebKitAppletProgramId(target.programId);
+            if (isWebKitTarget) {
               if (manifest.browserCoreDll) wanted.add(manifest.browserCoreDll);
               for (const webDataId of ['0100000000000803', '0100000000000804']) {
                 const sd = manifest.sysdata[webDataId];
                 if (sd?.entry) wanted.add(sd.entry);
               }
+            } else {
+              // AvatarImage (080a, ~19 MiB) is opened by qlaunch, playerSelect, myPage, starter, miiEdit, overlayDisp.
+              const avatarData = manifest.sysdata['010000000000080a'];
+              if (avatarData?.entry) wanted.add(avatarData.entry);
             }
             const preloadedIds = new Set([
               '0100000000000802',
@@ -5883,9 +5888,15 @@ export class EmulatorHost {
               '010000000000080e',
               '0100000000000823',
             ]);
-            const maxExtraSysData = slotId === 'qlaunch' ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+            const webKitOnlySysData = new Set([
+              '0100000000000803',
+              '0100000000000804',
+              '010000000000085d',
+            ]);
+            const maxExtraSysData = 8 * 1024 * 1024;
             for (const [did, info] of Object.entries(manifest.sysdata)) {
               if (preloadedIds.has(did)) continue;
+              if (!isWebKitTarget && webKitOnlySysData.has(did)) continue;
               if (did >= '0100000000000810' && did <= '0100000000000816') continue;
               if (info.size > 0 && info.size <= maxExtraSysData) {
                 wanted.add(info.entry);
