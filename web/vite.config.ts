@@ -1,4 +1,5 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { resolveBuildInfo } from './build_info.mjs';
 import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
 import { createDevNsoCapturePlugin } from './dev_nso_capture.mjs';
 
@@ -43,8 +44,13 @@ export default defineConfig(({ command, mode }) => {
   const httpsOptions = isServe ? loadOrCreateDevHttpsOptions() : null;
   const env = loadEnv(mode, '.', '');
   const siteUrl = env.WASMNX_SITE_URL || 'https://wasmnx.pages.dev';
+  const buildInfo = resolveBuildInfo(isServe, env);
 
   return {
+    define: {
+      __WASMNX_BUILD_LABEL__: JSON.stringify(buildInfo.label),
+      __WASMNX_BUILD_TITLE__: JSON.stringify(buildInfo.title),
+    },
     plugins: [
       siteUrlMetaPlugin(siteUrl),
       crossOriginIsolationPlugin(),

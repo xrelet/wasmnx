@@ -98,6 +98,15 @@ function formatUtcOffsetLabel(offsetSeconds: number): string {
   return `UTC${sign}${hrs}:${mins}`;
 }
 
+const BUILD_VERSION_LABEL =
+  typeof __WASMNX_BUILD_LABEL__ === 'string' && __WASMNX_BUILD_LABEL__.length > 0
+    ? __WASMNX_BUILD_LABEL__
+    : 'dev';
+const BUILD_VERSION_TITLE =
+  typeof __WASMNX_BUILD_TITLE__ === 'string' && __WASMNX_BUILD_TITLE__.length > 0
+    ? __WASMNX_BUILD_TITLE__
+    : BUILD_VERSION_LABEL;
+
 function formatDateTimeLocalInput(epochMs: number): string {
   const d = new Date(epochMs);
   const pad = (n: number) => n.toString().padStart(2, '0');
@@ -492,24 +501,33 @@ export function ConsoleWorkspace({
               );
             })}
           </nav>
-          <div class="sidebar-links" aria-label="Project links">
-            <a
-              href="https://relet.dev"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="sidebar-link"
+          <div class="sidebar-footer">
+            <div class="sidebar-links" aria-label="Project links">
+              <a
+                href="https://relet.dev"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="sidebar-link"
+              >
+                relet.dev
+              </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href="https://github.com/xrelet/wasmnx"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="sidebar-link"
+              >
+                GitHub
+              </a>
+            </div>
+            <div
+              class="sidebar-build mono-val"
+              id="build-version-label"
+              title={BUILD_VERSION_TITLE}
             >
-              relet.dev
-            </a>
-            <span aria-hidden="true">·</span>
-            <a
-              href="https://github.com/xrelet/wasmnx"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="sidebar-link"
-            >
-              GitHub
-            </a>
+              {BUILD_VERSION_LABEL}
+            </div>
           </div>
         </aside>
 
@@ -816,6 +834,9 @@ export function ConsoleWorkspace({
                 >
                   GitHub
                 </a>
+                <span class="mobile-build mono-val" title={BUILD_VERSION_TITLE}>
+                  {BUILD_VERSION_LABEL}
+                </span>
               </div>
             </div>
           )}
