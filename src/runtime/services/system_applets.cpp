@@ -1065,6 +1065,18 @@ class MiiDatabaseService final : public IService {
 public:
     MiiDatabaseService() {
         miis_.push_back(MakeDefaultMii(1, "WasmNX"));
+        static constexpr const char* kGuestNames[6] = {
+            "Guest A", "Guest B", "Guest C", "Guest D", "Guest E", "Guest F"
+        };
+        for (u32 i = 0; i < 6; ++i) {
+            MiiCharInfo g = MakeDefaultMii(0x100u + i, kGuestNames[i]);
+            g.gender = static_cast<u8>(i & 1u);
+            g.favorite_color = static_cast<u8>((i * 2u) % 12u);
+            g.hair_type = static_cast<u8>((10u + i * 19u) % 132u);
+            g.eye_type = static_cast<u8>((4u + i * 9u) % 60u);
+            g.mouth_type = static_cast<u8>((2u + i * 5u) % 36u);
+            default_miis_[i] = g;
+        }
     }
     const char* Name() const override { return "mii::IDatabaseService"; }
 
@@ -1080,32 +1092,59 @@ public:
                 return svc_result::kSuccess;
             }
             case 2: {  // GetCount(SourceFlag) -> u32
-                ctx.resp.Push<u32>(static_cast<u32>(miis_.size()));
+                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
+                u32 count = 0;
+                if ((source_flag & 1u) != 0) count += static_cast<u32>(miis_.size());
+                if ((source_flag & 2u) != 0) count += static_cast<u32>(default_miis_.size());
+                ctx.resp.Push<u32>(count);
                 return svc_result::kSuccess;
             }
             case 3: {  // Get(SourceFlag) -> (i32 count, OutBuf CharInfoElement[0x5C])
+                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
                 const u64 cap = ctx.OutAutoBufferSize(0);
                 const std::size_t max_n = static_cast<std::size_t>(cap / sizeof(MiiCharInfoElement));
-                const std::size_t n = std::min(max_n, miis_.size());
-                std::vector<MiiCharInfoElement> elems(n);
-                for (std::size_t i = 0; i < n; ++i) {
-                    elems[i].info = miis_[i];
-                    elems[i].source = 0;
+                std::vector<MiiCharInfoElement> elems;
+                elems.reserve(max_n);
+                if ((source_flag & 1u) != 0) {
+                    for (const auto& m : miis_) {
+                        if (elems.size() >= max_n) break;
+                        elems.push_back(MiiCharInfoElement{m, 0u});
+                    }
                 }
-                if (n > 0) {
+                if ((source_flag & 2u) != 0) {
+                    for (const auto& m : default_miis_) {
+                        if (elems.size() >= max_n) break;
+                        elems.push_back(MiiCharInfoElement{m, 1u});
+                    }
+                }
+                if (!elems.empty()) {
                     ctx.WriteOutAutoBuffer(elems.data(), elems.size() * sizeof(MiiCharInfoElement), 0);
                 }
-                ctx.resp.Push<i32>(static_cast<i32>(n));
+                ctx.resp.Push<i32>(static_cast<i32>(elems.size()));
                 return svc_result::kSuccess;
             }
             case 4: {  // Get1(SourceFlag) -> (i32 count, OutBuf CharInfo[0x58])
+                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
                 const u64 cap = ctx.OutAutoBufferSize(0);
                 const std::size_t max_n = static_cast<std::size_t>(cap / sizeof(MiiCharInfo));
-                const std::size_t n = std::min(max_n, miis_.size());
-                if (n > 0) {
-                    ctx.WriteOutAutoBuffer(miis_.data(), n * sizeof(MiiCharInfo), 0);
+                std::vector<MiiCharInfo> out;
+                out.reserve(max_n);
+                if ((source_flag & 1u) != 0) {
+                    for (const auto& m : miis_) {
+                        if (out.size() >= max_n) break;
+                        out.push_back(m);
+                    }
                 }
-                ctx.resp.Push<i32>(static_cast<i32>(n));
+                if ((source_flag & 2u) != 0) {
+                    for (const auto& m : default_miis_) {
+                        if (out.size() >= max_n) break;
+                        out.push_back(m);
+                    }
+                }
+                if (!out.empty()) {
+                    ctx.WriteOutAutoBuffer(out.data(), out.size() * sizeof(MiiCharInfo), 0);
+                }
+                ctx.resp.Push<i32>(static_cast<i32>(out.size()));
                 return svc_result::kSuccess;
             }
             case 5: {  // UpdateLatest(CharInfo old, SourceFlag) -> CharInfo
@@ -1117,9 +1156,15 @@ public:
                             return svc_result::kSuccess;
                         }
                     }
+                    for (const auto& m : default_miis_) {
+                        if (m.create_id == old_info.create_id) {
+                            ctx.resp.Push(m);
+                            return svc_result::kSuccess;
+                        }
+                    }
                     ctx.resp.Push(old_info);
                 } else {
-                    ctx.resp.Push(miis_.empty() ? MakeDefaultMii(1, "WasmNX") : miis_.front());
+                    ctx.resp.Push(miis_.empty() ? default_miis_[0] : miis_.front());
                 }
                 return svc_result::kSuccess;
             }
@@ -1135,7 +1180,7 @@ public:
             }
             case 7: {  // BuildDefault(u32 index) -> CharInfo
                 u32 idx = ctx.req.ReadArgOr<u32>(0, 0);
-                ctx.resp.Push(MakeDefaultMii(idx + 1, "WasmNX"));
+                ctx.resp.Push(default_miis_[idx % default_miis_.size()]);
                 return svc_result::kSuccess;
             }
             case 8:    // Get2 (StoreDataElement)
@@ -1234,6 +1279,7 @@ public:
 
 private:
     std::vector<MiiCharInfo> miis_;
+    std::array<MiiCharInfo, 6> default_miis_{};
     u32 interface_version_ = 1;
     u32 random_counter_ = 1;
     bool updated_ = false;

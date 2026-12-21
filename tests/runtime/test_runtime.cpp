@@ -4470,8 +4470,8 @@ void TestAddressArbiterAndProcessMemoryAccounting() {
     CHECK(GetService(kernel, ctx0, sm_h, "pcm") != kInvalidHandle);
     CHECK(GetService(kernel, ctx0, sm_h, "jit:u") != kInvalidHandle);
 
-    // 4. mii:u BuildDefault returns RFC 4122 UUID v4 create_id ((create_id[8] & 0xC0) == 0x80)
-    //    required by nn::mii::CreateId::IsValid() in retail games like Mario Kart 8 Deluxe.
+    // 4. mii:u BuildDefault & Get(SourceFlag::Default) return 6 valid RFC 4122 UUID v4 Guest Miis
+    //    ((create_id[8] & 0xC0) == 0x80) required by nn::mii::CreateId::IsValid() in retail games.
     {
         Handle mii_h = GetService(kernel, ctx0, sm_h, "mii:u");
         CHECK(mii_h != kInvalidHandle);
@@ -4483,6 +4483,26 @@ void TestAddressArbiterAndProcessMemoryAccounting() {
         CHECK(r.result.IsSuccess() && r.raw_data.size() >= 0x58);
         CHECK((r.raw_data[6] & 0xF0u) == 0x40u);
         CHECK((r.raw_data[8] & 0xC0u) == 0x80u);
+
+        // SourceFlag::Default (2) MUST return 6 Guest Miis (source == 1) with valid RFC 4122 UUIDs.
+        CHECK(SendIpc(kernel, ctx0, db_h, IpcRequestBuilder().SetCommand(2).Push<u32>(2), r));
+        u32 def_cnt = 0;
+        CHECK(r.result.IsSuccess() && r.ReadOut(0, def_cnt) && def_cnt == 6u);
+        const VAddr mii_out_va = abi::kHeapRegionBase + 0x24000;
+        CHECK(SendIpc(kernel, ctx0, db_h,
+                      IpcRequestBuilder().SetCommand(3).Push<u32>(2).AddRecvBuffer(mii_out_va, 6 * 0x5C),
+                      r));
+        i32 got_cnt = 0;
+        CHECK(r.result.IsSuccess() && r.ReadOut(0, got_cnt) && got_cnt == 6);
+        for (u32 i = 0; i < 6; ++i) {
+            u8 cid[16]{};
+            u32 src = 0;
+            CHECK(mem.ReadBytes(mii_out_va + i * 0x5C, cid, 16));
+            CHECK(mem.ReadBytes(mii_out_va + i * 0x5C + 0x58, &src, 4));
+            CHECK((cid[6] & 0xF0u) == 0x40u);
+            CHECK((cid[8] & 0xC0u) == 0x80u);
+            CHECK(src == 1u);
+        }
     }
 
     // 5. IApplicationFunctions::GetDisplayVersion returns the active title's NACP display_version.
