@@ -9,8 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <chrono>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/abi.hpp"
@@ -3307,6 +3309,200 @@ void TestSaveDataPersistenceAndMultiProcessAm() {
     std::printf("  PASS\n");
 }
 
+void TestBleHwopusAndPalmaServices() {
+    std::printf("[Test 12] BLE (btm:u, bt), hwopus, and HID Palma services...\n");
+    GuestMemory mem(32ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x010003F003A34000ULL);
+    HorizonServices services(kernel, ServiceProfile::Application);
+
+    Handle main_h = kInvalidHandle;
+    CHECK(kernel.CreateThread(abi::kCodeRegionBase, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h).IsSuccess());
+    abi::CpuContext* ctx = mem.GetCpuContext(0);
+    ctx->x[1] = 0x200000ULL;
+    kernel.DispatchSvc(ctx, 0x01);  // svcSetHeapSize
+    CHECK(ctx->x[0] == 0);
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+
+    // btm:u -> GetCore -> all 5 BLE events + GetBleMtu
+    Handle btm_h = GetService(kernel, ctx, sm_h, "btm:u");
+    ParsedIpcResponse resp{};
+    CHECK(SendIpc(kernel, ctx, btm_h, IpcRequestBuilder().SetCommand(0), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle btm_core = resp.move_handles[0];
+    for (u32 cmd : {0u, 17u, 21u, 26u, 33u}) {
+        CHECK(SendIpc(kernel, ctx, btm_core, IpcRequestBuilder().SetCommand(cmd), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(resp.copy_handles.size() == 1);
+        u8 ok = 0;
+        CHECK(resp.ReadOut(0, ok) && ok == 1);
+    }
+    CHECK(SendIpc(kernel, ctx, btm_core, IpcRequestBuilder().SetCommand(35), resp));
+    u16 mtu = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, mtu) && mtu == 23);
+
+    // bt -> RegisterBleEvent (cmd 9) + GetLeEventInfo (cmd 8)
+    Handle bt_h = GetService(kernel, ctx, sm_h, "bt");
+    CHECK(SendIpc(kernel, ctx, bt_h, IpcRequestBuilder().SetCommand(9), resp));
+    CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+    CHECK(SendIpc(kernel, ctx, bt_h, IpcRequestBuilder().SetCommand(8), resp));
+    u32 le_evt = 99;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, le_evt) && le_evt == 0);
+
+    // hwopus -> GetWorkBufferSize + OpenHardwareOpusDecoder + DecodeInterleavedWithPerfOld
+    Handle opus_h = GetService(kernel, ctx, sm_h, "hwopus");
+    CHECK(SendIpc(kernel, ctx, opus_h, IpcRequestBuilder().SetCommand(1).Push<u32>(48000).Push<u32>(2), resp));
+    u32 opus_work_sz = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, opus_work_sz) && opus_work_sz == 0x6100u);
+    CHECK(SendIpc(kernel, ctx, opus_h, IpcRequestBuilder().SetCommand(0).Push<u32>(48000).Push<u32>(2), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle dec_h = resp.move_handles[0];
+    VAddr in_va = abi::kHeapRegionBase + 0x1000;
+    VAddr out_va = abi::kHeapRegionBase + 0x2000;
+    const u8 pkt[12] = {0, 0, 0, 4, 0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD};
+    CHECK(mem.WriteBytes(in_va, pkt, sizeof(pkt)));
+    CHECK(SendIpc(kernel, ctx, dec_h,
+                  IpcRequestBuilder().SetCommand(4).AddSendBuffer(in_va, sizeof(pkt)).AddRecvBuffer(out_va, 4096),
+                  resp));
+    CHECK(resp.result.IsSuccess());
+    u32 consumed = 0, samples = 0;
+    CHECK(resp.ReadOut(0, consumed) && consumed == 12u);
+    CHECK(resp.ReadOut(4, samples) && samples == 960u);
+
+    // hid -> Palma cmds 500 + 502
+    Handle hid_h = GetService(kernel, ctx, sm_h, "hid");
+    CHECK(SendIpc(kernel, ctx, hid_h, IpcRequestBuilder().SetCommand(500).Push<u32>(0x20).Push<u64>(1), resp));
+    u64 palma_handle = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, palma_handle) && palma_handle == 0x20u);
+    CHECK(SendIpc(kernel, ctx, hid_h, IpcRequestBuilder().SetCommand(502).Push<u64>(0x20), resp));
+    CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+
+    std::printf("  PASS\n");
+}
+
+void TestMultiSessionAudioOutMixer() {
+    std::printf("[Test 13] Multi-session IAudioOut stereo mixer & starvation guard...\n");
+    GuestMemory mem(32ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x010003F003A34000ULL);
+    HorizonServices services(kernel, ServiceProfile::Application);
+
+    Handle main_h = kInvalidHandle;
+    CHECK(kernel.CreateThread(abi::kCodeRegionBase, 0, abi::kStackRegionBase + 0x10000, 44, 0, main_h).IsSuccess());
+    abi::CpuContext* ctx = mem.GetCpuContext(0);
+    ctx->x[1] = 0x200000ULL;
+    kernel.DispatchSvc(ctx, 0x01);  // svcSetHeapSize
+    CHECK(ctx->x[0] == 0);
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    Handle mgr_h = GetService(kernel, ctx, sm_h, "audout:u");
+
+    ParsedIpcResponse resp{};
+    VAddr name_out_va = abi::kHeapRegionBase + 0x1000;
+    auto open_audio_out = [&](u32 ch) -> Handle {
+        CHECK(SendIpc(kernel, ctx, mgr_h,
+                      IpcRequestBuilder().SetCommand(3).Push<u32>(48000).Push<u16>(static_cast<u16>(ch)).Push<u16>(0)
+                          .AddRecvBuffer(name_out_va, 0x100),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        return resp.move_handles[0];
+    };
+
+    Handle s1 = open_audio_out(2);
+    Handle s2 = open_audio_out(2);
+
+    // Start both sessions
+    CHECK(SendIpc(kernel, ctx, s1, IpcRequestBuilder().SetCommand(1), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, s2, IpcRequestBuilder().SetCommand(1), resp) && resp.result.IsSuccess());
+
+    // Prepare 1024-frame stereo PCM16 for s1 (+0.25 = 8192) and 512-frame stereo PCM16 for s2 (+0.50 = 16384)
+    const u32 frames1 = 1024, frames2 = 512;
+    VAddr pcm1_va = abi::kHeapRegionBase + 0x10000;
+    VAddr pcm2_va = abi::kHeapRegionBase + 0x20000;
+    VAddr desc1_va = abi::kHeapRegionBase + 0x30000;
+    VAddr desc2_va = abi::kHeapRegionBase + 0x31000;
+    VAddr rel_out_va = abi::kHeapRegionBase + 0x32000;
+
+    std::vector<i16> pcm1(frames1 * 2, 8192);
+    std::vector<i16> pcm2(frames2 * 2, 16384);
+    CHECK(mem.WriteBytes(pcm1_va, pcm1.data(), pcm1.size() * 2));
+    CHECK(mem.WriteBytes(pcm2_va, pcm2.data(), pcm2.size() * 2));
+
+    auto write_desc = [&](VAddr va, VAddr data_va, u64 bytes) {
+        u64 d[5] = {0, data_va, bytes, bytes, 0};
+        CHECK(mem.WriteBytes(va, d, sizeof(d)));
+    };
+    write_desc(desc1_va, pcm1_va, pcm1.size() * 2);
+    write_desc(desc2_va, pcm2_va, pcm2.size() * 2);
+
+    // Append to s1 (tag 0x111) and s2 (tag 0x222)
+    CHECK(SendIpc(kernel, ctx, s1,
+                  IpcRequestBuilder().SetCommand(7).Push<u64>(0x111ULL).AddSendBuffer(desc1_va, 0x28), resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, s2,
+                  IpcRequestBuilder().SetCommand(7).Push<u64>(0x222ULL).AddSendBuffer(desc2_va, 0x28), resp));
+    CHECK(resp.result.IsSuccess());
+
+    // First VSync tick mixes BOTH sessions once at 48 kHz (not 96 kHz!)
+    services.SignalVsync();
+    const u32 avail = services.AudioRing().AvailableReadFrames();
+    CHECK(avail >= 800 && avail <= 1600);
+    std::vector<f32> out(avail * 2, 0.0f);
+    CHECK(services.AudioRing().PopFramesF32(out.data(), avail) == avail);
+    // First 512 frames have BOTH s1 (+0.25) and s2 (+0.50) summed = +0.75!
+    CHECK(std::fabs(out[0] - 0.75f) < 0.01f);
+    CHECK(std::fabs(out[1] - 0.75f) < 0.01f);
+
+    // Session 2's 512-frame buffer must ALREADY be released without starvation!
+    CHECK(SendIpc(kernel, ctx, s2,
+                  IpcRequestBuilder().SetCommand(8).AddRecvBuffer(rel_out_va, 64), resp));
+    u32 rel_cnt = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, rel_cnt) && rel_cnt == 1);
+    u64 rel_tag = 0;
+    CHECK(mem.ReadBytes(rel_out_va, &rel_tag, sizeof(rel_tag)) && rel_tag == 0x222ULL);
+
+    // Even if host audio buffer is saturated above kMaxBufferedFrames, s2 must STILL advance & release!
+    services.SetHostAudioBufferedFrames(12000);
+    CHECK(SendIpc(kernel, ctx, s2,
+                  IpcRequestBuilder().SetCommand(7).Push<u64>(0x333ULL).AddSendBuffer(desc2_va, 0x28), resp));
+    CHECK(resp.result.IsSuccess());
+    // Wait ~20ms so steady_clock advances ~960 frames and run SignalVsync
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    services.SignalVsync();
+    CHECK(services.AudioRing().AvailableReadFrames() == 0);  // dropped output while saturated
+    CHECK(SendIpc(kernel, ctx, s2,
+                  IpcRequestBuilder().SetCommand(8).AddRecvBuffer(rel_out_va, 64), resp));
+    rel_cnt = 0;
+    CHECK(resp.result.IsSuccess() && resp.ReadOut(0, rel_cnt) && rel_cnt == 1);
+    CHECK(mem.ReadBytes(rel_out_va, &rel_tag, sizeof(rel_tag)) && rel_tag == 0x333ULL);
+
+    // Also verify LibraryApplet interactive channel bridge (DeliverLibraryAppletInteractiveOutData -> cmd 104 + event)
+    services.SetLleLibraryAppletsAvailable(true);
+    Handle oe_h = GetService(kernel, ctx, sm_h, "appletOE");
+    CHECK(SendIpc(kernel, ctx, oe_h, IpcRequestBuilder().SetCommand(0).Push<u64>(0).SetSendPid(true), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle proxy_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, proxy_h, IpcRequestBuilder().SetCommand(11), resp));  // GetLibraryAppletCreator
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle creator_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, creator_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0x11).Push<u32>(0), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    Handle acc_h = resp.move_handles[0];
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(10), resp) && resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(106), resp));  // GetPopInteractiveOutDataEvent
+    CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+    Handle io_evt_h = resp.copy_handles[0];
+
+    // Host delivers child swkbd InteractiveOutData -> signals event and unlocks cmd 104 PopInteractiveOutData
+    services.DeliverLibraryAppletInteractiveOutData({0x31, 0x00, 0x31, 0x00});
+    auto io_evt = kernel.Process().Handles().Get<KReadableEvent>(io_evt_h);
+    CHECK(io_evt && io_evt->IsSignaled());
+    CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(104), resp));
+    CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+    CHECK(!io_evt->IsSignaled());  // cleared once queue drained
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3321,6 +3517,8 @@ int main() {
     TestPersonalizedTicketRsaOaep();
     TestSystemSettingsAndRtcTimeZone();
     TestSaveDataPersistenceAndMultiProcessAm();
+    TestBleHwopusAndPalmaServices();
+    TestMultiSessionAudioOutMixer();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

@@ -278,6 +278,21 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     });
 
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
+    InstallSystemDataRomFsProvider();
+}
+
+void WasmNxEmulator::InstallSystemDataRomFsProvider() {
+    services_.SetSystemDataRomFsProvider([this](u64 data_id) -> std::shared_ptr<runtime::fs::IStorage> {
+        if (auto it = preloaded_sysdata_.find(data_id); it != preloaded_sysdata_.end()) {
+            return it->second;
+        }
+        if (firmware_) {
+            if (auto st = firmware_->OpenSystemDataRomFs(data_id, keys_)) {
+                return st;
+            }
+        }
+        return firmware::FirmwarePackage::BuildSyntheticSystemDataRomFs(data_id);
+    });
 }
 
 WasmNxEmulator::~WasmNxEmulator() {
@@ -310,9 +325,7 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
         services_.AttachSharedFont(packer.SharedMemory(), entries);
     }
     firmware_ = std::move(fw);
-    services_.SetSystemDataRomFsProvider([this](u64 data_id) -> std::shared_ptr<runtime::fs::IStorage> {
-        return firmware_ ? firmware_->OpenSystemDataRomFs(data_id, keys_) : nullptr;
-    });
+    InstallSystemDataRomFsProvider();
     return true;
 }
 
@@ -325,7 +338,34 @@ bool WasmNxEmulator::AttachPreloadedFirmware(std::span<const u8> system_version_
     if (!shared_font_mem.empty()) {
         services_.AttachSharedFont(shared_font_mem, entries);
     }
+    InstallSystemDataRomFsProvider();
     return true;
+}
+
+bool WasmNxEmulator::AttachPreloadedSystemDataRomFs(u64 data_id, std::span<const u8> romfs_bytes) {
+    if (data_id == 0 || romfs_bytes.empty()) {
+        return false;
+    }
+    std::vector<u8> copy(romfs_bytes.begin(), romfs_bytes.end());
+    preloaded_sysdata_[data_id] = std::make_shared<runtime::fs::MemoryStorage>(std::move(copy));
+    InstallSystemDataRomFsProvider();
+    return true;
+}
+
+std::vector<u8> WasmNxEmulator::ExportSystemDataRomFs(u64 data_id) const {
+    if (!firmware_ || data_id == 0 || !firmware_->HasSystemData(data_id)) {
+        return {};
+    }
+    auto st = firmware_->OpenSystemDataRomFs(data_id, keys_);
+    if (!st) {
+        return {};
+    }
+    constexpr u64 kMaxPreloadSysDataBytes = 16ULL * 1024 * 1024;
+    const u64 sz = st->GetSize();
+    if (sz == 0 || sz > kMaxPreloadSysDataBytes) {
+        return {};
+    }
+    return st->ReadAll();
 }
 
 std::string WasmNxEmulator::FirmwareDisplayTitle() const {

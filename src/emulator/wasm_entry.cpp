@@ -25,6 +25,8 @@ wasmnx::video::VideoJob g_active_video_job;
 std::string g_active_video_job_json;
 std::string g_active_gpu_readback_json;
 std::vector<wasmnx::u8> g_last_applet_out_data;
+std::vector<wasmnx::u8> g_last_applet_interactive_out_data;
+std::vector<wasmnx::u8> g_last_caller_interactive_in_data;
 wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
 std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
@@ -32,6 +34,7 @@ std::string g_firmware_applets_json;
 std::string g_firmware_display_title;
 std::string g_firmware_display_version;
 std::array<uint32_t, 21> g_exported_font_table{};
+std::vector<wasmnx::u8> g_last_sysdata_romfs;
 std::vector<wasmnx::u8> g_last_savedata_archive;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
@@ -119,6 +122,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_firmware_applets_json.clear();
     g_firmware_display_title.clear();
     g_firmware_display_version.clear();
+    g_last_sysdata_romfs.clear();
     g_last_savedata_archive.clear();
     g_last_settings_json.clear();
     g_last_exception.clear();
@@ -400,6 +404,42 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_attach_preloaded_firmware(const uint8_t* sv_
     return g_emu->AttachPreloadedFirmware(sv, font, entries) ? 1 : 0;
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_export_sysdata_romfs_size(uint64_t data_id) {
+    g_last_exception.clear();
+    g_last_sysdata_romfs.clear();
+    if (!g_emu) return 0;
+    try {
+        g_last_sysdata_romfs = g_emu->ExportSystemDataRomFs(data_id);
+        return static_cast<uint32_t>(g_last_sysdata_romfs.size());
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_export_sysdata_romfs_size", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_export_sysdata_romfs_size");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_export_sysdata_romfs_ptr() {
+    return g_last_sysdata_romfs.empty() ? nullptr : g_last_sysdata_romfs.data();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_attach_preloaded_sysdata(uint64_t data_id,
+                                                             const uint8_t* ptr,
+                                                             uint32_t len) {
+    g_last_exception.clear();
+    if (!g_emu || !ptr || len == 0) return 0;
+    try {
+        return g_emu->AttachPreloadedSystemDataRomFs(data_id, {ptr, len}) ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_attach_preloaded_sysdata", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_attach_preloaded_sysdata");
+        return 0;
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_applet(uint64_t program_id,
                                                          const uint8_t* zip_bytes, uint64_t zip_len,
                                                          const char* prod_keys) {
@@ -605,6 +645,46 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_applet_out_data_size() {
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_applet_out_data_ptr() {
     return g_last_applet_out_data.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_applet_interactive_out_data_size() {
+    if (!g_emu) return 0;
+    auto out = g_emu->Services().PopLibraryAppletInteractiveOutData();
+    if (!out) {
+        g_last_applet_interactive_out_data.clear();
+        return 0;
+    }
+    g_last_applet_interactive_out_data = std::move(*out);
+    return static_cast<uint32_t>(g_last_applet_interactive_out_data.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_applet_interactive_out_data_ptr() {
+    return g_last_applet_interactive_out_data.data();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_applet_interactive_in_data(const uint8_t* data, uint32_t len) {
+    if (!g_emu || !data || len == 0) return;
+    g_emu->Services().PushLibraryAppletInteractiveInData(std::vector<wasmnx::u8>(data, data + len));
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_caller_interactive_out_data(const uint8_t* data, uint32_t len) {
+    if (!g_emu || !data || len == 0) return;
+    g_emu->Services().DeliverLibraryAppletInteractiveOutData(std::vector<wasmnx::u8>(data, data + len));
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_caller_interactive_in_data_size() {
+    if (!g_emu) return 0;
+    auto data = g_emu->Services().PopLibraryAppletInteractiveInData();
+    if (!data) {
+        g_last_caller_interactive_in_data.clear();
+        return 0;
+    }
+    g_last_caller_interactive_in_data = std::move(*data);
+    return static_cast<uint32_t>(g_last_caller_interactive_in_data.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_caller_interactive_in_data_ptr() {
+    return g_last_caller_interactive_in_data.data();
 }
 
 EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_applets_json() {
@@ -963,7 +1043,11 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_video_pop_job_json() {
 
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_video_write_guest_bytes(uint64_t guest_va, const uint8_t* src_ptr, uint32_t size) {
     if (!g_emu || !src_ptr || size == 0) return 0;
-    return g_emu->Memory().WriteBytes(guest_va, src_ptr, size) ? 1 : 0;
+    const bool ok = g_emu->Memory().WriteBytes(guest_va, src_ptr, size);
+    if (ok) {
+        g_emu->Gpu().Runtime().MarkRangeDirtyFromHost(guest_va, size);
+    }
+    return ok ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_gpu_readback_count() {

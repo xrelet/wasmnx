@@ -1041,6 +1041,23 @@ export class GpuCmdStreamBuilder {
     return this;
   }
 
+  copyBufferToBuffer(
+    srcPool: number,
+    srcOff: bigint,
+    dstPool: number,
+    dstOff: bigint,
+    size: bigint,
+  ): this {
+    const base = this.#beginPacket(GpuCmdOp.CopyBufferToBuffer, GPU_CMD_SIZES.CopyBufferToBuffer);
+    const o = GPU_CMD_OFFSETS.CopyBufferToBuffer;
+    this.#view.setUint32(base + o.srcPool, srcPool, true);
+    this.#view.setUint32(base + o.dstPool, dstPool, true);
+    this.#view.setBigUint64(base + o.srcOff, srcOff, true);
+    this.#view.setBigUint64(base + o.dstOff, dstOff, true);
+    this.#view.setBigUint64(base + o.size, size, true);
+    return this;
+  }
+
   copyTextureToTexture(params: {
     srcTex: number;
     dstTex: number;

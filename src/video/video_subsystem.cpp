@@ -399,7 +399,9 @@ void VideoSubsystem::OnDecodeJob(VideoDecodeJob&& job) {
 }
 
 void VideoSubsystem::OnVicBlitJob(VicBlitJob&& job) {
-    if (find_nvn_texture_ && job.dst_luma_va != 0) {
+    const bool is_nv12 = (job.dst_pixel_format == static_cast<u32>(VicPixelFormat::Y8___U8V8_N420) ||
+                          job.dst_pixel_format == static_cast<u32>(VicPixelFormat::Y8___V8U8_N420));
+    if (!is_nv12 && find_nvn_texture_ && job.dst_luma_va != 0) {
         job.dst_tex_id = find_nvn_texture_(job.dst_luma_va);
     }
     VideoJob wrapper{};
@@ -435,16 +437,18 @@ std::string VideoSubsystem::SerializeJobToJson(const VideoJob& job) {
         const auto& d = job.decode;
         const char* codec_name = (d.codec == VideoCodec::H264) ? "h264"
                                : (d.codec == VideoCodec::Vp8)  ? "vp8"
+                               : (d.codec == VideoCodec::Vp9)  ? "vp9"
                                                                : "unknown";
         const u64 data_ptr = d.bitstream.empty()
                                  ? 0ULL
                                  : static_cast<u64>(reinterpret_cast<uintptr_t>(d.bitstream.data()));
         std::string s;
-        s.reserve(320);
+        s.reserve(352);
         s += "{\"kind\":\"decode\"";
         s += ",\"codec\":\""; s += codec_name; s += "\"";
         s += ",\"codec_str\":\""; s += d.codec_str; s += "\"";
         s += ",\"is_keyframe\":"; s += (d.is_keyframe ? "true" : "false");
+        s += ",\"is_hidden\":"; s += (d.is_hidden ? "true" : "false");
         s += ",\"surface_key\":\""; s += HexU64(d.surface_key); s += "\"";
         s += ",\"luma_va\":\""; s += HexU64(d.luma_va); s += "\"";
         s += ",\"chroma_va\":\""; s += HexU64(d.chroma_va); s += "\"";
@@ -478,6 +482,7 @@ std::string VideoSubsystem::SerializeJobToJson(const VideoJob& job) {
         s += ",\"dst_width\":"; s += std::to_string(v.dst_width);
         s += ",\"dst_height\":"; s += std::to_string(v.dst_height);
         s += ",\"dst_stride\":"; s += std::to_string(v.dst_stride);
+        s += ",\"dst_chroma_stride\":"; s += std::to_string(v.dst_chroma_stride);
         s += ",\"dst_pixel_format\":"; s += std::to_string(v.dst_pixel_format);
         s += ",\"dst_block_linear\":"; s += (v.dst_block_linear ? "true" : "false");
         s += ",\"dst_gob_height_log2\":"; s += std::to_string(v.dst_gob_height_log2);

@@ -8,19 +8,18 @@ export const COMPAT_LIST = {
     '0100554023408000', // Pokemon FireRed Version
     '0100A55003B5C000', // Cave Story+
     '0100E3C016D4E000', // OneShot: World Machine Edition
+    '01002B30028F6000', // Celeste
+    '010003F003A34000', // Pokemon: Let's Go, Pikachu!
+    '0100187003A36000', // Pokemon: Let's Go, Eevee!
   ],
 
   // Playable with graphical glitches
-  glitches: [
-    '01002B30028F6000', // Celeste
-  ],
+  glitches: [],
 
   // Broken or does not reach gameplay
   broken: [
     '010042D022AEA000', // Seedsow
     '0100C2500FC20000', // Splatoon 3
-    '010003F003A34000', // Pokemon: Let's Go, Pikachu!
-    '0100187003A36000', // Pokemon: Let's Go, Eevee!
     '0100F43008C44000', // Pokemon Legends: Z-A
   ],
 };

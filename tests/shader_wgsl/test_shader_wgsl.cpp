@@ -121,6 +121,11 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "warp", WarpCompute(), 2, 1, 1, {},
               {"@builtin(local_invocation_index)", "ballot(thread_id,", "shuffle(thread_id,"},
               {.workgroup_size = {48, 1, 1}});
+    // Compute VPC uniform buffer descriptor at c0[0x270] (UBO index 6 -> cb9) read via LDG.E
+    Translate(out_dir, "compute_vpc_ubo",
+              Binary({0xef9500002707ff04, 0xeed4200000070402, 0xef9500003107ff06, 0xeedc200000070602, kExit}),
+              2, 1u | (1u << 9), 1, {},
+              {"@group(0) @binding(9) var<uniform> cb9: array<vec4<u32>, 4096>;", "cb9[", "sb0["}, compute);
     CheckFailures();
     const auto simple = CompileMaxwellShaderToWgsl(Compute(), 2);
     Check(simple.wgsl.find("@workgroup_size(1, 1, 1)") != std::string::npos,

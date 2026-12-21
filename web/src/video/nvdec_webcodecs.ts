@@ -9,9 +9,10 @@ export interface VideoCropRect {
 
 export interface VideoDecodeJobPayload {
   kind: 'decode';
-  codec: 'h264' | 'vp8' | 'unknown';
+  codec: 'h264' | 'vp8' | 'vp9' | 'unknown';
   codec_str: string;
   is_keyframe: boolean;
+  is_hidden?: boolean;
   surface_key: string;
   luma_va: string;
   chroma_va: string;
@@ -40,6 +41,7 @@ export interface VicBlitJobPayload {
   dst_width: number;
   dst_height: number;
   dst_stride: number;
+  dst_chroma_stride?: number;
   dst_pixel_format: number;
   dst_block_linear: boolean;
   dst_gob_height_log2: number;
@@ -82,12 +84,13 @@ interface PendingDecodeEntry {
 
 interface CodecDecoderState {
   decoder: VideoDecoder;
-  codecFamily: 'h264' | 'vp8';
+  codecFamily: 'h264' | 'vp8' | 'vp9';
   configuredCodecStr: string;
   configuredWidth: number;
   configuredHeight: number;
   needsKeyframe: boolean;
   pendingTimestamps: Map<number, PendingDecodeEntry>;
+  hiddenTimestamps: Set<number>;
   lastError: string | null;
 }
 
@@ -104,8 +107,11 @@ const VIC_FMT_A8R8G8B8 = 32;
 const VIC_FMT_B8G8R8A8 = 33;
 const VIC_FMT_X8R8G8B8 = 36;
 const VIC_FMT_B8G8R8X8 = 37;
-const VIC_FMT_NV12_UV = 67;
-const VIC_FMT_NV12_VU = 68;
+// Tegra VIC names pixel formats MSB-to-LSB:
+// 67 (Y8___U8V8_N420) packs V at byte 0 and U at byte 1 (NV21),
+// 68 (Y8___V8U8_N420) packs U at byte 0 and V at byte 1 (standard NV12).
+const VIC_FMT_Y8_U8V8_N420 = 67;
+const VIC_FMT_Y8_V8U8_N420 = 68;
 
 const GOB_WIDTH_BYTES = 64;
 const GOB_HEIGHT_ROWS = 8;
@@ -168,8 +174,13 @@ function swizzleBlockLinear(
 }
 
 export class NvdecWebCodecsBridge {
-  #decoders = new Map<'h264' | 'vp8', CodecDecoderState>();
+  #decoders = new Map<'h264' | 'vp8' | 'vp9', CodecDecoderState>();
   #surfaces = new Map<string, VideoFrame>();
+  #vp9PresentQueue: VideoFrame[] = [];
+  #lastVp9Frame: VideoFrame | null = null;
+  #nv12RawScratch = new Uint8Array(0);
+  #nv12LumaScratch = new Uint8Array(0);
+  #nv12ChromaScratch = new Uint8Array(0);
   #logger: VideoBridgeLogger | null;
   #unavailableWarned = false;
   #nextTimestampUs = 16667;
@@ -250,7 +261,7 @@ export class NvdecWebCodecsBridge {
   }
 
   #getOrCreateDecoder(
-    codecFamily: 'h264' | 'vp8',
+    codecFamily: 'h264' | 'vp8' | 'vp9',
     codecStr: string,
     width: number,
     height: number,
@@ -268,6 +279,7 @@ export class NvdecWebCodecsBridge {
 
     if (needsRecreate) {
       const pendingTimestamps = new Map<number, PendingDecodeEntry>();
+      const hiddenTimestamps = new Set<number>();
       const created: CodecDecoderState = {
         decoder: null as unknown as VideoDecoder,
         codecFamily,
@@ -276,17 +288,26 @@ export class NvdecWebCodecsBridge {
         configuredHeight: 0,
         needsKeyframe: true,
         pendingTimestamps,
+        hiddenTimestamps,
         lastError: null,
       };
 
       created.decoder = new globalThis.VideoDecoder({
         output: (frame: VideoFrame) => {
-          this.#decodedFrames += 1;
           const ts = frame.timestamp;
+          if (created.hiddenTimestamps.delete(ts)) {
+            frame.close();
+            return;
+          }
+          this.#decodedFrames += 1;
           const entry = created.pendingTimestamps.get(ts);
           if (entry) {
             created.pendingTimestamps.delete(ts);
-            this.#storeSurfaceFrame(entry.surfaceKey, frame);
+            if (codecFamily === 'vp9') {
+              this.#pushVp9PresentFrame(frame);
+            } else {
+              this.#storeSurfaceFrame(entry.surfaceKey, frame);
+            }
             entry.resolve();
             return;
           }
@@ -295,8 +316,16 @@ export class NvdecWebCodecsBridge {
           if (!first.done) {
             const [firstTs, firstEntry] = first.value;
             created.pendingTimestamps.delete(firstTs);
-            this.#storeSurfaceFrame(firstEntry.surfaceKey, frame);
+            if (codecFamily === 'vp9') {
+              this.#pushVp9PresentFrame(frame);
+            } else {
+              this.#storeSurfaceFrame(firstEntry.surfaceKey, frame);
+            }
             firstEntry.resolve();
+            return;
+          }
+          if (codecFamily === 'vp9') {
+            this.#pushVp9PresentFrame(frame);
             return;
           }
           frame.close();
@@ -309,6 +338,7 @@ export class NvdecWebCodecsBridge {
             pending.resolve();
           }
           created.pendingTimestamps.clear();
+          created.hiddenTimestamps.clear();
         },
       });
 
@@ -349,8 +379,16 @@ export class NvdecWebCodecsBridge {
     return activeState;
   }
 
+  #pushVp9PresentFrame(frame: VideoFrame): void {
+    this.#vp9PresentQueue.push(frame);
+    while (this.#vp9PresentQueue.length > MAX_CACHED_SURFACES) {
+      const evicted = this.#vp9PresentQueue.shift();
+      evicted?.close();
+    }
+  }
+
   async #handleDecodeJob(emu: VideoEmulatorModule, job: VideoDecodeJobPayload): Promise<void> {
-    if (job.codec !== 'h264' && job.codec !== 'vp8') {
+    if (job.codec !== 'h264' && job.codec !== 'vp8' && job.codec !== 'vp9') {
       return;
     }
     if (job.data_ptr === 0 || job.data_size <= 0) {
@@ -373,6 +411,30 @@ export class NvdecWebCodecsBridge {
 
     const timestampUs = this.#nextTimestampUs;
     this.#nextTimestampUs += 16667;
+
+    // Hidden VP9 alt-ref frames update decoder DPB state without producing a VideoFrame output.
+    if (job.is_hidden) {
+      state.hiddenTimestamps.add(timestampUs);
+      if (state.hiddenTimestamps.size > 64) {
+        const oldestTs = state.hiddenTimestamps.values().next().value;
+        if (oldestTs !== undefined) state.hiddenTimestamps.delete(oldestTs);
+      }
+      try {
+        const chunk = new globalThis.EncodedVideoChunk({
+          type: job.is_keyframe ? 'key' : 'delta',
+          timestamp: timestampUs,
+          data: chunkData,
+        });
+        state.decoder.decode(chunk);
+        state.needsKeyframe = false;
+      } catch (err) {
+        state.hiddenTimestamps.delete(timestampUs);
+        state.needsKeyframe = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#log('error', `VideoDecoder.decode (hidden) failed: ${msg}`);
+      }
+      return;
+    }
 
     let resolveFrame!: () => void;
     const framePromise = new Promise<void>((resolve) => {
@@ -407,9 +469,8 @@ export class NvdecWebCodecsBridge {
   }
 
   async #ensureSurfaceReady(surfaceKey: string): Promise<VideoFrame | undefined> {
-    // Wait briefly for any in-flight decode targeting this surfaceKey to complete naturally
-    // via VideoDecoder's output callback WITHOUT calling flush() mid-GOP (WebCodecs flush()
-    // resets the DPB and forces the next decode() chunk to be a keyframe).
+    // Wait briefly for any in-flight decode targeting this surfaceKey (or any pending VP9 frame
+    // when the presentation queue is empty) WITHOUT calling flush() mid-GOP.
     for (const state of this.#decoders.values()) {
       if (state.pendingTimestamps.size === 0 || state.decoder.state !== 'configured') {
         continue;
@@ -419,6 +480,12 @@ export class NvdecWebCodecsBridge {
         if (entry.surfaceKey === surfaceKey) {
           targetEntry = entry;
           break;
+        }
+      }
+      if (!targetEntry && state.codecFamily === 'vp9' && this.#vp9PresentQueue.length === 0) {
+        const first = state.pendingTimestamps.values().next();
+        if (!first.done) {
+          targetEntry = first.value;
         }
       }
       if (targetEntry) {
@@ -435,12 +502,12 @@ export class NvdecWebCodecsBridge {
         // Per WebCodecs spec, any flush() requires the next decoded chunk to be a keyframe.
         let stillPending = false;
         for (const entry of state.pendingTimestamps.values()) {
-          if (entry.surfaceKey === surfaceKey) {
+          if (entry === targetEntry) {
             stillPending = true;
             break;
           }
         }
-        if (stillPending && state.decoder.state === 'configured') {
+        if (stillPending && state.decoder.state === 'configured' && state.codecFamily !== 'vp9') {
           try {
             await state.decoder.flush();
             state.needsKeyframe = true;
@@ -458,9 +525,23 @@ export class NvdecWebCodecsBridge {
       return cached;
     }
 
-    // Last resort: flush any remaining non-empty decoder in case timestamp order deferred output
+    if (this.#vp9PresentQueue.length > 0) {
+      const next = this.#vp9PresentQueue.shift()!;
+      this.#lastVp9Frame?.close();
+      this.#lastVp9Frame = next;
+      return next;
+    }
+    if (this.#lastVp9Frame) {
+      return this.#lastVp9Frame;
+    }
+
+    // Last resort: flush any remaining non-empty H.264/VP8 decoder in case timestamp order deferred output
     for (const state of this.#decoders.values()) {
-      if (state.pendingTimestamps.size > 0 && state.decoder.state === 'configured') {
+      if (
+        state.codecFamily !== 'vp9' &&
+        state.pendingTimestamps.size > 0 &&
+        state.decoder.state === 'configured'
+      ) {
         try {
           await state.decoder.flush();
           state.needsKeyframe = true;
@@ -483,8 +564,12 @@ export class NvdecWebCodecsBridge {
       return;
     }
 
-    // 1. Zero-copy WebGPU blit directly into the target NVN GPUTexture
-    if (job.dst_tex_id > 0 && gpu && gpu.isReady) {
+    const isNv12 =
+      job.dst_pixel_format === VIC_FMT_Y8_U8V8_N420 ||
+      job.dst_pixel_format === VIC_FMT_Y8_V8U8_N420;
+
+    // 1. Zero-copy WebGPU blit directly into the target NVN GPUTexture (RGBA/BGRA targets only)
+    if (!isNv12 && job.dst_tex_id > 0 && gpu && gpu.isReady) {
       flushGpuCommands?.();
       const ok = gpu.blitExternalVideoFrame(
         job.dst_tex_id,
@@ -504,9 +589,42 @@ export class NvdecWebCodecsBridge {
       }
     }
 
-    // 2. CPU readback fallback into guest RAM
+    // 2. CPU readback into guest RAM
     const dstVa = BigInt(job.dst_va || '0');
     if (dstVa === 0n) {
+      return;
+    }
+
+    if (isNv12) {
+      const planes = await this.#readNv12PlanesForGuest(frame, job);
+      if (!planes) {
+        return;
+      }
+      const maxLen = Math.max(planes.luma.byteLength, planes.chroma.byteLength);
+      if (maxLen === 0) {
+        return;
+      }
+      const tmpPtr = emu._malloc(maxLen);
+      if (tmpPtr === 0) {
+        return;
+      }
+      try {
+        // Write luma plane first, then chroma plane (handles tight or slightly overlapping layouts)
+        new Uint8Array(emu.wasmMemory.buffer, tmpPtr, planes.luma.byteLength).set(planes.luma);
+        emu._wasmnx_emu_video_write_guest_bytes(dstVa, BigInt(tmpPtr), planes.luma.byteLength);
+
+        const rawChromaVa = BigInt(job.dst_chroma_va || '0');
+        const dstChromaVa = rawChromaVa !== 0n ? rawChromaVa : dstVa + BigInt(planes.luma.byteLength);
+        new Uint8Array(emu.wasmMemory.buffer, tmpPtr, planes.chroma.byteLength).set(planes.chroma);
+        emu._wasmnx_emu_video_write_guest_bytes(
+          dstChromaVa,
+          BigInt(tmpPtr),
+          planes.chroma.byteLength,
+        );
+        this.#cpuFallbacks += 1;
+      } finally {
+        emu._free(tmpPtr);
+      }
       return;
     }
 
@@ -528,24 +646,131 @@ export class NvdecWebCodecsBridge {
     }
   }
 
+  async #readNv12PlanesForGuest(
+    frame: VideoFrame,
+    job: VicBlitJobPayload,
+  ): Promise<{ luma: Uint8Array; chroma: Uint8Array } | null> {
+    const dstW = Math.max(2, job.dst_width);
+    const dstH = Math.max(2, job.dst_height);
+    const chromaW = Math.ceil(dstW / 2);
+    const chromaH = Math.ceil(dstH / 2);
+    const lumaStride = Math.max(dstW, job.dst_stride || dstW);
+    const chromaStride = Math.max(chromaW * 2, job.dst_chroma_stride || lumaStride);
+    // Tegra VIC 67 = Y8___U8V8_N420 (V byte 0, U byte 1); 68 = Y8___V8U8_N420 (U byte 0, V byte 1)
+    const swapUv = job.dst_pixel_format === VIC_FMT_Y8_U8V8_N420;
+
+    try {
+      const allocSz = frame.allocationSize();
+      if (this.#nv12RawScratch.byteLength < allocSz) {
+        this.#nv12RawScratch = new Uint8Array(allocSz);
+      }
+      const raw = this.#nv12RawScratch.subarray(0, allocSz);
+      const layouts = (await frame.copyTo(raw)) as PlaneLayout[] | undefined;
+
+      const srcW = Math.max(2, frame.codedWidth || frame.displayWidth || dstW);
+      const srcH = Math.max(2, frame.codedHeight || frame.displayHeight || dstH);
+      const copyW = Math.min(dstW, srcW);
+      const copyH = Math.min(dstH, srcH);
+      const copyChromaW = Math.min(chromaW, Math.ceil(srcW / 2));
+      const copyChromaH = Math.min(chromaH, Math.ceil(srcH / 2));
+
+      const lumaBytes = lumaStride * dstH;
+      const chromaBytes = chromaStride * chromaH;
+      if (this.#nv12LumaScratch.byteLength < lumaBytes) {
+        this.#nv12LumaScratch = new Uint8Array(lumaBytes);
+      }
+      if (this.#nv12ChromaScratch.byteLength < chromaBytes) {
+        this.#nv12ChromaScratch = new Uint8Array(chromaBytes);
+      }
+      const lumaOut = this.#nv12LumaScratch.subarray(0, lumaBytes);
+      const chromaOut = this.#nv12ChromaScratch.subarray(0, chromaBytes);
+
+      const fmt = frame.format;
+      const hasLayouts = Array.isArray(layouts) && layouts.length >= 2;
+      const yOffset = hasLayouts ? layouts[0]!.offset : 0;
+      const yStride = hasLayouts ? layouts[0]!.stride : srcW;
+
+      for (let y = 0; y < copyH; y += 1) {
+        const srcOff = yOffset + y * yStride;
+        if (srcOff + copyW <= raw.byteLength) {
+          lumaOut.set(raw.subarray(srcOff, srcOff + copyW), y * lumaStride);
+        }
+      }
+
+      if (fmt === 'I420' || fmt === 'I420A' || (hasLayouts && layouts.length >= 3 && fmt !== 'NV12')) {
+        const uOffset = hasLayouts && layouts.length >= 3 ? layouts[1]!.offset : srcW * srcH;
+        const uStride = hasLayouts && layouts.length >= 3 ? layouts[1]!.stride : Math.ceil(srcW / 2);
+        const vOffset =
+          hasLayouts && layouts.length >= 3
+            ? layouts[2]!.offset
+            : uOffset + uStride * Math.ceil(srcH / 2);
+        const vStride = hasLayouts && layouts.length >= 3 ? layouts[2]!.stride : uStride;
+
+        for (let cy = 0; cy < copyChromaH; cy += 1) {
+          const uRow = uOffset + cy * uStride;
+          const vRow = vOffset + cy * vStride;
+          const dstRow = cy * chromaStride;
+          if (uRow + copyChromaW > raw.byteLength || vRow + copyChromaW > raw.byteLength) {
+            break;
+          }
+          if (!swapUv) {
+            for (let cx = 0; cx < copyChromaW; cx += 1) {
+              chromaOut[dstRow + cx * 2] = raw[uRow + cx]!;
+              chromaOut[dstRow + cx * 2 + 1] = raw[vRow + cx]!;
+            }
+          } else {
+            for (let cx = 0; cx < copyChromaW; cx += 1) {
+              chromaOut[dstRow + cx * 2] = raw[vRow + cx]!;
+              chromaOut[dstRow + cx * 2 + 1] = raw[uRow + cx]!;
+            }
+          }
+        }
+      } else {
+        const uvOffset = hasLayouts ? layouts[1]!.offset : srcW * srcH;
+        const uvStride = hasLayouts ? layouts[1]!.stride : Math.ceil(srcW / 2) * 2;
+        const copyUvBytes = copyChromaW * 2;
+        for (let cy = 0; cy < copyChromaH; cy += 1) {
+          const srcRow = uvOffset + cy * uvStride;
+          const dstRow = cy * chromaStride;
+          if (srcRow + copyUvBytes > raw.byteLength) {
+            break;
+          }
+          if (!swapUv) {
+            chromaOut.set(raw.subarray(srcRow, srcRow + copyUvBytes), dstRow);
+          } else {
+            for (let cx = 0; cx < copyChromaW; cx += 1) {
+              chromaOut[dstRow + cx * 2] = raw[srcRow + cx * 2 + 1]!;
+              chromaOut[dstRow + cx * 2 + 1] = raw[srcRow + cx * 2]!;
+            }
+          }
+        }
+      }
+
+      if (job.dst_block_linear) {
+        return {
+          luma: swizzleBlockLinear(lumaOut, dstW, dstH, 1, job.dst_gob_height_log2, lumaStride),
+          chroma: swizzleBlockLinear(
+            chromaOut,
+            chromaW,
+            chromaH,
+            2,
+            job.dst_gob_height_log2,
+            chromaStride,
+          ),
+        };
+      }
+      return { luma: lumaOut, chroma: chromaOut };
+    } catch {
+      return null;
+    }
+  }
+
   async #readFramePixelsForGuest(
     frame: VideoFrame,
     job: VicBlitJobPayload,
   ): Promise<Uint8Array | null> {
     const dstW = Math.max(1, job.dst_width);
     const dstH = Math.max(1, job.dst_height);
-    const isNv12 = job.dst_pixel_format === VIC_FMT_NV12_UV || job.dst_pixel_format === VIC_FMT_NV12_VU;
-
-    if (isNv12) {
-      try {
-        const allocSz = frame.allocationSize();
-        const raw = new Uint8Array(allocSz);
-        await frame.copyTo(raw);
-        return raw;
-      } catch {
-        return null;
-      }
-    }
 
     // RGBA8 / BGRA8 conversion via OffscreenCanvas 2D (handles YUV->RGB + crop + scale),
     // with direct VideoFrame.copyTo fallback for headless/mock environments.
@@ -632,11 +857,29 @@ export class NvdecWebCodecsBridge {
     }
     this.#surfaces.clear();
 
+    for (const frame of this.#vp9PresentQueue) {
+      try {
+        frame.close();
+      } catch {
+        // Ignore double-close errors during teardown
+      }
+    }
+    this.#vp9PresentQueue = [];
+    if (this.#lastVp9Frame) {
+      try {
+        this.#lastVp9Frame.close();
+      } catch {
+        // Ignore double-close errors during teardown
+      }
+      this.#lastVp9Frame = null;
+    }
+
     for (const state of this.#decoders.values()) {
       for (const pending of state.pendingTimestamps.values()) {
         pending.resolve();
       }
       state.pendingTimestamps.clear();
+      state.hiddenTimestamps.clear();
       try {
         if (state.decoder.state !== 'closed') {
           state.decoder.close();

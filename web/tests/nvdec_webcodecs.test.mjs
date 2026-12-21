@@ -743,3 +743,168 @@ test('Async WebCodecs output avoids mid-GOP flush() and never throws keyframe-re
     globalThis.EncodedVideoChunk = prevChunk;
   }
 });
+
+test('VP9 decode with hidden alt-ref frame and two-plane strided I420->NV12 VIC writeback', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const createdDecoders = [];
+
+  class MockVp9Decoder {
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this.state = 'unconfigured';
+      this.configs = [];
+      this.decoded = [];
+      this.flushCount = 0;
+      createdDecoders.push(this);
+    }
+    configure(cfg) {
+      this.state = 'configured';
+      this.configs.push(cfg);
+    }
+    decode(chunk) {
+      this.decoded.push(chunk);
+      const marker = chunk.data[0];
+      // Simulate VP9 hidden alt-ref: no output frame emitted when marker === 0xFE
+      if (marker === 0xfe) {
+        return;
+      }
+      // Emit a 4x4 I420 VideoFrame (Y=16 bytes, U=4 bytes, V=4 bytes)
+      const yPlane = new Uint8Array(16).fill(0x40);
+      const uPlane = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+      const vPlane = new Uint8Array([0xa1, 0xb2, 0xc3, 0xd4]);
+      const i420 = new Uint8Array(24);
+      i420.set(yPlane, 0);
+      i420.set(uPlane, 16);
+      i420.set(vPlane, 20);
+      const frame = {
+        timestamp: chunk.timestamp,
+        format: 'I420',
+        codedWidth: 4,
+        codedHeight: 4,
+        displayWidth: 4,
+        displayHeight: 4,
+        closed: false,
+        allocationSize() {
+          return i420.byteLength;
+        },
+        async copyTo(dst) {
+          dst.set(i420, 0);
+          return [
+            { offset: 0, stride: 4 },
+            { offset: 16, stride: 2 },
+            { offset: 20, stride: 2 },
+          ];
+        },
+        close() {
+          this.closed = true;
+        },
+      };
+      this._output(frame);
+    }
+    async flush() {
+      this.flushCount += 1;
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  globalThis.VideoDecoder = MockVp9Decoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const emu = createMockEmu([
+      {
+        kind: 'decode',
+        codec: 'vp9',
+        codec_str: 'vp09.00.41.08',
+        is_keyframe: true,
+        is_hidden: false,
+        surface_key: '0x1000',
+        luma_va: '0x1000',
+        chroma_va: '0x2000',
+        width: 4,
+        height: 4,
+        output_surface_index: 3,
+        frame_index: 1,
+        payloadBytes: new Uint8Array([0x82, 0x49, 0x83, 0x42]),
+      },
+      {
+        kind: 'decode',
+        codec: 'vp9',
+        codec_str: 'vp09.00.41.08',
+        is_keyframe: false,
+        is_hidden: true,
+        surface_key: '0x3000',
+        luma_va: '0x3000',
+        chroma_va: '0x4000',
+        width: 4,
+        height: 4,
+        output_surface_index: 3,
+        frame_index: 2,
+        payloadBytes: new Uint8Array([0xfe, 0x00, 0x00, 0x00]),
+      },
+      {
+        kind: 'vic_blit',
+        surface_key: '0x5000', // presentation-order fallback after hidden alt-ref
+        src_luma_va: '0x5000',
+        src_chroma_va: '0x6000',
+        src_width: 4,
+        src_height: 4,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 4,
+        crop_h: 4,
+        dst_tex_id: 99, // must NOT call RGBA GPU blit for NV12!
+        dst_va: '0x90000',
+        dst_chroma_va: '0x98000',
+        dst_width: 4,
+        dst_height: 4,
+        dst_stride: 16,
+        dst_chroma_stride: 16,
+        dst_pixel_format: 68, // Y8___V8U8_N420 = standard NV12 (U byte 0, V byte 1)
+        dst_block_linear: false,
+        dst_gob_height_log2: 0,
+      },
+    ]);
+
+    let gpuBlitCalled = 0;
+    const mockGpu = {
+      isReady: true,
+      blitExternalVideoFrame() {
+        gpuBlitCalled += 1;
+        return true;
+      },
+    };
+
+    const bridge = new NvdecWebCodecsBridge();
+    await bridge.drainPending(emu, mockGpu);
+
+    assert.equal(gpuBlitCalled, 0, 'NV12 VIC blit must not route through RGBA blitExternalVideoFrame');
+    assert.equal(createdDecoders.length, 1);
+    assert.equal(createdDecoders[0].configs[0].codec, 'vp09.00.41.08');
+    assert.equal(createdDecoders[0].decoded.length, 2);
+    assert.equal(createdDecoders[0].flushCount, 0, 'hidden VP9 frame must never force flush()');
+
+    // Verify two separate guest writes: luma at 0x90000 (stride 16 * 4 = 64B), chroma at 0x98000 (stride 16 * 2 = 32B)
+    assert.equal(emu.guestWrites.length, 2);
+    assert.equal(emu.guestWrites[0].guestVa, 0x90000n);
+    assert.equal(emu.guestWrites[0].bytes.byteLength, 64);
+    assert.deepEqual([...emu.guestWrites[0].bytes.subarray(0, 4)], [0x40, 0x40, 0x40, 0x40]);
+    assert.deepEqual([...emu.guestWrites[0].bytes.subarray(16, 20)], [0x40, 0x40, 0x40, 0x40]);
+
+    assert.equal(emu.guestWrites[1].guestVa, 0x98000n);
+    assert.equal(emu.guestWrites[1].bytes.byteLength, 32);
+    // Row 0 interleaved UV: [U0, V0, U1, V1] = [0x11, 0xa1, 0x22, 0xb2]
+    assert.deepEqual([...emu.guestWrites[1].bytes.subarray(0, 4)], [0x11, 0xa1, 0x22, 0xb2]);
+    // Row 1 at stride 16: [U2, V2, U3, V3] = [0x33, 0xc3, 0x44, 0xd4]
+    assert.deepEqual([...emu.guestWrites[1].bytes.subarray(16, 20)], [0x33, 0xc3, 0x44, 0xd4]);
+
+    bridge.dispose();
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});

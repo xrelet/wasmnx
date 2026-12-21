@@ -2102,11 +2102,36 @@ private:
                     } else {
                         sample_call = "textureSample(" + tex + ", " + samp + ", " + uv + ")";
                     }
+                } else if (dim == WgslTextureDim::Tex3D) {
+                    const std::string uvw = "vec3<f32>(" + RegF32(ra) + ", " + RegF32(ra + 1) + ", " + RegF32(rb) + ")";
+                    if (force_explicit) {
+                        const std::string lod = (enc == 11) ? RegF32(rb + 1) : "0.0";
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uvw + ", " + lod + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uvw + ")";
+                    }
+                } else if (dim == WgslTextureDim::TexCube) {
+                    const std::string uvw = "vec3<f32>(" + RegF32(ra) + ", " + RegF32(ra + 1) + ", " + RegF32(rb) + ")";
+                    if (force_explicit) {
+                        const std::string lod = (enc == 13 || enc == 14) ? RegF32(rb + 1) : "0.0";
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uvw + ", " + lod + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uvw + ")";
+                    }
+                } else if (dim == WgslTextureDim::Tex2DArray) {
+                    const std::string layer = "i32(" + RegU32(ra) + " & 0xFFFFu)";
+                    const std::string uv = "vec2<f32>(" + RegF32(ra + 1) + ", " + RegF32(rb) + ")";
+                    if (force_explicit) {
+                        const std::string lod = (enc == 8) ? RegF32(rb + 1) : "0.0";
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + lod + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uv + ", " + layer + ")";
+                    }
                 } else {
-                    const std::string uv = "vec2<f32>(" + RegF32(ra) + ", " + RegF32(rb) + ")";
+                    const std::string u = RegF32(ra);
                     sample_call = force_explicit
-                                      ? ("textureSampleLevel(" + tex + ", " + samp + ", " + uv + ", 0.0)")
-                                      : ("textureSample(" + tex + ", " + samp + ", " + uv + ")");
+                                      ? ("textureSampleLevel(" + tex + ", " + samp + ", " + u + ", 0.0)")
+                                      : ("textureSample(" + tex + ", " + samp + ", " + u + ")");
                 }
 
                 // Maxwell TEXS swizzle tables: RG_LUT (when rd_b == RZ) vs RGBA_LUT

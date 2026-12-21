@@ -684,6 +684,8 @@ export class WebGl2Executor implements GpuExecutor {
   #texUploadScratch = new Uint8Array(0);
   #indexStagingBuffer: WebGLBuffer | null = null;
   #indexStagingSize = 0;
+  #copyBufferScratch: WebGLBuffer | null = null;
+  #copyBufferScratchSize = 0;
   #indexUploadScratch = new Uint8Array(0);
   #clearColorScratch = new Float32Array(4);
   #clearDepthScratch = new Float32Array(1);
@@ -2930,11 +2932,35 @@ export class WebGl2Executor implements GpuExecutor {
         ) {
           return;
         }
-        gl.bindBuffer(gl.COPY_READ_BUFFER, srcBuf);
-        gl.bindBuffer(gl.COPY_WRITE_BUFFER, dstBuf);
-        gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, srcOff, dstOff, size);
-        gl.bindBuffer(gl.COPY_READ_BUFFER, null);
-        gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
+        if (srcBuf === dstBuf && srcOff === dstOff) {
+          return;
+        }
+        if (srcBuf === dstBuf && Math.abs(srcOff - dstOff) < size) {
+          if (!this.#copyBufferScratch) {
+            this.#copyBufferScratch = gl.createBuffer();
+          }
+          if (!this.#copyBufferScratch) return;
+          if (this.#copyBufferScratchSize < size) {
+            const nextCap = Math.max(size, this.#copyBufferScratchSize * 2, 65536);
+            gl.bindBuffer(gl.COPY_WRITE_BUFFER, this.#copyBufferScratch);
+            gl.bufferData(gl.COPY_WRITE_BUFFER, nextCap, gl.DYNAMIC_COPY);
+            this.#copyBufferScratchSize = nextCap;
+          }
+          gl.bindBuffer(gl.COPY_READ_BUFFER, srcBuf);
+          gl.bindBuffer(gl.COPY_WRITE_BUFFER, this.#copyBufferScratch);
+          gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, srcOff, 0, size);
+          gl.bindBuffer(gl.COPY_READ_BUFFER, this.#copyBufferScratch);
+          gl.bindBuffer(gl.COPY_WRITE_BUFFER, dstBuf);
+          gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, dstOff, size);
+          gl.bindBuffer(gl.COPY_READ_BUFFER, null);
+          gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
+        } else {
+          gl.bindBuffer(gl.COPY_READ_BUFFER, srcBuf);
+          gl.bindBuffer(gl.COPY_WRITE_BUFFER, dstBuf);
+          gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, srcOff, dstOff, size);
+          gl.bindBuffer(gl.COPY_READ_BUFFER, null);
+          gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
+        }
         if (srcPool.cpuShadow && dstPool.allocatedSize <= MAX_POOL_SHADOW_BYTES) {
           if (!dstPool.cpuShadow || dstPool.cpuShadow.byteLength < dstPool.allocatedSize) {
             dstPool.cpuShadow = new Uint8Array(dstPool.allocatedSize);
@@ -4507,6 +4533,9 @@ export class WebGl2Executor implements GpuExecutor {
       if (this.#indexStagingBuffer) gl.deleteBuffer(this.#indexStagingBuffer);
       this.#indexStagingBuffer = null;
       this.#indexStagingSize = 0;
+      if (this.#copyBufferScratch) gl.deleteBuffer(this.#copyBufferScratch);
+      this.#copyBufferScratch = null;
+      this.#copyBufferScratchSize = 0;
       if (this.#dummyTexture2D) gl.deleteTexture(this.#dummyTexture2D);
       if (this.#dummyDepthTexture2D) gl.deleteTexture(this.#dummyDepthTexture2D);
       if (this.#dummyTextureCube) gl.deleteTexture(this.#dummyTextureCube);

@@ -735,7 +735,40 @@ std::shared_ptr<runtime::fs::IStorage> BuildSyntheticNgWord2RomFs() {
     return BuildFlatRomFs(files);
 }
 
+std::shared_ptr<runtime::fs::IStorage> BuildSyntheticNgWordRomFs() {
+    // Minimal empty legacy NgWord (0x0100000000000807) RomFS fallback (no filtered patterns).
+    // Real firmware dumps supply the decrypted NCA RomFS directly; this fallback only runs
+    // when no firmware archive is attached.
+    static constexpr u8 kVersionDat[4] = {0x00, 0x00, 0x00, 0x01};
+    static constexpr u8 kEmptyWordList[4] = {0x00, 0x00, 0x00, 0x00};
+    std::vector<u8> ver_vec(kVersionDat, kVersionDat + sizeof(kVersionDat));
+    std::vector<u8> empty_vec(kEmptyWordList, kEmptyWordList + sizeof(kEmptyWordList));
+
+    std::vector<std::pair<std::string, std::vector<u8>>> files;
+    files.reserve(16 * 3 + 4);
+    for (int i = 0; i < 16; ++i) {
+        files.emplace_back(std::to_string(i) + "_b1_nx", empty_vec);
+        files.emplace_back(std::to_string(i) + "_b2_nx", empty_vec);
+        files.emplace_back(std::to_string(i) + "_not_b_nx", empty_vec);
+    }
+    files.emplace_back("common_b1_nx", empty_vec);
+    files.emplace_back("common_b2_nx", empty_vec);
+    files.emplace_back("common_not_b_nx", empty_vec);
+    files.emplace_back("version.dat", ver_vec);
+    return BuildFlatRomFs(files);
+}
+
 }  // namespace
+
+std::shared_ptr<runtime::fs::IStorage> FirmwarePackage::BuildSyntheticSystemDataRomFs(u64 data_id) {
+    if (data_id == 0x0100000000000823ULL) {  // NgWord2
+        return BuildSyntheticNgWord2RomFs();
+    }
+    if (data_id == 0x0100000000000807ULL) {  // NgWord (legacy nn::ngc)
+        return BuildSyntheticNgWordRomFs();
+    }
+    return nullptr;
+}
 
 std::shared_ptr<runtime::fs::IStorage> FirmwarePackage::OpenSystemDataRomFs(
     u64 data_id, const runtime::fs::KeyStore& keys) const {
@@ -756,10 +789,7 @@ std::shared_ptr<runtime::fs::IStorage> FirmwarePackage::OpenSystemDataRomFs(
             }
         }
     }
-    if (data_id == 0x0100000000000823ULL) {  // NgWord2 fallback
-        return BuildSyntheticNgWord2RomFs();
-    }
-    return nullptr;
+    return BuildSyntheticSystemDataRomFs(data_id);
 }
 
 bool FirmwarePackage::ExtractSystemVersion(const runtime::fs::RomFs& romfs) {

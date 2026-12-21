@@ -981,6 +981,20 @@ int main(int argc, char** argv) {
     TestSyntheticSharedFontPacker();
     TestSyntheticTimeZones();
     TestLoadAppletErrorReporting();
+    {
+        // Verify synthetic NgWord (0x0807) and NgWord2 (0x0823) SystemData RomFS fallbacks.
+        for (u64 did : {0x0100000000000807ULL, 0x0100000000000823ULL}) {
+            auto st = FirmwarePackage::BuildSyntheticSystemDataRomFs(did);
+            CHECK(st != nullptr && st->GetSize() > 0);
+            if (st) {
+                runtime::fs::RomFs rfs;
+                CHECK(rfs.Open(st));
+                auto ver = rfs.OpenFile("/version.dat");
+                CHECK(ver != nullptr && ver->GetSize() == 4);
+            }
+        }
+        CHECK(FirmwarePackage::BuildSyntheticSystemDataRomFs(0x0100000000000999ULL) == nullptr);
+    }
 #ifdef WASMNX_FIRMWARE_TEST_HAS_RECOMPILER
     TestSyntheticStaticNvnAutoHook();
 #endif

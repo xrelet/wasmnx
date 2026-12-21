@@ -18,6 +18,8 @@ private:
     struct Buffer {
         std::string name;
         bool atomic{};
+        bool is_uniform{};
+        u32 slot{};
     };
     Buffer& Target(const Shader::IR::Inst& inst);
     std::string Update(const Buffer& buffer, const Shader::IR::Inst& inst,

@@ -162,6 +162,143 @@ export function convert16BitToRgba8(
   return out;
 }
 
+// Bit-exact unpack of packed 32-bit R11G11B10_UFLOAT (e5m6/e5m6/e5m5) to 64-bit RGBA16F (e5m10).
+export function convertRg11b10FloatToRgba16Float(src: Uint8Array, pixelCount: number): Uint8Array {
+  const out = new Uint8Array(pixelCount * 8);
+  const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  const dstView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const byteOff = i * 4;
+    if (byteOff + 4 > src.byteLength) {
+      break;
+    }
+    const packed = srcView.getUint32(byteOff, true);
+    const r16 = (packed & 0x7ff) << 4;
+    const g16 = ((packed >>> 11) & 0x7ff) << 4;
+    const b16 = ((packed >>> 22) & 0x3ff) << 5;
+    const d = i * 8;
+    dstView.setUint16(d, r16, true);
+    dstView.setUint16(d + 2, g16, true);
+    dstView.setUint16(d + 4, b16, true);
+    dstView.setUint16(d + 6, 0x3c00, true);
+  }
+
+  return out;
+}
+
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+
+export function float32ToFloat16Bits(val: number): number {
+  f32Scratch[0] = val;
+  const x = u32Scratch[0]!;
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 127 + 15;
+  let mant = x & 0x007fffff;
+  if (((x >>> 23) & 0xff) === 0xff) {
+    // Inf or NaN
+    return sign | 0x7c00 | (mant !== 0 ? Math.max(1, mant >>> 13) : 0);
+  }
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x00800000) >>> (1 - exp);
+    return sign | ((mant + 0x00001000) >>> 13);
+  }
+  if (exp >= 31) {
+    return sign | 0x7c00;
+  }
+  return sign | (exp << 10) | ((mant + 0x00001000) >>> 13);
+}
+
+export type FloatSwizzleSourceKind =
+  | 'r16f'
+  | 'rg16f'
+  | 'rgba16f'
+  | 'r16unorm'
+  | 'rg16unorm'
+  | 'r32f'
+  | 'rg32f';
+
+function pickSwizzleHalf(code: number, r: number, g: number, b: number, a: number): number {
+  switch (code) {
+    case 0:
+      return 0x0000;
+    case 1:
+      return 0x3c00;
+    case 2:
+      return r;
+    case 3:
+      return g;
+    case 4:
+      return b;
+    case 5:
+      return a;
+    default:
+      return 0x0000;
+  }
+}
+
+export function expandFloatToSwizzledRgba16f(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number,
+  kind: FloatSwizzleSourceKind,
+  swizzle: NvnSwizzleQuad,
+): Uint8Array {
+  const out = new Uint8Array(width * height * 8);
+  const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  const dstView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const [sr, sg, sb, sa] = swizzle;
+  const srcBpp =
+    kind === 'r16f' || kind === 'r16unorm'
+      ? 2
+      : kind === 'rg16f' || kind === 'rg16unorm' || kind === 'r32f'
+        ? 4
+        : 8;
+
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * bytesPerRow;
+    let d = y * width * 8;
+    for (let x = 0; x < width; x += 1, d += 8) {
+      const s = rowOff + x * srcBpp;
+      let r = 0x0000;
+      let g = 0x0000;
+      let b = 0x0000;
+      let a = 0x3c00;
+      if (s + srcBpp <= src.byteLength) {
+        if (kind === 'r16f') {
+          r = srcView.getUint16(s, true);
+        } else if (kind === 'rg16f') {
+          r = srcView.getUint16(s, true);
+          g = srcView.getUint16(s + 2, true);
+        } else if (kind === 'rgba16f') {
+          r = srcView.getUint16(s, true);
+          g = srcView.getUint16(s + 2, true);
+          b = srcView.getUint16(s + 4, true);
+          a = srcView.getUint16(s + 6, true);
+        } else if (kind === 'r16unorm') {
+          r = float32ToFloat16Bits(srcView.getUint16(s, true) / 65535);
+        } else if (kind === 'rg16unorm') {
+          r = float32ToFloat16Bits(srcView.getUint16(s, true) / 65535);
+          g = float32ToFloat16Bits(srcView.getUint16(s + 2, true) / 65535);
+        } else if (kind === 'r32f') {
+          r = float32ToFloat16Bits(srcView.getFloat32(s, true));
+        } else {
+          r = float32ToFloat16Bits(srcView.getFloat32(s, true));
+          g = float32ToFloat16Bits(srcView.getFloat32(s + 4, true));
+        }
+      }
+      dstView.setUint16(d, pickSwizzleHalf(sr, r, g, b, a), true);
+      dstView.setUint16(d + 2, pickSwizzleHalf(sg, r, g, b, a), true);
+      dstView.setUint16(d + 4, pickSwizzleHalf(sb, r, g, b, a), true);
+      dstView.setUint16(d + 6, pickSwizzleHalf(sa, r, g, b, a), true);
+    }
+  }
+  return out;
+}
+
 export type NvnSwizzleQuad = readonly [number, number, number, number];
 
 // Unpack NVN texture swizzle packed into GpuCmdCreateTexture.flags:

@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/gpu_cmd.hpp"
@@ -90,8 +91,39 @@ struct NvnPoolInfo {
     i32 flags = 0;
     bool is_virtual = false;
     bool cpu_mapped = false;
+    bool phys_contiguous = false;
     struct DirtyRange { u64 offset; u64 size; };
     std::vector<DirtyRange> dirty_ranges;
+    std::vector<DirtyRange> gpu_written_ranges;
+    std::unordered_set<u64> uploaded_initial_slices;
+
+    bool OverlapsGpuWritten(u64 offset, u64 len) const {
+        const u64 end = offset + len;
+        for (const auto& r : gpu_written_ranges) {
+            if (offset < r.offset + r.size && r.offset < end) return true;
+        }
+        return false;
+    }
+
+    void MarkGpuWritten(u64 offset, u64 len) {
+        if (len == 0) return;
+        const u64 end = offset + len;
+        for (auto& r : gpu_written_ranges) {
+            if (offset <= r.offset + r.size && r.offset <= end) {
+                const u64 new_start = std::min(r.offset, offset);
+                const u64 new_end = std::max(r.offset + r.size, end);
+                r.offset = new_start;
+                r.size = new_end - new_start;
+                return;
+            }
+        }
+        if (gpu_written_ranges.size() < 256) {
+            gpu_written_ranges.push_back({offset, len});
+        } else {
+            gpu_written_ranges.clear();
+            gpu_written_ranges.push_back({0, size});
+        }
+    }
 };
 
 struct NvnTextureInfo {
@@ -276,6 +308,8 @@ public:
     // Fast lookup of an active NVN texture backed by the given guest VA (for zero-copy VIC GPU blit)
     u32 FindTextureIdAtGuestVa(VAddr guest_va) const;
     void MarkTextureHostVideoOwned(u32 tex_id);
+    // Invalidate cached GPU textures/buffers backed by [guest_va, guest_va + size) after host writes
+    void MarkRangeDirtyFromHost(VAddr guest_va, u64 size);
 
     // Pending GPU->CPU texture readbacks enqueued by CopyTextureToBuffer
     u32 PendingReadbackCount() const { return static_cast<u32>(pending_readbacks_.size()); }
@@ -631,6 +665,8 @@ private:
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset,
                                    bool force_snapshot = false);
+    void EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const ResolvedBuffer& res,
+                                   u64 upload_sz, bool is_cb1 = false);
     u8* AllocUploadStaging(size_t size);
     void FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo);
 

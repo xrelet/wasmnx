@@ -89,6 +89,8 @@ public:
     bool AttachPreloadedFirmware(std::span<const u8> system_version_raw,
                                  std::span<const u8> shared_font_mem,
                                  const std::array<runtime::SharedFontEntryInfo, 7>& entries);
+    bool AttachPreloadedSystemDataRomFs(u64 data_id, std::span<const u8> romfs_bytes);
+    std::vector<u8> ExportSystemDataRomFs(u64 data_id) const;
     const firmware::FirmwarePackage* Firmware() const { return firmware_.get(); }
     std::string FirmwareDisplayTitle() const;
     std::string FirmwareDisplayVersion() const;
@@ -227,6 +229,7 @@ public:
 
 private:
     bool ExtractLoadedNspLogos(bool allow_async_retry);
+    void InstallSystemDataRomFsProvider();
     bool LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,
                                const std::vector<std::vector<u8>>& raw_nsos,
                                u64 program_id, u64 stack_size);
@@ -244,6 +247,7 @@ private:
     runtime::fs::KeyStore keys_;
     runtime::fs::NspPackage nsp_;
     std::unique_ptr<firmware::FirmwarePackage> firmware_;
+    std::unordered_map<u64, std::shared_ptr<runtime::fs::IStorage>> preloaded_sysdata_;
 
     enum class StreamedLoadStage : u8 {
         Idle = 0,

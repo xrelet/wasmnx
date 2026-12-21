@@ -214,6 +214,7 @@ struct VicBlitJob {
     u32 dst_width = 0;
     u32 dst_height = 0;
     u32 dst_stride = 0;
+    u32 dst_chroma_stride = 0;
     u32 dst_pixel_format = 0;
     bool dst_block_linear = false;
     u32 dst_gob_height_log2 = 0;

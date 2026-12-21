@@ -721,6 +721,7 @@ public:
         bool fallback_popped = false;
         u32 result = 0;
         std::deque<std::vector<u8>> out_data;
+        std::deque<std::vector<u8>> interactive_out_data;
         KEventPair state_event;
         KEventPair out_data_event;
         KEventPair interactive_out_event;
@@ -771,8 +772,12 @@ public:
                         wait_->fallback_popped = false;
                         wait_->result = 0;
                         wait_->out_data.clear();
+                        wait_->interactive_out_data.clear();
                         if (wait_->state_event.writable) wait_->state_event.writable->Clear();
                         if (wait_->out_data_event.writable) wait_->out_data_event.writable->Clear();
+                        if (wait_->interactive_out_event.writable) {
+                            wait_->interactive_out_event.writable->Clear();
+                        }
                     } else {
                         wait_->completed = true;
                         if (wait_->state_event.writable) wait_->state_event.writable->Signal();
@@ -797,6 +802,16 @@ public:
                             }
                             if (w->state_event.writable) {
                                 w->state_event.writable->Signal();
+                            }
+                        });
+                    services_.SetActiveLibraryAppletInteractiveOutSink(
+                        [weak_wait](std::vector<u8> data) {
+                            auto w = weak_wait.lock();
+                            if (!w) return;
+                            std::lock_guard lock(w->mutex);
+                            w->interactive_out_data.push_back(std::move(data));
+                            if (w->interactive_out_event.writable) {
+                                w->interactive_out_event.writable->Signal();
                             }
                         });
                 }
@@ -871,6 +886,19 @@ public:
                 return svc_result::kSuccess;
             }
             case 104: {  // PopInteractiveOutData -> IStorage
+                {
+                    std::lock_guard lock(wait_->mutex);
+                    if (!wait_->interactive_out_data.empty()) {
+                        auto data = std::move(wait_->interactive_out_data.front());
+                        wait_->interactive_out_data.pop_front();
+                        if (wait_->interactive_out_data.empty() &&
+                            wait_->interactive_out_event.writable) {
+                            wait_->interactive_out_event.writable->Clear();
+                        }
+                        return ctx.PushInterface(
+                            std::make_shared<AppletStorageService>(std::move(data)));
+                    }
+                }
                 if (auto data = services_.PopLibraryAppletInteractiveOutData()) {
                     return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
                 }

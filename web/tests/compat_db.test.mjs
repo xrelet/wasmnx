@@ -9,21 +9,18 @@ test('lookupTitleCompat classifies playable, glitches, broken, and untested titl
     '0100554023408000',
     '0100A55003B5C000',
     '0100E3C016D4E000',
+    '01002b30028f6000',
+    '010003F003A34000',
+    '0100187003A36000',
   ]) {
     const entry = lookupTitleCompat(tid);
     assert.ok(entry, `expected playable entry for ${tid}`);
     assert.equal(entry.status, 'playable');
   }
 
-  const celeste = lookupTitleCompat('01002b30028f6000');
-  assert.ok(celeste);
-  assert.equal(celeste.status, 'glitches');
-
   for (const tid of [
     '010042D022AEA000',
     '0100C2500FC20000',
-    '010003F003A34000',
-    '0100187003A36000',
     '0100F43008C44000',
   ]) {
     const entry = lookupTitleCompat(`0x${tid.toLowerCase()}`);

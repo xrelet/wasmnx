@@ -7,6 +7,10 @@ namespace wasmnx::video {
 
 namespace {
 
+u32 AlignUp16(u32 v) {
+    return (v + 15u) & ~15u;
+}
+
 u32 AlignUp256(u32 v) {
     return (v + 255u) & ~255u;
 }
@@ -119,7 +123,20 @@ void VicDevice::Execute() {
     job.dst_tex_id = 0;  // Resolved by VideoSubsystem's NVN lookup callback
     job.dst_width = dst_w;
     job.dst_height = dst_h;
-    job.dst_stride = AlignUp256(dst_w * dst_bpp);
+    const bool is_nv12 = (dst_fmt == VicPixelFormat::Y8___U8V8_N420 ||
+                          dst_fmt == VicPixelFormat::Y8___V8U8_N420);
+    if (is_nv12) {
+        const u32 out_luma_w = dst_surf.OutLumaWidth() > 0 ? (dst_surf.OutLumaWidth() + 1u) : 0u;
+        const u32 out_chroma_w = dst_surf.OutChromaWidth() > 0 ? (dst_surf.OutChromaWidth() + 1u) : 0u;
+        job.dst_stride = (out_luma_w >= dst_w) ? AlignUp16(out_luma_w) : AlignUp256(dst_w);
+        const u32 min_chroma_bytes = ((dst_w + 1u) / 2u) * 2u;
+        job.dst_chroma_stride = (out_chroma_w * 2u >= min_chroma_bytes)
+                                    ? AlignUp16(out_chroma_w * 2u)
+                                    : job.dst_stride;
+    } else {
+        job.dst_stride = AlignUp256(dst_w * dst_bpp);
+        job.dst_chroma_stride = 0;
+    }
     job.dst_pixel_format = static_cast<u32>(dst_fmt);
     job.dst_block_linear = (dst_surf.OutBlkKind() != 0);
     job.dst_gob_height_log2 = dst_surf.OutBlkHeight();

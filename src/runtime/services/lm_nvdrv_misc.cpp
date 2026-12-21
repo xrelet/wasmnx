@@ -1454,6 +1454,225 @@ public:
     }
 };
 
+// ============================================================================
+// bt (IBluetoothUser), btm:u (IBtmUser / IBtmUserCore), hwopus (IHardwareOpusDecoderManager)
+// ============================================================================
+class BluetoothUserService final : public IService {
+public:
+    BluetoothUserService() : ble_event_(KEventPair::Create(false)) {}
+
+    const char* Name() const override { return "bt"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 8: {  // GetLeEventInfo -> (u32 event_type=0, OutBuffer zeroed)
+                const u64 out_sz = ctx.OutAutoBufferSize(0);
+                if (out_sz > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(out_sz), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 9: {  // RegisterBleEvent -> CopyHandle(KReadableEvent)
+                return ctx.PushCopyHandle(ble_event_.readable);
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair ble_event_;
+};
+
+class BtmUserCoreService final : public IService {
+public:
+    BtmUserCoreService()
+        : scan_event_(KEventPair::Create(false)),
+          conn_event_(KEventPair::Create(false)),
+          pair_event_(KEventPair::Create(false)),
+          disc_event_(KEventPair::Create(false)),
+          mtu_event_(KEventPair::Create(false)) {}
+
+    const char* Name() const override { return "btm::IBtmUserCore"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        auto zero_recv = [&]() {
+            const u64 out_sz = ctx.OutAutoBufferSize(0);
+            if (out_sz > 0) {
+                std::vector<u8> zeros(static_cast<std::size_t>(out_sz), 0);
+                ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+            }
+        };
+
+        switch (ctx.req.command_id) {
+            case 0:  // AcquireBleScanEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(scan_event_.readable);
+            case 17: // AcquireBleConnectionEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(conn_event_.readable);
+            case 21: // AcquireBlePairingEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(pair_event_.readable);
+            case 26: // AcquireBleServiceDiscoveryEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(disc_event_.readable);
+            case 33: // AcquireBleMtuConfigEvent -> (bool ok=true, CopyHandle)
+                ctx.resp.Push<u8>(1);
+                return ctx.PushCopyHandle(mtu_event_.readable);
+            case 1:  // GetBleScanFilterParameter -> 8 zero bytes
+                ctx.resp.PushZero(8);
+                return svc_result::kSuccess;
+            case 2:  // GetBleScanFilterParameter2 -> 20 zero bytes
+                ctx.resp.PushZero(20);
+                return svc_result::kSuccess;
+            case 5:  // GetBleScanResultsForGeneral
+            case 10: // GetBleScanResultsForSmartDevice
+            case 20: // BleGetConnectionState
+            case 25: // BleGetPairedDevices
+            case 27: // GetGattServices
+            case 28: // GetGattService
+            case 29: // GetGattIncludedServices
+            case 30: // GetBelongingGattService
+            case 31: // GetGattCharacteristics
+            case 32: // GetGattDescriptors
+                zero_recv();
+                ctx.resp.Push<u8>(0);
+                return svc_result::kSuccess;
+            case 35: // GetBleMtu -> u16(23)
+                ctx.resp.Push<u16>(23);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair scan_event_;
+    KEventPair conn_event_;
+    KEventPair pair_event_;
+    KEventPair disc_event_;
+    KEventPair mtu_event_;
+};
+
+class BtmUserService final : public IService {
+public:
+    const char* Name() const override { return "btm:u"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetCore -> IBtmUserCore
+                return ctx.PushInterface(std::make_shared<BtmUserCoreService>());
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
+class HardwareOpusDecoderService final : public IService {
+public:
+    HardwareOpusDecoderService(u32 sample_rate, u32 channel_count)
+        : sample_rate_(sample_rate > 0 ? sample_rate : 48000u),
+          channel_count_(channel_count > 0 ? channel_count : 2u) {}
+
+    const char* Name() const override { return "hwopus::IHardwareOpusDecoder"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // DecodeInterleavedOld
+            case 2:  // DecodeInterleavedForMultiStreamOld
+            case 4:  // DecodeInterleavedWithPerfOld
+            case 5:  // DecodeInterleavedForMultiStreamWithPerfOld
+            case 6:  // DecodeInterleavedWithPerfAndResetOld
+            case 7:  // DecodeInterleavedForMultiStreamWithPerfAndResetOld
+            case 8:  // DecodeInterleaved
+            case 9: {  // DecodeInterleavedForMultiStream
+                auto in_data = ctx.ReadInAutoBuffer(0);
+                u32 consumed = static_cast<u32>(in_data.size());
+                if (in_data.size() >= 8) {
+                    const u32 payload_len =
+                        (static_cast<u32>(in_data[0]) << 24) |
+                        (static_cast<u32>(in_data[1]) << 16) |
+                        (static_cast<u32>(in_data[2]) << 8) |
+                        static_cast<u32>(in_data[3]);
+                    consumed = std::min<u32>(static_cast<u32>(in_data.size()), 8u + payload_len);
+                }
+
+                u32 max_samples = sample_rate_ / 50u;  // 20 ms default frame (960 @ 48 kHz)
+                const u64 out_sz = ctx.OutAutoBufferSize(0);
+                if (out_sz > 0) {
+                    const u32 frame_stride = channel_count_ * sizeof(i16);
+                    const u32 cap_samples =
+                        frame_stride > 0 ? static_cast<u32>(out_sz / frame_stride) : 0u;
+                    max_samples = std::min(max_samples, cap_samples);
+                    const std::size_t zero_bytes =
+                        std::min<std::size_t>(static_cast<std::size_t>(out_sz),
+                                              static_cast<std::size_t>(max_samples) * frame_stride);
+                    if (zero_bytes > 0) {
+                        std::vector<u8> silence(zero_bytes, 0);
+                        ctx.WriteOutAutoBuffer(silence.data(), silence.size(), 0);
+                    }
+                } else {
+                    max_samples = 0;
+                }
+
+                ctx.resp.Push<u32>(consumed);
+                ctx.resp.Push<u32>(max_samples);
+                if (ctx.req.command_id >= 4) {
+                    ctx.resp.Push<u64>(100);  // out_time_taken (us)
+                }
+                return svc_result::kSuccess;
+            }
+            case 1:  // SetContext
+            case 3:  // SetContextForMultiStream
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    u32 sample_rate_;
+    u32 channel_count_;
+};
+
+class HardwareOpusDecoderManagerService final : public IService {
+public:
+    const char* Name() const override { return "hwopus"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // OpenHardwareOpusDecoder
+            case 4: { // OpenHardwareOpusDecoderEx
+                const u32 sample_rate = ctx.req.ReadArgOr<u32>(0, 48000);
+                const u32 channels = ctx.req.ReadArgOr<u32>(4, 2);
+                return ctx.PushInterface(std::make_shared<HardwareOpusDecoderService>(sample_rate, channels));
+            }
+            case 2:  // OpenHardwareOpusDecoderForMultiStream
+            case 6: { // OpenHardwareOpusDecoderForMultiStreamEx
+                const u32 sample_rate = ctx.req.ReadArgOr<u32>(0, 48000);
+                const u32 channels = ctx.req.ReadArgOr<u32>(4, 2);
+                return ctx.PushInterface(std::make_shared<HardwareOpusDecoderService>(sample_rate, channels));
+            }
+            case 1:  // GetWorkBufferSize
+            case 5:  // GetWorkBufferSizeEx
+            case 8: { // GetWorkBufferSizeExEx
+                ctx.resp.Push<u32>(0x6100);
+                return svc_result::kSuccess;
+            }
+            case 3:  // GetWorkBufferSizeForMultiStream
+            case 7:  // GetWorkBufferSizeForMultiStreamEx
+            case 9: { // GetWorkBufferSizeForMultiStreamExEx
+                ctx.resp.Push<u32>(0x10000);
+                return svc_result::kSuccess;
+            }
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+};
+
 }  // namespace
 
 void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& services) {
@@ -1471,12 +1690,13 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("bcat:u",   []() { return std::make_shared<BcatUserCreatorService>(); });
     kernel.RegisterService("caps:su",  []() { return std::make_shared<GenericStubService>("caps:su"); });
     kernel.RegisterService("csrng",    []() { return std::make_shared<CsrngService>(); });
-    kernel.RegisterService("hwopus",   []() { return std::make_shared<GenericStubService>("hwopus"); });
+    kernel.RegisterService("hwopus",   []() { return std::make_shared<HardwareOpusDecoderManagerService>(); });
     kernel.RegisterService("ectx:aw",  []() { return std::make_shared<EctxWriterService>("ectx:aw"); });
     kernel.RegisterService("mm:u",     []() { return std::make_shared<MmNvService>(); });
     kernel.RegisterService("audrec:u", []() { return std::make_shared<GenericStubService>("audrec:u"); });
     kernel.RegisterService("codecctl", []() { return std::make_shared<GenericStubService>("codecctl"); });
-    kernel.RegisterService("bt",       []() { return std::make_shared<GenericStubService>("bt"); });
+    kernel.RegisterService("bt",       []() { return std::make_shared<BluetoothUserService>(); });
+    kernel.RegisterService("btm:u",    []() { return std::make_shared<BtmUserService>(); });
     kernel.RegisterService("ro:1",     []() { return std::make_shared<GenericStubService>("ro:1"); });
 
     if (services.AllowSystemAppletServices()) {

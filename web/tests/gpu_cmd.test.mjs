@@ -24,15 +24,18 @@ import {
 } from '../src/gpu/gpu_cmd_types.ts';
 import {
   convert16BitToRgba8,
+  convertRg11b10FloatToRgba16Float,
   decodeBc4ToRgba8,
   decodeBc5ToRgba8,
   deswizzleTegraBlockLinear,
+  expandFloatToSwizzledRgba16f,
 } from '../src/gpu/tegra_swizzle.ts';
 import {
   WebGpuExecutor,
   parseWgslBindings,
   parseWgslVertexInputs,
   patchVertexShaderForFragmentInputs,
+  patchVertexShaderForVertexFormats,
 } from '../src/gpu/webgpu_executor.ts';
 import { WebGl2Executor } from '../src/gpu/webgl2_executor.ts';
 import {
@@ -378,8 +381,8 @@ test('parseWgslBindings extracts uniforms, storage buffers, textures, and sample
   assert.deepEqual(parsed, [
     { group: 0, binding: 1, kind: 'uniform', minBytes: 16 },
     { group: 0, binding: 3, kind: 'uniform', minBytes: 32 },
-    { group: 0, binding: 16, kind: 'storage', minBytes: 16 },
-    { group: 0, binding: 17, kind: 'storage', minBytes: 16 },
+    { group: 0, binding: 16, kind: 'storage', minBytes: 16, writable: false },
+    { group: 0, binding: 17, kind: 'storage', minBytes: 16, writable: true },
     {
       group: 1,
       binding: 0,
@@ -2683,5 +2686,726 @@ test('WebGpuExecutor.readbackTexture unpads 256-byte aligned rows and cleans up 
   assert.deepEqual([...pixels.subarray((2 * 4 + 3) * 4, (2 * 4 + 4) * 4)], [23, 0x55, 0xaa, 0xff]);
   assert.equal(stagingUnmapped, 1);
   assert.equal(stagingDestroyed, 1);
+  exec.destroy();
+});
+
+test('WebGpuExecutor bounces same-buffer CopyBufferToBuffer through scratch buffer', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const copies = [];
+  const destroyedLabels = [];
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      const buf = {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        usage: desc.usage,
+        destroy() {
+          destroyedLabels.push(buf.label);
+        },
+      };
+      return buf;
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        createView() {
+          return { textureLabel: desc.label };
+        },
+        destroy() {},
+      };
+    },
+    createSampler() {
+      return {};
+    },
+    createShaderModule() {
+      return {};
+    },
+    createRenderPipeline() {
+      return { getBindGroupLayout: () => ({}) };
+    },
+    createCommandEncoder() {
+      return {
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          assert.notEqual(src, dst, 'WebGPU forbids copyBufferToBuffer with src === dst');
+          copies.push({ src: src.label, srcOff, dst: dst.label, dstOff, size });
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext() {
+      return {
+        configure() {},
+        getCurrentTexture() {
+          return { createView: () => ({}) };
+        },
+      };
+    },
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(512, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createBufferPool(2, 4096n, 4096n, 0)
+    // Same-pool copy (different offsets): must bounce via scratch buffer
+    .copyBufferToBuffer(1, 512n, 1, 256n, 112n)
+    // Same-pool identical-offset no-op: must emit zero copies
+    .copyBufferToBuffer(1, 256n, 1, 256n, 112n)
+    // Cross-pool copy: direct single copyBufferToBuffer
+    .copyBufferToBuffer(1, 0n, 2, 128n, 64n)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.equal(copies.length, 3);
+  assert.deepEqual(copies[0], {
+    src: 'pool-1',
+    srcOff: 512,
+    dst: 'wasmnx-copy-buffer-scratch',
+    dstOff: 0,
+    size: 112,
+  });
+  assert.deepEqual(copies[1], {
+    src: 'wasmnx-copy-buffer-scratch',
+    srcOff: 0,
+    dst: 'pool-1',
+    dstOff: 256,
+    size: 112,
+  });
+  assert.deepEqual(copies[2], {
+    src: 'pool-1',
+    srcOff: 0,
+    dst: 'pool-2',
+    dstOff: 128,
+    size: 64,
+  });
+
+  exec.destroy();
+  assert.ok(destroyedLabels.includes('wasmnx-copy-buffer-scratch'));
+});
+
+test('WebGpuExecutor patches integer vertex attributes and isolates RW compute storage with writeback', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  // 1. Direct unit check of patchVertexShaderForVertexFormats
+  const skinnedVs = `
+struct ShaderOutput { @builtin(position) pos: vec4<f32>, }
+@vertex
+fn main(@location(0) attr0: vec4<f32>, @location(7) attr7: vec4<f32>, @location(11) attr11: vec4<f32>) -> ShaderOutput {
+  var result: ShaderOutput;
+  let bone = bitcast<u32>(attr11.x);
+  result.pos = attr0 + vec4<f32>(f32(bone));
+  return result;
+}
+`;
+  const patchedVs = patchVertexShaderForVertexFormats(skinnedVs, [
+    { location: 7, targetScalar: 'u32' },
+    { location: 11, targetScalar: 'u32' },
+  ]);
+  assert.ok(patchedVs);
+  assert.match(patchedVs, /@location\(7\)\s+wasmnx_vi_7:\s*vec4<u32>/);
+  assert.match(patchedVs, /@location\(11\)\s+wasmnx_vi_11:\s*vec4<u32>/);
+  assert.match(patchedVs, /let attr7: vec4<f32> = bitcast<vec4<f32>>\(wasmnx_vi_7\);/);
+  assert.match(patchedVs, /let attr11: vec4<f32> = bitcast<vec4<f32>>\(wasmnx_vi_11\);/);
+
+  // 2. End-to-end WebGpuExecutor test:
+  //    (a) Depth-only draw (fsId=0) with RGBA8Uint bound to @location(11) vec4<f32>
+  //    (b) Compute pass sharing pool-1 across Uniform, Storage(read), and Storage(read_write)
+  const csWgsl = `
+@group(0) @binding(0) var<uniform> cb0: array<vec4<u32>, 16>;
+@group(0) @binding(16) var<storage, read_write> sb0: array<u32>;
+@group(0) @binding(19) var<storage, read> sb3: array<u32>;
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  sb0[gid.x] = sb3[gid.x] + cb0[0u].x;
+}
+`;
+  const bindings = parseWgslBindings(csWgsl);
+  assert.equal(bindings.find((b) => b.binding === 16)?.writable, true);
+  assert.equal(bindings.find((b) => b.binding === 19)?.writable, false);
+
+  const createdShaderCodes = [];
+  const createdPipelines = [];
+  const computeBindGroups = [];
+  const copies = [];
+  const destroyedLabels = [];
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      const buf = {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        usage: desc.usage,
+        destroy() {
+          destroyedLabels.push(buf.label);
+        },
+      };
+      return buf;
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        createView() {
+          return { textureLabel: desc.label };
+        },
+        destroy() {},
+      };
+    },
+    createSampler() {
+      return {};
+    },
+    createShaderModule(desc) {
+      createdShaderCodes.push({ label: desc.label, code: desc.code });
+      return { label: desc.label, code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createComputePipeline(desc) {
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          assert.notEqual(src, dst);
+          copies.push({ src: src.label, srcOff, dst: dst.label, dstOff, size });
+        },
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        beginComputePass() {
+          return {
+            setPipeline() {},
+            setBindGroup(group, bg) {
+              if (group === 0) computeBindGroups.push(bg);
+            },
+            dispatchWorkgroups() {},
+            end() {},
+          };
+        },
+        finish() {
+          return {};
+        },
+      };
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      submit() {},
+    },
+  };
+
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext() {
+      return {
+        configure() {},
+        getCurrentTexture() {
+          return { createView: () => ({}) };
+        },
+      };
+    },
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 8192n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      format: GpuFormat.D32Float,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(78, GpuShaderStage.Vertex, skinnedVs)
+    .createShaderModule(68, GpuShaderStage.Compute, csWgsl)
+    // (a) Depth-only draw with RGBA8Uint at location 11
+    .setRenderTargets([], 10, 64, 64)
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 7, stream: 0, offset: 16, format: GpuFormat.RGBA8Uint },
+        { location: 11, stream: 0, offset: 20, format: GpuFormat.RGBA8Uint },
+      ],
+      [{ stride: 24, divisor: 0 }],
+    )
+    .setPipelineState({ vsId: 78, fsId: 0, topology: GpuTopology.TriangleList })
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 256n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // (b) Compute pass binding cb0 (unaligned), sb3 (read, pool-1), sb0 (read_write, pool-1)
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Compute, 0, 1, 16n, 256n)
+    .bindBuffer(GpuCmdOp.BindStorageBuffer, GpuShaderStage.Compute, 0, 1, 512n, 128n)
+    .bindBuffer(GpuCmdOp.BindStorageBuffer, GpuShaderStage.Compute, 3, 1, 1024n, 128n)
+    .dispatchCompute(68, 1, 1, 1)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // Verify patched VS module was used in depth-only pipeline rp-v78-f0
+  const rp78 = createdPipelines.find((p) => p.label === 'rp-v78-f0');
+  assert.ok(rp78);
+  assert.match(rp78.vertex.module.code, /@location\(11\)\s+wasmnx_vi_11:\s*vec4<u32>/);
+
+  // Verify compute pass isolated RW binding 16 onto its own scratch buffer (no aliasing with pool-1 or uniform-staging!)
+  assert.equal(computeBindGroups.length, 1);
+  const g0 = computeBindGroups[0].entries;
+  const eCb0 = g0.find((e) => e.binding === 0);
+  const eSb0 = g0.find((e) => e.binding === 16);
+  const eSb3 = g0.find((e) => e.binding === 19);
+  assert.ok(eCb0 && eSb0 && eSb3);
+  assert.equal(eSb0.resource.buffer.label, 'wasmnx-rw-storage-scratch-16');
+  assert.notEqual(eSb0.resource.buffer, eCb0.resource.buffer);
+  assert.notEqual(eSb0.resource.buffer, eSb3.resource.buffer);
+
+  // Verify pre-dispatch copy (pool-1 -> scratch-16) AND post-dispatch writeback (scratch-16 -> pool-1)
+  const toScratch = copies.find(
+    (c) => c.src === 'pool-1' && c.srcOff === 512 && c.dst === 'wasmnx-rw-storage-scratch-16' && c.size === 128,
+  );
+  const fromScratch = copies.find(
+    (c) => c.src === 'wasmnx-rw-storage-scratch-16' && c.dst === 'pool-1' && c.dstOff === 512 && c.size === 128,
+  );
+  assert.ok(toScratch, 'expected pre-compute copy into RW scratch buffer');
+  assert.ok(fromScratch, 'expected post-compute writeback from RW scratch buffer to pool-1');
+
+  exec.destroy();
+  assert.ok(destroyedLabels.includes('wasmnx-rw-storage-scratch-16'));
+});
+
+test('WebGpuExecutor attaches noop writeMask:0 fragment state for depth-only draws on color render passes', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdPipelines = [];
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return { label: desc.label ?? 'buf', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        createView: () => ({ textureLabel: desc.label }),
+        destroy() {},
+      };
+    },
+    createSampler: () => ({}),
+    createShaderModule(desc) {
+      return { label: desc.label, code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            draw() {},
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {
+  return pos;
+}
+`;
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(2048, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 1,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 128,
+      height: 128,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 2,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 128,
+      height: 128,
+      format: GpuFormat.D24UnormS8Uint,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .setRenderTargets([1], 2, 128, 128)
+    .setVertexFormat(
+      [{ location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float }],
+      [{ stride: 16, divisor: 0 }],
+    )
+    .setPipelineState({ vsId: 1, fsId: 0, topology: GpuTopology.TriangleList, depthTest: 1, depthWrite: 1 })
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 64n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const rp = createdPipelines.find((p) => p.label === 'rp-v1-f0');
+  assert.ok(rp);
+  assert.ok(rp.fragment, 'depth-only draw on a color render pass must include noop fragment state');
+  assert.equal(rp.fragment.module.label, 'wasmnx-noop-fs');
+  assert.deepEqual(rp.fragment.targets, [{ format: 'rgba8unorm', writeMask: 0 }]);
+  exec.destroy();
+});
+
+test('RG11B10Float HDR render targets stay renderable with or without rg11b10ufloat-renderable', () => {
+  // Verify bit-exact R11G11B10F -> RGBA16F unpacking: R=1.0 (0x3c0), G=2.0 (0x400), B=0.5 (0x1c0).
+  const src = new Uint8Array(4);
+  new DataView(src.buffer).setUint32(0, 0x3c0 | (0x400 << 11) | (0x1c0 << 22), true);
+  const dst = convertRg11b10FloatToRgba16Float(src, 1);
+  const dv = new DataView(dst.buffer);
+  assert.equal(dv.getUint16(0, true), 0x3c00); // R = 1.0f16
+  assert.equal(dv.getUint16(2, true), 0x4000); // G = 2.0f16
+  assert.equal(dv.getUint16(4, true), 0x3800); // B = 0.5f16
+  assert.equal(dv.getUint16(6, true), 0x3c00); // A = 1.0f16
+
+  for (const hasFeature of [false, true]) {
+    const createdTextures = [];
+    const renderPasses = [];
+    const mockDevice = {
+      features: new Set(hasFeature ? ['rg11b10ufloat-renderable'] : []),
+      createBuffer: (desc) => ({ label: desc.label ?? '', size: desc.size, destroy() {} }),
+      createTexture(desc) {
+        createdTextures.push(desc);
+        return {
+          label: desc.label ?? '',
+          format: desc.format,
+          usage: desc.usage,
+          createView: (vd = {}) => ({ textureLabel: desc.label ?? '', ...vd }),
+          destroy() {},
+        };
+      },
+      createSampler: (desc) => ({ ...desc }),
+      createShaderModule: (desc) => ({ label: desc.label ?? '', code: desc.code }),
+      createRenderPipeline: (desc) => ({ ...desc, getBindGroupLayout: () => ({}) }),
+      createBindGroup: (desc) => ({ ...desc }),
+      createCommandEncoder() {
+        return {
+          beginRenderPass(desc) {
+            renderPasses.push(desc);
+            return {
+              setPipeline() {},
+              setViewport() {},
+              setScissorRect() {},
+              setBindGroup() {},
+              setVertexBuffer() {},
+              draw() {},
+              end() {},
+            };
+          },
+          finish: () => ({}),
+        };
+      },
+      queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+    };
+    const mockCanvas = {
+      width: 1280,
+      height: 720,
+      getContext: () => ({
+        configure() {},
+        getCurrentTexture: () => ({ createView: () => ({}) }),
+      }),
+    };
+
+    const exec = new WebGpuExecutor(mockCanvas);
+    exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+    const ram = new Uint8Array(64 * 1024);
+    const stream = new GpuCmdStreamBuilder(2048, true)
+      .createTexture({
+        texId: 50,
+        poolId: 0,
+        poolOffset: 0n,
+        width: 320,
+        height: 180,
+        format: GpuFormat.RG11B10Float,
+        target: GpuTextureTarget.Tex2D,
+      })
+      .setRenderTargets([50], 0, 320, 180)
+      .clearColor(0, 0.1, 0.2, 0.3, 1.0)
+      .finish();
+    exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+    const tex = createdTextures.find((t) => t.label === 'tex-50');
+    assert.ok(tex);
+    assert.equal(tex.format, hasFeature ? 'rg11b10ufloat' : 'rgba16float');
+    assert.ok((tex.usage & GPUTextureUsage.RENDER_ATTACHMENT) !== 0);
+    assert.equal(renderPasses.length, 1);
+    assert.equal(renderPasses[0].colorAttachments.length, 1);
+    assert.ok(renderPasses[0].colorAttachments[0]?.view);
+    exec.destroy();
+  }
+});
+
+test('WebGpuExecutor swizzles R16Float textures to rgba16float and resolves depth-as-color views', () => {
+  // 1. Verify expandFloatToSwizzledRgba16f maps R16F with NVN swizzle (R, R, R, R) -> (0x3c00 x 4).
+  const r16Src = new Uint8Array(2);
+  new DataView(r16Src.buffer).setUint16(0, 0x3c00, true); // 1.0f16
+  const expanded = expandFloatToSwizzledRgba16f(r16Src, 1, 1, 2, 'r16f', [2, 2, 2, 2]);
+  const dv = new DataView(expanded.buffer);
+  assert.equal(dv.getUint16(0, true), 0x3c00);
+  assert.equal(dv.getUint16(2, true), 0x3c00);
+  assert.equal(dv.getUint16(4, true), 0x3c00);
+  assert.equal(dv.getUint16(6, true), 0x3c00);
+
+  // 2. Verify CreateTexture promotes swizzled R16Float to rgba16float AND depth bound to texture_2d<f32>
+  //    resolves into a filterable r32float texture rather than binding wasmnx-dummy-tex2d.
+  const createdTextures = [];
+  const createdPipelines = [];
+  const boundGroup1Views = [];
+  const mockDevice = {
+    features: new Set(['float32-filterable']),
+    createBuffer: (desc) => ({ label: desc.label ?? '', size: desc.size, destroy() {} }),
+    createTexture(desc) {
+      createdTextures.push(desc);
+      return {
+        label: desc.label ?? '',
+        format: desc.format,
+        usage: desc.usage,
+        createView: (vd = {}) => ({ textureLabel: desc.label ?? '', ...vd }),
+        destroy() {},
+      };
+    },
+    createSampler: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => ({ label: desc.label ?? '', code: desc.code }),
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { ...desc, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup(desc) {
+      return { layout: desc.layout, entries: desc.entries };
+    },
+    createCommandEncoder() {
+      return {
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup(idx, bg) {
+              if (idx === 1) {
+                for (const e of bg.entries) {
+                  if (e.resource?.textureLabel) {
+                    boundGroup1Views.push({ binding: e.binding, label: e.resource.textureLabel });
+                  }
+                }
+              }
+            },
+            setVertexBuffer() {},
+            draw() {},
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+`;
+  const fsWgsl = `
+@group(1) @binding(0) var tex0: texture_2d<f32>;
+@group(1) @binding(1) var samp0: sampler;
+@fragment
+fn main() -> @location(0) vec4<f32> {
+  return textureSample(tex0, samp0, vec2<f32>(0.5, 0.5));
+}
+`;
+  const ram = new Uint8Array(64 * 1024);
+  // Pack NVN swizzle (R, R, R, R) = (2, 2, 2, 2) with bit 31 set
+  const swizzleRRRR = ((1 << 31) | (2 << 16) | (2 << 19) | (2 << 22) | (2 << 25)) >>> 0;
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 16,
+      height: 16,
+      format: GpuFormat.R16Float,
+      target: GpuTextureTarget.Tex2D,
+      flags: swizzleRRRR,
+    })
+    .createTexture({
+      texId: 11,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 12,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      format: GpuFormat.D24UnormS8Uint,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createSampler(1, 1, 1, 2, 2, 2, 0, 0, 1000, 0, 0)
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([11], 12, 64, 64)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 12, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const swizzledR16 = createdTextures.find((t) => t.label === 'tex-10');
+  assert.ok(swizzledR16);
+  assert.equal(swizzledR16.format, 'rgba16float');
+
+  const depthColorTex = createdTextures.find((t) => t.label === 'tex-12-depth-color');
+  assert.ok(depthColorTex, 'depth texture sampled via texture_2d<f32> must resolve into depth-color texture');
+  assert.equal(depthColorTex.format, 'r32float');
+  assert.ok(
+    createdPipelines.some((p) => p.label === 'wasmnx-depth-to-color-r32float'),
+    'must create depth-to-color resolve pipeline',
+  );
+  assert.ok(
+    boundGroup1Views.some((b) => b.binding === 0 && b.label === 'tex-12-depth-color'),
+    'bind group 1 binding 0 must bind resolved depth-color texture instead of dummy',
+  );
   exec.destroy();
 });

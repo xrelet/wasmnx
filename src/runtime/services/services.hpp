@@ -329,8 +329,11 @@ public:
     }
     using LibraryAppletCompletionCallback =
         std::function<void(u32 result, std::vector<std::vector<u8>> out_data)>;
+    using LibraryAppletInteractiveOutCallback = std::function<void(std::vector<u8> data)>;
     void SetActiveLibraryAppletCompleter(LibraryAppletCompletionCallback cb);
     void CompleteActiveLibraryApplet(u32 result, std::vector<std::vector<u8>> out_data);
+    void SetActiveLibraryAppletInteractiveOutSink(LibraryAppletInteractiveOutCallback cb);
+    void DeliverLibraryAppletInteractiveOutData(std::vector<u8> data);
 
     void RegisterAppletMessageSink(std::function<bool(u32)> sink);
     void PushAppletMessage(u32 msg);
@@ -709,6 +712,7 @@ private:
     std::vector<PendingLibraryAppletRequest> pending_lib_applet_reqs_;
     std::atomic<bool> lle_library_applets_available_{false};
     LibraryAppletCompletionCallback active_lib_applet_completer_;
+    LibraryAppletInteractiveOutCallback active_lib_applet_interactive_out_sink_;
     std::vector<std::function<bool(u32)>> applet_message_sinks_;
     std::vector<std::function<bool()>> app_exit_sinks_;
     std::deque<HostWindowEvent> host_window_events_;

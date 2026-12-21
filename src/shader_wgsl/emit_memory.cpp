@@ -85,22 +85,33 @@ std::string Uniform(const IR::Inst& inst) {
     return Extract(op, word(0), Value(offset));
 }
 
-void DeclareUniforms(const Shader::Info& info, CompiledWgsl& out) {
-    out.cbuf_mask = info.constant_buffer_mask;
+void DeclareUniforms(const Shader::Info& info, u32 full_size_cbuf_mask, CompiledWgsl& out) {
+    out.cbuf_mask = info.constant_buffer_mask | full_size_cbuf_mask;
     if (out.cbuf_mask >> 16) {
         throw std::invalid_argument("Constant buffer outside slots 0 to 15");
     }
     std::string cases;
+    u32 declared_mask = 0;
     for (const auto& descriptor : info.constant_buffer_descriptors) {
         const auto i = descriptor.index;
-        const auto size = info.constant_buffer_used_sizes.at(i);
+        const bool force_full = ((full_size_cbuf_mask >> i) & 1u) != 0u;
+        const auto size = force_full ? 65536u : info.constant_buffer_used_sizes.at(i);
         if (descriptor.count != 1 || size == 0 || size > 65536) {
             throw std::invalid_argument("Invalid constant buffer size or count");
         }
         out.wgsl += format("@group(0) @binding({0}) var<uniform> cb{0}: array<vec4<u32>, {1}>;\n",
                            i, (size + 15) / 16);
+        declared_mask |= 1u << i;
         if (info.uses_cbuf_indirect) {
             cases += format("    case {0}u: {{ return cb{0}[addr >> 4u][(addr >> 2u) & 3u]; }}\n", i);
+        }
+    }
+    for (u32 i = 0; i < 16; ++i) {
+        if (((full_size_cbuf_mask & ~declared_mask) >> i) & 1u) {
+            out.wgsl += format("@group(0) @binding({0}) var<uniform> cb{0}: array<vec4<u32>, 4096>;\n", i);
+            if (info.uses_cbuf_indirect) {
+                cases += format("    case {0}u: {{ return cb{0}[addr >> 4u][(addr >> 2u) & 3u]; }}\n", i);
+            }
         }
     }
     if (info.uses_cbuf_indirect) {
@@ -128,25 +139,46 @@ Memory::Buffer& Memory::Target(const IR::Inst& inst) {
 
 Memory::Memory(const IR::Program& program, CompiledWgsl& out) : globals{out.wgsl} {
     const auto& info = program.info;
-    DeclareUniforms(info, out);
     if (info.uses_global_memory) {
         throw std::invalid_argument("Unresolved guest global memory access");
     }
+
+    // NVN compute shaders store user uniform buffer GPU descriptors in c0[0x210..0x30F]
+    // (for UBOs past the 8 hardware QMD constant-buffer slots) and storage buffers in
+    // c0[0x310..0x40F]. Map read-only compute UBO descriptors directly onto cb{3 + idx}.
+    static constexpr u32 kComputeVpcUniformBase = 0x210u;
+    u32 compute_vpc_cbuf_mask = 0;
+
     // IR numbers storage descriptors densely. The command stream still uses
     // the original NVN slot, including holes in the descriptor table.
     for (const auto& desc : info.storage_buffers_descriptors) {
+        if (program.stage == Shader::Stage::Compute && desc.cbuf_index == 0 && desc.count == 1 &&
+            desc.cbuf_offset >= kComputeVpcUniformBase && desc.cbuf_offset < info.nvn_buffer_base &&
+            ((desc.cbuf_offset - kComputeVpcUniformBase) % 16u) == 0u && !desc.is_written) {
+            const u32 ubo_idx = (desc.cbuf_offset - kComputeVpcUniformBase) / 16u;
+            const u32 bank = ubo_idx + 3u;
+            if (bank < 16u) {
+                compute_vpc_cbuf_mask |= 1u << bank;
+                storage.push_back({format("cb{}", bank), false, true, bank});
+                continue;
+            }
+        }
+        if (desc.cbuf_index != 0 || desc.count != 1 || desc.cbuf_offset < info.nvn_buffer_base) {
+            throw std::invalid_argument("Expected an NVN storage buffer in slots 0 to 7");
+        }
         const u32 relative = desc.cbuf_offset - info.nvn_buffer_base;
-        const u32 slot = relative / 16;
-        if (desc.cbuf_index != 0 || desc.count != 1 || relative % 16 || slot >= 8 ||
-            (out.ssbo_mask & (1u << slot))) {
+        const u32 slot = relative / 16u;
+        if ((relative % 16u) != 0u || slot >= 8u || (out.ssbo_mask & (1u << slot))) {
             throw std::invalid_argument("Expected an NVN storage buffer in slots 0 to 7");
         }
         if (desc.is_written && program.stage == Shader::Stage::VertexB) {
             throw std::invalid_argument("Writable storage in vertex stage");
         }
         out.ssbo_mask |= 1u << slot;
-        storage.push_back({format("sb{}", slot)});
+        storage.push_back({format("sb{}", slot), false, false, slot});
     }
+
+    DeclareUniforms(info, compute_vpc_cbuf_mask, out);
 
     bool uses_shared = false;
     for (const auto* block : program.blocks) {
@@ -161,11 +193,13 @@ Memory::Memory(const IR::Program& program, CompiledWgsl& out) : globals{out.wgsl
         }
     }
     for (size_t i = 0; i < storage.size(); ++i) {
+        if (storage[i].is_uniform) {
+            continue;
+        }
         const auto& desc = info.storage_buffers_descriptors[i];
-        const u32 slot = (desc.cbuf_offset - info.nvn_buffer_base) / 16;
         globals += format("@group(0) @binding({}) var<storage, {}> {}: array<{}>;\n",
-                          16 + slot, desc.is_written ? "read_write" : "read", storage[i].name,
-                          storage[i].atomic ? "atomic<u32>" : "u32");
+                          16 + storage[i].slot, desc.is_written ? "read_write" : "read",
+                          storage[i].name, storage[i].atomic ? "atomic<u32>" : "u32");
     }
     if (uses_shared) {
         if (program.stage != Shader::Stage::Compute || !program.shared_memory_size) {
@@ -212,6 +246,10 @@ std::string Memory::Emit(const IR::Inst& inst) {
     const auto addr_arg = IsShared(op) ? 0u : 1u;
     const auto offset = Value(inst.Arg(addr_arg));
     const auto word = [&](unsigned i) {
+        if (buffer.is_uniform) {
+            const auto w = i ? format("(({} >> 2u) + {}u)", offset, i) : format("({} >> 2u)", offset);
+            return format("{}[{} >> 2u][{} & 3u]", buffer.name, w, w);
+        }
         return format("{}[({} >> 2u) + {}u]", buffer.name, offset, i);
     };
     if (IsAtomic(op)) {

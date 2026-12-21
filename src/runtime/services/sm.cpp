@@ -713,6 +713,7 @@ void HorizonServices::CompleteActiveLibraryApplet(u32 result, std::vector<std::v
         std::lock_guard lock(applet_mutex_);
         cb = std::move(active_lib_applet_completer_);
         active_lib_applet_completer_ = nullptr;
+        active_lib_applet_interactive_out_sink_ = nullptr;
     }
     if (cb) {
         cb(result, std::move(out_data));
@@ -720,6 +721,24 @@ void HorizonServices::CompleteActiveLibraryApplet(u32 result, std::vector<std::v
         for (auto& buf : out_data) {
             PushLibraryAppletOutData(std::move(buf));
         }
+    }
+}
+
+void HorizonServices::SetActiveLibraryAppletInteractiveOutSink(LibraryAppletInteractiveOutCallback cb) {
+    std::lock_guard lock(applet_mutex_);
+    active_lib_applet_interactive_out_sink_ = std::move(cb);
+}
+
+void HorizonServices::DeliverLibraryAppletInteractiveOutData(std::vector<u8> data) {
+    LibraryAppletInteractiveOutCallback sink;
+    {
+        std::lock_guard lock(applet_mutex_);
+        sink = active_lib_applet_interactive_out_sink_;
+    }
+    if (sink) {
+        sink(std::move(data));
+    } else {
+        PushLibraryAppletInteractiveOutData(std::move(data));
     }
 }
 

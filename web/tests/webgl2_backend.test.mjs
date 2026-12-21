@@ -874,3 +874,40 @@ test('WebGl2Executor handles sRGB present encoding, mip level clamping, and atta
   executor.destroy();
   assert.equal(deleted.textures.size, created.textures.size);
 });
+
+test('WebGl2Executor bounces overlapping same-buffer CopyBufferToBuffer through scratch buffer', () => {
+  const { gl, created, deleted, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const ram = new Uint8Array(65536);
+  const b = new GpuCmdStreamBuilder(1024, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    // Overlapping same-buffer copy: must bounce via scratch buffer (2 copyBufferSubData calls)
+    .copyBufferToBuffer(1, 64n, 1, 96n, 112n)
+    // Non-overlapping same-buffer copy: single direct copyBufferSubData
+    .copyBufferToBuffer(1, 512n, 1, 256n, 112n)
+    // Same-offset no-op: 0 calls
+    .copyBufferToBuffer(1, 256n, 1, 256n, 112n);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.copyBufferSubData.length, 3);
+  assert.equal(calls.copyBufferSubData[0].readOffset, 64);
+  assert.equal(calls.copyBufferSubData[0].writeOffset, 0);
+  assert.equal(calls.copyBufferSubData[0].size, 112);
+  assert.equal(calls.copyBufferSubData[1].readOffset, 0);
+  assert.equal(calls.copyBufferSubData[1].writeOffset, 96);
+  assert.equal(calls.copyBufferSubData[1].size, 112);
+  assert.equal(calls.copyBufferSubData[2].readOffset, 512);
+  assert.equal(calls.copyBufferSubData[2].writeOffset, 256);
+  assert.equal(calls.copyBufferSubData[2].size, 112);
+
+  executor.destroy();
+  assert.equal(deleted.buffers.size, created.buffers.size);
+});

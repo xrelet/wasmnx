@@ -771,6 +771,103 @@ void TestHost1xNvdecVicAndNvnIntegration() {
     std::cout << "[PASS] TestHost1xNvdecVicAndNvnIntegration\n";
 }
 
+void TestVp9SynthesisAndNv12Vic() {
+    Vp9FrameComposer composer;
+    NvdecVp9PictureInfo pic{};
+    pic.current_frame_size = {1920, 1088, 2048, 2048};
+    pic.last_frame_size = pic.current_frame_size;
+    pic.vp9_flags = 1u << 0;  // IsKeyFrame
+    pic.base_q_index = 64;
+    pic.tx_mode = 4;
+    pic.log2_tile_cols = 2;
+    pic.log2_tile_rows = 0;
+    pic.bitstream_size = 4;
+
+    NvdecVp9EntropyProbs probs{};
+    probs.mb_segment_tree_probs.fill(255);
+    probs.segment_pred_probs.fill(255);
+
+    const std::array<u8, 4> raw_payload = {0xDE, 0xAD, 0xBE, 0xEF};
+    const std::array<u64, 4> offsets0 = {0x10000, 0x20000, 0x30000, 0x40000};
+    bool is_key = false;
+    bool is_hidden = true;
+    u32 w = 0, h = 0;
+
+    // Frame 0: keyframe -> frame_marker=2 (10), profile=0 (00), show_existing=0, frame_type=0, show=1, err=0 -> 0x82
+    // Followed by sync code 0x49, 0x83, 0x42
+    auto frame0 = composer.ComposeFrame(pic, probs, offsets0, raw_payload, is_key, is_hidden, w, h);
+    CHECK(is_key);
+    CHECK(!is_hidden);
+    CHECK(w == 1920 && h == 1088);
+    CHECK(frame0.size() > 12);
+    CHECK(frame0[0] == 0x82u);
+    CHECK(frame0[1] == 0x49u && frame0[2] == 0x83u && frame0[3] == 0x42u);
+    CHECK(std::memcmp(frame0.data() + frame0.size() - 4, raw_payload.data(), 4) == 0);
+
+    // Frame 1 (hidden alt-ref) arrives with LastShowFrame=1; lookahead emits Frame 0 (visible)
+    NvdecVp9PictureInfo pic1 = pic;
+    pic1.vp9_flags = (1u << 1) | (1u << 4);  // LastFrameIsKeyFrame | LastShowFrame
+    const std::array<u64, 4> offsets1 = {0x40000, 0x40000, 0x40000, 0x50000};
+    auto frame1_emit = composer.ComposeFrame(pic1, probs, offsets1, raw_payload, is_key, is_hidden, w, h);
+    CHECK(is_key && !is_hidden && frame1_emit[0] == 0x82u);
+
+    // Frame 2 (visible inter) arrives with LastShowFrame=0; lookahead emits Frame 1 as hidden!
+    NvdecVp9PictureInfo pic2 = pic;
+    pic2.vp9_flags = 0u;  // LastShowFrame = 0
+    const std::array<u64, 4> offsets2 = {0x40000, 0x40000, 0x50000, 0x60000};
+    auto frame2_emit = composer.ComposeFrame(pic2, probs, offsets2, raw_payload, is_key, is_hidden, w, h);
+    CHECK(!is_key);
+    CHECK(is_hidden);
+    // frame_marker=2 (10), profile=0 (00), show_existing=0, frame_type=1, show=0, err=0 -> 0x84
+    CHECK(frame2_emit[0] == 0x84u);
+
+    // Verify NvdecDevice dispatches ApplicationId::Vp9 and VideoSubsystem serializes "vp9" + is_hidden
+    std::vector<u8> ram(0x200000, 0);
+    DeviceMemoryMapper mapper;
+    mapper.SetGuestCallbacks(
+        [&](VAddr va, void* dst, std::size_t sz) -> bool {
+            if (va + sz > ram.size()) return false;
+            std::memcpy(dst, ram.data() + va, sz);
+            return true;
+        },
+        [&](VAddr va, const void* src, std::size_t sz) -> bool {
+            if (va + sz > ram.size()) return false;
+            std::memcpy(ram.data() + va, src, sz);
+            return true;
+        });
+
+    std::memcpy(ram.data() + 0x1000, &pic, sizeof(pic));
+    std::memcpy(ram.data() + 0x2000, &probs, sizeof(probs));
+    std::memcpy(ram.data() + 0x4000, raw_payload.data(), raw_payload.size());
+
+    std::vector<VideoDecodeJob> jobs;
+    NvdecDevice nvdec(mapper, [&](VideoDecodeJob&& j) { jobs.push_back(std::move(j)); });
+    nvdec.WriteRegister(offsetof(NvdecRegisters, set_application_id),
+                        static_cast<u32>(NvdecApplicationId::Vp9));
+    nvdec.WriteRegister(offsetof(NvdecRegisters, set_drv_pic_setup_offset), 0x1000u >> 8);
+    nvdec.WriteRegister(offsetof(NvdecRegisters, vp9_set_prob_tab_buf_offset), 0x2000u >> 8);
+    nvdec.WriteRegister(offsetof(NvdecRegisters, set_in_buf_base_offset), 0x4000u >> 8);
+    nvdec.WriteRegister(offsetof(NvdecRegisters, set_picture_luma_offset) + 3 * 4, 0x50000u >> 8);
+    nvdec.WriteRegister(offsetof(NvdecRegisters, set_picture_chroma_offset) + 3 * 4, 0x90000u >> 8);
+    nvdec.WriteRegister(offsetof(NvdecRegisters, execute), 1u);
+
+    CHECK(jobs.size() == 1);
+    CHECK(jobs[0].codec == VideoCodec::Vp9);
+    CHECK(jobs[0].codec_str == "vp09.00.41.08");
+    CHECK(jobs[0].is_keyframe && !jobs[0].is_hidden);
+    CHECK(jobs[0].width == 1920 && jobs[0].height == 1088);
+    CHECK(jobs[0].luma_va == 0x50000u && jobs[0].chroma_va == 0x90000u);
+
+    VideoJob vj{};
+    vj.kind = VideoJobKind::Decode;
+    vj.decode = jobs[0];
+    const std::string json = VideoSubsystem::SerializeJobToJson(vj);
+    CHECK(json.find("\"codec\":\"vp9\"") != std::string::npos);
+    CHECK(json.find("\"is_hidden\":false") != std::string::npos);
+
+    std::cout << "[PASS] TestVp9SynthesisAndNv12Vic\n";
+}
+
 }  // namespace
 
 int main() {
@@ -778,6 +875,7 @@ int main() {
     TestH264SpsPpsSynthesis();
     TestVp8Synthesis();
     TestHost1xNvdecVicAndNvnIntegration();
+    TestVp9SynthesisAndNv12Vic();
     std::cout << "ALL NVDEC + VIC + HOST1X + NVMAP TESTS PASSED!\n";
     return 0;
 }

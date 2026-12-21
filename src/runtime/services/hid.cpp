@@ -523,7 +523,8 @@ class HidServerService final : public IService {
 public:
     explicit HidServerService(HorizonServices& services)
         : services_(services),
-          style_update_event_(KEventPair::Create(false)) {
+          style_update_event_(KEventPair::Create(false)),
+          palma_event_(KEventPair::Create(false)) {
         services_.RegisterHidStyleUpdateEvent(style_update_event_.writable);
     }
 
@@ -661,6 +662,31 @@ public:
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             }
+            case 500: {  // GetPalmaConnectionHandle(u32 npad_id, u64 aruid) -> PalmaConnectionHandle(u64)
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                ctx.resp.Push<u64>(static_cast<u64>(npad_id));
+                return svc_result::kSuccess;
+            }
+            case 502: {  // AcquirePalmaOperationCompleteEvent -> CopyHandle(KReadableEvent)
+                return ctx.PushCopyHandle(palma_event_.readable);
+            }
+            case 503: {  // GetPalmaOperationInfo -> (u64 op_type=0, OutBuffer zeroed)
+                const u64 out_sz = ctx.OutAutoBufferSize(0);
+                if (out_sz > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(out_sz), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                ctx.resp.Push<u64>(0);
+                return svc_result::kSuccess;
+            }
+            case 517: {  // GetPalmaDataBaseIdentificationVersion -> u32(0)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            }
+            case 528: {  // GetPalmaBluetoothAddress -> 6-byte BD address + 2-byte pad
+                ctx.resp.PushZero(8);
+                return svc_result::kSuccess;
+            }
             case 1001: {  // GetNpadCommunicationMode
                 ctx.resp.Push<i64>(0);
                 return svc_result::kSuccess;
@@ -675,6 +701,7 @@ private:
     u32 supported_style_set_ = 0x3Fu;
     u64 joy_hold_type_ = 0;
     KEventPair style_update_event_;
+    KEventPair palma_event_;
 };
 
 }  // namespace

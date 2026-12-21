@@ -142,6 +142,10 @@ public:
     std::shared_ptr<runtime::fs::IStorage> OpenSystemDataRomFs(
         u64 data_id, const runtime::fs::KeyStore& keys) const;
 
+    // Minimal synthetic SystemData RomFS fallback for profanity filters (NgWord / NgWord2)
+    // when a firmware archive is absent or omits a specific SystemData NCA.
+    static std::shared_ptr<runtime::fs::IStorage> BuildSyntheticSystemDataRomFs(u64 data_id);
+
     std::size_t ScannedNcaCount() const { return scanned_nca_count_; }
     std::size_t DecryptedNcaCount() const { return decrypted_nca_count_; }
     const std::string& LastError() const { return last_error_; }

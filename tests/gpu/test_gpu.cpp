@@ -1301,6 +1301,115 @@ void TestNvnCopyTextureToBufferReadback() {
     std::cout << "  Verified CopyTextureToBuffer readback job JSON: " << json << "\n";
 }
 
+// ============================================================================
+// Test 5: CPU_NO_ACCESS | SHADER_CODE non-contiguous pool uploads cb1 properly
+// ============================================================================
+void TestNvnCpuNoAccessShaderPoolCb1Upload() {
+    std::cout << "[TEST] NVN CPU_NO_ACCESS | SHADER_CODE cb1 upload & non-contiguous pool guard...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    constexpr VAddr kPoolVa = 0x10200000ULL;
+    constexpr u64 kPoolSize = 0x4000ULL;
+    FlatGuestMemory ram(8ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    // Simulate scattered/demand-zero physical pages for [kPoolVa, kPoolVa + kPoolSize):
+    // page 0 translates to a shared zero-page address, pages 1..3 to separate frames.
+    mem.translate_fn = [](void* raw, VAddr va) -> PAddr {
+        if (va >= kPoolVa && va < kPoolVa + kPoolSize) {
+            const u64 page_idx = (va - kPoolVa) >> 12;
+            const u64 in_page = va & 0xFFFULL;
+            return (page_idx == 0 ? 0x40E000ULL : (0x600000ULL + page_idx * 0x1000ULL)) + in_page;
+        }
+        return static_cast<FlatGuestMemory*>(raw)->Callbacks().translate_fn(raw, va);
+    };
+
+    NvnDispatcher disp;
+    disp.Runtime().EnableUploadStaging(true);
+    auto call = [&](const char* name, std::initializer_list<u64> xregs) -> u64 {
+        abi::CpuContext ctx{};
+        size_t i = 0;
+        for (u64 v : xregs) {
+            if (i < 8) ctx.x[i++] = v;
+        }
+        const u32 hook = disp.GetHookId(name);
+        EXPECT_TRUE(hook != 0);
+        EXPECT_TRUE(disp.Invoke(ctx, mem, hook));
+        return ctx.x[0];
+    };
+
+    const VAddr dev_b = kRamBase + 0x1000ULL;
+    const VAddr dev   = kRamBase + 0x2000ULL;
+    const VAddr pool_b= kRamBase + 0x5000ULL;
+    const VAddr pool  = kRamBase + 0x5100ULL;
+    const VAddr prog  = kRamBase + 0x5200ULL;
+    const VAddr ctrl  = kRamBase + 0x6000ULL;
+    const VAddr sdata = kRamBase + 0x7000ULL;
+
+    call("nvnDeviceBuilderSetDefaults", {dev_b});
+    EXPECT_EQ(call("nvnDeviceInitialize", {dev, dev_b}), 1u);
+
+    call("nvnMemoryPoolBuilderSetDevice", {pool_b, dev});
+    call("nvnMemoryPoolBuilderSetDefaults", {pool_b});
+    call("nvnMemoryPoolBuilderSetFlags",
+         {pool_b, static_cast<u64>(kNvnPoolCpuNoAccess | kNvnPoolGpuCached | kNvnPoolShaderCode)});
+    call("nvnMemoryPoolBuilderSetStorage", {pool_b, kPoolVa, kPoolSize});
+    EXPECT_EQ(call("nvnMemoryPoolInitialize", {pool, pool_b}), 1u);
+
+    std::vector<u8> fs_sph(kMaxwellSphSize, 0);
+    fs_sph[0x00] = 0x02; fs_sph[0x01] = 0x14; fs_sph[0x48] = 0x0F;
+    auto fs_bin = PackMaxwellCode({EncMOV32I(0, 0x3F800000u), EncEXIT()}, &fs_sph);
+    mem.WriteBytes(kPoolVa + 0x1000, fs_bin.data(), fs_bin.size());
+
+    const f32 cb1_vals[4] = {0.03125f, 0.15f, 0.12f, 0.05f};
+    mem.WriteBytes(kPoolVa + 0x2000, cb1_vals, sizeof(cb1_vals));
+
+    mem.WriteZeroes(ctrl, 0x900);
+    mem.Write<u32>(ctrl + 0, nvn_off::kControlMagic);
+    mem.Write<i32>(ctrl + nvn_off::kControlStage, 4);  // NVN_SHADER_STAGE_FRAGMENT
+    mem.Write<u32>(ctrl + nvn_off::kControlProgOffset, 0x1000u);
+    mem.Write<u32>(ctrl + nvn_off::kControlConstOffset, 0x2000u);
+    mem.Write<u32>(ctrl + nvn_off::kControlConstSize, 16u);
+    mem.Write<u64>(sdata + 0, kPoolVa);
+    mem.Write<u64>(sdata + 8, ctrl);
+
+    EXPECT_EQ(call("nvnProgramInitialize", {prog, dev}), 1u);
+    EXPECT_EQ(call("nvnProgramSetShaders", {prog, 1, sdata}), 1u);
+
+    const std::vector<u8> stream = disp.DrainCommandStream();
+    EXPECT_TRUE(stream.size() >= sizeof(GpuCmdStreamHeader));
+    GpuCmdStreamHeader shdr{};
+    std::memcpy(&shdr, stream.data(), sizeof(shdr));
+    bool saw_pool = false;
+    bool saw_cb1_upload = false;
+    size_t pos = sizeof(GpuCmdStreamHeader);
+    for (u32 i = 0; i < shdr.packet_count && pos + sizeof(GpuCmdHeader) <= stream.size(); ++i) {
+        GpuCmdHeader ph{};
+        std::memcpy(&ph, stream.data() + pos, sizeof(ph));
+        const auto op = static_cast<GpuCmdOp>(ph.op);
+        if (op == GpuCmdOp::CreateBufferPool) {
+            GpuCmdCreateBufferPool p{};
+            std::memcpy(&p, stream.data() + pos, sizeof(p));
+            saw_pool = true;
+            EXPECT_EQ(p.guest_ram_offset, ~0ULL);
+        } else if (op == GpuCmdOp::UploadBufferData) {
+            GpuCmdUploadBufferData p{};
+            std::memcpy(&p, stream.data() + pos, sizeof(p));
+            if (p.offset == 0x2000u && p.size == 16u) {
+                saw_cb1_upload = true;
+                f32 staged[4]{};
+                std::memcpy(staged, reinterpret_cast<const void*>(static_cast<uintptr_t>(p.guest_ram_offset)), 16);
+                EXPECT_EQ(staged[0], 0.03125f);
+                EXPECT_EQ(staged[1], 0.15f);
+                EXPECT_EQ(staged[2], 0.12f);
+                EXPECT_EQ(staged[3], 0.05f);
+            }
+        }
+        pos += ph.byte_size;
+    }
+    EXPECT_TRUE(saw_pool);
+    EXPECT_TRUE(saw_cb1_upload);
+    std::cout << "  Verified non-contiguous CPU_NO_ACCESS pool guard + cb1 PTE-walked upload.\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1311,6 +1420,7 @@ int main(int argc, char** argv) {
     TestMaxwellToWgsl();
     TestNvnFullLifecycle();
     TestNvnCopyTextureToBufferReadback();
+    TestNvnCpuNoAccessShaderPoolCb1Upload();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

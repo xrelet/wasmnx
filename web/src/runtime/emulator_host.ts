@@ -432,6 +432,9 @@ interface WasmNxEmulatorModule {
     fontLen: number,
     tablePtr: bigint,
   ): number;
+  _wasmnx_emu_export_sysdata_romfs_size?(dataId: bigint): number;
+  _wasmnx_emu_export_sysdata_romfs_ptr?(): bigint;
+  _wasmnx_emu_attach_preloaded_sysdata?(dataId: bigint, ptr: bigint, len: number): number;
   _wasmnx_emu_load_firmware_applet?(
     programId: bigint,
     zipPtr: bigint,
@@ -507,6 +510,12 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_clear_applet_in_data?(): void;
   _wasmnx_emu_pop_applet_out_data_size?(): number;
   _wasmnx_emu_pop_applet_out_data_ptr?(): bigint;
+  _wasmnx_emu_pop_applet_interactive_out_data_size?(): number;
+  _wasmnx_emu_pop_applet_interactive_out_data_ptr?(): bigint;
+  _wasmnx_emu_push_applet_interactive_in_data?(ptr: bigint, len: number): void;
+  _wasmnx_emu_push_caller_interactive_out_data?(ptr: bigint, len: number): void;
+  _wasmnx_emu_pop_caller_interactive_in_data_size?(): number;
+  _wasmnx_emu_pop_caller_interactive_in_data_ptr?(): bigint;
   _wasmnx_emu_set_lle_library_applets_available?(available: number): void;
   _wasmnx_emu_set_caller_applet_identity?(appletId: number, programId: bigint): void;
   _wasmnx_emu_pop_pending_applet?(): number;
@@ -607,6 +616,7 @@ interface GuestProcessSlot {
   runFn: ((ctx: bigint) => void) | null;
   stopRequested: boolean;
   suspended: boolean;
+  interactiveWakeUntilMs: number;
   exited: boolean;
   lastLogCursor: number;
   parkedResolvers: Map<number, () => void>;
@@ -854,6 +864,7 @@ export class EmulatorHost {
     systemVersionRaw: Uint8Array;
     sharedFontBytes: Uint8Array;
     sharedFontTable: Uint8Array;
+    sysDataRomFs: Array<{ dataId: bigint; bytes: Uint8Array }>;
   } | null = null;
   #firmwareProbePromise: Promise<{ displayTitle: string | null; displayVersion: string | null }> | null = null;
   #aotCachedEntries: AotCacheEntryMeta[] = [];
@@ -3216,11 +3227,37 @@ export class EmulatorHost {
       const fontSz = emu._wasmnx_emu_export_shared_font_size?.() ?? 0;
       const tblPtr = Number(emu._wasmnx_emu_export_shared_font_table_ptr?.() ?? 0n);
       if (fontPtr !== 0 && fontSz > 0 && tblPtr !== 0) {
+        const sysDataRomFs: Array<{ dataId: bigint; bytes: Uint8Array }> = [];
+        if (
+          typeof emu._wasmnx_emu_export_sysdata_romfs_size === 'function' &&
+          typeof emu._wasmnx_emu_export_sysdata_romfs_ptr === 'function'
+        ) {
+          const preloadSysDataIds = [
+            0x0100000000000807n, // NgWord (legacy nn::ngc)
+            0x0100000000000823n, // NgWord2
+            0x0100000000000802n, // MiiModel
+            0x0100000000000809n, // SystemVersion
+            0x010000000000080En, // TimeZoneBinary
+          ];
+          for (const dataId of preloadSysDataIds) {
+            const sz = emu._wasmnx_emu_export_sysdata_romfs_size(dataId);
+            if (sz > 0) {
+              const ptr = Number(emu._wasmnx_emu_export_sysdata_romfs_ptr());
+              if (ptr !== 0) {
+                sysDataRomFs.push({
+                  dataId,
+                  bytes: new Uint8Array(emu.wasmMemory.buffer, ptr, sz).slice(),
+                });
+              }
+            }
+          }
+        }
         this.#preloadedFirmware = {
           systemVersionRaw:
             svPtr !== 0 ? new Uint8Array(emu.wasmMemory.buffer, svPtr, 0x100).slice() : new Uint8Array(0),
           sharedFontBytes: new Uint8Array(emu.wasmMemory.buffer, fontPtr, fontSz).slice(),
           sharedFontTable: new Uint8Array(emu.wasmMemory.buffer, tblPtr, 21 * 4).slice(),
+          sysDataRomFs,
         };
       }
     }
@@ -4216,6 +4253,7 @@ export class EmulatorHost {
   #suspendSlot(slot: GuestProcessSlot, sendBackgroundMessage = false): void {
     if (slot.stopRequested) return;
     slot.suspended = true;
+    slot.interactiveWakeUntilMs = 0;
     if (sendBackgroundMessage) {
       slot.emu._wasmnx_emu_push_applet_message?.(2);  // ChangeIntoBackground
       if (slot.isApplication) {
@@ -4227,10 +4265,74 @@ export class EmulatorHost {
   #resumeSlot(slot: GuestProcessSlot, messages: readonly number[] = []): void {
     if (slot.stopRequested || slot.exited) return;
     slot.suspended = false;
+    slot.interactiveWakeUntilMs = 0;
     for (const m of messages) {
       slot.emu._wasmnx_emu_push_applet_message?.(m);
     }
     this.#scheduleSlotPump(slot);
+  }
+
+  #isSlotRunnable(slot: GuestProcessSlot | null): boolean {
+    if (!slot || slot.stopRequested || slot.exited) return false;
+    return !slot.suspended || performance.now() < slot.interactiveWakeUntilMs;
+  }
+
+  #bridgeInteractiveAppletChannels(appletSlot: GuestProcessSlot): void {
+    if ((appletSlot.id !== 'applet' && appletSlot.id !== 'subapplet') || !appletSlot.callerSlotId) {
+      return;
+    }
+    const caller = this.#slots.get(appletSlot.callerSlotId);
+    if (!caller || caller.stopRequested || caller.exited) {
+      return;
+    }
+
+    // 1. Child applet -> Caller: InteractiveOutData (e.g. swkbd TextCheckCallback payload)
+    const appEmu = appletSlot.emu;
+    const callerEmu = caller.emu;
+    if (
+      typeof appEmu._wasmnx_emu_pop_applet_interactive_out_data_size === 'function' &&
+      typeof appEmu._wasmnx_emu_pop_applet_interactive_out_data_ptr === 'function' &&
+      typeof callerEmu._wasmnx_emu_push_caller_interactive_out_data === 'function'
+    ) {
+      for (let i = 0; i < 8; i += 1) {
+        const sz = appEmu._wasmnx_emu_pop_applet_interactive_out_data_size();
+        if (sz <= 0) break;
+        const ptr = Number(appEmu._wasmnx_emu_pop_applet_interactive_out_data_ptr());
+        if (ptr === 0) break;
+        const copy = new Uint8Array(appEmu.wasmMemory.buffer, ptr, sz).slice();
+        const dstPtr = this.#allocBytes(callerEmu, copy);
+        try {
+          callerEmu._wasmnx_emu_push_caller_interactive_out_data(BigInt(dstPtr), copy.byteLength);
+        } finally {
+          callerEmu._free(dstPtr);
+        }
+        // Wake caller in background so its TextCheckCallback thread runs and replies
+        caller.interactiveWakeUntilMs = performance.now() + 3000;
+        this.#scheduleSlotPump(caller);
+      }
+    }
+
+    // 2. Caller -> Child applet: InteractiveInData (e.g. TextCheckCallback OK/Error reply)
+    if (
+      typeof callerEmu._wasmnx_emu_pop_caller_interactive_in_data_size === 'function' &&
+      typeof callerEmu._wasmnx_emu_pop_caller_interactive_in_data_ptr === 'function' &&
+      typeof appEmu._wasmnx_emu_push_applet_interactive_in_data === 'function'
+    ) {
+      for (let i = 0; i < 8; i += 1) {
+        const sz = callerEmu._wasmnx_emu_pop_caller_interactive_in_data_size();
+        if (sz <= 0) break;
+        const ptr = Number(callerEmu._wasmnx_emu_pop_caller_interactive_in_data_ptr());
+        if (ptr === 0) break;
+        const copy = new Uint8Array(callerEmu.wasmMemory.buffer, ptr, sz).slice();
+        const dstPtr = this.#allocBytes(appEmu, copy);
+        try {
+          appEmu._wasmnx_emu_push_applet_interactive_in_data(BigInt(dstPtr), copy.byteLength);
+        } finally {
+          appEmu._free(dstPtr);
+        }
+        this.#scheduleSlotPump(appletSlot);
+      }
+    }
   }
 
   #switchForegroundSlot(targetId: ProcessSlotId, fromAmEvent = false): void {
@@ -4928,6 +5030,7 @@ export class EmulatorHost {
       runFn: null,
       stopRequested: false,
       suspended: false,
+      interactiveWakeUntilMs: 0,
       exited: false,
       lastLogCursor: 0,
       parkedResolvers: new Map(),
@@ -4974,6 +5077,21 @@ export class EmulatorHost {
             if (svPtr !== 0) emu._free(svPtr);
             emu._free(fontPtr);
             emu._free(tblPtr);
+          }
+          if (typeof emu._wasmnx_emu_attach_preloaded_sysdata === 'function') {
+            for (const entry of pre.sysDataRomFs) {
+              if (entry.bytes.byteLength === 0) continue;
+              const sdPtr = this.#allocBytes(emu, entry.bytes);
+              try {
+                emu._wasmnx_emu_attach_preloaded_sysdata(
+                  entry.dataId,
+                  BigInt(sdPtr),
+                  entry.bytes.byteLength,
+                );
+              } finally {
+                emu._free(sdPtr);
+              }
+            }
           }
         } else {
           updateProgress({
@@ -6031,7 +6149,7 @@ export class EmulatorHost {
   }
 
   #scheduleSlotPump(slot: GuestProcessSlot): void {
-    if (slot.pumpScheduled || slot.stopRequested || slot.suspended) {
+    if (slot.pumpScheduled || !this.#isSlotRunnable(slot)) {
       return;
     }
     slot.pumpScheduled = true;
@@ -6047,7 +6165,7 @@ export class EmulatorHost {
 
   #pumpSlotScheduler(slot: GuestProcessSlot): void {
     slot.pumpScheduled = false;
-    if (this.#slots.get(slot.id) !== slot || slot.stopRequested || slot.suspended || this.#paused) {
+    if (this.#slots.get(slot.id) !== slot || !this.#isSlotRunnable(slot) || this.#paused) {
       return;
     }
 
@@ -6089,8 +6207,7 @@ export class EmulatorHost {
         setTimeout(() => {
           if (
             this.#slots.get(slot.id) !== slot ||
-            slot.stopRequested ||
-            slot.suspended ||
+            !this.#isSlotRunnable(slot) ||
             this.#paused
           ) {
             return;
@@ -6506,6 +6623,11 @@ export class EmulatorHost {
       }
     }
 
+    // Bridge interactive library applet channels (e.g. swkbd TextCheckCallback)
+    if (slot.id === 'applet' || slot.id === 'subapplet') {
+      this.#bridgeInteractiveAppletChannels(slot);
+    }
+
     // Handle Library Applet requesting clean exit back to its suspended caller
     if (
       (slot.id === 'applet' || slot.id === 'subapplet') &&
@@ -6731,10 +6853,21 @@ export class EmulatorHost {
         if (fg && !fg.stopRequested && !fg.suspended && !fg.exited) {
           this.#tickActiveSlot(fg, pad, !this.#overlayOpen);
         }
+        // Step a suspended caller (e.g. game running swkbd TextCheckCallback) while interactive-awake
+        if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId) {
+          const caller = this.#slots.get(fg.callerSlotId) ?? null;
+          if (caller && caller !== fg && caller !== ql && this.#isSlotRunnable(caller)) {
+            this.#tickActiveSlot(caller, pad, false);
+            this.#bridgeInteractiveAppletChannels(fg);
+          }
+        }
         // Allow background qlaunch to process AM messages (e.g. DetectShortPressingHomeButton
         // or FloatingApplicationDetected) while woken temporarily.
-        if (ql && ql !== fg && !ql.stopRequested && !ql.suspended && !ql.exited) {
+        if (ql && ql !== fg && this.#isSlotRunnable(ql)) {
           this.#tickActiveSlot(ql, pad, false);
+          if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId === 'qlaunch') {
+            this.#bridgeInteractiveAppletChannels(fg);
+          }
         }
         if (ov && !ov.stopRequested && !ov.suspended && !ov.exited) {
           this.#tickActiveSlot(ov, pad, this.#overlayOpen);

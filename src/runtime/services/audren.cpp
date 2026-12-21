@@ -19,24 +19,25 @@ namespace {
 constexpr u32 kOutputSampleRate = 48000;
 constexpr u32 kTargetBufferedFrames = 4800;  // ~100 ms steady-state jitter cushion at 48 kHz
 constexpr u32 kMaxBufferedFrames = 7680;     // ~160 ms hard ceiling
+constexpr u32 kMaxStagedFrames = 16384;      // Per-session 48 kHz staging cap
 
-void PushStereoResampled48k(AudioRingBuffer& ring,
-                            const f32* stereo,
-                            u32 frames,
-                            u32 src_rate,
-                            f64& phase,
-                            f32& prev_l,
-                            f32& prev_r) {
+void ResampleStereoTo48k(const f32* stereo,
+                         u32 frames,
+                         u32 src_rate,
+                         f64& phase,
+                         f32& prev_l,
+                         f32& prev_r,
+                         std::vector<f32>& dst) {
     if (frames == 0 || !stereo) return;
     if (src_rate == 0 || src_rate == kOutputSampleRate) {
-        ring.PushFramesF32(stereo, frames);
+        dst.insert(dst.end(), stereo, stereo + static_cast<std::size_t>(frames) * 2u);
         prev_l = stereo[(frames - 1) * 2 + 0];
         prev_r = stereo[(frames - 1) * 2 + 1];
         return;
     }
     const f64 ratio = static_cast<f64>(src_rate) / static_cast<f64>(kOutputSampleRate);
-    std::vector<f32> out;
-    out.reserve(static_cast<std::size_t>(std::ceil(static_cast<f64>(frames) / ratio) + 4.0) * 2u);
+    const std::size_t est = static_cast<std::size_t>(std::ceil(static_cast<f64>(frames) / ratio) + 4.0) * 2u;
+    dst.reserve(dst.size() + est);
     while (phase < static_cast<f64>(frames)) {
         const i64 idx = static_cast<i64>(std::floor(phase));
         const f32 frac = static_cast<f32>(phase - static_cast<f64>(idx));
@@ -45,17 +46,79 @@ void PushStereoResampled48k(AudioRingBuffer& ring,
         const std::size_t i1 = static_cast<std::size_t>(std::min<i64>(idx + 1, static_cast<i64>(frames) - 1));
         const f32 l1 = stereo[i1 * 2 + 0];
         const f32 r1 = stereo[i1 * 2 + 1];
-        out.push_back(l0 + (l1 - l0) * frac);
-        out.push_back(r0 + (r1 - r0) * frac);
+        dst.push_back(l0 + (l1 - l0) * frac);
+        dst.push_back(r0 + (r1 - r0) * frac);
         phase += ratio;
     }
     phase -= static_cast<f64>(frames);
     prev_l = stereo[(frames - 1) * 2 + 0];
     prev_r = stereo[(frames - 1) * 2 + 1];
-    if (!out.empty()) {
-        ring.PushFramesF32(out.data(), static_cast<u32>(out.size() / 2u));
-    }
 }
+
+struct StereoFifo48k {
+    std::vector<f32> samples;  // interleaved L, R
+    std::size_t read_frames = 0;
+
+    u32 AvailableFrames() const {
+        const std::size_t total = samples.size() / 2u;
+        return (total > read_frames) ? static_cast<u32>(total - read_frames) : 0u;
+    }
+
+    void AppendResampled(const f32* stereo, u32 frames, u32 src_rate,
+                         f64& phase, f32& prev_l, f32& prev_r) {
+        if (read_frames > 0 && read_frames * 2u >= samples.size()) {
+            samples.clear();
+            read_frames = 0;
+        }
+        ResampleStereoTo48k(stereo, frames, src_rate, phase, prev_l, prev_r, samples);
+        const u32 avail = AvailableFrames();
+        if (avail > kMaxStagedFrames) {
+            read_frames += (avail - kMaxStagedFrames);
+            Compact();
+        }
+    }
+
+    u32 MixAndConsume(f32* mix_buf, u32 max_frames, bool write_output) {
+        const u32 avail = AvailableFrames();
+        const u32 take = std::min(avail, max_frames);
+        if (take == 0) return 0;
+        if (write_output && mix_buf) {
+            const f32* src = samples.data() + read_frames * 2u;
+            for (u32 i = 0; i < take * 2u; ++i) {
+                mix_buf[i] += src[i];
+            }
+        }
+        read_frames += take;
+        if (read_frames * 2u >= samples.size()) {
+            samples.clear();
+            read_frames = 0;
+        } else if (read_frames >= 4096) {
+            Compact();
+        }
+        return take;
+    }
+
+    void Clear() {
+        samples.clear();
+        read_frames = 0;
+    }
+
+private:
+    void Compact() {
+        if (read_frames == 0) return;
+        const std::size_t rem_floats = samples.size() - read_frames * 2u;
+        if (rem_floats > 0) {
+            std::memmove(samples.data(), samples.data() + read_frames * 2u, rem_floats * sizeof(f32));
+        }
+        samples.resize(rem_floats);
+        read_frames = 0;
+    }
+};
+
+struct AudioRendererPaceState;
+struct AudioOutQueueState;
+
+class AudioSessionMixer;
 
 #pragma pack(push, 1)
 struct AudioRendererConfigRaw {
@@ -225,22 +288,249 @@ private:
 };
 
 // ============================================================================
-// IAudioRenderer
+// Shared Per-VSync Stereo Mixer (mixes all active IAudioOut & IAudioRenderer)
 // ============================================================================
 struct AudioRendererPaceState {
     KEventPair system_event;
     u32 sample_rate = 48000;
     u32 sample_count = 240;
     f64 credit_frames = 480.0;
+    StereoFifo48k staged_48k;
     bool started = false;
-    bool has_tick = false;
-    std::chrono::steady_clock::time_point last_tick{};
 };
 
+struct PendingAudioOutBuffer {
+    u64 tag = 0;
+    u32 frames = 0;
+    u32 pushed_frames = 0;
+    std::vector<f32> pcm;  // interleaved stereo f32 (frames * 2)
+};
+
+struct AudioOutQueueState {
+    KEventPair release_event;
+    std::vector<PendingAudioOutBuffer> pending;
+    std::vector<u64> released_tags;
+    f64 credit_frames = 0.0;
+    u64 played_frames = 0;
+    u32 sample_rate = 48000;
+    f64 resample_phase = 0.0;
+    f32 resample_prev_l = 0.0f;
+    f32 resample_prev_r = 0.0f;
+    StereoFifo48k staged_48k;
+    bool started = false;
+};
+
+void DrainAudioOutPendingToStaged(AudioOutQueueState& q) {
+    if (q.pending.empty()) return;
+    const u32 budget = static_cast<u32>(std::max(0.0, std::floor(q.credit_frames)));
+    if (budget == 0) return;
+
+    bool released_any = false;
+    u32 drained_total = 0;
+    while (!q.pending.empty() && drained_total < budget) {
+        auto& front = q.pending.front();
+        if (front.frames == 0 || front.pcm.empty()) {
+            q.released_tags.push_back(front.tag);
+            q.pending.erase(q.pending.begin());
+            released_any = true;
+            continue;
+        }
+        const u32 rem = front.frames - front.pushed_frames;
+        const u32 take = std::min(rem, budget - drained_total);
+        q.staged_48k.AppendResampled(
+            front.pcm.data() + static_cast<std::size_t>(front.pushed_frames) * 2u,
+            take,
+            q.sample_rate,
+            q.resample_phase,
+            q.resample_prev_l,
+            q.resample_prev_r);
+        front.pushed_frames += take;
+        drained_total += take;
+        q.played_frames += take;
+        if (front.pushed_frames >= front.frames) {
+            q.released_tags.push_back(front.tag);
+            q.pending.erase(q.pending.begin());
+            released_any = true;
+        }
+    }
+    q.credit_frames = std::max(0.0, q.credit_frames - static_cast<f64>(drained_total));
+    if (released_any && q.release_event.writable) {
+        q.release_event.writable->Signal();
+    }
+}
+
+class AudioSessionMixer {
+public:
+    void RegisterOut(const std::shared_ptr<AudioOutQueueState>& q) {
+        out_sessions_.push_back(q);
+    }
+
+    void RegisterRenderer(const std::shared_ptr<AudioRendererPaceState>& p) {
+        ren_sessions_.push_back(p);
+    }
+
+    void OnRendererProduced(AudioRendererPaceState& pace,
+                            const f32* stereo,
+                            u32 frames,
+                            u32 src_rate,
+                            f64& phase,
+                            f32& prev_l,
+                            f32& prev_r,
+                            HorizonServices& services) {
+        if (frames == 0 || !stereo) return;
+        // Synchronous single-renderer shortcut before the first VSync tick (keeps direct IPC unit tests working).
+        if (!has_tick_ && CountActiveStreams() <= 1u) {
+            std::vector<f32> tmp;
+            ResampleStereoTo48k(stereo, frames, src_rate, phase, prev_l, prev_r, tmp);
+            if (!tmp.empty()) {
+                services.AudioRing().PushFramesF32(tmp.data(), static_cast<u32>(tmp.size() / 2u));
+            }
+            return;
+        }
+        pace.staged_48k.AppendResampled(stereo, frames, src_rate, phase, prev_l, prev_r);
+    }
+
+    void Tick(HorizonServices& services) {
+        PruneExpired();
+        bool any_started = false;
+        bool any_queued_audio = false;
+        for (const auto& wq : out_sessions_) {
+            if (auto q = wq.lock(); q && q->started) {
+                any_started = true;
+                if (!q->pending.empty() || q->staged_48k.AvailableFrames() > 0) {
+                    any_queued_audio = true;
+                }
+            }
+        }
+        for (const auto& wp : ren_sessions_) {
+            if (auto p = wp.lock(); p && p->started) {
+                any_started = true;
+                if (p->staged_48k.AvailableFrames() > 0) {
+                    any_queued_audio = true;
+                }
+            }
+        }
+
+        if (!any_started) {
+            has_tick_ = false;
+            frame_accum_48k_ = 0.0;
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        f64 dt_sec = 1.0 / 60.0;
+        if (has_tick_) {
+            dt_sec = std::chrono::duration<f64>(now - last_tick_).count();
+            dt_sec = std::clamp(dt_sec, 0.0, 0.08);
+        }
+        last_tick_ = now;
+        has_tick_ = true;
+
+        const u32 total_buffered = services.TotalBufferedAudioFrames();
+        f64 add_48k = dt_sec * static_cast<f64>(kOutputSampleRate);
+        if (any_queued_audio && total_buffered < kTargetBufferedFrames) {
+            const f64 deficit = static_cast<f64>(kTargetBufferedFrames - total_buffered);
+            add_48k += std::min<f64>(480.0, deficit * 0.25);
+        }
+
+        frame_accum_48k_ += add_48k;
+        const u32 mix_frames = std::min<u32>(4800u, static_cast<u32>(std::floor(frame_accum_48k_)));
+        if (mix_frames == 0) return;
+        frame_accum_48k_ -= static_cast<f64>(mix_frames);
+
+        const bool write_output =
+            (total_buffered < kMaxBufferedFrames) &&
+            (services.AudioRing().AvailableWriteFrames() >= mix_frames);
+        if (write_output) {
+            mix_buf_.assign(static_cast<std::size_t>(mix_frames) * 2u, 0.0f);
+        }
+
+        bool any_mixed_pcm = false;
+        // Advance every started IAudioOut independently at real-time speed so concurrent streams
+        // (e.g., main game audio + libmovie audio) mix cleanly and never starve one another.
+        for (const auto& wq : out_sessions_) {
+            auto q = wq.lock();
+            if (!q || !q->started) continue;
+            const f64 scale = static_cast<f64>(q->sample_rate) / static_cast<f64>(kOutputSampleRate);
+            const f64 src_add = static_cast<f64>(mix_frames) * scale;
+            const f64 max_credit = static_cast<f64>(q->sample_rate) * 0.12;
+            if (!q->pending.empty() || q->staged_48k.AvailableFrames() > 0) {
+                q->credit_frames = std::min(max_credit, q->credit_frames + src_add);
+                DrainAudioOutPendingToStaged(*q);
+            } else {
+                q->credit_frames = std::min(max_credit, std::min(q->credit_frames + src_add, 1920.0 * scale));
+            }
+            if (q->staged_48k.MixAndConsume(write_output ? mix_buf_.data() : nullptr,
+                                            mix_frames, write_output) > 0) {
+                any_mixed_pcm = true;
+            }
+        }
+
+        for (const auto& wp : ren_sessions_) {
+            auto p = wp.lock();
+            if (!p || !p->started) continue;
+            const f64 scale = static_cast<f64>(p->sample_rate) / static_cast<f64>(kOutputSampleRate);
+            const f64 sample_cnt = static_cast<f64>(p->sample_count);
+            const f64 max_credit = std::max<f64>(3840.0, sample_cnt * 16.0);
+            p->credit_frames = std::min(max_credit, p->credit_frames + static_cast<f64>(mix_frames) * scale);
+            if (p->credit_frames >= sample_cnt && p->system_event.writable) {
+                p->system_event.writable->Signal();
+            }
+            if (p->staged_48k.MixAndConsume(write_output ? mix_buf_.data() : nullptr,
+                                            mix_frames, write_output) > 0) {
+                any_mixed_pcm = true;
+            }
+        }
+
+        if (write_output && any_mixed_pcm) {
+            for (f32& s : mix_buf_) {
+                s = std::clamp(s, -1.0f, 1.0f);
+            }
+            services.AudioRing().PushFramesF32(mix_buf_.data(), mix_frames);
+        }
+    }
+
+private:
+    void PruneExpired() {
+        out_sessions_.erase(
+            std::remove_if(out_sessions_.begin(), out_sessions_.end(),
+                           [](const auto& w) { return w.expired(); }),
+            out_sessions_.end());
+        ren_sessions_.erase(
+            std::remove_if(ren_sessions_.begin(), ren_sessions_.end(),
+                           [](const auto& w) { return w.expired(); }),
+            ren_sessions_.end());
+    }
+
+    u32 CountActiveStreams() const {
+        u32 n = 0;
+        for (const auto& wq : out_sessions_) {
+            if (auto q = wq.lock(); q && q->started) ++n;
+        }
+        for (const auto& wp : ren_sessions_) {
+            if (auto p = wp.lock(); p && p->started) ++n;
+        }
+        return n;
+    }
+
+    std::vector<std::weak_ptr<AudioOutQueueState>> out_sessions_;
+    std::vector<std::weak_ptr<AudioRendererPaceState>> ren_sessions_;
+    std::vector<f32> mix_buf_;
+    bool has_tick_ = false;
+    std::chrono::steady_clock::time_point last_tick_{};
+    f64 frame_accum_48k_ = 0.0;
+};
+
+// ============================================================================
+// IAudioRenderer
+// ============================================================================
 class AudioRendererService final : public IService {
 public:
-    AudioRendererService(HorizonServices& services, AudioRendererConfigRaw cfg)
+    AudioRendererService(HorizonServices& services,
+                         std::shared_ptr<AudioSessionMixer> mixer,
+                         AudioRendererConfigRaw cfg)
         : services_(services),
+          mixer_(std::move(mixer)),
           cfg_(cfg),
           pace_(std::make_shared<AudioRendererPaceState>()) {
         if (cfg_.sample_rate == 0) cfg_.sample_rate = 48000;
@@ -252,40 +542,7 @@ public:
         pace_->sample_rate = cfg_.sample_rate;
         pace_->sample_count = cfg_.sample_count;
         pace_->credit_frames = 3600.0;
-
-        std::weak_ptr<AudioRendererPaceState> weak_p = pace_;
-        HorizonServices* svc_ptr = &services_;
-        services_.AddVsyncHook([weak_p, svc_ptr]() {
-            auto p = weak_p.lock();
-            if (!p || !p->started) return;
-            const auto now = std::chrono::steady_clock::now();
-            f64 dt_sec = 1.0 / 60.0;
-            if (p->has_tick) {
-                dt_sec = std::chrono::duration<f64>(now - p->last_tick).count();
-                dt_sec = std::clamp(dt_sec, 0.0, 0.08);
-            }
-            p->last_tick = now;
-            p->has_tick = true;
-
-            const u32 total_buffered = svc_ptr->TotalBufferedAudioFrames();
-            if (total_buffered >= kMaxBufferedFrames) {
-                p->credit_frames = 0.0;
-                return;
-            }
-
-            const f64 sample_cnt = static_cast<f64>(p->sample_count);
-            const f64 max_credit = std::max<f64>(3840.0, sample_cnt * 16.0);
-            f64 add = dt_sec * static_cast<f64>(p->sample_rate);
-            if (total_buffered < kTargetBufferedFrames) {
-                const f64 deficit = static_cast<f64>(kTargetBufferedFrames - total_buffered);
-                const f64 scale = static_cast<f64>(p->sample_rate) / static_cast<f64>(kOutputSampleRate);
-                add += std::min<f64>(1200.0, deficit * 0.5) * scale;
-            }
-            p->credit_frames = std::min(max_credit, p->credit_frames + add);
-            if (p->credit_frames >= sample_cnt) {
-                if (p->system_event.writable) p->system_event.writable->Signal();
-            }
-        });
+        mixer_->RegisterRenderer(pace_);
     }
 
     const char* Name() const override { return "IAudioRenderer"; }
@@ -309,13 +566,12 @@ public:
                 return HandleUpdate(ctx, ctx.req.command_id == 10);
             case 5:  // Start
                 pace_->started = true;
-                pace_->last_tick = std::chrono::steady_clock::now();
-                pace_->has_tick = true;
                 pace_->credit_frames = 2400.0;
                 if (pace_->system_event.writable) pace_->system_event.writable->Signal();
                 return svc_result::kSuccess;
             case 6:  // Stop
                 pace_->started = false;
+                pace_->staged_48k.Clear();
                 return svc_result::kSuccess;
             case 7:  // QuerySystemEvent -> CopyHandle
                 return ctx.PushCopyHandle(pace_->system_event.readable);
@@ -367,9 +623,10 @@ private:
                 if (pace_->started) {
                     audio::StereoFrame frame{};
                     if (dsp_->RenderFrame(frame).IsSuccess()) {
-                        PushStereoResampled48k(services_.AudioRing(), frame.data(),
-                                               audio::FrameSamples, cfg_.sample_rate,
-                                               resample_phase_, resample_prev_l_, resample_prev_r_);
+                        mixer_->OnRendererProduced(*pace_, frame.data(),
+                                                   audio::FrameSamples, cfg_.sample_rate,
+                                                   resample_phase_, resample_prev_l_, resample_prev_r_,
+                                                   services_);
                     }
                     elapsed_frames_++;
                     ConsumeFrameAndPaceEvent(audio::FrameSamples);
@@ -530,8 +787,9 @@ private:
             for (f32& s : mix_lr) {
                 s = std::clamp(s, -1.0f, 1.0f);
             }
-            PushStereoResampled48k(services_.AudioRing(), mix_lr.data(), frames, cfg_.sample_rate,
-                                   resample_phase_, resample_prev_l_, resample_prev_r_);
+            mixer_->OnRendererProduced(*pace_, mix_lr.data(), frames, cfg_.sample_rate,
+                                       resample_phase_, resample_prev_l_, resample_prev_r_,
+                                       services_);
             elapsed_frames_++;
             ConsumeFrameAndPaceEvent(frames);
         }
@@ -593,8 +851,7 @@ private:
     void ConsumeFrameAndPaceEvent(u32 rendered_frames) {
         pace_->credit_frames = std::max(0.0, pace_->credit_frames - static_cast<f64>(rendered_frames));
         if (pace_->system_event.writable) {
-            if (pace_->credit_frames >= static_cast<f64>(pace_->sample_count) &&
-                services_.TotalBufferedAudioFrames() < kMaxBufferedFrames) {
+            if (pace_->credit_frames >= static_cast<f64>(pace_->sample_count)) {
                 pace_->system_event.writable->Signal();
             } else {
                 pace_->system_event.writable->Clear();
@@ -603,6 +860,7 @@ private:
     }
 
     HorizonServices& services_;
+    std::shared_ptr<AudioSessionMixer> mixer_;
     AudioRendererConfigRaw cfg_{};
     std::shared_ptr<AudioRendererPaceState> pace_;
     i32 rendering_time_limit_ = 100;
@@ -621,114 +879,21 @@ private:
 // ============================================================================
 // audout:u (IAudioOutManager / IAudioOut)
 // ============================================================================
-struct PendingAudioOutBuffer {
-    u64 tag = 0;
-    u32 frames = 0;
-    u32 pushed_frames = 0;
-    std::vector<f32> pcm;  // interleaved stereo f32 (frames * 2)
-};
-
-struct AudioOutQueueState {
-    KEventPair release_event;
-    std::vector<PendingAudioOutBuffer> pending;
-    std::vector<u64> released_tags;
-    f64 credit_frames = 0.0;
-    u64 played_frames = 0;
-    u32 sample_rate = 48000;
-    f64 resample_phase = 0.0;
-    f32 resample_prev_l = 0.0f;
-    f32 resample_prev_r = 0.0f;
-    bool started = false;
-    bool has_tick = false;
-    std::chrono::steady_clock::time_point last_tick{};
-};
-
-void PumpPendingAudioOut(AudioOutQueueState& q, HorizonServices& services) {
-    if (q.pending.empty()) return;
-    const u32 avail_write = services.AudioRing().AvailableWriteFrames();
-    const u32 budget = std::min<u32>(static_cast<u32>(std::max(0.0, q.credit_frames)), avail_write);
-    if (budget == 0) return;
-
-    bool released_any = false;
-    u32 pushed_total = 0;
-    while (!q.pending.empty() && pushed_total < budget) {
-        auto& front = q.pending.front();
-        if (front.frames == 0 || front.pcm.empty()) {
-            q.released_tags.push_back(front.tag);
-            q.pending.erase(q.pending.begin());
-            released_any = true;
-            continue;
-        }
-        const u32 rem = front.frames - front.pushed_frames;
-        const u32 take = std::min(rem, budget - pushed_total);
-        PushStereoResampled48k(
-            services.AudioRing(),
-            front.pcm.data() + static_cast<std::size_t>(front.pushed_frames) * 2u,
-            take,
-            q.sample_rate,
-            q.resample_phase,
-            q.resample_prev_l,
-            q.resample_prev_r);
-        front.pushed_frames += take;
-        pushed_total += take;
-        q.played_frames += take;
-        if (front.pushed_frames >= front.frames) {
-            q.released_tags.push_back(front.tag);
-            q.pending.erase(q.pending.begin());
-            released_any = true;
-        }
-    }
-    q.credit_frames = std::max(0.0, q.credit_frames - static_cast<f64>(pushed_total));
-    if (released_any && q.release_event.writable) {
-        q.release_event.writable->Signal();
-    }
-}
-
 class AudioOutService final : public IService {
 public:
-    AudioOutService(HorizonServices& services, u32 sample_rate, u32 channels)
+    AudioOutService(HorizonServices& services,
+                    std::shared_ptr<AudioSessionMixer> mixer,
+                    u32 sample_rate,
+                    u32 channels)
         : services_(services),
+          mixer_(std::move(mixer)),
           sample_rate_(sample_rate ? sample_rate : 48000),
           channels_(channels ? channels : 2),
           queue_(std::make_shared<AudioOutQueueState>()) {
         queue_->release_event = KEventPair::Create(false);
         queue_->sample_rate = sample_rate_;
         services_.AudioRing().SetSampleRate(kOutputSampleRate);
-        std::weak_ptr<AudioOutQueueState> weak_q = queue_;
-        HorizonServices* svc_ptr = &services_;
-        services_.AddVsyncHook([weak_q, svc_ptr]() {
-            auto q = weak_q.lock();
-            if (!q || !q->started) return;
-            const auto now = std::chrono::steady_clock::now();
-            f64 dt_sec = 1.0 / 60.0;
-            if (q->has_tick) {
-                dt_sec = std::chrono::duration<f64>(now - q->last_tick).count();
-                dt_sec = std::clamp(dt_sec, 0.0, 0.08);
-            }
-            q->last_tick = now;
-            q->has_tick = true;
-
-            const u32 total_buffered = svc_ptr->TotalBufferedAudioFrames();
-            if (total_buffered >= kMaxBufferedFrames) {
-                q->credit_frames = 0.0;
-                return;
-            }
-
-            const f64 max_credit = static_cast<f64>(q->sample_rate) * 0.12;
-            if (q->pending.empty()) {
-                q->credit_frames = std::min(q->credit_frames, 3600.0);
-                return;
-            }
-
-            f64 add = dt_sec * static_cast<f64>(q->sample_rate);
-            if (total_buffered < kTargetBufferedFrames) {
-                const f64 deficit = static_cast<f64>(kTargetBufferedFrames - total_buffered);
-                const f64 scale = static_cast<f64>(q->sample_rate) / static_cast<f64>(kOutputSampleRate);
-                add += std::min<f64>(1200.0, deficit * 0.5) * scale;
-            }
-            q->credit_frames = std::min(max_credit, q->credit_frames + add);
-            PumpPendingAudioOut(*q, *svc_ptr);
-        });
+        mixer_->RegisterOut(queue_);
     }
 
     const char* Name() const override { return "IAudioOut"; }
@@ -740,15 +905,16 @@ public:
                 return svc_result::kSuccess;
             case 1:  // Start
                 queue_->started = true;
-                queue_->last_tick = std::chrono::steady_clock::now();
-                queue_->has_tick = true;
-                queue_->credit_frames = 2400.0;
-                if (!queue_->pending.empty() && services_.TotalBufferedAudioFrames() < 4800) {
-                    PumpPendingAudioOut(*queue_, services_);
+                queue_->credit_frames = std::min<f64>(
+                    static_cast<f64>(queue_->sample_rate) * 0.05,
+                    std::max(queue_->credit_frames, 800.0));
+                if (!queue_->pending.empty()) {
+                    DrainAudioOutPendingToStaged(*queue_);
                 }
                 return svc_result::kSuccess;
             case 2:  // Stop
                 queue_->started = false;
+                queue_->staged_48k.Clear();
                 if (!queue_->pending.empty()) {
                     for (const auto& b : queue_->pending) {
                         queue_->released_tags.push_back(b.tag);
@@ -833,12 +999,8 @@ public:
                     }
                 }
                 queue_->pending.push_back(PendingAudioOutBuffer{tag, frames, 0u, std::move(stereo)});
-                if (queue_->started && services_.TotalBufferedAudioFrames() < kTargetBufferedFrames) {
-                    const u32 deficit = kTargetBufferedFrames - services_.TotalBufferedAudioFrames();
-                    if (queue_->credit_frames < 512.0) {
-                        queue_->credit_frames = std::max(queue_->credit_frames, std::min<f64>(1600.0, static_cast<f64>(deficit)));
-                    }
-                    PumpPendingAudioOut(*queue_, services_);
+                if (queue_->started && queue_->credit_frames >= 1.0) {
+                    DrainAudioOutPendingToStaged(*queue_);
                 }
                 return svc_result::kSuccess;
             }
@@ -925,6 +1087,7 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AudioSessionMixer> mixer_;
     u32 sample_rate_ = 48000;
     u32 channels_ = 2;
     f32 volume_ = 1.0f;
@@ -935,7 +1098,8 @@ private:
 
 class AudioOutManagerService final : public IService {
 public:
-    explicit AudioOutManagerService(HorizonServices& services) : services_(services) {}
+    AudioOutManagerService(HorizonServices& services, std::shared_ptr<AudioSessionMixer> mixer)
+        : services_(services), mixer_(std::move(mixer)) {}
     const char* Name() const override { return "audout:u"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -967,7 +1131,7 @@ public:
                 ctx.resp.Push<u32>(ch);
                 ctx.resp.Push<u32>(2);  // PcmInt16
                 ctx.resp.Push<u32>(1);  // Stopped
-                return ctx.PushInterface(std::make_shared<AudioOutService>(services_, sr, ch));
+                return ctx.PushInterface(std::make_shared<AudioOutService>(services_, mixer_, sr, ch));
             }
             default:
                 return svc_result::kSuccess;
@@ -976,6 +1140,7 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AudioSessionMixer> mixer_;
 };
 
 // ============================================================================
@@ -983,7 +1148,8 @@ private:
 // ============================================================================
 class AudioRendererManagerService final : public IService {
 public:
-    explicit AudioRendererManagerService(HorizonServices& services) : services_(services) {}
+    AudioRendererManagerService(HorizonServices& services, std::shared_ptr<AudioSessionMixer> mixer)
+        : services_(services), mixer_(std::move(mixer)) {}
     const char* Name() const override { return "audren:u"; }
 
     Result HandleCommand(IpcContext& ctx) override {
@@ -995,7 +1161,7 @@ public:
                 if (copy_sz > 0) {
                     std::memcpy(&cfg, ctx.req.raw_data.data(), copy_sz);
                 }
-                return ctx.PushInterface(std::make_shared<AudioRendererService>(services_, cfg));
+                return ctx.PushInterface(std::make_shared<AudioRendererService>(services_, mixer_, cfg));
             }
             case 1: {  // GetAudioRendererWorkBufferSize -> i64
                 AudioRendererConfigRaw cfg{};
@@ -1021,16 +1187,22 @@ public:
 
 private:
     HorizonServices& services_;
+    std::shared_ptr<AudioSessionMixer> mixer_;
 };
 
 }  // namespace
 
 void RegisterAudrenServices(HorizonKernel& kernel, HorizonServices& services) {
-    kernel.RegisterService("audren:u", [&services]() {
-        return std::make_shared<AudioRendererManagerService>(services);
+    auto mixer = std::make_shared<AudioSessionMixer>();
+    HorizonServices* svc_ptr = &services;
+    services.AddVsyncHook([mixer, svc_ptr]() {
+        mixer->Tick(*svc_ptr);
     });
-    kernel.RegisterService("audout:u", [&services]() {
-        return std::make_shared<AudioOutManagerService>(services);
+    kernel.RegisterService("audren:u", [&services, mixer]() {
+        return std::make_shared<AudioRendererManagerService>(services, mixer);
+    });
+    kernel.RegisterService("audout:u", [&services, mixer]() {
+        return std::make_shared<AudioOutManagerService>(services, mixer);
     });
 }
 
