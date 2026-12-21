@@ -4924,6 +4924,51 @@ export class EmulatorHost {
     }
   }
 
+  #getSlotRootId(slot: GuestProcessSlot | null): 'game' | 'qlaunch' | null {
+    let cur: GuestProcessSlot | null = slot;
+    for (let depth = 0; depth < 5 && cur; depth += 1) {
+      if (cur.id === 'game' || cur.id === 'qlaunch') {
+        return cur.id;
+      }
+      if (!cur.callerSlotId) {
+        return null;
+      }
+      cur = this.#slots.get(cur.callerSlotId) ?? null;
+    }
+    return null;
+  }
+
+  #getApplicationSubtreeLeaf(): GuestProcessSlot | null {
+    const sub = this.#slots.get('subapplet');
+    if (sub && !sub.stopRequested && !sub.exited && this.#getSlotRootId(sub) === 'game') {
+      return sub;
+    }
+    const app = this.#slots.get('applet');
+    if (app && !app.stopRequested && !app.exited && this.#getSlotRootId(app) === 'game') {
+      return app;
+    }
+    const game = this.#slots.get('game');
+    if (game && !game.stopRequested && !game.exited) {
+      return game;
+    }
+    return null;
+  }
+
+  #suspendApplicationSubtree(): void {
+    for (const id of ['subapplet', 'applet', 'game'] as const) {
+      const s = this.#slots.get(id);
+      if (!s || s.stopRequested || s.exited) continue;
+      if (id !== 'game' && this.#getSlotRootId(s) !== 'game') continue;
+      s.emu._wasmnx_emu_set_focus_state?.(s.isApplication ? 3 : 2);
+      const suspendMask = s.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
+      if (!s.isApplication || (suspendMask & 2) !== 0) {
+        this.#suspendSlot(s, true);
+      } else {
+        s.emu._wasmnx_emu_push_applet_message?.(15);
+      }
+    }
+  }
+
   #switchForegroundSlot(targetId: ProcessSlotId, fromAmEvent = false): void {
     const target = this.#slots.get(targetId);
     if (!target || target.stopRequested || target.exited) return;
@@ -4934,18 +4979,51 @@ export class EmulatorHost {
           this.#pushCaptureImagesToSlot(target);
         }
       });
-      prev.emu._wasmnx_emu_set_focus_state?.(prev.isApplication ? 3 : 2);
-      const prevSuspendMask = prev.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
-      if (!prev.isApplication || (prevSuspendMask & 2) !== 0) {
-        this.#suspendSlot(prev, true);
+      if (targetId === 'qlaunch' && this.#getSlotRootId(prev) === 'game') {
+        this.#suspendApplicationSubtree();
       } else {
-        prev.emu._wasmnx_emu_push_applet_message?.(15);
+        prev.emu._wasmnx_emu_set_focus_state?.(prev.isApplication ? 3 : 2);
+        const prevSuspendMask = prev.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
+        if (!prev.isApplication || (prevSuspendMask & 2) !== 0) {
+          this.#suspendSlot(prev, true);
+        } else {
+          prev.emu._wasmnx_emu_push_applet_message?.(15);
+        }
       }
     }
-    this.#partialAppletSlotId = null;
-    this.#gpu?.setPartialSlot(null, false);
+
+    const isLibApplet = targetId === 'applet' || targetId === 'subapplet';
+    const isPartialMode =
+      isLibApplet && (target.libraryAppletMode === 1 || target.libraryAppletMode === 3);
+    const caller = target.callerSlotId ? (this.#slots.get(target.callerSlotId) ?? null) : null;
+    let restorePartialUnderlay = false;
+    if (
+      isLibApplet &&
+      caller &&
+      caller.isApplication &&
+      !caller.stopRequested &&
+      !caller.exited
+    ) {
+      const callerSuspendMask = caller.emu._wasmnx_emu_focus_suspend_mask?.() ?? 2;
+      const shouldSuspendCaller =
+        target.suspendCallerOutOfFocus || (callerSuspendMask & 1) !== 0;
+      caller.emu._wasmnx_emu_set_focus_state?.(2);
+      if (!shouldSuspendCaller) {
+        this.#resumeSlot(caller, caller.suspended ? [1, 15] : [15]);
+        restorePartialUnderlay = isPartialMode;
+      }
+    }
+
     this.#foregroundSlotId = targetId;
-    this.#gpu?.setForegroundSlot(targetId);
+    if (restorePartialUnderlay && caller) {
+      this.#partialAppletSlotId = targetId;
+      this.#gpu?.setForegroundSlot(caller.id);
+      this.#gpu?.setPartialSlot(targetId, true);
+    } else {
+      this.#partialAppletSlotId = null;
+      this.#gpu?.setPartialSlot(null, false);
+      this.#gpu?.setForegroundSlot(targetId);
+    }
     this.#gpu?.compositeNow();
     target.emu._wasmnx_emu_set_focus_state?.(1);
     this.#pushCaptureImagesToSlot(target);
@@ -5218,11 +5296,42 @@ export class EmulatorHost {
     if (this.#foregroundSlotId === 'applet' || this.#foregroundSlotId === 'subapplet') {
       const app = this.#slots.get(this.#foregroundSlotId);
       if (app) {
+        const rootId = this.#getSlotRootId(app);
+        // Horizon AM two-subtree lifecycle: when a game's child library applet (e.g. swkbd) is in
+        // foreground, HOME switches to Home Menu (qlaunch) and preserves the child applet on top
+        // of the suspended game instead of cancelling it back into the game.
+        if (rootId === 'game' && app.programId !== STARTER_PROGRAM_ID) {
+          const ql = this.#slots.get('qlaunch');
+          if (ql && !ql.stopRequested && !ql.exited) {
+            const prevFgId = this.#foregroundSlotId;
+            app.emu._wasmnx_emu_push_applet_message?.(20);
+            this.#resumeSlot(ql, [20]);
+            this.#scheduleTimeout(() => {
+              if (
+                this.#foregroundSlotId === prevFgId &&
+                this.#slots.get('qlaunch') === ql &&
+                !ql.stopRequested &&
+                !ql.exited
+              ) {
+                this.#switchForegroundSlot('qlaunch', false);
+              }
+            }, 650);
+            return;
+          }
+          if (this.#firmwareZipBytes && this.#prodKeysText) {
+            this.#suspendApplicationSubtree();
+            void this.bootFirmwareApplet(HOME_MENU_PROGRAM_ID, 'Home Menu', {
+              keepExistingSlots: true,
+            });
+            return;
+          }
+        }
+
         app.emu._wasmnx_emu_push_applet_message?.(20);
         this.#scheduleSlotPump(app);
-        // For non-starter library applets (or starter once OOBE sets initialLaunchFlags bit 0,
-        // which starter writes in response to this HOME press on SceneEndHome), fall back cleanly
-        // to exiting the applet if it does not invoke ISelfController::Exit within 900ms.
+        // For qlaunch-owned or standalone library applets (or starter once OOBE sets
+        // initialLaunchFlags bit 0), fall back cleanly to exiting if it does not invoke
+        // ISelfController::Exit within 900ms.
         const targetSlotId = app.id;
         this.#scheduleTimeout(() => {
           const live = this.#slots.get(targetSlotId);
@@ -5310,6 +5419,13 @@ export class EmulatorHost {
     if (ov && !ov.stopRequested && !ov.exited) {
       ov.emu._wasmnx_emu_set_logo_assets?.(0n, 0n, 0, 0n, 0);
       ov.emu._wasmnx_emu_set_application_running?.(0n, 0);
+    }
+    // Terminate any child library applets belonging to the Application subtree first.
+    for (const childId of ['subapplet', 'applet'] as const) {
+      const child = this.#slots.get(childId);
+      if (child && this.#getSlotRootId(child) === 'game') {
+        this.#destroySlot(childId);
+      }
     }
     this.#destroySlot('game');
     const ql = this.#slots.get('qlaunch');
@@ -5874,6 +5990,12 @@ export class EmulatorHost {
               if (manifest.browserCoreDll) wanted.add(manifest.browserCoreDll);
               for (const webDataId of ['0100000000000803', '0100000000000804']) {
                 const sd = manifest.sysdata[webDataId];
+                if (sd?.entry) wanted.add(sd.entry);
+              }
+            } else if (pidHex === '0100000000001008') {
+              // swkbd mounts both /Iwnn/ IME dictionaries (0805 ~17.3 MiB, 0808 ~18.7 MiB).
+              for (const dictId of ['0100000000000805', '0100000000000808']) {
+                const sd = manifest.sysdata[dictId];
                 if (sd?.entry) wanted.add(sd.entry);
               }
             } else {
@@ -7413,10 +7535,15 @@ export class EmulatorHost {
         if (ev === 0) break;
         if (ev === 1 && this.#slots.has('qlaunch') && this.#foregroundSlotId !== 'qlaunch') {
           this.#switchForegroundSlot('qlaunch', true);
-        } else if (ev === 2 && this.#slots.has('game') && this.#foregroundSlotId !== 'game') {
-          this.#switchForegroundSlot('game', true);
+        } else if (ev === 2) {
+          const appLeaf = this.#getApplicationSubtreeLeaf();
+          if (appLeaf && this.#foregroundSlotId !== appLeaf.id) {
+            this.#switchForegroundSlot(appLeaf.id, true);
+          }
         } else if (ev === 3 && this.#slots.has('game')) {
           this.closeRunningGame();
+        } else if (ev === 4 && (slot.id === 'subapplet' || slot.id === 'applet')) {
+          this.#completeLibraryAppletExit(slot, 0);
         } else if (ev === 4 && (this.#slots.has('subapplet') || this.#slots.has('applet'))) {
           const app = this.#slots.get('subapplet') ?? this.#slots.get('applet');
           if (app) this.#completeLibraryAppletExit(app, 0);
