@@ -254,6 +254,8 @@ struct NvnCommandBufferHost {
     u32 cmd_pool_id = 0;
     u64 cmd_start = 0, cmd_cur = 0, cmd_end = 0;
     u64 ctrl_start = 0, ctrl_cur = 0, ctrl_end = 0;
+    u64 record_cmd_start = 0;
+    u64 record_ctrl_start = 0;
     VAddr mem_callback = 0;
     VAddr mem_callback_data = 0;
     bool cmd_cb_enabled = false;

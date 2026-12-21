@@ -114,23 +114,30 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_create(uint64_t ram_bytes, uint32_t system_a
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_trampolines = {};
-    g_trampolines_json.clear();
-    g_last_gpu_stream.clear();
+    g_trampolines_json = {};
+    g_last_gpu_stream = {};
+    g_last_log = {};
+    g_audio_scratch = {};
     g_active_video_job = {};
-    g_active_video_job_json.clear();
+    g_active_video_job_json = {};
     g_active_dyn_mod = {};
-    g_active_dyn_mod_json.clear();
-    g_last_applet_out_data.clear();
+    g_active_dyn_mod_json = {};
+    g_active_gpu_readback_json = {};
+    g_last_applet_out_data = {};
+    g_last_applet_interactive_out_data = {};
+    g_last_caller_interactive_in_data = {};
     g_pending_applet_req = {};
-    g_pending_completion_out_data.clear();
-    g_extracted_applet_nsos.clear();
-    g_firmware_applets_json.clear();
-    g_firmware_display_title.clear();
-    g_firmware_display_version.clear();
-    g_last_sysdata_romfs.clear();
-    g_last_savedata_archive.clear();
-    g_last_settings_json.clear();
-    g_last_exception.clear();
+    g_pending_completion_out_data = {};
+    g_extracted_applet_nsos = {};
+    g_firmware_applets_json = {};
+    g_firmware_display_title = {};
+    g_firmware_display_version = {};
+    g_last_sysdata_romfs = {};
+    g_last_savedata_archive = {};
+    g_extracted_meta = {};
+    g_extracted_meta_json = {};
+    g_last_settings_json = {};
+    g_last_exception = {};
     g_emu.reset();
 }
 

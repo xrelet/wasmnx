@@ -942,7 +942,8 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
 
     const u32 pool_id = pool != 0 ? mem.Read<u32>(pool + nvn_off::kPoolHostId) : 0;
     const u64 gpu_addr = pool != 0 ? (mem.Read<u64>(pool + nvn_off::kPoolGpuAddr) + offset) : 0;
-    const VAddr cpu_va = pool != 0 ? (mem.Read<u64>(pool + nvn_off::kPoolStorage) + offset) : 0;
+    const VAddr pool_storage = pool != 0 ? mem.Read<u64>(pool + nvn_off::kPoolStorage) : 0;
+    const VAddr cpu_va = pool_storage != 0 ? (pool_storage + offset) : 0;
     const PAddr ram_off = cpu_va != 0 ? mem.Translate(cpu_va) : 0;
 
     const u32 tex_id = next_tex_id_++;
@@ -2077,6 +2078,7 @@ void NvnRuntime::CommandBufferAddCommandMemory(const GuestMemCallbacks& mem, VAd
         cb->cmd_start = offset;
         cb->cmd_cur = offset;
         cb->cmd_end = offset + size;
+        cb->record_cmd_start = offset;
     }
 }
 
@@ -2086,6 +2088,7 @@ void NvnRuntime::CommandBufferAddControlMemory(const GuestMemCallbacks& mem, VAd
         cb->ctrl_start = memory;
         cb->ctrl_cur = memory;
         cb->ctrl_end = memory + size;
+        cb->record_ctrl_start = memory;
     }
 }
 
@@ -2101,6 +2104,8 @@ void NvnRuntime::CommandBufferBeginRecording(const GuestMemCallbacks& mem, VAddr
         cb->recording = true;
         cb->copy_row_stride = 0;
         cb->copy_image_stride = 0;
+        cb->record_cmd_start = cb->cmd_cur;
+        cb->record_ctrl_start = cb->ctrl_cur;
         cb->active_list = std::make_shared<NvnCommandList>();
     }
 }
@@ -2110,11 +2115,26 @@ u64 NvnRuntime::CommandBufferEndRecording(const GuestMemCallbacks& mem, VAddr cm
     if (!cb || !cb->recording || !cb->active_list) return 0;
     const u64 handle = next_cmd_handle_++;
     auto list = std::move(cb->active_list);
+
+    // Advance command & control cursors by aligned non-zero amounts so games that linearly
+    // sub-allocate display lists using GetCommandMemoryUsed / GetControlMemoryUsed (e.g. agl / nn::gfx)
+    // advance their arena cursors into disjoint ranges instead of overwriting earlier lists.
+    const u64 cmd_free = (cb->cmd_end > cb->cmd_cur) ? (cb->cmd_end - cb->cmd_cur) : 0ULL;
+    const u64 cmd_want = std::max<u64>(
+        4ULL, std::min<u64>((static_cast<u64>(list->commands.size()) * 4ULL + 3ULL) & ~3ULL, 64ULL));
+    const u64 cmd_used = (cmd_free >= cmd_want) ? cmd_want : (cmd_free & ~3ULL);
+    const u64 cmd_advance = (cmd_used > 0ULL) ? cmd_used : cmd_free;
+    cb->cmd_cur += cmd_advance;
+
+    const u64 ctrl_free = (cb->ctrl_end > cb->ctrl_cur) ? (cb->ctrl_end - cb->ctrl_cur) : 0ULL;
+    const u64 ctrl_advance = (ctrl_free >= 16ULL) ? 16ULL : ((ctrl_free >= 8ULL) ? 8ULL : ctrl_free);
+    cb->ctrl_cur += ctrl_advance;
+
     list->cmd_pool_id = cb->cmd_pool_id;
-    list->cmd_start = cb->cmd_start;
-    list->cmd_end = cb->cmd_end;
-    list->ctrl_start = cb->ctrl_start;
-    list->ctrl_end = cb->ctrl_end;
+    list->cmd_start = cb->record_cmd_start;
+    list->cmd_end = cb->cmd_cur;
+    list->ctrl_start = cb->record_ctrl_start;
+    list->ctrl_end = cb->ctrl_cur;
     list->last_used_seq = ++recorded_list_lru_seq_;
     list->approx_bytes = EstimateCommandListBytes(*list);
     if (list->cmd_pool_id != 0 && list->cmd_end > list->cmd_start) {
@@ -2988,8 +3008,18 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
                 continue;
             }
             VAddr tex_cpu_va = 0;
-            if (auto pit = pools_.find(tex.pool_id); pit != pools_.end() && pit->second.cpu_va != 0) {
-                tex_cpu_va = pit->second.cpu_va + tex.pool_offset;
+            bool pool_is_virtual = false;
+            if (auto pit = pools_.find(tex.pool_id); pit != pools_.end()) {
+                pool_is_virtual = pit->second.is_virtual;
+                if (!pool_is_virtual && pit->second.cpu_va != 0) {
+                    tex_cpu_va = pit->second.cpu_va + tex.pool_offset;
+                }
+            }
+            if (pool_is_virtual || (tex_cpu_va == 0 && tex.guest_ram_offset == 0)) {
+                tex.dirty_upload = false;
+                tex.initial_pool_upload = false;
+                tex.dirty_from_uncached_bind = false;
+                continue;
             }
             // Deduplicate unchanged CPU-uncached texture re-uploads BEFORE staging/uploading
             // (e.g. qlaunch 6 MiB font atlas bound every draw in a CPU_UNCACHED pool).

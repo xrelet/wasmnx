@@ -1669,6 +1669,105 @@ void TestNvnCommandListReclamation() {
     // Frame 4: restore pattern A in [0..256) -> MUST upload (1 upload, not stale hit!)
     mem.WriteBytes(ubo_cpu, pat_a.data(), pat_a.size());
     EXPECT_EQ(submit_bind(256), 1u);
+
+    // Verify linear sub-allocation across a shared command/control arena (agl / nn::gfx pattern):
+    // each Begin/End advances Get*MemoryUsed() > 0 and stores only the actually used slice,
+    // so subsequent AddCommandMemory(cursor, remaining) calls do NOT erase earlier display lists.
+    const u64 arena_cmd_size = 0x10000;
+    const u64 arena_ctrl_size = 0x4000;
+    const VAddr arena_ctrl_base = kRamBase + 0x300000ULL;
+    u64 cmd_cursor = 0x40000;
+    u64 ctrl_cursor = 0;
+    std::vector<u64> linear_handles;
+    for (u32 i = 0; i < 20; ++i) {
+        const u64 cmd_rem = arena_cmd_size - (cmd_cursor - 0x40000);
+        const u64 ctrl_rem = arena_ctrl_size - ctrl_cursor;
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, cmd_cursor, cmd_rem);
+        rt.CommandBufferAddControlMemory(mem, cb, arena_ctrl_base + ctrl_cursor, ctrl_rem);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferBindUniformBuffer(mem, cb, kNvnStageVertex, 0, ubo_gpu, 256);
+        rt.CommandBufferDrawArrays(mem, cb, 4 /* TRIANGLES */, 0, 3, 0, 1);
+        const u64 h = rt.CommandBufferEndRecording(mem, cb);
+        EXPECT_TRUE(h != 0);
+        const u64 used_cmd = rt.CommandBufferGetCommandMemoryUsed(mem, cb);
+        const u64 used_ctrl = rt.CommandBufferGetControlMemoryUsed(mem, cb);
+        EXPECT_TRUE(used_cmd >= 4 && (used_cmd % 4) == 0);
+        EXPECT_TRUE(used_ctrl >= 8 && (used_ctrl % 8) == 0);
+        cmd_cursor += used_cmd;
+        ctrl_cursor += used_ctrl;
+        linear_handles.push_back(h);
+    }
+    EXPECT_TRUE(rt.RecordedCommandListCount() >= 20);
+
+    // Submit all 20 sub-allocated display lists and verify every draw survives & executes!
+    rt.DrainCommands();
+    const VAddr multi_sub_arr = kRamBase + 0xD000;
+    for (size_t i = 0; i < linear_handles.size(); ++i) {
+        mem.Write<u64>(multi_sub_arr + i * 8, linear_handles[i]);
+    }
+    rt.QueueSubmitCommands(mem, q, static_cast<i32>(linear_handles.size()), multi_sub_arr);
+    {
+        const auto stream = rt.DrainCommands();
+        u32 draw_count = 0;
+        size_t off = sizeof(GpuCmdStreamHeader);
+        while (off + sizeof(GpuCmdHeader) <= stream.size()) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::DrawArrays) ++draw_count;
+            off += hdr.byte_size;
+        }
+        EXPECT_EQ(draw_count, 20u);
+    }
+
+    // Ring wraparound back to arena base must reclaim all 20 lists cleanly
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x40000, arena_cmd_size);
+    rt.CommandBufferAddControlMemory(mem, cb, arena_ctrl_base, arena_ctrl_size);
+    EXPECT_TRUE(rt.RecordedCommandListCount() <= 4);
+
+    // Verify virtual memory pool textures (storage=0, non-zero offset) NEVER emit UploadTexture from 0x0
+    const VAddr vpool_b = kRamBase + 0xE000;
+    const VAddr vpool = kRamBase + 0xE100;
+    rt.MemoryPoolBuilderSetDefaults(mem, vpool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, vpool_b, dev);
+    rt.MemoryPoolBuilderSetFlags(mem, vpool_b, kNvnPoolVirtual | kNvnPoolCpuNoAccess | kNvnPoolGpuCached);
+    rt.MemoryPoolBuilderSetStorage(mem, vpool_b, 0, 0x1000000);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, vpool, vpool_b), 1);
+
+    const VAddr vtex_b = kRamBase + 0xE200;
+    const VAddr vtex = kRamBase + 0xE300;
+    rt.TextureBuilderSetDefaults(mem, vtex_b);
+    rt.TextureBuilderSetDevice(mem, vtex_b, dev);
+    rt.TextureBuilderSetTarget(mem, vtex_b, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, vtex_b, 1280, 720);
+    rt.TextureBuilderSetFormat(mem, vtex_b, 53 /* RGBA8 */);
+    rt.TextureBuilderSetStorage(mem, vtex_b, vpool, 0x400000);
+    EXPECT_EQ(rt.TextureInitialize(mem, vtex, vtex_b), 1);
+
+    rt.DrainCommands();
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, frame_ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    const VAddr vtex_arr = kRamBase + 0xE400;
+    mem.Write<u64>(vtex_arr, vtex);
+    rt.CommandBufferSetRenderTargets(mem, cb, 1, vtex_arr, 0, 0, 0);
+    const u64 vh = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, vh);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+    rt.DeviceFinalizeCommandHandle(vh);
+    {
+        const auto stream = rt.DrainCommands();
+        u32 tex_uploads = 0;
+        size_t off = sizeof(GpuCmdStreamHeader);
+        while (off + sizeof(GpuCmdHeader) <= stream.size()) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::UploadTexture) ++tex_uploads;
+            off += hdr.byte_size;
+        }
+        EXPECT_EQ(tex_uploads, 0u);
+    }
 }
 
 }  // namespace
