@@ -367,10 +367,32 @@ public:
         return writer_->Drain();
     }
     void OnCommandsDrained() {
-        overflow_staging_drained_.clear();
-        overflow_staging_drained_.swap(overflow_staging_pending_);
-        overflow_slab_cursor_ = 0;
-        upload_staging_cursor_ = 0;
+        const u32 prev_bank = active_staging_bank_ ^ 1u;
+        staging_bank_in_use_[prev_bank] = false;
+        OnCommandsDrainedBank(active_staging_bank_);
+    }
+    void OnCommandsDrainedBank(u32& out_bank) {
+        out_bank = active_staging_bank_;
+        staging_bank_in_use_[out_bank] = true;
+        const u32 next_bank = out_bank ^ 1u;
+        if (!staging_bank_in_use_[next_bank]) {
+            active_staging_bank_ = next_bank;
+            upload_staging_cursor_[next_bank] = 0;
+            overflow_staging_[next_bank].clear();
+            overflow_slab_cursor_[next_bank] = 0;
+        }
+    }
+    void CompleteDrain(u32 bank) {
+        if (bank >= 2u) return;
+        staging_bank_in_use_[bank] = false;
+        if (bank != active_staging_bank_) {
+            overflow_staging_[bank].clear();
+            overflow_slab_cursor_[bank] = 0;
+            upload_staging_cursor_[bank] = 0;
+            if (staging_bank_in_use_[active_staging_bank_]) {
+                active_staging_bank_ = bank;
+            }
+        }
     }
 
     // Configure an upload staging ring buffer in host linear memory (WASM64 compatible)
@@ -810,12 +832,13 @@ private:
 
     u8* AllocUploadStaging(size_t size);
 
-    // Staging & scratch arenas
-    std::vector<u8> upload_staging_;
-    size_t upload_staging_cursor_ = 0;
-    std::vector<std::vector<u8>> overflow_staging_pending_;
-    std::vector<std::vector<u8>> overflow_staging_drained_;
-    size_t overflow_slab_cursor_ = 0;
+    // Staging & scratch arenas (double-buffered for concurrent multi-core recording + GPU drain)
+    u32 active_staging_bank_ = 0;
+    std::array<bool, 2> staging_bank_in_use_{false, false};
+    std::array<std::vector<u8>, 2> upload_staging_;
+    std::array<size_t, 2> upload_staging_cursor_{0, 0};
+    std::array<std::vector<std::vector<u8>>, 2> overflow_staging_;
+    std::array<size_t, 2> overflow_slab_cursor_{0, 0};
     VAddr guest_scratch_base_ = 0;
     size_t guest_scratch_size_ = 0;
     size_t guest_scratch_cursor_ = 0;

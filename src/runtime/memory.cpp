@@ -120,7 +120,7 @@ void GuestMemory::SetPteMirror(PteMirrorFn fn, void* user, u64 ram_base_bias) {
             for (u64 i = 0; i < pages; ++i) {
                 const u64 idx = (base >> abi::kPageShift) + i;
                 if (idx >= pt_entries_) break;
-                const u64 e = pt_[idx];
+                const u64 e = __atomic_load_n(&pt_[idx], __ATOMIC_ACQUIRE);
                 if (e != 0) {
                     const u64 biased = ((pte_ram_bias_ + (e & abi::kPteAddrMask)) & abi::kPteAddrMask) |
                                        (e & abi::kPageMask);
@@ -135,7 +135,7 @@ void GuestMemory::SetPte(VAddr page_va, PAddr pa, MemoryPermission perm, bool va
     u64 idx = page_va >> abi::kPageShift;
     if (idx >= pt_entries_) return;
     u64 entry = (pa & abi::kPteAddrMask) | PermToPteBits(perm) | (valid ? abi::kPteValid : 0ULL);
-    pt_[idx] = entry;
+    __atomic_store_n(&pt_[idx], entry, __ATOMIC_RELEASE);
     if (pte_mirror_fn_) {
         const u64 biased = ((pte_ram_bias_ + (pa & abi::kPteAddrMask)) & abi::kPteAddrMask) |
                            (entry & abi::kPageMask);
@@ -151,7 +151,7 @@ void GuestMemory::SetDemandZeroPte(VAddr page_va, MemoryPermission logical_perm)
     const bool valid = (logical_perm != MemoryPermission::None);
     u64 entry = (zero_page_pa_ & abi::kPteAddrMask) | PermToPteBits(hw_perm) |
                 (valid ? abi::kPteValid : 0ULL) | kPteDemandZero;
-    pt_[idx] = entry;
+    __atomic_store_n(&pt_[idx], entry, __ATOMIC_RELEASE);
     if (pte_mirror_fn_) {
         const u64 biased = ((pte_ram_bias_ + (zero_page_pa_ & abi::kPteAddrMask)) & abi::kPteAddrMask) |
                            (entry & abi::kPageMask);
@@ -163,7 +163,7 @@ bool GuestMemory::MaterializeDemandZeroLocked(VAddr page_va) {
     page_va &= ~abi::kPageMask;
     const u64 idx = page_va >> abi::kPageShift;
     if (idx >= pt_entries_) return false;
-    const u64 pte = pt_[idx];
+    const u64 pte = __atomic_load_n(&pt_[idx], __ATOMIC_ACQUIRE);
     if ((pte & kPteDemandZero) == 0) {
         return true;
     }
@@ -209,7 +209,7 @@ Result GuestMemory::MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState sta
 void GuestMemory::ClearPte(VAddr page_va) {
     u64 idx = page_va >> abi::kPageShift;
     if (idx < pt_entries_) {
-        pt_[idx] = 0;
+        __atomic_store_n(&pt_[idx], u64{0}, __ATOMIC_RELEASE);
         if (pte_mirror_fn_) {
             pte_mirror_fn_(pte_mirror_user_, idx, 0);
         }
@@ -219,7 +219,7 @@ void GuestMemory::ClearPte(VAddr page_va) {
 u64 GuestMemory::ReadPte(VAddr va) const {
     u64 idx = va >> abi::kPageShift;
     if (idx >= pt_entries_) return 0;
-    return pt_[idx];
+    return __atomic_load_n(&pt_[idx], __ATOMIC_ACQUIRE);
 }
 
 Result GuestMemory::AllocatePhysicalPages(u64 page_count, std::vector<PAddr>& out_pages) {
@@ -1073,12 +1073,80 @@ Result GuestMemory::FindFreeRange(VAddr region_base, u64 region_size, u64 size, 
 
 bool GuestMemory::Translate(VAddr va, PAddr& out_pa, u64 required_pte_bits) const {
     if (va >= abi::kVaSize) return false;
-    u64 pte = pt_[va >> abi::kPageShift];
+    u64 pte = __atomic_load_n(&pt_[va >> abi::kPageShift], __ATOMIC_ACQUIRE);
     if ((pte & required_pte_bits) != required_pte_bits) return false;
     PAddr pa = (pte & abi::kPteAddrMask) | (va & abi::kPageMask);
     if (pa >= ram_size_) return false;
     out_pa = pa;
     return true;
+}
+
+bool GuestMemory::TranslateWritable(VAddr va, PAddr& out_pa) {
+    if (Translate(va, out_pa, abi::kPteValid | abi::kPteWrite)) {
+        return true;
+    }
+    if (va < abi::kVaSize && (ReadPte(va) & kPteDemandZero) != 0) {
+        std::lock_guard lock(mutex_);
+        if (MaterializeDemandZeroLocked(va) &&
+            Translate(va, out_pa, abi::kPteValid | abi::kPteWrite)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GuestMemory::AtomicLoadU32(VAddr va, u32& out) const {
+    if ((va & 3ULL) != 0) {
+        return ReadBytes(va, &out, sizeof(u32));
+    }
+    PAddr pa = 0;
+    if (!Translate(va, pa, abi::kPteValid | abi::kPteRead)) {
+        return false;
+    }
+    if (pa + sizeof(u32) > ram_size_) return false;
+    out = __atomic_load_n(reinterpret_cast<const u32*>(ram_ + pa), __ATOMIC_ACQUIRE);
+    return true;
+}
+
+bool GuestMemory::AtomicStoreU32(VAddr va, u32 val) {
+    if ((va & 3ULL) != 0) {
+        return WriteBytes(va, &val, sizeof(u32));
+    }
+    PAddr pa = 0;
+    if (!TranslateWritable(va, pa) || pa + sizeof(u32) > ram_size_) {
+        return false;
+    }
+    __atomic_store_n(reinterpret_cast<u32*>(ram_ + pa), val, __ATOMIC_RELEASE);
+    global_write_epoch_.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool GuestMemory::AtomicCasU32(VAddr va, u32& expected, u32 desired) {
+    if ((va & 3ULL) != 0) {
+        std::lock_guard lock(excl_stripes_[(va >> 6) & kExclStripeMask]);
+        u32 cur = 0;
+        if (!ReadBytes(va, &cur, sizeof(u32))) return false;
+        if (cur != expected) {
+            expected = cur;
+            return false;
+        }
+        return WriteBytes(va, &desired, sizeof(u32));
+    }
+    PAddr pa = 0;
+    if (!TranslateWritable(va, pa) || pa + sizeof(u32) > ram_size_) {
+        return false;
+    }
+    const bool ok = __atomic_compare_exchange_n(
+        reinterpret_cast<u32*>(ram_ + pa),
+        &expected,
+        desired,
+        /*weak=*/false,
+        __ATOMIC_ACQ_REL,
+        __ATOMIC_ACQUIRE);
+    if (ok) {
+        global_write_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    return ok;
 }
 
 bool GuestMemory::ReadBytes(VAddr va, void* dst, u64 size) const {
@@ -1126,7 +1194,7 @@ bool GuestMemory::WriteBytes(VAddr va, const void* src, u64 size) {
         cur += chunk;
         remaining -= chunk;
     }
-    ++global_write_epoch_;
+    global_write_epoch_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1151,7 +1219,7 @@ bool GuestMemory::ZeroBytes(VAddr va, u64 size) {
         cur += chunk;
         remaining -= chunk;
     }
-    ++global_write_epoch_;
+    global_write_epoch_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1209,9 +1277,35 @@ void GuestMemory::MemWrite128(abi::CpuContext* ctx, VAddr va, U128 val) {
 }
 
 u64 GuestMemory::ExclRead(abi::CpuContext* ctx, VAddr va, u32 size) {
-    std::lock_guard lock(mutex_);
-    u64 val = MemReadSlow(ctx, va, size);
-    if (ctx && ctx->halt_reason == 0) {
+    if (size == 0 || size > 8) {
+        if (ctx) ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+        return 0;
+    }
+    const bool aligned_atomic =
+        (size == 1 || size == 2 || size == 4 || size == 8) &&
+        ((va & static_cast<VAddr>(size - 1u)) == 0);
+
+    u64 val = 0;
+    if (aligned_atomic) {
+        PAddr pa = 0;
+        if (!Translate(va, pa, abi::kPteValid | abi::kPteRead) || pa + size > ram_size_) {
+            if (ctx) ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+            return 0;
+        }
+        switch (size) {
+            case 1: val = __atomic_load_n(reinterpret_cast<const u8*>(ram_ + pa), __ATOMIC_ACQUIRE); break;
+            case 2: val = __atomic_load_n(reinterpret_cast<const u16*>(ram_ + pa), __ATOMIC_ACQUIRE); break;
+            case 4: val = __atomic_load_n(reinterpret_cast<const u32*>(ram_ + pa), __ATOMIC_ACQUIRE); break;
+            case 8: val = __atomic_load_n(reinterpret_cast<const u64*>(ram_ + pa), __ATOMIC_ACQUIRE); break;
+        }
+    } else {
+        std::lock_guard lock(excl_stripes_[(va >> 6) & kExclStripeMask]);
+        if (!ReadBytes(va, &val, size)) {
+            if (ctx) ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+            return 0;
+        }
+    }
+    if (ctx) {
         ctx->exclusive_addr = va;
         ctx->exclusive_val_lo = val;
         ctx->exclusive_val_hi = 0;
@@ -1221,32 +1315,97 @@ u64 GuestMemory::ExclRead(abi::CpuContext* ctx, VAddr va, u32 size) {
 }
 
 u32 GuestMemory::ExclWrite(abi::CpuContext* ctx, VAddr va, u64 val, u32 size) {
-    std::lock_guard lock(mutex_);
     if (!ctx || ctx->exclusive_state == 0 || ctx->exclusive_addr != va) {
         if (ctx) ctx->exclusive_state = 0;
         return 1;  // fail
     }
-    u64 current = 0;
-    if (!ReadBytes(va, &current, size)) {
-        ctx->exclusive_state = 0;
+    const u64 expected_val = ctx->exclusive_val_lo;
+    ctx->exclusive_state = 0;
+
+    if (size == 0 || size > 8) {
         ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
         return 1;
     }
-    ctx->exclusive_state = 0;
-    if (current != ctx->exclusive_val_lo) {
+
+    const bool aligned_atomic =
+        (size == 1 || size == 2 || size == 4 || size == 8) &&
+        ((va & static_cast<VAddr>(size - 1u)) == 0);
+
+    if (aligned_atomic) {
+        PAddr pa = 0;
+        if (!TranslateWritable(va, pa) || pa + size > ram_size_) {
+            ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+            return 1;
+        }
+        bool ok = false;
+        switch (size) {
+            case 1: {
+                u8 exp = static_cast<u8>(expected_val);
+                ok = __atomic_compare_exchange_n(
+                    reinterpret_cast<u8*>(ram_ + pa), &exp, static_cast<u8>(val),
+                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                break;
+            }
+            case 2: {
+                u16 exp = static_cast<u16>(expected_val);
+                ok = __atomic_compare_exchange_n(
+                    reinterpret_cast<u16*>(ram_ + pa), &exp, static_cast<u16>(val),
+                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                break;
+            }
+            case 4: {
+                u32 exp = static_cast<u32>(expected_val);
+                ok = __atomic_compare_exchange_n(
+                    reinterpret_cast<u32*>(ram_ + pa), &exp, static_cast<u32>(val),
+                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                break;
+            }
+            case 8: {
+                u64 exp = expected_val;
+                ok = __atomic_compare_exchange_n(
+                    reinterpret_cast<u64*>(ram_ + pa), &exp, val,
+                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                break;
+            }
+        }
+        if (ok) {
+            global_write_epoch_.fetch_add(1, std::memory_order_release);
+            return 0;  // success (ARM STXR convention: 0 = succeeded)
+        }
+        return 1;  // contended
+    }
+
+    // Unaligned fallback: materialize any demand-zero page(s) before acquiring stripe leaf lock
+    PAddr pa_first = 0;
+    PAddr pa_last = 0;
+    if (!TranslateWritable(va, pa_first) || !TranslateWritable(va + size - 1, pa_last)) {
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+        return 1;
+    }
+    std::lock_guard lock(excl_stripes_[(va >> 6) & kExclStripeMask]);
+    u64 current = 0;
+    if (!ReadBytes(va, &current, size)) {
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+        return 1;
+    }
+    if (current != expected_val) {
         return 1;  // contended
     }
     if (!WriteBytes(va, &val, size)) {
         ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
         return 1;
     }
-    return 0;  // success (ARM STXR convention: 0 = succeeded)
+    return 0;
 }
 
 U128 GuestMemory::ExclRead128(abi::CpuContext* ctx, VAddr va) {
-    std::lock_guard lock(mutex_);
-    U128 val = MemRead128(ctx, va);
-    if (ctx && ctx->halt_reason == 0) {
+    std::lock_guard lock(excl_stripes_[(va >> 6) & kExclStripeMask]);
+    U128 val{};
+    if (!ReadBytes(va, &val, sizeof(val))) {
+        if (ctx) ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+        return {};
+    }
+    if (ctx) {
         ctx->exclusive_addr = va;
         ctx->exclusive_val_lo = val.lo;
         ctx->exclusive_val_hi = val.hi;
@@ -1256,19 +1415,28 @@ U128 GuestMemory::ExclRead128(abi::CpuContext* ctx, VAddr va) {
 }
 
 u32 GuestMemory::ExclWrite128(abi::CpuContext* ctx, VAddr va, u64 lo, u64 hi) {
-    std::lock_guard lock(mutex_);
     if (!ctx || ctx->exclusive_state == 0 || ctx->exclusive_addr != va) {
         if (ctx) ctx->exclusive_state = 0;
         return 1;
     }
-    U128 current{};
-    if (!ReadBytes(va, &current, sizeof(current))) {
-        ctx->exclusive_state = 0;
+    const u64 exp_lo = ctx->exclusive_val_lo;
+    const u64 exp_hi = ctx->exclusive_val_hi;
+    ctx->exclusive_state = 0;
+
+    // Materialize any demand-zero page(s) before taking stripe leaf lock
+    PAddr pa_first = 0;
+    PAddr pa_last = 0;
+    if (!TranslateWritable(va, pa_first) || !TranslateWritable(va + sizeof(U128) - 1, pa_last)) {
         ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
         return 1;
     }
-    ctx->exclusive_state = 0;
-    if (current.lo != ctx->exclusive_val_lo || current.hi != ctx->exclusive_val_hi) {
+    std::lock_guard lock(excl_stripes_[(va >> 6) & kExclStripeMask]);
+    U128 current{};
+    if (!ReadBytes(va, &current, sizeof(current))) {
+        ctx->halt_reason = static_cast<u32>(abi::HaltReason::MemFault);
+        return 1;
+    }
+    if (current.lo != exp_lo || current.hi != exp_hi) {
         return 1;
     }
     U128 next{lo, hi};

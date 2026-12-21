@@ -44,6 +44,8 @@ public:
 
     // Drains the serialized binary GpuCmdStream (starting with GpuCmdStreamHeader).
     std::vector<u8> DrainCommandStream() { return runtime_.DrainCommands(); }
+    std::vector<u8> DrainCommandStreamBank(u32& out_bank) { return runtime_.DrainCommands(out_bank); }
+    void CompleteCommandStreamDrain(u32 bank) { runtime_.CompleteDrain(bank); }
 
 private:
     using HandlerFn = void (*)(NvnDispatcher&, abi::CpuContext&, GuestMemCallbacks&);

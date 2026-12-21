@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -154,14 +157,29 @@ public:
     i32 StepLoadNspStreamed();
 
     bool HasPendingBlobRead() const { return blob_coord_ && blob_coord_->HasPendingRead(); }
+    bool HasPendingBlobReadForThread(u32 thread_id) const {
+        return blob_coord_ && blob_coord_->HasPendingReadForThread(thread_id);
+    }
     u32 BlobPendingId() const { return blob_coord_ ? blob_coord_->Pending().blob_id : 0; }
     u64 BlobPendingOffset() const { return blob_coord_ ? blob_coord_->Pending().offset : 0; }
     u32 BlobPendingSize() const { return blob_coord_ ? blob_coord_->Pending().length : 0; }
+    u32 BlobPendingIdForThread(u32 thread_id) const {
+        return blob_coord_ ? blob_coord_->PendingForThread(thread_id).blob_id : 0;
+    }
+    u64 BlobPendingOffsetForThread(u32 thread_id) const {
+        return blob_coord_ ? blob_coord_->PendingForThread(thread_id).offset : 0;
+    }
+    u32 BlobPendingSizeForThread(u32 thread_id) const {
+        return blob_coord_ ? blob_coord_->PendingForThread(thread_id).length : 0;
+    }
     u8* BlobStagingPtr(u32 size) { return blob_coord_ ? blob_coord_->StagingBuffer(size) : nullptr; }
     bool BlobFeedChunk(u32 blob_id, u64 offset, u32 actual_size) {
         return blob_coord_ && blob_coord_->FeedChunkFromStaging(blob_id, offset, actual_size);
     }
-    bool RetryPendingSvc(abi::CpuContext* ctx) { return kernel_.RetryPendingSvc(ctx); }
+    bool RetryPendingSvc(abi::CpuContext* ctx) {
+        std::lock_guard lock(svc_mutex_);
+        return kernel_.RetryPendingSvc(ctx);
+    }
     std::shared_ptr<runtime::fs::BlobReadCoordinator> BlobCoordinator() const { return blob_coord_; }
 
     // Build tiny WASM64 module containing multi-value trampolines for slot 0 (fallback) +
@@ -185,6 +203,7 @@ public:
 
     // Dynamic NRO module queue (populated by ldr:ro / ro:1 Map/UnmapManualLoadModuleMemory)
     u32 PendingDynamicModuleCount() const;
+    u32 PendingUnloadedModuleCount() const;
     bool PopPendingDynamicModule(runtime::HorizonServices::DynamicNroModuleInfo& out);
     VAddr PopPendingUnloadedModule();
 
@@ -215,13 +234,34 @@ public:
 
     // GPU & Audio drains
     std::vector<u8> DrainGpuCommands() {
+        std::lock_guard lock(nvn_mutex_);
         gles_.OnCommandsDrained();
         return gpu_.DrainCommandStream();
     }
+    std::vector<u8> DrainGpuCommandsBank(u32& out_bank) {
+        std::lock_guard lock(nvn_mutex_);
+        u32 gles_bank = 0;
+        gles_.OnCommandsDrainedBank(gles_bank);
+        auto stream = gpu_.DrainCommandStreamBank(out_bank);
+        // Keep gles bank synchronized with NVN bank (both start at 0 and alternate together)
+        (void)gles_bank;
+        return stream;
+    }
+    void CompleteGpuDrain(u32 bank) {
+        std::lock_guard lock(nvn_mutex_);
+        gpu_.CompleteCommandStreamDrain(bank);
+        gles_.CompleteDrain(bank);
+    }
+    void MarkGpuRangeDirtyFromHost(VAddr guest_va, u64 size) {
+        std::lock_guard lock(nvn_mutex_);
+        gpu_.Runtime().MarkRangeDirtyFromHost(guest_va, size);
+    }
     u32 PendingGpuReadbackCount() const {
+        std::lock_guard lock(nvn_mutex_);
         return gpu_.Runtime().PendingReadbackCount();
     }
     bool PopPendingGpuReadback(gpu::PendingGpuReadback& out) {
+        std::lock_guard lock(nvn_mutex_);
         return gpu_.Runtime().PopPendingReadback(out);
     }
     u32 DrainAudioFramesF32(f32* out_lr, u32 max_frames) {
@@ -231,10 +271,10 @@ public:
     // Main thread entry info
     abi::CpuContext* MainThreadContext();
     VAddr EntryPc() const { return proc_info_.entry_pc; }
-    u64 SvcCount() const { return svc_count_; }
-    u64 InterposeCount() const { return interpose_count_; }
+    u64 SvcCount() const { return svc_count_.load(std::memory_order_relaxed); }
+    u64 InterposeCount() const { return interpose_count_.load(std::memory_order_relaxed); }
     void SetTrace(bool enabled) {
-        trace_ = enabled;
+        trace_.store(enabled, std::memory_order_relaxed);
         kernel_.SetTraceIpc(enabled);
     }
     const std::string& LastError() const { return last_error_; }
@@ -299,28 +339,38 @@ private:
     std::vector<VAddr> nvn_private0_vas_;
 
     // Guest PC -> env.dispatch table slot (0 = fallback)
+    // Per-core direct-mapped cache indexed by HorizonKernel::CurrentWorkerCoreId() & 3u
+    // so concurrent CPU cores never race on PC lookups and never contend on cache hits.
     struct PcCacheEntry {
         VAddr pc = ~VAddr{0};
         i32 slot = 0;
     };
     static constexpr size_t kPcCacheSize = 16384;
     static constexpr size_t kPcCacheMask = kPcCacheSize - 1;
-    mutable std::array<PcCacheEntry, kPcCacheSize> pc_cache_{};
+    static constexpr size_t kMaxCoreCaches = 4;
+    mutable std::shared_mutex dispatch_mutex_;
+    std::atomic<u64> dispatch_gen_{0};
+    mutable std::array<u64, kMaxCoreCaches> pc_cache_gen_{0, 0, 0, 0};
+    mutable std::array<std::array<PcCacheEntry, kPcCacheSize>, kMaxCoreCaches> pc_cache_{};
     std::unordered_map<VAddr, u32> pc_to_slot_;
     // hook_id -> env.dispatch table slot
     std::unordered_map<u32, u32> hook_to_slot_;
     u32 next_dispatch_slot_ = 1;
 
+    // Coarse runtime serialization locks (strict order: svc_mutex_ -> nvn_mutex_ -> kernel/memory)
+    mutable std::recursive_mutex svc_mutex_;
+    mutable std::mutex nvn_mutex_;
+
     mutable std::mutex dynamic_mod_mutex_;
     std::deque<runtime::HorizonServices::DynamicNroModuleInfo> pending_dynamic_modules_;
     std::deque<VAddr> pending_unloaded_modules_;
 
-    u64 svc_count_ = 0;
-    u64 interpose_count_ = 0;
+    std::atomic<u64> svc_count_{0};
+    std::atomic<u64> interpose_count_{0};
     std::vector<u8> loaded_logo_png_;
     std::vector<u8> loaded_logo_gif_;
     bool gl_vk_scratch_mapped_ = false;
-    bool trace_ = false;
+    std::atomic<bool> trace_{false};
     std::string last_error_;
 };
 

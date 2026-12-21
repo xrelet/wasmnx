@@ -3005,25 +3005,31 @@ u8* NvnRuntime::AllocUploadStaging(size_t size) {
     if (!upload_staging_enabled_ || size == 0) {
         return nullptr;
     }
+    const u32 bank = active_staging_bank_;
+    auto& primary = upload_staging_[bank];
+    auto& cursor = upload_staging_cursor_[bank];
+    auto& overflow = overflow_staging_[bank];
+    auto& overflow_cursor = overflow_slab_cursor_[bank];
+
     const size_t aligned = (size + 15u) & ~size_t{15u};
-    // Fast path: fits in primary pre-allocated staging buffer without wrapping/clobbering earlier packets.
-    if (upload_staging_cursor_ + aligned <= upload_staging_.size()) {
-        u8* dst = upload_staging_.data() + upload_staging_cursor_;
-        upload_staging_cursor_ += aligned;
+    // Fast path: fits in primary pre-allocated staging bank without wrapping/clobbering earlier packets.
+    if (cursor + aligned <= primary.size()) {
+        u8* dst = primary.data() + cursor;
+        cursor += aligned;
         return dst;
     }
-    // Overflow path: allocate non-wrapping slabs that stay alive until the next DrainCommands().
-    if (!overflow_staging_pending_.empty() &&
-        overflow_slab_cursor_ + aligned <= overflow_staging_pending_.back().size()) {
-        u8* dst = overflow_staging_pending_.back().data() + overflow_slab_cursor_;
-        overflow_slab_cursor_ += aligned;
+    // Overflow path: allocate non-wrapping slabs that stay alive until CompleteDrain(bank).
+    if (!overflow.empty() &&
+        overflow_cursor + aligned <= overflow.back().size()) {
+        u8* dst = overflow.back().data() + overflow_cursor;
+        overflow_cursor += aligned;
         return dst;
     }
     constexpr size_t kMinOverflowSlab = 16ULL * 1024 * 1024;
     const size_t slab_bytes = std::max(aligned, kMinOverflowSlab);
-    overflow_staging_pending_.emplace_back(slab_bytes);
-    overflow_slab_cursor_ = aligned;
-    return overflow_staging_pending_.back().data();
+    overflow.emplace_back(slab_bytes);
+    overflow_cursor = aligned;
+    return overflow.back().data();
 }
 
 PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size,

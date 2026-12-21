@@ -222,35 +222,76 @@ struct PendingBlobRead {
 };
 
 // Coordinates on-demand host reads for large browser File/Blob-backed NSPs.
-// Holds a bounded 1 MiB block LRU cache (48 MiB max) and a single staging buffer
-// so multi-gigabyte NSPs never live in JS or WASM linear RAM.
+// Holds a bounded 1 MiB block LRU cache (96 MiB max) and per-thread pending read
+// entries so concurrent multi-core threads never clobber one another's RomFS misses.
 class BlobReadCoordinator {
 public:
     static constexpr u64 kBlockSize = 1ULL << 20;        // 1 MiB
     static constexpr std::size_t kMaxCachedBlocks = 96;  // 96 MiB max cached blocks
+    static constexpr u32 kGlobalThreadOwner = 0xFFFFFFFFu;
+
+    static void SetCurrentRequestThread(u32 thread_id) { tls_owner_thread_ = thread_id; }
+    static u32 CurrentRequestThread() { return tls_owner_thread_; }
+
+    struct ScopedRequestThread {
+        u32 prev_ = kGlobalThreadOwner;
+        explicit ScopedRequestThread(u32 thread_id) : prev_(tls_owner_thread_) {
+            tls_owner_thread_ = thread_id;
+        }
+        ~ScopedRequestThread() { tls_owner_thread_ = prev_; }
+    };
 
     bool HasPendingRead() const {
         std::lock_guard lock(mutex_);
-        return pending_.active;
+        return !pending_by_thread_.empty();
+    }
+
+    bool HasPendingReadForThread(u32 thread_id) const {
+        std::lock_guard lock(mutex_);
+        auto it = pending_by_thread_.find(thread_id);
+        return it != pending_by_thread_.end() && it->second.active;
+    }
+
+    bool HasPendingReadForCurrentThread() const {
+        return HasPendingReadForThread(tls_owner_thread_);
     }
 
     PendingBlobRead Pending() const {
         std::lock_guard lock(mutex_);
-        return pending_;
+        auto it = pending_by_thread_.find(tls_owner_thread_);
+        if (it != pending_by_thread_.end() && it->second.active) {
+            return it->second;
+        }
+        if (!pending_by_thread_.empty()) {
+            return pending_by_thread_.begin()->second;
+        }
+        return {};
+    }
+
+    PendingBlobRead PendingForThread(u32 thread_id) const {
+        std::lock_guard lock(mutex_);
+        auto it = pending_by_thread_.find(thread_id);
+        return (it != pending_by_thread_.end()) ? it->second : PendingBlobRead{};
     }
 
     void ClearPending() {
         std::lock_guard lock(mutex_);
-        pending_ = {};
+        pending_by_thread_.erase(tls_owner_thread_);
+    }
+
+    void ClearPendingForThread(u32 thread_id) {
+        std::lock_guard lock(mutex_);
+        pending_by_thread_.erase(thread_id);
     }
 
     void RequestBlock(u32 blob_id, u64 aligned_offset, u32 length) {
         std::lock_guard lock(mutex_);
-        if (pending_.active) return;
-        pending_.active = true;
-        pending_.blob_id = blob_id;
-        pending_.offset = aligned_offset;
-        pending_.length = length;
+        auto& slot = pending_by_thread_[tls_owner_thread_];
+        if (slot.active) return;
+        slot.active = true;
+        slot.blob_id = blob_id;
+        slot.offset = aligned_offset;
+        slot.length = length;
     }
 
     u8* StagingBuffer(std::size_t size) {
@@ -269,7 +310,7 @@ public:
             return false;
         }
         InsertBlockLocked(blob_id, aligned_offset / kBlockSize, staging_.data(), actual_size);
-        pending_ = {};
+        ClearMatchingPendingLocked(blob_id, aligned_offset);
         return true;
     }
 
@@ -281,7 +322,7 @@ public:
             return false;
         }
         InsertBlockLocked(blob_id, aligned_offset / kBlockSize, data, actual_size);
-        pending_ = {};
+        ClearMatchingPendingLocked(blob_id, aligned_offset);
         return true;
     }
 
@@ -309,13 +350,23 @@ public:
     void ClearCache() {
         std::lock_guard lock(mutex_);
         cache_.clear();
-        pending_ = {};
+        pending_by_thread_.clear();
         staging_.clear();
         staging_.shrink_to_fit();
         lru_clock_ = 0;
     }
 
 private:
+    void ClearMatchingPendingLocked(u32 blob_id, u64 aligned_offset) {
+        for (auto it = pending_by_thread_.begin(); it != pending_by_thread_.end();) {
+            if (it->second.active && it->second.blob_id == blob_id && it->second.offset == aligned_offset) {
+                it = pending_by_thread_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     struct BlockKey {
         u32 blob_id = 0;
         u64 block_index = 0;
@@ -365,8 +416,9 @@ private:
         cache_.emplace(key, std::move(blk));
     }
 
+    inline static thread_local u32 tls_owner_thread_ = kGlobalThreadOwner;
     mutable std::mutex mutex_;
-    PendingBlobRead pending_{};
+    std::unordered_map<u32, PendingBlobRead> pending_by_thread_;
     std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> cache_;
     std::vector<u8> staging_;
     u64 lru_clock_ = 0;
@@ -381,7 +433,7 @@ public:
 
     std::size_t Read(u64 offset, void* dst, std::size_t size) const override {
         if (!coord_ || !dst || offset >= total_size_ || size == 0) return 0;
-        if (coord_->HasPendingRead()) return 0;
+        if (coord_->HasPendingReadForCurrentThread()) return 0;
 
         const std::size_t to_read = static_cast<std::size_t>(std::min<u64>(size, total_size_ - offset));
         u8* out = static_cast<u8*>(dst);

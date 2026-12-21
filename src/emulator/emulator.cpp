@@ -432,10 +432,12 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     gles_.EnableUploadStaging(4ULL * 1024 * 1024);
 
     services_.SetHostRamDirtyCallback([this](VAddr guest_va, u64 size) {
+        std::lock_guard lock(nvn_mutex_);
         gpu_.Runtime().MarkRangeDirtyFromHost(guest_va, size);
     });
 
     services_.Video().SetFindNvnTextureCallback([this](VAddr guest_va) -> u32 {
+        std::lock_guard lock(nvn_mutex_);
         const u32 tex_id = gpu_.Runtime().FindTextureIdAtGuestVa(guest_va);
         if (tex_id != 0) {
             gpu_.Runtime().MarkTextureHostVideoOwned(tex_id);
@@ -460,7 +462,10 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
             if (loader::ParseNro(info.raw_nro_bytes, parsed, nullptr) &&
                 parsed.nvn_private0_offset.has_value()) {
                 const VAddr priv_va = info.base_va + *parsed.nvn_private0_offset;
-                nvn_private0_vas_.push_back(priv_va);
+                {
+                    std::lock_guard lock(nvn_mutex_);
+                    nvn_private0_vas_.push_back(priv_va);
+                }
                 const u32 zero = 0;
                 memory_.WriteBytes(priv_va, &zero, sizeof(zero));
             }
@@ -1722,9 +1727,11 @@ TrampolineModule WasmNxEmulator::BuildInterposeTrampolines() {
         mod.AddExport(name, ExportKind::Func, fidx);
 
         const VAddr synth_pc = gpu::NvnDispatcher::HookIdToGuestPc(hook_id);
-        hook_to_slot_[hook_id] = slot;
-        pc_to_slot_[synth_pc] = slot;
-        pc_cache_[(synth_pc >> 2) & kPcCacheMask] = {synth_pc, static_cast<i32>(slot)};
+        {
+            std::unique_lock lock(dispatch_mutex_);
+            hook_to_slot_[hook_id] = slot;
+            pc_to_slot_[synth_pc] = slot;
+        }
         out.entries.push_back(TrampolineEntry{slot, hook_id, synth_pc, name});
         ++slot;
     };
@@ -1849,12 +1856,13 @@ const LoadedRecompiledModule* WasmNxEmulator::RecompileModule(u32 module_index, 
 }
 
 void WasmNxEmulator::RegisterDispatchSlot(VAddr guest_pc, u32 table_slot) {
+    std::unique_lock lock(dispatch_mutex_);
     pc_to_slot_[guest_pc] = table_slot;
-    pc_cache_[(guest_pc >> 2) & kPcCacheMask] = {guest_pc, static_cast<i32>(table_slot)};
 }
 
 void WasmNxEmulator::UnregisterDispatchRange(VAddr start_va, VAddr end_va) {
     if (end_va <= start_va) return;
+    std::unique_lock lock(dispatch_mutex_);
     for (auto it = pc_to_slot_.begin(); it != pc_to_slot_.end();) {
         if (it->first >= start_va && it->first < end_va) {
             it = pc_to_slot_.erase(it);
@@ -1862,17 +1870,17 @@ void WasmNxEmulator::UnregisterDispatchRange(VAddr start_va, VAddr end_va) {
             ++it;
         }
     }
-    for (auto& entry : pc_cache_) {
-        if (entry.pc >= start_va && entry.pc < end_va) {
-            entry.pc = ~VAddr{0};
-            entry.slot = 0;
-        }
-    }
+    dispatch_gen_.fetch_add(1, std::memory_order_release);
 }
 
 u32 WasmNxEmulator::PendingDynamicModuleCount() const {
     std::lock_guard lock(dynamic_mod_mutex_);
     return static_cast<u32>(pending_dynamic_modules_.size());
+}
+
+u32 WasmNxEmulator::PendingUnloadedModuleCount() const {
+    std::lock_guard lock(dynamic_mod_mutex_);
+    return static_cast<u32>(pending_unloaded_modules_.size());
 }
 
 bool WasmNxEmulator::PopPendingDynamicModule(runtime::HorizonServices::DynamicNroModuleInfo& out) {
@@ -1913,11 +1921,18 @@ abi::CpuContext* WasmNxEmulator::MainThreadContext() {
 // ============================================================================
 void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
     if (!ctx) return;
-    ++svc_count_;
-    if (trace_ && (imm != 0x0b || svc_count_ <= 300) && svc_count_ <= 1200) {
+    const u64 count = svc_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool trace = trace_.load(std::memory_order_relaxed);
+    // Pure lock-free fast path for high-frequency read-only SVCs (GetCurrentProcessorNumber & GetSystemTick)
+    if (!trace && (imm == 0x10u || imm == 0x1Eu)) {
+        kernel_.DispatchSvc(ctx, imm);
+        return;
+    }
+    std::lock_guard lock(svc_mutex_);
+    if (trace && (imm != 0x0b || count <= 300) && count <= 1200) {
         char buf[192];
         std::snprintf(buf, sizeof(buf), "[svc#%llu t=%u] id=0x%02x x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx pc=0x%llx",
-                      static_cast<unsigned long long>(svc_count_), ctx->thread_id, imm,
+                      static_cast<unsigned long long>(count), ctx->thread_id, imm,
                       static_cast<unsigned long long>(ctx->x[0]),
                       static_cast<unsigned long long>(ctx->x[1]),
                       static_cast<unsigned long long>(ctx->x[2]),
@@ -1936,14 +1951,24 @@ void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
 }
 
 i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
-    const auto& cached = pc_cache_[(pc >> 2) & kPcCacheMask];
+    const u32 core = runtime::HorizonKernel::CurrentWorkerCoreId() & (kMaxCoreCaches - 1);
+    const u64 gen = dispatch_gen_.load(std::memory_order_acquire);
+    if (__builtin_expect(pc_cache_gen_[core] != gen, 0)) {
+        for (auto& entry : pc_cache_[core]) {
+            entry.pc = ~VAddr{0};
+            entry.slot = 0;
+        }
+        pc_cache_gen_[core] = gen;
+    }
+    auto& cached = pc_cache_[core][(pc >> 2) & kPcCacheMask];
     if (__builtin_expect(cached.pc == pc, 1)) {
         return cached.slot;
     }
+    std::shared_lock lock(dispatch_mutex_);
     auto it = pc_to_slot_.find(pc);
     if (it != pc_to_slot_.end()) {
         const i32 slot = static_cast<i32>(it->second);
-        pc_cache_[(pc >> 2) & kPcCacheMask] = {pc, slot};
+        cached = {pc, slot};
         return slot;
     }
     // Check synthetic interpose PC range directly
@@ -1952,7 +1977,7 @@ i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
         auto hit = hook_to_slot_.find(hook_id);
         if (hit != hook_to_slot_.end()) {
             const i32 slot = static_cast<i32>(hit->second);
-            pc_cache_[(pc >> 2) & kPcCacheMask] = {pc, slot};
+            cached = {pc, slot};
             return slot;
         }
     }
@@ -1962,11 +1987,16 @@ i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
 void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     if (!ctx) return;
     if (hook_id == 0xFFFFu) return;  // Cooperative loop back-edge yield hook
-    ++interpose_count_;
+    const u64 count = interpose_count_.fetch_add(1, std::memory_order_relaxed) + 1;
     // Simulate AArch64 RET (PC = X30) so tail calls & dispatch loops resume at caller's LR
     ctx->pc = ctx->x[30];
+    if (hook_id >= abi::kHookLibcBase && hook_id < abi::kHookLibcBase + 0x100u) {
+        interpose::DispatchLibc(hook_id, *ctx, libc_mem_acc_);
+        return;
+    }
     if (hook_id == abi::kHookNvnBootstrapLoader ||
         (hook_id >= abi::kHookNvnBase && hook_id < abi::kHookNvnBase + 0x1000u)) {
+        std::lock_guard lock(nvn_mutex_);
         if (hook_id == abi::kHookNvnBootstrapLoader) {
             const u32 zero = 0;
             for (VAddr priv_va : nvn_private0_vas_) {
@@ -1986,11 +2016,11 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
                           static_cast<unsigned long long>(x0_in), static_cast<unsigned long long>(x1_in));
             kernel_.AppendLog(buf);
             ctx->x[0] = 0;
-        } else if (trace_ && interpose_count_ <= 6000) {
+        } else if (trace_.load(std::memory_order_relaxed) && count <= 6000) {
             if (name != "nvnDeviceGetProcAddress") {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf), "[nvn#%llu t=%u] %.*s (0x%x) x0=0x%llx x1=0x%llx -> ret=0x%llx",
-                              static_cast<unsigned long long>(interpose_count_),
+                              static_cast<unsigned long long>(count),
                               ctx->thread_id,
                               static_cast<int>(name.size()), name.data(), hook_id,
                               static_cast<unsigned long long>(x0_in),
@@ -2002,17 +2032,14 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
                 memory_.ReadCString(x1_in, sym, 128);
                 char buf[160];
                 std::snprintf(buf, sizeof(buf), "[nvn#%llu] GetProcAddress MISS: '%s'",
-                              static_cast<unsigned long long>(interpose_count_), sym.c_str());
+                              static_cast<unsigned long long>(count), sym.c_str());
                 kernel_.AppendLog(buf);
             }
         }
         return;
     }
-    if (hook_id >= abi::kHookLibcBase && hook_id < abi::kHookLibcBase + 0x100u) {
-        interpose::DispatchLibc(hook_id, *ctx, libc_mem_acc_);
-        return;
-    }
     if (hook_id >= abi::kHookEglGlesBase && hook_id < abi::kHookEglGlesBase + 0x1000u) {
+        std::lock_guard lock(nvn_mutex_);
         if (!gl_vk_scratch_mapped_) {
             constexpr u64 kScratchSize = 2ULL * 1024 * 1024;
             constexpr VAddr kScratchVa = abi::kAliasRegionBase + abi::kAliasRegionSize - kScratchSize;
@@ -2034,6 +2061,7 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
         return;
     }
     if (hook_id >= abi::kHookVulkanBase && hook_id < abi::kHookVulkanBase + 0x1000u) {
+        std::lock_guard lock(nvn_mutex_);
         if (!gl_vk_scratch_mapped_) {
             constexpr u64 kScratchSize = 2ULL * 1024 * 1024;
             constexpr VAddr kScratchVa = abi::kAliasRegionBase + abi::kAliasRegionSize - kScratchSize;

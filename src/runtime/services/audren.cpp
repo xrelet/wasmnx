@@ -361,11 +361,15 @@ void DrainAudioOutPendingToStaged(AudioOutQueueState& q) {
 
 class AudioSessionMixer {
 public:
+    std::recursive_mutex& Mutex() { return mutex_; }
+
     void RegisterOut(const std::shared_ptr<AudioOutQueueState>& q) {
+        std::lock_guard lock(mutex_);
         out_sessions_.push_back(q);
     }
 
     void RegisterRenderer(const std::shared_ptr<AudioRendererPaceState>& p) {
+        std::lock_guard lock(mutex_);
         ren_sessions_.push_back(p);
     }
 
@@ -378,6 +382,7 @@ public:
                             f32& prev_r,
                             HorizonServices& services) {
         if (frames == 0 || !stereo) return;
+        std::lock_guard lock(mutex_);
         // Synchronous single-renderer shortcut before the first VSync tick (keeps direct IPC unit tests working).
         if (!has_tick_ && CountActiveStreams() <= 1u) {
             std::vector<f32> tmp;
@@ -391,6 +396,7 @@ public:
     }
 
     void Tick(HorizonServices& services) {
+        std::lock_guard lock(mutex_);
         PruneExpired();
         bool any_started = false;
         bool any_queued_audio = false;
@@ -513,6 +519,7 @@ private:
         return n;
     }
 
+    mutable std::recursive_mutex mutex_;
     std::vector<std::weak_ptr<AudioOutQueueState>> out_sessions_;
     std::vector<std::weak_ptr<AudioRendererPaceState>> ren_sessions_;
     std::vector<f32> mix_buf_;
@@ -558,21 +565,27 @@ public:
             case 2:  // GetMixBufferCount
                 ctx.resp.Push<i32>(static_cast<i32>(cfg_.mix_buffer_count));
                 return svc_result::kSuccess;
-            case 3:  // GetState (0 = Started, 1 = Stopped)
+            case 3: {  // GetState (0 = Started, 1 = Stopped)
+                std::lock_guard lock(mixer_->Mutex());
                 ctx.resp.Push<i32>(pace_->started ? 0 : 1);
                 return svc_result::kSuccess;
+            }
             case 4:  // RequestUpdateAudioRenderer
             case 10: // RequestUpdateAudioRendererAuto
                 return HandleUpdate(ctx, ctx.req.command_id == 10);
-            case 5:  // Start
+            case 5: {  // Start
+                std::lock_guard lock(mixer_->Mutex());
                 pace_->started = true;
                 pace_->credit_frames = 2400.0;
                 if (pace_->system_event.writable) pace_->system_event.writable->Signal();
                 return svc_result::kSuccess;
-            case 6:  // Stop
+            }
+            case 6: {  // Stop
+                std::lock_guard lock(mixer_->Mutex());
                 pace_->started = false;
                 pace_->staged_48k.Clear();
                 return svc_result::kSuccess;
+            }
             case 7:  // QuerySystemEvent -> CopyHandle
                 return ctx.PushCopyHandle(pace_->system_event.readable);
             case 8:  // SetRenderingTimeLimit
@@ -620,7 +633,12 @@ private:
             std::vector<u8> dsp_out(dsp_->OutputSize(), 0);
             const Result upd_r = dsp_->RequestUpdateAudioRenderer(input, dsp_out);
             if (upd_r.IsSuccess()) {
-                if (pace_->started) {
+                bool is_started = false;
+                {
+                    std::lock_guard lock(mixer_->Mutex());
+                    is_started = pace_->started;
+                }
+                if (is_started) {
                     audio::StereoFrame frame{};
                     if (dsp_->RenderFrame(frame).IsSuccess()) {
                         mixer_->OnRendererProduced(*pace_, frame.data(),
@@ -849,6 +867,7 @@ private:
     }
 
     void ConsumeFrameAndPaceEvent(u32 rendered_frames) {
+        std::lock_guard lock(mixer_->Mutex());
         pace_->credit_frames = std::max(0.0, pace_->credit_frames - static_cast<f64>(rendered_frames));
         if (pace_->system_event.writable) {
             if (pace_->credit_frames >= static_cast<f64>(pace_->sample_count)) {
@@ -899,6 +918,7 @@ public:
     const char* Name() const override { return "IAudioOut"; }
 
     Result HandleCommand(IpcContext& ctx) override {
+        std::lock_guard lock(mixer_->Mutex());
         switch (ctx.req.command_id) {
             case 0:  // GetAudioOutState (0 = Started, 1 = Stopped)
                 ctx.resp.Push<u32>(queue_->started ? 0u : 1u);

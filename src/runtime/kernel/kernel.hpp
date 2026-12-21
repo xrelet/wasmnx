@@ -59,11 +59,27 @@ public:
     void SetLastTerminateResult(u32 res) { last_terminate_result_ = res; }
 
     // Host logging hook (captures svcOutputDebugString and lm::Log packets)
-    void SetLogCallback(LogCallback cb) { log_callback_ = std::move(cb); }
-    void SetTraceIpc(bool enabled) { trace_ipc_ = enabled; }
-    bool TraceIpcEnabled() const { return trace_ipc_; }
+    void SetLogCallback(LogCallback cb) {
+        std::lock_guard lock(mutex_);
+        log_callback_ = std::move(cb);
+    }
+    void SetTraceIpc(bool enabled) { trace_ipc_.store(enabled, std::memory_order_relaxed); }
+    bool TraceIpcEnabled() const { return trace_ipc_.load(std::memory_order_relaxed); }
     void AppendLog(std::string_view msg);
     const std::vector<std::string>& Logs() const { return logs_; }
+    u32 LogCountSafe() const {
+        std::lock_guard lock(mutex_);
+        return static_cast<u32>(logs_.size());
+    }
+    std::string CopyLogSafe(u32 idx) const {
+        std::lock_guard lock(mutex_);
+        return idx < logs_.size() ? logs_[idx] : std::string{};
+    }
+
+    // Per-worker CPU core ID (0..2 on Switch application cores, stored in thread_local)
+    static void SetCurrentWorkerCoreId(u32 core_id);
+    static u32 CurrentWorkerCoreId();
+    static bool HasCurrentWorkerCoreId();
 
     // Main AArch64 SVC entry point (HostImport::Svc)
     void DispatchSvc(abi::CpuContext* ctx, u32 svc_id);
@@ -82,8 +98,8 @@ public:
     bool HasPendingBlobRead() const;
 
     // Resumable chunked read progress for the currently executing HandleSyncRequest
-    u64 CurrentPendingReadProgress() const { return current_pending_read_progress_; }
-    void SetCurrentPendingReadProgress(u64 bytes_done) { current_pending_read_progress_ = bytes_done; }
+    u64 CurrentPendingReadProgress() const;
+    void SetCurrentPendingReadProgress(u64 bytes_done);
 
     // Re-execute a suspended svcSendSyncRequest / svcSendSyncRequestWithUserBuffer after host feeds a blob chunk
     bool RetryPendingSvc(abi::CpuContext* ctx);
@@ -143,6 +159,7 @@ private:
     void SvcSignalToAddress(abi::CpuContext* ctx);
 
     static void ClearCallerRegs(abi::CpuContext* ctx, u32 start_reg);
+    void AcquireOrQueueMutexLocked(VAddr maddr, const std::shared_ptr<KThread>& t, u32 tag);
 
     GuestMemory& memory_;
     std::shared_ptr<KProcess> process_;
@@ -172,7 +189,7 @@ private:
 
     std::vector<std::string> logs_;
     LogCallback log_callback_;
-    bool trace_ipc_ = false;
+    std::atomic<bool> trace_ipc_{false};
 
     struct LastFailedSvc {
         bool valid = false;
@@ -202,7 +219,6 @@ private:
         u64 read_progress = 0;
     };
     fs::BlobReadCoordinator* blob_coord_ = nullptr;
-    u64 current_pending_read_progress_ = 0;
     std::unordered_map<u32, PendingBlobSvc> pending_svc_by_slot_;
 
     mutable std::recursive_mutex mutex_;

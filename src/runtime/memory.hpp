@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -202,6 +203,11 @@ public:
     bool ZeroBytes(VAddr va, u64 size);
     bool ReadCString(VAddr va, std::string& out, u64 max_len = 512) const;
 
+    // Atomic aligned 32-bit guest memory operations for multi-core kernel futexes / arbiters
+    bool AtomicLoadU32(VAddr va, u32& out) const;
+    bool AtomicStoreU32(VAddr va, u32 val);
+    bool AtomicCasU32(VAddr va, u32& expected, u32 desired);
+
     template <typename T>
     bool Read(VAddr va, T& out) const {
         return ReadBytes(va, &out, sizeof(T));
@@ -245,6 +251,7 @@ private:
     void SetDemandZeroPte(VAddr page_va, MemoryPermission logical_perm);
     void ClearPte(VAddr page_va);
     bool MaterializeDemandZeroLocked(VAddr page_va);
+    bool TranslateWritable(VAddr va, PAddr& out_pa);
     Result MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
                                     MemoryAttribute attr = MemoryAttribute::None);
 
@@ -283,7 +290,12 @@ private:
     u64 current_heap_size_ = 0;
 
     // Global exclusive-store generation counter for LL/SC validation
-    u64 global_write_epoch_ = 0;
+    std::atomic<u64> global_write_epoch_{0};
+
+    // Striped leaf locks for 128-bit and unaligned LL/SC atomicity across worker threads
+    static constexpr std::size_t kExclStripeCount = 64;
+    static constexpr std::size_t kExclStripeMask = kExclStripeCount - 1;
+    mutable std::array<std::mutex, kExclStripeCount> excl_stripes_;
 
     // Optional external page-table mirror (for WASM64 Memory 1 "pt")
     PteMirrorFn pte_mirror_fn_ = nullptr;

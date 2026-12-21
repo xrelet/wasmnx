@@ -171,6 +171,35 @@ std::string IpcContext::ReadInPath(std::size_t idx) const {
     return std::string(reinterpret_cast<const char*>(bytes.data()), len);
 }
 
+namespace {
+
+thread_local u32 g_tls_worker_core_id = 0;
+thread_local bool g_tls_has_worker_core_id = false;
+thread_local u64 g_tls_pending_read_progress = 0;
+
+}  // namespace
+
+void HorizonKernel::SetCurrentWorkerCoreId(u32 core_id) {
+    g_tls_worker_core_id = core_id;
+    g_tls_has_worker_core_id = true;
+}
+
+u32 HorizonKernel::CurrentWorkerCoreId() {
+    return g_tls_worker_core_id;
+}
+
+bool HorizonKernel::HasCurrentWorkerCoreId() {
+    return g_tls_has_worker_core_id;
+}
+
+u64 HorizonKernel::CurrentPendingReadProgress() const {
+    return g_tls_pending_read_progress;
+}
+
+void HorizonKernel::SetCurrentPendingReadProgress(u64 bytes_done) {
+    g_tls_pending_read_progress = bytes_done;
+}
+
 // ============================================================================
 // HorizonKernel
 // ============================================================================
@@ -269,7 +298,7 @@ Result HorizonKernel::CreateThread(VAddr entry, u64 arg, VAddr stack_top, i32 pr
     }
     thread->SetSelfHandle(out_handle);
     thread_slots_[slot] = true;
-    process_->Threads().push_back(thread);
+    process_->AddThreadLocked(thread);
 
     // Initialize CpuContext in Memory 0
     if (auto* ctx = memory_.GetCpuContext(slot)) {
@@ -291,8 +320,8 @@ Result HorizonKernel::CreateThread(VAddr entry, u64 arg, VAddr stack_top, i32 pr
 }
 
 std::shared_ptr<KThread> HorizonKernel::FindThreadBySlot(u32 slot) const {
-    std::lock_guard lock(mutex_);
-    for (const auto& t : process_->Threads()) {
+    auto threads = process_->ThreadsSnapshot();
+    for (const auto& t : threads) {
         if (t && t->Slot() == slot) return t;
     }
     return nullptr;
@@ -686,8 +715,12 @@ void HorizonKernel::SvcSetThreadCoreMask(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcGetCurrentProcessorNumber(abi::CpuContext* ctx) {
-    auto t = CurrentThread(ctx);
-    ctx->x[0] = t ? static_cast<u64>(static_cast<u32>(t->CurrentCore())) : 0ULL;
+    if (HasCurrentWorkerCoreId()) {
+        ctx->x[0] = static_cast<u64>(CurrentWorkerCoreId() % 3u);
+    } else {
+        auto t = CurrentThread(ctx);
+        ctx->x[0] = t ? static_cast<u64>(static_cast<u32>(t->CurrentCore())) : 0ULL;
+    }
     ClearCallerRegs(ctx, 1);
 }
 
@@ -906,6 +939,32 @@ void HorizonKernel::SvcCancelSynchronization(abi::CpuContext* ctx) {
     ClearCallerRegs(ctx, 1);
 }
 
+void HorizonKernel::AcquireOrQueueMutexLocked(VAddr maddr, const std::shared_ptr<KThread>& t, u32 tag) {
+    u32 cur = 0;
+    if (!memory_.AtomicLoadU32(maddr, cur)) {
+        t->SetWaitingMutexAddr(0);
+        t->SetState(ThreadState::Running);
+        return;
+    }
+    for (;;) {
+        if (cur == 0u) {
+            if (memory_.AtomicCasU32(maddr, cur, tag)) {
+                t->SetWaitingMutexAddr(0);
+                t->SetState(ThreadState::Running);
+                return;
+            }
+        } else {
+            const u32 with_wait = cur | kHandleWaitMask;
+            if (cur == with_wait || memory_.AtomicCasU32(maddr, cur, with_wait)) {
+                t->SetWaitingMutexAddr(maddr);
+                t->SetState(ThreadState::Waiting);
+                mutex_waiters_[maddr].push_back(t);
+                return;
+            }
+        }
+    }
+}
+
 void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
     Handle owner_handle = static_cast<Handle>(ctx->x[0]);
     VAddr addr = ctx->x[1];
@@ -919,7 +978,7 @@ void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
 
     std::lock_guard lock(mutex_);
     u32 cur_val = 0;
-    if (!memory_.Read<u32>(addr, cur_val)) {
+    if (!memory_.AtomicLoadU32(addr, cur_val)) {
         ctx->x[0] = svc_result::kInvalidPointer.raw;
         ClearCallerRegs(ctx, 1);
         return;
@@ -942,7 +1001,7 @@ void HorizonKernel::SvcArbitrateLock(abi::CpuContext* ctx) {
         return;
     }
     if (!owner || owner->State() == ThreadState::Terminated) {
-        memory_.Write<u32>(addr, tag);
+        memory_.AtomicCasU32(addr, cur_val, tag);
         ctx->x[0] = svc_result::kSuccess.raw;
         ClearCallerRegs(ctx, 1);
         return;
@@ -975,11 +1034,11 @@ void HorizonKernel::SvcArbitrateUnlock(abi::CpuContext* ctx) {
         if (!has_more) mutex_waiters_.erase(it);
 
         u32 next_val = next->SelfHandle() | (has_more ? kHandleWaitMask : 0u);
-        memory_.Write<u32>(addr, next_val);
+        memory_.AtomicStoreU32(addr, next_val);
         next->SetWaitingMutexAddr(0);
         next->SetState(ThreadState::Running);
     } else {
-        memory_.Write<u32>(addr, 0u);
+        memory_.AtomicStoreU32(addr, 0u);
     }
 
     ctx->x[0] = svc_result::kSuccess.raw;
@@ -1006,30 +1065,22 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         mit->second.erase(mit->second.begin());
         bool has_more = !mit->second.empty();
         if (!has_more) mutex_waiters_.erase(mit);
-        memory_.Write<u32>(mutex_addr, next->SelfHandle() | (has_more ? kHandleWaitMask : 0u));
+        memory_.AtomicStoreU32(mutex_addr, next->SelfHandle() | (has_more ? kHandleWaitMask : 0u));
         next->SetWaitingMutexAddr(0);
         next->SetState(ThreadState::Running);
     } else {
-        memory_.Write<u32>(mutex_addr, 0u);
+        memory_.AtomicStoreU32(mutex_addr, 0u);
     }
 
     // Step 2: If timeout == 0, re-acquire mutex (blocking if contended) and return TimedOut
     if (timeout_ns == 0) {
-        u32 cur = 0;
-        memory_.Read<u32>(mutex_addr, cur);
-        if (cur == 0) {
-            memory_.Write<u32>(mutex_addr, tag);
+        auto self = CurrentThread(ctx);
+        if (self) {
+            AcquireOrQueueMutexLocked(mutex_addr, self, tag);
             ctx->x[0] = svc_result::kTimedOut.raw;
-            ClearCallerRegs(ctx, 1);
-            return;
-        }
-        if (auto self = CurrentThread(ctx)) {
-            memory_.Write<u32>(mutex_addr, cur | kHandleWaitMask);
-            self->SetWaitingMutexAddr(mutex_addr);
-            self->SetState(ThreadState::Waiting);
-            mutex_waiters_[mutex_addr].push_back(self);
-            ctx->x[0] = svc_result::kTimedOut.raw;
-            ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+            if (self->State() == ThreadState::Waiting) {
+                ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+            }
             ClearCallerRegs(ctx, 1);
             return;
         }
@@ -1052,7 +1103,7 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         }
         self->SetState(ThreadState::Waiting);
         cv_waiters_[cv_key].push_back(self);
-        memory_.Write<u32>(cv_key, 1u);
+        memory_.AtomicStoreU32(cv_key, 1u);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
     ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
@@ -1062,6 +1113,7 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
 u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
     std::lock_guard lock(mutex_);
     const u64 now = GetCntpct();
+    auto threads = process_->ThreadsSnapshot();
 
     auto wake_cv_timeout = [&](const std::shared_ptr<KThread>& t) {
         const VAddr cv_key = t->WaitingCondVarAddr();
@@ -1071,28 +1123,19 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
             q.erase(std::remove(q.begin(), q.end(), t), q.end());
             const bool empty = q.empty();
             if (empty) cv_waiters_.erase(it);
-            memory_.Write<u32>(cv_key, empty ? 0u : 1u);
+            memory_.AtomicStoreU32(cv_key, empty ? 0u : 1u);
         }
         t->SetWaitingCondVarAddr(0);
         t->SetHasWaitDeadline(false);
         if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
             tctx->x[0] = svc_result::kTimedOut.raw;
         }
-        u32 cur = 0;
-        memory_.Read<u32>(maddr, cur);
-        if (cur == 0) {
-            memory_.Write<u32>(maddr, t->SelfHandle());
-            t->SetWaitingMutexAddr(0);
-            t->SetState(ThreadState::Running);
-        } else {
-            memory_.Write<u32>(maddr, cur | kHandleWaitMask);
-            mutex_waiters_[maddr].push_back(t);
-        }
+        AcquireOrQueueMutexLocked(maddr, t, t->SelfHandle());
     };
 
     auto pass = [&](u64 effective_now) {
         u32 running = 0;
-        for (const auto& t : process_->Threads()) {
+        for (const auto& t : threads) {
             if (!t) continue;
             if (t->State() == ThreadState::Running) {
                 ++running;
@@ -1189,7 +1232,7 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
     u32 running = pass(now);
     if (running == 0 && expire_earliest_timeout_if_stalled) {
         u64 earliest = ~0ULL;
-        for (const auto& t : process_->Threads()) {
+        for (const auto& t : threads) {
             if (t && t->State() == ThreadState::Waiting && t->HasWaitDeadline()) {
                 earliest = std::min(earliest, t->WaitDeadlineTick());
             }
@@ -1216,24 +1259,15 @@ void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
             t->SetWaitingCondVarAddr(0);
             t->SetHasWaitDeadline(false);
 
-            // Attempt to hand mutex to woken thread or enqueue on mutex_waiters_
-            u32 cur = 0;
-            memory_.Read<u32>(maddr, cur);
-            if (cur == 0) {
-                memory_.Write<u32>(maddr, t->SelfHandle());
-                t->SetWaitingMutexAddr(0);
-                t->SetState(ThreadState::Running);
-            } else {
-                memory_.Write<u32>(maddr, cur | kHandleWaitMask);
-                mutex_waiters_[maddr].push_back(t);
-            }
+            // Atomically hand mutex to woken thread or enqueue on mutex_waiters_
+            AcquireOrQueueMutexLocked(maddr, t, t->SelfHandle());
             if (count > 0) --count;
         }
         const bool empty = q.empty();
         if (empty) cv_waiters_.erase(it);
-        memory_.Write<u32>(cv_key, empty ? 0u : 1u);
+        memory_.AtomicStoreU32(cv_key, empty ? 0u : 1u);
     } else {
-        memory_.Write<u32>(cv_key, 0u);
+        memory_.AtomicStoreU32(cv_key, 0u);
     }
     ClearCallerRegs(ctx, 0);
 }
@@ -1313,11 +1347,13 @@ Result HorizonKernel::HandleControlCommand(KClientSession& session, const Parsed
 }
 
 bool HorizonKernel::HasPendingBlobRead() const {
-    return blob_coord_ && blob_coord_->HasPendingRead();
+    return blob_coord_ && blob_coord_->HasPendingReadForCurrentThread();
 }
 
 Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
                                         const abi::CpuContext* caller_ctx) {
+    fs::BlobReadCoordinator::ScopedRequestThread blob_scope(
+        caller_ctx ? caller_ctx->thread_id : fs::BlobReadCoordinator::kGlobalThreadOwner);
     if (blob_coord_) {
         blob_coord_->ClearPending();
     }
@@ -1444,14 +1480,15 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
 }
 
 void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
+    fs::BlobReadCoordinator::ScopedRequestThread blob_scope(ctx->thread_id);
     Handle session_handle = static_cast<Handle>(ctx->x[0]);
     VAddr tls_va = ctx->tpidrro_el0;
-    current_pending_read_progress_ = 0;
+    SetCurrentPendingReadProgress(0);
     Result r = HandleSyncRequest(session_handle, tls_va, 0x100, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
-            session_handle, tls_va, 0x100, false, current_pending_read_progress_};
+            session_handle, tls_va, 0x100, false, CurrentPendingReadProgress()};
         return;
     }
     ctx->x[0] = r.raw;
@@ -1459,15 +1496,16 @@ void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
+    fs::BlobReadCoordinator::ScopedRequestThread blob_scope(ctx->thread_id);
     VAddr buf_addr = ctx->x[0];
     u64 buf_size = ctx->x[1];
     Handle session_handle = static_cast<Handle>(ctx->x[2]);
-    current_pending_read_progress_ = 0;
+    SetCurrentPendingReadProgress(0);
     Result r = HandleSyncRequest(session_handle, buf_addr, buf_size, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
-            session_handle, buf_addr, buf_size, true, current_pending_read_progress_};
+            session_handle, buf_addr, buf_size, true, CurrentPendingReadProgress()};
         return;
     }
     ctx->x[0] = r.raw;
@@ -1476,8 +1514,9 @@ void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
 
 bool HorizonKernel::RetryPendingSvc(abi::CpuContext* ctx) {
     if (!ctx) return false;
+    fs::BlobReadCoordinator::ScopedRequestThread blob_scope(ctx->thread_id);
     if (blob_coord_) {
-        blob_coord_->ClearPending();
+        blob_coord_->ClearPendingForThread(ctx->thread_id);
     }
     PendingBlobSvc pending{};
     {
@@ -1488,18 +1527,18 @@ bool HorizonKernel::RetryPendingSvc(abi::CpuContext* ctx) {
         }
         pending = it->second;
     }
-    current_pending_read_progress_ = pending.read_progress;
+    SetCurrentPendingReadProgress(pending.read_progress);
     Result r = HandleSyncRequest(pending.session_handle, pending.msg_buf_va, pending.msg_buf_size, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
-        pending_svc_by_slot_[ctx->thread_id].read_progress = current_pending_read_progress_;
+        pending_svc_by_slot_[ctx->thread_id].read_progress = CurrentPendingReadProgress();
         return true;
     }
     {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_.erase(ctx->thread_id);
     }
-    current_pending_read_progress_ = 0;
+    SetCurrentPendingReadProgress(0);
     ctx->x[0] = r.raw;
     ClearCallerRegs(ctx, 1);
     return true;
@@ -1804,34 +1843,44 @@ void HorizonKernel::SvcWaitForAddress(abi::CpuContext* ctx) {
     auto self = CurrentThread(ctx);
     std::lock_guard lock(mutex_);
 
-    i32 cur = 0;
-    if (!memory_.Read<i32>(addr, cur)) {
+    u32 raw_cur = 0;
+    if (!memory_.AtomicLoadU32(addr, raw_cur)) {
         ctx->x[0] = svc_result::kInvalidPointer.raw;
         ClearCallerRegs(ctx, 1);
         return;
     }
 
-    bool should_wait = false;
-    if (arb_type == 0u) {  // WaitIfLessThan
-        should_wait = (cur < val);
-    } else if (arb_type == 1u) {  // DecrementAndWaitIfLessThan
-        should_wait = (cur < val);
-    } else if (arb_type == 2u) {  // WaitIfEqual
-        should_wait = (cur == val);
-    }
-
-    if (!should_wait) {
-        ctx->x[0] = svc_result::kInvalidState.raw;
-        ClearCallerRegs(ctx, 1);
-        return;
-    }
-    if (timeout_ns == 0) {
-        ctx->x[0] = svc_result::kTimedOut.raw;
-        ClearCallerRegs(ctx, 1);
-        return;
-    }
-    if (arb_type == 1u) {
-        memory_.Write<i32>(addr, cur - 1);
+    if (arb_type == 1u) {  // DecrementAndWaitIfLessThan (atomic CAS loop)
+        for (;;) {
+            const i32 cur = static_cast<i32>(raw_cur);
+            if (!(cur < val)) {
+                ctx->x[0] = svc_result::kInvalidState.raw;
+                ClearCallerRegs(ctx, 1);
+                return;
+            }
+            if (timeout_ns == 0) {
+                ctx->x[0] = svc_result::kTimedOut.raw;
+                ClearCallerRegs(ctx, 1);
+                return;
+            }
+            const u32 dec_raw = static_cast<u32>(cur - 1);
+            if (memory_.AtomicCasU32(addr, raw_cur, dec_raw)) {
+                break;
+            }
+        }
+    } else {
+        const i32 cur = static_cast<i32>(raw_cur);
+        const bool should_wait = (arb_type == 0u) ? (cur < val) : (cur == val);
+        if (!should_wait) {
+            ctx->x[0] = svc_result::kInvalidState.raw;
+            ClearCallerRegs(ctx, 1);
+            return;
+        }
+        if (timeout_ns == 0) {
+            ctx->x[0] = svc_result::kTimedOut.raw;
+            ClearCallerRegs(ctx, 1);
+            return;
+        }
     }
 
     if (self) {
@@ -1901,20 +1950,26 @@ void HorizonKernel::SvcSignalToAddress(abi::CpuContext* ctx) {
         return;
     }
 
-    i32 cur = 0;
-    if (!memory_.Read<i32>(addr, cur)) {
+    u32 raw_cur = 0;
+    if (!memory_.AtomicLoadU32(addr, raw_cur)) {
         ctx->x[0] = svc_result::kInvalidPointer.raw;
         ClearCallerRegs(ctx, 1);
         return;
     }
-    if (cur != val) {
+    const u32 expected_raw = static_cast<u32>(val);
+    if (raw_cur != expected_raw) {
         ctx->x[0] = svc_result::kInvalidState.raw;
         ClearCallerRegs(ctx, 1);
         return;
     }
 
     if (sig_type == 1u) {  // SignalAndIncrementIfEqual
-        memory_.Write<i32>(addr, cur + 1);
+        u32 exp = expected_raw;
+        if (!memory_.AtomicCasU32(addr, exp, static_cast<u32>(val + 1))) {
+            ctx->x[0] = svc_result::kInvalidState.raw;
+            ClearCallerRegs(ctx, 1);
+            return;
+        }
         wake_waiters(count);
     } else {  // SignalAndModifyByWaitingCountIfEqual (2)
         auto it = addr_waiters_.find(addr);
@@ -1929,7 +1984,12 @@ void HorizonKernel::SvcSignalToAddress(abi::CpuContext* ctx) {
         } else {
             new_val = val;
         }
-        memory_.Write<i32>(addr, new_val);
+        u32 exp = expected_raw;
+        if (!memory_.AtomicCasU32(addr, exp, static_cast<u32>(new_val))) {
+            ctx->x[0] = svc_result::kInvalidState.raw;
+            ClearCallerRegs(ctx, 1);
+            return;
+        }
         wake_waiters(count);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
