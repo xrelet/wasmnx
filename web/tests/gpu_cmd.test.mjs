@@ -3704,3 +3704,161 @@ fn main() -> @location(0) vec4<f32> {
   assert.equal(stagingWrites, 1, 'both uploads still coalesce into 1 staging writeBuffer');
   exec.destroy();
 });
+
+test('WebGpuExecutor pads undersized instanced vertex buffers and expands divisor > 1 via compute', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const boundVbs = [];
+  const copies = [];
+  let computeDispatches = 0;
+  const destroyedLabels = [];
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        usage: desc.usage,
+        destroy() {
+          destroyedLabels.push(desc.label ?? 'buf');
+        },
+      };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        createView: () => ({ textureLabel: desc.label }),
+        destroy() {},
+      };
+    },
+    createSampler: () => ({}),
+    createShaderModule: (desc) => ({ label: desc.label, code: desc.code }),
+    createRenderPipeline: (desc) => ({ label: desc.label, getBindGroupLayout: () => ({}) }),
+    createComputePipeline: (desc) => ({ label: desc.label, getBindGroupLayout: () => ({}) }),
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          copies.push({ src: src.label, srcOff, dst: dst.label, dstOff, size });
+        },
+        beginComputePass() {
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            dispatchWorkgroups() {
+              computeDispatches += 1;
+            },
+            end() {},
+          };
+        },
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer(slot, buf, off, size) {
+              boundVbs.push({ slot, label: buf.label, off, size });
+            },
+            draw() {},
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@location(0) inst: vec4<f32>) -> @builtin(position) vec4<f32> {
+  return inst;
+}
+`;
+  const fsWgsl = `
+@fragment
+fn main() -> @location(0) vec4<f32> {
+  return vec4<f32>(1.0);
+}
+`;
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 640,
+      height: 360,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([10], 0, 640, 360)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleStrip })
+    // Case 1: MK8DX undersized instanced VB (bound size 208, Draw(4, 3620, 0, 0) needs 57920)
+    .setVertexFormat(
+      [{ location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float }],
+      [{ stride: 16, divisor: 1 }],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 208n)
+    .drawArrays(GpuTopology.TriangleStrip, 0, 4, 0, 3620)
+    // Case 2: divisor > 1 (bound size 16, divisor=13, Draw(4, 13, 0, 0) needs 208 expanded via compute)
+    .setVertexFormat(
+      [{ location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float }],
+      [{ stride: 16, divisor: 13 }],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 16n)
+    .drawArrays(GpuTopology.TriangleStrip, 0, 4, 0, 13)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.equal(boundVbs.length, 2);
+  assert.equal(boundVbs[0].label, 'wasmnx-vb-scratch-0');
+  assert.equal(boundVbs[0].size, 3620 * 16);
+  assert.ok(
+    copies.some((c) => c.src === 'pool-1' && c.dst === 'wasmnx-vb-scratch-0' && c.size === 208),
+    'undersized instanced VB must copy valid prefix into zero-padded scratch buffer',
+  );
+  assert.equal(boundVbs[1].label, 'wasmnx-vb-scratch-0');
+  assert.equal(boundVbs[1].size, 13 * 16);
+  assert.equal(computeDispatches, 1, 'divisor > 1 must dispatch GPU divisor expansion compute shader');
+
+  exec.destroy();
+  assert.ok(destroyedLabels.includes('wasmnx-vb-scratch-0'));
+});
