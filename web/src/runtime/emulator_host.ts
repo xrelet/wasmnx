@@ -696,7 +696,11 @@ interface GuestProcessSlot {
   startedThreads: Set<number>;
   pumpScheduled: boolean;
   activeThreadCount: number;
+  activeJspiTasks: number;
+  emuDisposed: boolean;
+  disposeFallbackTimer: number;
   frameWaiters: Array<() => void>;
+  yieldWaiters: Array<() => void>;
   sliceStartMs: number;
   lastPaintYieldMs: number;
   sliceCheckCounter: number;
@@ -4134,26 +4138,50 @@ export class EmulatorHost {
   }
 
   #yieldToBrowser(slot?: GuestProcessSlot): Promise<void> {
+    if (slot?.stopRequested) {
+      return Promise.resolve();
+    }
     const now = performance.now();
     // Avoid Chromium's 4 ms clamped setTimeout(0) delay on cooperative fiber yields;
     // yield via MessageChannel macrotask (~0.05 ms) and reserve setTimeout(0) for periodic browser paints.
     if (slot && now - slot.lastPaintYieldMs < 24) {
       return new Promise((resolve) => {
-        this.#scheduleMacrotask(() => {
+        let settled = false;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          const idx = slot.yieldWaiters.indexOf(done);
+          if (idx >= 0) slot.yieldWaiters.splice(idx, 1);
           slot.sliceStartMs = performance.now();
           resolve();
-        });
+        };
+        slot.yieldWaiters.push(done);
+        this.#scheduleMacrotask(done);
       });
     }
     return new Promise((resolve) => {
-      setTimeout(() => {
-        const t = performance.now();
+      let settled = false;
+      let timerId = 0;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== 0) {
+          clearTimeout(timerId);
+          timerId = 0;
+        }
         if (slot) {
+          const idx = slot.yieldWaiters.indexOf(done);
+          if (idx >= 0) slot.yieldWaiters.splice(idx, 1);
+          const t = performance.now();
           slot.sliceStartMs = t;
           slot.lastPaintYieldMs = t;
         }
         resolve();
-      }, 0);
+      };
+      if (slot) {
+        slot.yieldWaiters.push(done);
+      }
+      timerId = setTimeout(done, 0) as unknown as number;
     });
   }
 
@@ -5107,6 +5135,30 @@ export class EmulatorHost {
     this.#emitTelemetry();
   }
 
+  #finalizeSlotDisposal(slot: GuestProcessSlot): void {
+    if (slot.emuDisposed) return;
+    slot.emuDisposed = true;
+    if (slot.disposeFallbackTimer !== 0) {
+      window.clearTimeout(slot.disposeFallbackTimer);
+      slot.disposeFallbackTimer = 0;
+    }
+    if (slot.dispatchTable) {
+      for (let i = 0; i < slot.dispatchTable.length; i += 1) {
+        if (slot.dispatchTable.get(i) !== null) {
+          slot.dispatchTable.set(i, null);
+        }
+      }
+      slot.dispatchTable = null;
+    }
+    slot.envImports = null;
+    slot.runFn = null;
+    slot.dynamicModules.clear();
+    slot.startedThreads.clear();
+    slot.dynamicCompileChain = Promise.resolve();
+    slot.emu._ptView = undefined;
+    this.#disposeEmulatorModule(slot.emu);
+  }
+
   #destroySlot(slotId: ProcessSlotId): void {
     const slot = this.#slots.get(slotId);
     if (!slot) return;
@@ -5150,20 +5202,6 @@ export class EmulatorHost {
     }
     this.#wakeAllParked(slot, 1);
     slot.videoBridge.dispose();
-    if (slot.dispatchTable) {
-      for (let i = 0; i < slot.dispatchTable.length; i += 1) {
-        if (slot.dispatchTable.get(i) !== null) {
-          slot.dispatchTable.set(i, null);
-        }
-      }
-      slot.dispatchTable = null;
-    }
-    slot.envImports = null;
-    slot.runFn = null;
-    slot.dynamicModules.clear();
-    slot.startedThreads.clear();
-    slot.dynamicCompileChain = Promise.resolve();
-    slot.emu._ptView = undefined;
     this.#slots.delete(slotId);
     this.#gpu?.resetSlot(slotId);
     if (slotId === 'overlay') {
@@ -5175,7 +5213,16 @@ export class EmulatorHost {
     if (this.#foregroundSlotId === slotId) {
       this.#foregroundSlotId = null;
     }
-    this.#disposeEmulatorModule(slot.emu);
+    if (slot.activeJspiTasks <= 0) {
+      this.#finalizeSlotDisposal(slot);
+    } else if (slot.disposeFallbackTimer === 0) {
+      // Wait for woken JSPI guest fibers to observe HALT_REASON=1 and unwind before
+      // clearing dispatchTable / freeing WASM memory, preventing RuntimeError: null function.
+      slot.disposeFallbackTimer = window.setTimeout(() => {
+        slot.disposeFallbackTimer = 0;
+        this.#finalizeSlotDisposal(slot);
+      }, 200);
+    }
   }
 
   #resumeCallerAfterAppletAbort(callerSlotId: ProcessSlotId): void {
@@ -5885,7 +5932,11 @@ export class EmulatorHost {
       startedThreads: new Set(),
       pumpScheduled: false,
       activeThreadCount: 0,
+      activeJspiTasks: 0,
+      emuDisposed: false,
+      disposeFallbackTimer: 0,
       frameWaiters: [],
+      yieldWaiters: [],
       sliceStartMs: performance.now(),
       lastPaintYieldMs: performance.now(),
       sliceCheckCounter: 0,
@@ -6947,17 +6998,26 @@ export class EmulatorHost {
           dv.setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
           return undefined;
         }
+        const markStopOnResume = (): void => {
+          if (slot.stopRequested && !slot.emuDisposed) {
+            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          }
+        };
         const maybePark = (): Promise<void> | undefined => {
+          if (slot.stopRequested) {
+            markStopOnResume();
+            return undefined;
+          }
           const hr = getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
           if (hr === 3) {
             const tIdx = this.#findThreadIdx(slot, ctxBig);
             return new Promise<void>((resolve) => {
               slot.parkedResolvers.set(tIdx, resolve);
               this.#scheduleSlotPump(slot);
-            });
+            }).then(markStopOnResume);
           }
           if (this.#shouldYieldSlice(slot)) {
-            return this.#yieldToBrowser(slot);
+            return this.#yieldToBrowser(slot).then(markStopOnResume);
           }
           return undefined;
         };
@@ -7010,27 +7070,30 @@ export class EmulatorHost {
       }) as unknown as WebAssembly.ImportValue;
 
       envImports.interpose = new Suspending((ctxBig: bigint, hookId: number) => {
+        const markStopOnResume = (): void => {
+          if (slot.stopRequested && !slot.emuDisposed) {
+            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          }
+        };
         if (hookId === 0xffff) {
           if (slot.stopRequested) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+            markStopOnResume();
             return undefined;
           }
           if (performance.now() - slot.sliceStartMs >= 8) {
-            return this.#yieldToBrowser(slot);
+            return this.#yieldToBrowser(slot).then(markStopOnResume);
           }
           return undefined;
         }
         (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
         if (slot.stopRequested) {
-          getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          markStopOnResume();
           return undefined;
         }
         if ((emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
           return this.#drainGpuReadbacks(slot).then(() => {
             if (slot.stopRequested) {
-              if (this.#slots.get(slot.id) === slot) {
-                getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-              }
+              markStopOnResume();
               return undefined;
             }
             if (presentHookIds.has(hookId)) {
@@ -7038,10 +7101,10 @@ export class EmulatorHost {
               return new Promise<void>((resolve) => {
                 slot.frameWaiters.push(resolve);
                 this.#scheduleSlotPump(slot);
-              });
+              }).then(markStopOnResume);
             }
             if (this.#shouldYieldSlice(slot)) {
-              return this.#yieldToBrowser(slot);
+              return this.#yieldToBrowser(slot).then(markStopOnResume);
             }
             return undefined;
           });
@@ -7051,10 +7114,10 @@ export class EmulatorHost {
           return new Promise<void>((resolve) => {
             slot.frameWaiters.push(resolve);
             this.#scheduleSlotPump(slot);
-          });
+          }).then(markStopOnResume);
         }
         if (this.#shouldYieldSlice(slot)) {
-          return this.#yieldToBrowser(slot);
+          return this.#yieldToBrowser(slot).then(markStopOnResume);
         }
         return undefined;
       }) as unknown as WebAssembly.ImportValue;
@@ -7077,30 +7140,39 @@ export class EmulatorHost {
     if (useJspi && wa.promising) {
       const promisingRun = wa.promising(entryRun) as (ctx: bigint) => Promise<void>;
       slot.runFn = (ctx: bigint) => {
-        void promisingRun(ctx).catch((err) => {
-          if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
-            return;
-          }
-          const msg = this.#formatError(err);
-          const rawDetail = slot.emu._wasmnx_emu_last_error
-            ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
-            : '';
-          const fullMsg =
-            rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
-              ? `${msg} (${rawDetail})`
-              : msg;
-          this.#appendLog(
-            'SYS',
-            'error',
-            `Worker thread trap (${targetName}, ctx=0x${ctx.toString(16)}): ${fullMsg}`,
-          );
-          if (!this.#errorMessage && slotId !== 'overlay') {
-            this.#errorMessage = `${targetName}: Worker thread trap: ${fullMsg}`;
-            this.#emitTelemetry();
-          }
-        });
+        slot.activeJspiTasks += 1;
+        void promisingRun(ctx)
+          .catch((err) => {
+            if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
+              return;
+            }
+            const msg = this.#formatError(err);
+            const rawDetail = slot.emu._wasmnx_emu_last_error
+              ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
+              : '';
+            const fullMsg =
+              rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
+                ? `${msg} (${rawDetail})`
+                : msg;
+            this.#appendLog(
+              'SYS',
+              'error',
+              `Worker thread trap (${targetName}, ctx=0x${ctx.toString(16)}): ${fullMsg}`,
+            );
+            if (!this.#errorMessage && slotId !== 'overlay') {
+              this.#errorMessage = `${targetName}: Worker thread trap: ${fullMsg}`;
+              this.#emitTelemetry();
+            }
+          })
+          .finally(() => {
+            slot.activeJspiTasks = Math.max(0, slot.activeJspiTasks - 1);
+            if (slot.stopRequested && slot.activeJspiTasks === 0) {
+              this.#finalizeSlotDisposal(slot);
+            }
+          });
       };
       slot.startedThreads.add(0);
+      slot.activeJspiTasks += 1;
       void promisingRun(ctxPtr)
         .then(() => {
           this.#drainSlotOutputs(slot);
@@ -7178,6 +7250,9 @@ export class EmulatorHost {
           this.#emitTelemetry();
         })
         .catch((err) => {
+          if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
+            return;
+          }
           const msg = this.#formatError(err);
           slot.stopRequested = true;
           if (slotId === 'overlay') {
@@ -7200,6 +7275,12 @@ export class EmulatorHost {
             this.#runMode = 'idle';
           }
           this.#emitTelemetry();
+        })
+        .finally(() => {
+          slot.activeJspiTasks = Math.max(0, slot.activeJspiTasks - 1);
+          if (slot.stopRequested && slot.activeJspiTasks === 0) {
+            this.#finalizeSlotDisposal(slot);
+          }
         });
       return true;
     } else {
@@ -7315,10 +7396,21 @@ export class EmulatorHost {
 
   #wakeAllParked(slot: GuestProcessSlot, haltReason: number): void {
     const emu = slot.emu;
-    const dv = new DataView(emu.wasmMemory.buffer);
-    for (const [tIdx, resolve] of slot.parkedResolvers) {
-      const tCtx = emu._wasmnx_emu_thread_ctx_ptr(tIdx);
-      dv.setUint32(Number(tCtx) + CPU_CTX_OFFSETS.HALT_REASON, haltReason, true);
+    if (!slot.emuDisposed && haltReason !== 0) {
+      const dv = new DataView(emu.wasmMemory.buffer);
+      const mainCtx = emu._wasmnx_emu_main_ctx_ptr();
+      if (mainCtx !== 0n) {
+        dv.setUint32(Number(mainCtx) + CPU_CTX_OFFSETS.HALT_REASON, haltReason, true);
+      }
+      const threadCount = emu._wasmnx_emu_thread_count();
+      for (let t = 0; t < threadCount; t += 1) {
+        const tCtx = emu._wasmnx_emu_thread_ctx_ptr(t);
+        if (tCtx !== 0n) {
+          dv.setUint32(Number(tCtx) + CPU_CTX_OFFSETS.HALT_REASON, haltReason, true);
+        }
+      }
+    }
+    for (const [, resolve] of slot.parkedResolvers) {
       resolve();
     }
     slot.parkedResolvers.clear();
@@ -7326,6 +7418,11 @@ export class EmulatorHost {
     slot.frameWaiters = [];
     for (const w of waiters) {
       w();
+    }
+    const yieldWaiters = slot.yieldWaiters.slice();
+    slot.yieldWaiters = [];
+    for (const yw of yieldWaiters) {
+      yw();
     }
   }
 
