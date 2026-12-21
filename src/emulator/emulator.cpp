@@ -105,18 +105,29 @@ PAddr GpuMemTranslate(void* user, VAddr va) {
     return mem->PteRamBaseBias() + pa;
 }
 
-u32 ParseMainNpdmStackSize(const runtime::fs::NspPackage& nsp) {
+struct ParsedNpdmHeader {
+    u32 stack_size = 0;
+    bool is_64bit = true;
+    bool valid = false;
+};
+
+ParsedNpdmHeader ParseMainNpdmHeader(const runtime::fs::NspPackage& nsp) {
+    ParsedNpdmHeader info{};
     runtime::fs::Pfs0 exefs;
-    if (!nsp.OpenExeFs(exefs)) return 0;
+    if (!nsp.OpenExeFs(exefs)) return info;
     auto f = exefs.OpenFile("main.npdm");
-    if (!f || f->GetSize() < 0x20) return 0;
+    if (!f || f->GetSize() < 0x20) return info;
     std::array<u8, 0x20> hdr{};
-    if (f->Read(0, hdr.data(), hdr.size()) != hdr.size()) return 0;
-    if (std::memcmp(hdr.data(), "META", 4) != 0) return 0;
-    u32 stack_sz = 0;
-    std::memcpy(&stack_sz, hdr.data() + 0x1C, 4);
-    return stack_sz;
+    if (f->Read(0, hdr.data(), hdr.size()) != hdr.size()) return info;
+    if (std::memcmp(hdr.data(), "META", 4) != 0) return info;
+    info.valid = true;
+    info.is_64bit = (hdr[0x0C] & 1u) != 0;
+    std::memcpy(&info.stack_size, hdr.data() + 0x1C, 4);
+    return info;
 }
+
+constexpr const char* kUnsupported32BitError =
+    "This title uses 32-bit ARM (AArch32), which WasmNX does not support (only 64-bit AArch64 titles are supported).";
 
 void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
                                 std::vector<u8>& raw, u64& out_qlaunch_heap_sz) {
@@ -210,12 +221,16 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
         }
     }
 
-    // 3. Copy-capture 0x384000-byte (1280x720 RGBA8) buffer allocation parent-heap redirect:
+    // 3. Copy-capture 0x384000-byte (1280x720 RGBA8) buffer allocation 3-tier heap trampoline:
     // Because FW 20+/23.6.0 applets initialize each CaptureManager slot's sub-heap to only 0x5E8
     // bytes (metadata only, expecting shared buffers), the copy-capture path's 0x384000-byte
     // allocation OOMs and leaves the capture buffer NULL and NVN texture handle at 0xFFFFFFFF.
-    // Walk two sead::Heap::mParent (+0x40) hops from the slot sub-heap to the applet root heap
-    // (free() already passes NULL so HeapMgr::findContainHeap releases from the matching heap).
+    // Replace only w7 (`bl <alloc>`) with a call to a small AArch64 trampoline placed in unused
+    // .text slack before ro.memory_offset (or trailing zero padding). The trampoline tries:
+    //   Tier 1: slot->mParent ([slot + 0x40], e.g. ConstHeap with ~6 MiB free)
+    //   Tier 2: grandparent's tail child ([grandparent + 0x48] - 0x60, e.g. active scene heap)
+    //   Tier 3: NULL (sead::HeapMgr::getCurrentHeap())
+    // CaptureImage::Finalize frees with heap=NULL (findContainHeap), so any heap frees cleanly.
     for (size_t off = 0; off + 32 <= nso.text.size(); off += 4) {
         u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
         std::memcpy(&w0, nso.text.data() + off + 0, 4);
@@ -237,19 +252,114 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
             (w7 & 0xFC000000u) == 0x94000000u) {   // bl   <alloc>
             const u32 r = w5 & 0x1Fu;
             if (r >= 19u && r <= 28u) {
-                const u32 new_w1 = 0xF9402000u;        // ldr  x0, [x0, #0x40] (parent heap)
-                const u32 new_w2 = 0xF9402000u;        // ldr  x0, [x0, #0x40] (root heap)
-                const u32 new_w3 = 0x52880001u;        // mov  w1, #0x4000
-                const u32 new_w4 = 0x72A00701u;        // movk w1, #0x38, lsl #16
-                const u32 new_w5 = 0x52820002u;        // mov  w2, #0x1000
-                const u32 new_w6 = 0x2A0103E0u | r;    // mov  wR, w1
-                std::memcpy(nso.text.data() + off + 4,  &new_w1, 4);
-                std::memcpy(nso.text.data() + off + 8,  &new_w2, 4);
-                std::memcpy(nso.text.data() + off + 12, &new_w3, 4);
-                std::memcpy(nso.text.data() + off + 16, &new_w4, 4);
-                std::memcpy(nso.text.data() + off + 20, &new_w5, 4);
-                std::memcpy(nso.text.data() + off + 24, &new_w6, 4);
-                tag29 ^= 0x5Cu;
+                const i32 orig_imm26 = static_cast<i32>(w7 << 6) >> 6;
+                const i64 call_off = static_cast<i64>(off + 28);
+                const i64 target_off = call_off + static_cast<i64>(orig_imm26) * 4;
+                constexpr size_t kTrampInsns = 35;
+                constexpr size_t kTrampBytes = kTrampInsns * 4;
+
+                size_t tramp_off = 0;
+                bool have_tramp_slot = false;
+                const size_t aligned_end = (nso.text.size() + 3u) & ~size_t(3u);
+                if (nso.header.ro.memory_offset >= aligned_end + kTrampBytes) {
+                    tramp_off = aligned_end;
+                    nso.text.resize(tramp_off + kTrampBytes, 0);
+                    have_tramp_slot = true;
+                } else {
+                    size_t zero_tail = 0;
+                    for (size_t p = nso.text.size(); p >= 4; p -= 4) {
+                        u32 word = 0;
+                        std::memcpy(&word, nso.text.data() + p - 4, 4);
+                        if (word != 0) break;
+                        zero_tail += 4;
+                    }
+                    if (zero_tail >= kTrampBytes + 16) {
+                        tramp_off = nso.text.size() - kTrampBytes;
+                        have_tramp_slot = true;
+                    }
+                }
+
+                auto can_encode_bl = [](i64 from_b, i64 to_b) {
+                    const i64 disp = (to_b - from_b) / 4;
+                    return ((to_b - from_b) & 3) == 0 && disp >= -(1LL << 25) && disp < (1LL << 25);
+                };
+                auto encode_bl = [](i64 from_b, i64 to_b) -> u32 {
+                    const i64 disp = (to_b - from_b) / 4;
+                    return 0x94000000u | (static_cast<u32>(disp) & 0x03FFFFFFu);
+                };
+                auto encode_cbz = [](u32 rt, i32 insn_delta) -> u32 {
+                    return 0xB4000000u | ((static_cast<u32>(insn_delta) & 0x7FFFFu) << 5) | (rt & 31u);
+                };
+                auto encode_cbnz = [](u32 rt, i32 insn_delta) -> u32 {
+                    return 0xB5000000u | ((static_cast<u32>(insn_delta) & 0x7FFFFu) << 5) | (rt & 31u);
+                };
+                auto encode_beq = [](i32 insn_delta) -> u32 {
+                    return 0x54000000u | ((static_cast<u32>(insn_delta) & 0x7FFFFu) << 5);
+                };
+
+                if (have_tramp_slot &&
+                    target_off >= 0 &&
+                    can_encode_bl(call_off, static_cast<i64>(tramp_off)) &&
+                    can_encode_bl(static_cast<i64>(tramp_off + 10 * 4), target_off) &&
+                    can_encode_bl(static_cast<i64>(tramp_off + 24 * 4), target_off) &&
+                    can_encode_bl(static_cast<i64>(tramp_off + 30 * 4), target_off)) {
+                    const u32 tramp[kTrampInsns] = {
+                        0xA9BD7BFDu,                                                           //  0: stp  x29, x30, [sp, #-48]!
+                        0xA90153F3u,                                                           //  1: stp  x19, x20, [sp, #16]
+                        0xA9025BF5u,                                                           //  2: stp  x21, x22, [sp, #32]
+                        0xAA0003F3u,                                                           //  3: mov  x19, x0
+                        0xAA0103F4u,                                                           //  4: mov  x20, x1
+                        0xAA0203F5u,                                                           //  5: mov  x21, x2
+                        0xAA0303F6u,                                                           //  6: mov  x22, x3
+                        encode_cbz(19, 26 - 7),                                                //  7: cbz  x19, .Ltier3 (26)
+                        0xF9402260u,                                                           //  8: ldr  x0, [x19, #0x40]
+                        encode_cbz(0, 26 - 9),                                                 //  9: cbz  x0, .Ltier3 (26)
+                        encode_bl(static_cast<i64>(tramp_off + 10 * 4), target_off),           // 10: bl   <alloc>
+                        encode_cbnz(0, 31 - 11),                                               // 11: cbnz x0, .Ldone (31)
+                        0xF9402268u,                                                           // 12: ldr  x8, [x19, #0x40]
+                        0xF9402108u,                                                           // 13: ldr  x8, [x8, #0x40]
+                        encode_cbz(8, 26 - 14),                                                // 14: cbz  x8, .Ltier3 (26)
+                        0x91012109u,                                                           // 15: add  x9, x8, #0x48
+                        0xF940012Au,                                                           // 16: ldr  x10, [x9]
+                        encode_cbz(10, 26 - 17),                                               // 17: cbz  x10, .Ltier3 (26)
+                        0xEB09015Fu,                                                           // 18: cmp  x10, x9
+                        encode_beq(26 - 19),                                                   // 19: b.eq .Ltier3 (26)
+                        0xD1018140u,                                                           // 20: sub  x0, x10, #0x60
+                        0xAA1403E1u,                                                           // 21: mov  x1, x20
+                        0xAA1503E2u,                                                           // 22: mov  x2, x21
+                        0xAA1603E3u,                                                           // 23: mov  x3, x22
+                        encode_bl(static_cast<i64>(tramp_off + 24 * 4), target_off),           // 24: bl   <alloc>
+                        encode_cbnz(0, 31 - 25),                                               // 25: cbnz x0, .Ldone (31)
+                        0xAA1F03E0u,                                                           // 26: mov  x0, xzr (.Ltier3)
+                        0xAA1403E1u,                                                           // 27: mov  x1, x20
+                        0xAA1503E2u,                                                           // 28: mov  x2, x21
+                        0xAA1603E3u,                                                           // 29: mov  x3, x22
+                        encode_bl(static_cast<i64>(tramp_off + 30 * 4), target_off),           // 30: bl   <alloc>
+                        0xA9425BF5u,                                                           // 31: ldp  x21, x22, [sp, #32] (.Ldone)
+                        0xA94153F3u,                                                           // 32: ldp  x19, x20, [sp, #16]
+                        0xA8C37BFDu,                                                           // 33: ldp  x29, x30, [sp], #48
+                        0xD65F03C0u,                                                           // 34: ret
+                    };
+                    std::memcpy(nso.text.data() + tramp_off, tramp, sizeof(tramp));
+                    const u32 new_w7 = encode_bl(call_off, static_cast<i64>(tramp_off));
+                    std::memcpy(nso.text.data() + off + 28, &new_w7, 4);
+                    tag29 ^= 0x73u;
+                } else {
+                    // Fallback when no .text slack exists: redirect to direct parent (ConstHeap).
+                    const u32 new_w1 = 0xF9402000u;        // ldr  x0, [x0, #0x40] (parent heap)
+                    const u32 new_w2 = 0x52880001u;        // mov  w1, #0x4000
+                    const u32 new_w3 = 0x72A00701u;        // movk w1, #0x38, lsl #16
+                    const u32 new_w4 = 0x52820002u;        // mov  w2, #0x1000
+                    const u32 new_w5 = 0x2A1F03E3u;        // mov  w3, wzr
+                    const u32 new_w6 = 0x2A0103E0u | r;    // mov  wR, w1
+                    std::memcpy(nso.text.data() + off + 4,  &new_w1, 4);
+                    std::memcpy(nso.text.data() + off + 8,  &new_w2, 4);
+                    std::memcpy(nso.text.data() + off + 12, &new_w3, 4);
+                    std::memcpy(nso.text.data() + off + 16, &new_w4, 4);
+                    std::memcpy(nso.text.data() + off + 20, &new_w5, 4);
+                    std::memcpy(nso.text.data() + off + 24, &new_w6, 4);
+                    tag29 ^= 0x6Du;
+                }
                 patched = true;
                 break;
             }
@@ -328,6 +438,24 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     });
 
     libc_mem_acc_ = interpose::MemoryAccessor::FromGuestMemory(memory_);
+    services_.SetRoModuleCallbacks(
+        [this](runtime::HorizonServices::DynamicNroModuleInfo&& info) {
+            loader::LoadedModule parsed;
+            if (loader::ParseNro(info.raw_nro_bytes, parsed, nullptr) &&
+                parsed.nvn_private0_offset.has_value()) {
+                const VAddr priv_va = info.base_va + *parsed.nvn_private0_offset;
+                nvn_private0_vas_.push_back(priv_va);
+                const u32 zero = 0;
+                memory_.WriteBytes(priv_va, &zero, sizeof(zero));
+            }
+            std::lock_guard lock(dynamic_mod_mutex_);
+            pending_dynamic_modules_.push_back(std::move(info));
+        },
+        [this](VAddr base_va, u64 total_size) {
+            UnregisterDispatchRange(base_va, base_va + total_size);
+            std::lock_guard lock(dynamic_mod_mutex_);
+            pending_unloaded_modules_.push_back(base_va);
+        });
     InstallSystemDataRomFsProvider();
 }
 
@@ -338,6 +466,7 @@ void WasmNxEmulator::InstallSystemDataRomFsProvider() {
         }
         if (firmware_) {
             if (auto st = firmware_->OpenSystemDataRomFs(data_id, keys_)) {
+                preloaded_sysdata_.emplace(data_id, st);
                 return st;
             }
         }
@@ -899,7 +1028,12 @@ bool WasmNxEmulator::LoadNspFiles(const std::string& base_nsp_path,
         raws.push_back(std::move(buf));
     }
 
-    u64 stack_sz = ParseMainNpdmStackSize(nsp_);
+    const ParsedNpdmHeader npdm = ParseMainNpdmHeader(nsp_);
+    if (npdm.valid && !npdm.is_64bit) {
+        last_error_ = kUnsupported32BitError;
+        return false;
+    }
+    u64 stack_sz = npdm.stack_size;
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
     ExtractLoadedNspLogos(/*allow_async_retry=*/false);
@@ -1000,7 +1134,12 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
         raws.push_back(std::move(buf));
     }
 
-    u64 stack_sz = ParseMainNpdmStackSize(nsp_);
+    const ParsedNpdmHeader npdm = ParseMainNpdmHeader(nsp_);
+    if (npdm.valid && !npdm.is_64bit) {
+        last_error_ = kUnsupported32BitError;
+        return false;
+    }
+    u64 stack_sz = npdm.stack_size;
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
     ExtractLoadedNspLogos(/*allow_async_retry=*/false);
@@ -1130,6 +1269,12 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
                         const std::size_t got = f->Read(0, hdr.data(), hdr.size());
                         if (blob_coord_->HasPendingRead()) return 2;
                         if (got == hdr.size() && std::memcmp(hdr.data(), "META", 4) == 0) {
+                            if ((hdr[0x0C] & 1u) == 0) {
+                                cleanup_temp();
+                                streamed_stage_ = StreamedLoadStage::Idle;
+                                last_error_ = kUnsupported32BitError;
+                                return 0;
+                            }
                             u32 stack_sz = 0;
                             std::memcpy(&stack_sz, hdr.data() + 0x1C, 4);
                             if (stack_sz > streamed_stack_size_) {
@@ -1591,6 +1736,44 @@ const LoadedRecompiledModule* WasmNxEmulator::RecompileModule(u32 module_index, 
 void WasmNxEmulator::RegisterDispatchSlot(VAddr guest_pc, u32 table_slot) {
     pc_to_slot_[guest_pc] = table_slot;
     pc_cache_[(guest_pc >> 2) & kPcCacheMask] = {guest_pc, static_cast<i32>(table_slot)};
+}
+
+void WasmNxEmulator::UnregisterDispatchRange(VAddr start_va, VAddr end_va) {
+    if (end_va <= start_va) return;
+    for (auto it = pc_to_slot_.begin(); it != pc_to_slot_.end();) {
+        if (it->first >= start_va && it->first < end_va) {
+            it = pc_to_slot_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& entry : pc_cache_) {
+        if (entry.pc >= start_va && entry.pc < end_va) {
+            entry.pc = ~VAddr{0};
+            entry.slot = 0;
+        }
+    }
+}
+
+u32 WasmNxEmulator::PendingDynamicModuleCount() const {
+    std::lock_guard lock(dynamic_mod_mutex_);
+    return static_cast<u32>(pending_dynamic_modules_.size());
+}
+
+bool WasmNxEmulator::PopPendingDynamicModule(runtime::HorizonServices::DynamicNroModuleInfo& out) {
+    std::lock_guard lock(dynamic_mod_mutex_);
+    if (pending_dynamic_modules_.empty()) return false;
+    out = std::move(pending_dynamic_modules_.front());
+    pending_dynamic_modules_.pop_front();
+    return true;
+}
+
+VAddr WasmNxEmulator::PopPendingUnloadedModule() {
+    std::lock_guard lock(dynamic_mod_mutex_);
+    if (pending_unloaded_modules_.empty()) return 0;
+    const VAddr base_va = pending_unloaded_modules_.front();
+    pending_unloaded_modules_.pop_front();
+    return base_va;
 }
 
 bool WasmNxEmulator::ApplySystemSettingsJson(std::string_view json) {

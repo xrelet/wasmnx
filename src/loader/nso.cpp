@@ -1163,8 +1163,115 @@ std::vector<u8> Lz4Compress(std::span<const u8> src) {
     return out;
 }
 
+bool ParseNro(std::span<const u8> nro_bytes, LoadedModule& out, std::string* err) {
+    out = LoadedModule{};
+    if (nro_bytes.size() < 0x80) {
+        if (err) *err = "NRO buffer smaller than 0x80-byte NroHeader";
+        return false;
+    }
+    u32 magic = 0;
+    std::memcpy(&magic, nro_bytes.data() + 0x10, 4);
+    if (magic != 0x304F524Eu) {  // "NRO0"
+        if (err) *err = "Invalid NRO0 magic";
+        return false;
+    }
+
+    u32 mod0_off = 0;
+    u32 nro_size = 0, flags = 0;
+    u32 text_off = 0, text_sz = 0, ro_off = 0, ro_sz = 0, data_off = 0, data_sz = 0, bss_sz = 0;
+    u32 dynstr_off = 0, dynstr_sz = 0, dynsym_off = 0, dynsym_sz = 0;
+    std::memcpy(&mod0_off, nro_bytes.data() + 0x04, 4);
+    std::memcpy(&nro_size, nro_bytes.data() + 0x18, 4);
+    std::memcpy(&flags, nro_bytes.data() + 0x1C, 4);
+    std::memcpy(&text_off, nro_bytes.data() + 0x20, 4);
+    std::memcpy(&text_sz, nro_bytes.data() + 0x24, 4);
+    std::memcpy(&ro_off, nro_bytes.data() + 0x28, 4);
+    std::memcpy(&ro_sz, nro_bytes.data() + 0x2C, 4);
+    std::memcpy(&data_off, nro_bytes.data() + 0x30, 4);
+    std::memcpy(&data_sz, nro_bytes.data() + 0x34, 4);
+    std::memcpy(&bss_sz, nro_bytes.data() + 0x38, 4);
+    std::memcpy(out.build_id.data(), nro_bytes.data() + 0x40, 0x20);
+    std::memcpy(&dynstr_off, nro_bytes.data() + 0x70, 4);
+    std::memcpy(&dynstr_sz, nro_bytes.data() + 0x74, 4);
+    std::memcpy(&dynsym_off, nro_bytes.data() + 0x78, 4);
+    std::memcpy(&dynsym_sz, nro_bytes.data() + 0x7C, 4);
+
+    const bool aligned_header = (flags & 1u) != 0;
+    if (text_off != 0 || (aligned_header && text_sz <= 0x1000)) {
+        if (err) *err = "Invalid NRO0 text layout";
+        return false;
+    }
+
+    const u64 image_end = static_cast<u64>(data_off) + data_sz;
+    if (image_end == 0 || image_end > nro_bytes.size()) {
+        if (err) *err = "NRO0 segment range exceeds buffer";
+        return false;
+    }
+
+    out.text_offset = aligned_header ? 0x1000ULL : 0ULL;
+    out.text_size = static_cast<u64>(text_sz) - out.text_offset;
+    out.ro_offset = ro_off;
+    out.ro_size = ro_sz;
+    out.data_offset = data_off;
+    out.data_size = data_sz;
+    out.bss_offset = image_end;
+    out.bss_size = bss_sz;
+
+    const u64 loaded_size = AlignUp(std::max<u64>({image_end, 0x1000ULL}), 0x1000);
+    const u64 virtual_size = AlignUp(image_end + bss_sz, 0x1000);
+    if (loaded_size > (1024ULL << 20)) {
+        if (err) *err = "NRO0 loaded segments exceed 1 GiB sanity limit";
+        return false;
+    }
+    out.virtual_size = virtual_size;
+    const u64 alloc_size = (virtual_size <= (16ULL << 20)) ? virtual_size : loaded_size;
+    out.image.assign(static_cast<std::size_t>(alloc_size), 0);
+    std::memcpy(out.image.data(), nro_bytes.data(), static_cast<std::size_t>(image_end));
+
+    const auto img_span = std::span<const u8>(out.image);
+    const u64 hint_dynsym_count = dynsym_sz / sizeof(Elf64Sym);
+
+    if (mod0_off >= 4 && mod0_off + sizeof(Mod0Header) <= out.image.size()) {
+        Mod0Header mod0{};
+        if (ReadLe<Mod0Header>(img_span, mod0_off, mod0) && mod0.magic == kMod0Magic) {
+            out.has_mod0 = true;
+            out.mod0_offset = mod0_off;
+            const i64 dyn_signed = static_cast<i64>(mod0_off) + mod0.dynamic_offset;
+            if (dyn_signed >= 0 && static_cast<u64>(dyn_signed) < out.image.size()) {
+                out.dynamic_offset = static_cast<u64>(dyn_signed);
+                ParseDynamicSection(img_span, out.dynamic_offset, hint_dynsym_count, out);
+            }
+            const i64 eh_start_s = static_cast<i64>(mod0_off) + mod0.eh_frame_hdr_start_offset;
+            const i64 eh_end_s = static_cast<i64>(mod0_off) + mod0.eh_frame_hdr_end_offset;
+            if (eh_start_s > 0 && eh_end_s > eh_start_s &&
+                static_cast<u64>(eh_end_s) <= out.image.size()) {
+                ParseEhFrameHdr(img_span, static_cast<u64>(eh_start_s),
+                                static_cast<u64>(eh_end_s), out.eh_fdes);
+            }
+        }
+    }
+
+    if (out.symbols.empty() && dynsym_sz >= sizeof(Elf64Sym) && dynstr_sz > 0) {
+        ParseDynSymTable(img_span, dynsym_off, hint_dynsym_count, sizeof(Elf64Sym),
+                         dynstr_off, dynstr_sz, out);
+    }
+
+    RecordWellKnownSymbols(out);
+    if (!out.nvn_bootstrap_loader_offset.has_value() && !out.imports_nvn_bootstrap_loader) {
+        DetectStaticNvnBootstrap(out);
+    }
+    return true;
+}
+
 bool ParseNso(std::span<const u8> nso_bytes, LoadedModule& out, std::string* err) {
     out = LoadedModule{};
+    if (nso_bytes.size() >= 0x80) {
+        u32 nro_magic = 0;
+        std::memcpy(&nro_magic, nso_bytes.data() + 0x10, 4);
+        if (nro_magic == 0x304F524Eu) {
+            return ParseNro(nso_bytes, out, err);
+        }
+    }
     if (nso_bytes.size() < sizeof(NsoHeader)) {
         if (err) *err = "NSO buffer smaller than 0x100-byte NsoHeader";
         return false;

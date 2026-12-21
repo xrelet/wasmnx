@@ -1,5 +1,5 @@
 import { AotCache, RECOMPILER_CACHE_VERSION } from './aot_cache';
-import { parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
+import { NRO_MAGIC, parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
 
 export type RecompileStage = 'cache-check' | 'loading-compiler' | 'compiling' | 'caching';
 
@@ -134,6 +134,7 @@ function invokeRecompiler(
   interposeLibc: boolean,
   shardIndex: number,
   shardCount: number,
+  isNro: boolean,
 ): { wasm: Uint8Array; metadataJson: string } {
   if (typeof mod.recompile_nso === 'function') {
     const res = mod.recompile_nso(nsoBytes, {
@@ -148,11 +149,11 @@ function invokeRecompiler(
       compactMetadata: true,
       shardIndex,
       shardCount,
-      extraEntryOffsets: [0],
+      extraEntryOffsets: isNro ? [] : [0],
       includeImage: false,
     });
     if (!res.ok) {
-      throw new Error(res.error || 'WASM64 NSO recompilation failed.');
+      throw new Error(res.error || 'WASM64 NSO/NRO recompilation failed.');
     }
     return { wasm: res.wasm, metadataJson: res.metadataJson };
   }
@@ -190,7 +191,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       elapsedMs: performance.now() - start,
       storageBackend: cache.getStorageBackend(),
       header: null,
-      error: 'Input file does not start with a valid NSO0 header.',
+      error: 'Input file does not start with a valid NSO0 or NRO0 header.',
     };
     self.postMessage(resp);
     return;
@@ -254,6 +255,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       Boolean(req.interposeLibc),
       shardIndex,
       shardCount,
+      header.magic === NRO_MAGIC,
     );
     if (emitted.byteLength > MAX_SAFE_WASM_MODULE_BYTES) {
       const needed = Math.min(

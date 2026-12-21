@@ -1,6 +1,8 @@
 #pragma once
 
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -169,8 +171,14 @@ public:
         return idx < modules_.size() ? &modules_[idx] : nullptr;
     }
 
-    // Register a guest PC -> env.dispatch table slot mapping
+    // Register / unregister guest PC -> env.dispatch table slot mappings
     void RegisterDispatchSlot(VAddr guest_pc, u32 table_slot);
+    void UnregisterDispatchRange(VAddr start_va, VAddr end_va);
+
+    // Dynamic NRO module queue (populated by ldr:ro / ro:1 Map/UnmapManualLoadModuleMemory)
+    u32 PendingDynamicModuleCount() const;
+    bool PopPendingDynamicModule(runtime::HorizonServices::DynamicNroModuleInfo& out);
+    VAddr PopPendingUnloadedModule();
 
     // All 18 HostImport implementations matching src/common/abi.hpp
     void HandleSvc(abi::CpuContext* ctx, u32 imm);
@@ -294,6 +302,10 @@ private:
     // hook_id -> env.dispatch table slot
     std::unordered_map<u32, u32> hook_to_slot_;
     u32 next_dispatch_slot_ = 1;
+
+    mutable std::mutex dynamic_mod_mutex_;
+    std::deque<runtime::HorizonServices::DynamicNroModuleInfo> pending_dynamic_modules_;
+    std::deque<VAddr> pending_unloaded_modules_;
 
     u64 svc_count_ = 0;
     u64 interpose_count_ = 0;

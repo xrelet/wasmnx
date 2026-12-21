@@ -179,9 +179,11 @@ export const HOOK_IDS = {
 } as const;
 
 export const NSO_MAGIC = 0x304f534e; // "NSO0"
+export const NRO_MAGIC = 0x304f524e; // "NRO0"
 export const MOD0_MAGIC = 0x30444f4d; // "MOD0"
 export const PFS0_MAGIC = 0x30534650; // "PFS0"
 export const NSO_HEADER_SIZE = 0x100;
+export const NRO_HEADER_SIZE = 0x80;
 export const MOD0_HEADER_SIZE = 0x1c;
 
 export interface NsoSegmentInfo {
@@ -209,7 +211,72 @@ export interface ParsedPfs0Entry {
   size: number;
 }
 
+export function parseNroHeader(bytes: Uint8Array): ParsedNsoHeader | null {
+  if (bytes.byteLength < NRO_HEADER_SIZE) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0x10, true);
+  if (magic !== NRO_MAGIC) {
+    return null;
+  }
+
+  const version = view.getUint32(0x14, true);
+  const flags = view.getUint32(0x1c, true);
+  const alignedHeader = (flags & 1) !== 0;
+  const textOff = view.getUint32(0x20, true);
+  const textSize = view.getUint32(0x24, true);
+  const roOff = view.getUint32(0x28, true);
+  const roSize = view.getUint32(0x2c, true);
+  const dataOff = view.getUint32(0x30, true);
+  const dataSize = view.getUint32(0x34, true);
+  const bssSize = view.getUint32(0x38, true);
+
+  let buildIdHex = '';
+  for (let i = 0; i < 0x20; i += 1) {
+    buildIdHex += bytes[0x40 + i]!.toString(16).padStart(2, '0');
+  }
+
+  const effectiveTextOff = alignedHeader ? 0x1000 : textOff;
+  const effectiveTextSize = alignedHeader ? Math.max(0, textSize - 0x1000) : textSize;
+
+  return {
+    magic,
+    version,
+    flags,
+    buildIdHex,
+    bssSize,
+    text: {
+      fileOffset: effectiveTextOff,
+      memoryOffset: effectiveTextOff,
+      decompressedSize: effectiveTextSize,
+      compressedSize: effectiveTextSize,
+      compressed: false,
+    },
+    ro: {
+      fileOffset: roOff,
+      memoryOffset: roOff,
+      decompressedSize: roSize,
+      compressedSize: roSize,
+      compressed: false,
+    },
+    data: {
+      fileOffset: dataOff,
+      memoryOffset: dataOff,
+      decompressedSize: dataSize,
+      compressedSize: dataSize,
+      compressed: false,
+    },
+  };
+}
+
 export function parseNsoHeader(bytes: Uint8Array): ParsedNsoHeader | null {
+  if (bytes.byteLength >= NRO_HEADER_SIZE) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0x10, true) === NRO_MAGIC) {
+      return parseNroHeader(bytes);
+    }
+  }
   if (bytes.byteLength < NSO_HEADER_SIZE) {
     return null;
   }

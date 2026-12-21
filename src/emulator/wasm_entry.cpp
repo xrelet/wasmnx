@@ -24,6 +24,8 @@ std::string g_last_log;
 std::vector<wasmnx::f32> g_audio_scratch;
 wasmnx::video::VideoJob g_active_video_job;
 std::string g_active_video_job_json;
+wasmnx::runtime::HorizonServices::DynamicNroModuleInfo g_active_dyn_mod;
+std::string g_active_dyn_mod_json;
 std::string g_active_gpu_readback_json;
 std::vector<wasmnx::u8> g_last_applet_out_data;
 std::vector<wasmnx::u8> g_last_applet_interactive_out_data;
@@ -116,6 +118,8 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_last_gpu_stream.clear();
     g_active_video_job = {};
     g_active_video_job_json.clear();
+    g_active_dyn_mod = {};
+    g_active_dyn_mod_json.clear();
     g_last_applet_out_data.clear();
     g_pending_applet_req = {};
     g_pending_completion_out_data.clear();
@@ -1019,6 +1023,56 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_module_meta_json(uint32_t mod_idx) {
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_register_dispatch(uint64_t guest_pc, uint32_t table_slot) {
     if (g_emu) g_emu->RegisterDispatchSlot(guest_pc, table_slot);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_unregister_dispatch_range(uint64_t start_va, uint64_t end_va) {
+    if (g_emu) g_emu->UnregisterDispatchRange(start_va, end_va);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_dynamic_module_count() {
+    return g_emu ? g_emu->PendingDynamicModuleCount() : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_pop_pending_dynamic_module() {
+    g_active_dyn_mod = {};
+    g_active_dyn_mod_json.clear();
+    if (!g_emu || !g_emu->PopPendingDynamicModule(g_active_dyn_mod)) {
+        return 0;
+    }
+    char mid_hex[65]{};
+    for (size_t i = 0; i < g_active_dyn_mod.module_id.size(); ++i) {
+        std::snprintf(mid_hex + i * 2, 3, "%02x", g_active_dyn_mod.module_id[i]);
+    }
+    g_active_dyn_mod_json = "{\"base_va\":";
+    g_active_dyn_mod_json += std::to_string(g_active_dyn_mod.base_va);
+    g_active_dyn_mod_json += ",\"total_size\":";
+    g_active_dyn_mod_json += std::to_string(g_active_dyn_mod.total_size);
+    g_active_dyn_mod_json += ",\"text_offset\":";
+    g_active_dyn_mod_json += std::to_string(g_active_dyn_mod.text_offset);
+    g_active_dyn_mod_json += ",\"text_size\":";
+    g_active_dyn_mod_json += std::to_string(g_active_dyn_mod.text_size);
+    g_active_dyn_mod_json += ",\"aligned_header\":";
+    g_active_dyn_mod_json += g_active_dyn_mod.aligned_header ? "true" : "false";
+    g_active_dyn_mod_json += ",\"module_id_hex\":\"";
+    g_active_dyn_mod_json += mid_hex;
+    g_active_dyn_mod_json += "\"}";
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_dynamic_module_meta_json() {
+    return g_active_dyn_mod_json.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_dynamic_module_raw_ptr() {
+    return g_active_dyn_mod.raw_nro_bytes.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_dynamic_module_raw_size() {
+    return static_cast<uint32_t>(g_active_dyn_mod.raw_nro_bytes.size());
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_pop_unloaded_dynamic_module() {
+    return g_emu ? g_emu->PopPendingUnloadedModule() : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_gpu_cmds() {

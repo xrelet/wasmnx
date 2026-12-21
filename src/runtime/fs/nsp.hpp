@@ -36,8 +36,10 @@ struct LoadedNso {
     const NsoSymbolInfo* FindSymbol(std::string_view sym_name) const;
 };
 
-// Pure portable LZ4 raw block decompressor (for NSO0 compressed segments)
+// Pure portable LZ4 raw block decompressor (for NSO0 compressed segments and LZ4 Frame blocks)
 bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_t dst_size);
+bool DecompressLz4BlockPartial(const u8* src, std::size_t src_size, u8* dst, std::size_t dst_cap,
+                               std::size_t& out_written);
 
 // Parse & decompress an NSO0 binary and extract its dynsym/dynstr table
 bool ParseNso(std::string_view name, std::span<const u8> raw_nso, LoadedNso& out_nso);

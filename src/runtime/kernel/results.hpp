@@ -140,4 +140,24 @@ inline constexpr Result kNotFound                 {result_module::kMii, 4};
 inline constexpr Result kDatabaseFull             {result_module::kMii, 109};
 }  // namespace mii_result
 
+// RO (Dynamic Module Loader) results (module 22)
+namespace ro_result {
+inline constexpr Result kOutOfAddressSpace        {result_module::kRo, 2};
+inline constexpr Result kAlreadyLoaded            {result_module::kRo, 3};
+inline constexpr Result kInvalidNro               {result_module::kRo, 4};
+inline constexpr Result kInvalidNrr               {result_module::kRo, 6};
+inline constexpr Result kTooManyNro               {result_module::kRo, 7};
+inline constexpr Result kTooManyNrr               {result_module::kRo, 8};
+inline constexpr Result kNotAuthorized            {result_module::kRo, 9};
+inline constexpr Result kInvalidNrrKind           {result_module::kRo, 10};
+inline constexpr Result kInvalidBssSize           {result_module::kRo, 11};
+inline constexpr Result kInternalError            {result_module::kRo, 1023};
+inline constexpr Result kInvalidAddress           {result_module::kRo, 1025};
+inline constexpr Result kInvalidSize              {result_module::kRo, 1026};
+inline constexpr Result kNotLoaded                {result_module::kRo, 1028};
+inline constexpr Result kNotRegistered            {result_module::kRo, 1029};
+inline constexpr Result kInvalidSession           {result_module::kRo, 1030};
+inline constexpr Result kInvalidProcess           {result_module::kRo, 1031};
+}  // namespace ro_result
+
 }  // namespace wasmnx::runtime

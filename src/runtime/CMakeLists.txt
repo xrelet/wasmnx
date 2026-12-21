@@ -19,6 +19,7 @@ add_library(wasmnx_runtime STATIC
     services/audren.cpp
     services/icon_resize.cpp
     services/lm_nvdrv_misc.cpp
+    services/ro.cpp
     services/system_applets.cpp
 )
 

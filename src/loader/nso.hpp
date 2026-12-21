@@ -99,8 +99,11 @@ bool Lz4Decompress(std::span<const u8> src, std::span<u8> dst, size_t* out_writt
 // Raw LZ4 block compression (compatible with NSO0 / Lz4Decompress).
 std::vector<u8> Lz4Compress(std::span<const u8> src);
 
-// Parse a Nintendo Switch NSO0 executable into a LoadedModule.
+// Parse a Nintendo Switch NSO0 (or auto-detected NRO0) executable into a LoadedModule.
 bool ParseNso(std::span<const u8> nso_bytes, LoadedModule& out, std::string* err = nullptr);
+
+// Parse a Nintendo Switch NRO0 dynamic module into a LoadedModule.
+bool ParseNro(std::span<const u8> nro_bytes, LoadedModule& out, std::string* err = nullptr);
 
 // Parse a 64-bit little-endian AArch64 ELF (ET_EXEC / ET_DYN / ET_REL with PT_LOAD or .text/.rodata/.data)
 // into a LoadedModule (used by CLI & AArch64 clang test suite).

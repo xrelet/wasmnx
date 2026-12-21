@@ -3873,6 +3873,303 @@ void TestCaptureBuffersObserverThumbnailsAndRomFsIndex() {
     std::printf("  PASS\n");
 }
 
+void TestHidNpadConditionAndRoDynamicLoader() {
+    std::printf("[Test 15] HidNpadCondition (0x3E200), hid:sys footer, ldr:ro/ro:1 NRO0 + FlagCompress, fsp-srv 510...\n");
+
+    GuestMemory mem(64ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x010000000000100AULL);
+    HorizonServices services(kernel, ServiceProfile::SystemApplet);
+
+    Handle main_th = 0;
+    CHECK(kernel.CreateThread(0x8000000, 0, abi::kStackRegionBase + 0x100000, 44, 0, main_th).IsSuccess());
+    abi::CpuContext* ctx = mem.GetCpuContext(0);
+    VAddr heap_base = 0;
+    CHECK(mem.SetHeapSize(0x800000ULL, heap_base).IsSuccess());
+
+    Handle sm_h = ConnectSm(kernel, ctx);
+    ParsedIpcResponse resp{};
+
+    // 1. HidNpadCondition at HID shared memory offset 0x3E200 + hid:sys cmd=315 / cmd=307
+    {
+        auto shmem = services.HidSharedMemory();
+        CHECK(shmem != nullptr);
+        u32 cond[4]{};
+        // Default OperationMode is Handheld (0) -> last_active_npad_id == 0x20 (Handheld)
+        CHECK(shmem->ReadHost(0x3E200, cond, sizeof(cond)));
+        CHECK(cond[0] == 0x20u && cond[1] == 1u && cond[2] == 1u && cond[3] == 1u);
+
+        Handle hidsys_h = GetService(kernel, ctx, sm_h, "hid:sys");
+        // cmd 315 GetAppletDetailedUiType(0x20): {u8 ui_variant=0, u8 pad[2], u8 footer=4} (4B)
+        CHECK(SendIpc(kernel, ctx, hidsys_h, IpcRequestBuilder().SetCommand(315).Push<u32>(0x20u), resp));
+        CHECK(resp.result.IsSuccess() && resp.raw_data.size() >= 4);
+        CHECK(resp.raw_data[0] == 0u && resp.raw_data[1] == 0u && resp.raw_data[2] == 0u && resp.raw_data[3] == 4u);
+
+        // cmd 307 GetNpadSystemExtStyle: Handheld connected (1<<1), No1 disconnected (0)
+        u64 style = 99;
+        CHECK(SendIpc(kernel, ctx, hidsys_h, IpcRequestBuilder().SetCommand(307).Push<u32>(0x20u), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, style) && style == 2ULL);
+        CHECK(SendIpc(kernel, ctx, hidsys_h, IpcRequestBuilder().SetCommand(307).Push<u32>(0u), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, style) && style == 0ULL);
+
+        // Switch to Docked (OperationMode = 1) -> last_active_npad_id == 0 (No1)
+        services.SetOperationMode(1u);
+        CHECK(shmem->ReadHost(0x3E200, cond, sizeof(cond)));
+        CHECK(cond[0] == 0u && cond[1] == 1u);
+        CHECK(SendIpc(kernel, ctx, hidsys_h, IpcRequestBuilder().SetCommand(315).Push<u32>(0u), resp));
+        CHECK(resp.result.IsSuccess() && resp.raw_data[3] == 12u);
+
+        // Switch back to Handheld (0) and verify hid cmd=120/121 updates hold_type in 0x3E208
+        services.SetOperationMode(0u);
+        Handle hid_h = GetService(kernel, ctx, sm_h, "hid");
+        CHECK(SendIpc(kernel, ctx, hid_h, IpcRequestBuilder().SetCommand(120).Push<u64>(0x80).Push<u64>(0), resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(shmem->ReadHost(0x3E200, cond, sizeof(cond)));
+        CHECK(cond[0] == 0x20u && cond[2] == 0u);
+        u64 hold_out = 99;
+        CHECK(SendIpc(kernel, ctx, hid_h, IpcRequestBuilder().SetCommand(121).Push<u64>(0x80), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, hold_out) && hold_out == 0ULL);
+    }
+
+    // 2. ldr:ro + ro:1 + ro:dmnt lifecycle (standard NRO0, FlagAlignedHeader, FlagCompress NRA0)
+    {
+        std::vector<HorizonServices::DynamicNroModuleInfo> loaded_events;
+        std::vector<VAddr> unloaded_events;
+        services.SetRoModuleCallbacks(
+            [&](HorizonServices::DynamicNroModuleInfo&& info) { loaded_events.push_back(std::move(info)); },
+            [&](VAddr base_va, u64) { unloaded_events.push_back(base_va); });
+
+        Handle ro_h = GetService(kernel, ctx, sm_h, "ldr:ro");
+        Handle ro1_h = GetService(kernel, ctx, sm_h, "ro:1");
+        Handle rodmnt_h = GetService(kernel, ctx, sm_h, "ro:dmnt");
+        CHECK(ro_h != 0 && ro1_h != 0 && rodmnt_h != 0);
+
+        // cmd 4 RegisterProcessHandle(pid_placeholder @ 0, CopyHandle kCurrentProcessHandle)
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(4).SetSendPid(true).Push<u64>(0)
+                          .AddCopyHandle(kCurrentProcessHandle),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+
+        // Register NRR0 (cmd 2)
+        const VAddr nrr_va = heap_base + 0x10000;
+        std::vector<u8> nrr(0x1000, 0);
+        const u32 nrr_magic = 0x3052524Eu;
+        const u32 nrr_sz = 0x1000u;
+        const u32 hashes_off = 0x350u;
+        const u32 num_hashes = 1u;
+        std::memcpy(nrr.data() + 0x00, &nrr_magic, 4);
+        std::memcpy(nrr.data() + 0x338, &nrr_sz, 4);
+        std::memcpy(nrr.data() + 0x340, &hashes_off, 4);
+        std::memcpy(nrr.data() + 0x344, &num_hashes, 4);
+        CHECK(mem.WriteBytes(nrr_va, nrr.data(), nrr.size()));
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(2).SetSendPid().Push<u64>(0).Push<u64>(nrr_va).Push<u64>(0x1000),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+
+        // Helper to build a valid NRO0 (text=0x2000, ro=0x1000, data=0x1000, bss=0x1000)
+        auto make_nro = [](u32 flags, u8 id_byte) {
+            std::vector<u8> img(0x4000, 0);
+            auto wr32 = [&](std::size_t o, u32 v) { std::memcpy(img.data() + o, &v, 4); };
+            wr32(0x10, 0x304F524Eu);  // "NRO0"
+            wr32(0x18, 0x4000u);      // size
+            wr32(0x1C, flags);
+            wr32(0x20, 0u);           // text_offset
+            wr32(0x24, 0x2000u);      // text_size
+            wr32(0x28, 0x2000u);      // ro_offset
+            wr32(0x2C, 0x1000u);      // ro_size
+            wr32(0x30, 0x3000u);      // data_offset
+            wr32(0x34, 0x1000u);      // data_size
+            wr32(0x38, 0x1000u);      // bss_size
+            std::memset(img.data() + 0x40, id_byte, 0x20);
+            // Put `ret` (0xD65F03C0) at text start
+            wr32((flags & 1u) ? 0x1000u : 0x0000u, 0xD65F03C0u);
+            return img;
+        };
+
+        // 2a. FlagAlignedHeader NRO0 (flags = 1)
+        const VAddr nro1_va = heap_base + 0x20000;
+        const VAddr bss1_va = heap_base + 0x30000;
+        auto nro1 = make_nro(1u, 0xA1u);
+        std::vector<u8> dirty_bss(0x1000, 0xCCu);
+        CHECK(mem.WriteBytes(nro1_va, nro1.data(), nro1.size()));
+        CHECK(mem.WriteBytes(bss1_va, dirty_bss.data(), dirty_bss.size()));
+
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(0).SetSendPid().Push<u64>(0)
+                          .Push<u64>(nro1_va).Push<u64>(0x4000)
+                          .Push<u64>(bss1_va).Push<u64>(0x1000),
+                      resp));
+        u64 base1 = 0;
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, base1) && base1 >= abi::kCodeRegionBase);
+        CHECK(loaded_events.size() == 1 && loaded_events[0].base_va == base1 && loaded_events[0].aligned_header);
+
+        // Verify Horizon memory permissions & states via QueryMemory
+        MemoryInfo mi{};
+        u32 pi = 0;
+        CHECK(mem.QueryMemory(base1, mi, pi).IsSuccess());
+        CHECK(mi.state == static_cast<u32>(MemoryState::AliasCode) &&
+              mi.permission == static_cast<u32>(MemoryPermission::Read));
+        CHECK(mem.QueryMemory(base1 + 0x1000, mi, pi).IsSuccess());
+        CHECK(mi.state == static_cast<u32>(MemoryState::AliasCode) &&
+              mi.permission == static_cast<u32>(MemoryPermission::ReadExecute));
+        CHECK(mem.QueryMemory(base1 + 0x2000, mi, pi).IsSuccess());
+        CHECK(mi.state == static_cast<u32>(MemoryState::AliasCode) &&
+              mi.permission == static_cast<u32>(MemoryPermission::Read));
+        CHECK(mem.QueryMemory(base1 + 0x3000, mi, pi).IsSuccess());
+        CHECK(mi.state == static_cast<u32>(MemoryState::AliasCodeData) &&
+              mi.permission == static_cast<u32>(MemoryPermission::ReadWrite));
+        // Guard page before base1 is Free, source heap is Locked/None, .bss was zeroed
+        CHECK(mem.QueryMemory(base1 - 0x1000, mi, pi).IsSuccess() &&
+              mi.state == static_cast<u32>(MemoryState::Free));
+        CHECK(mem.QueryMemory(nro1_va, mi, pi).IsSuccess() &&
+              mi.permission == static_cast<u32>(MemoryPermission::None) &&
+              (mi.attribute & static_cast<u32>(MemoryAttribute::Locked)) != 0);
+        u32 bss_word = 0xDEADBEEFu;
+        CHECK(mem.ReadBytes(base1 + 0x4000, &bss_word, 4) && bss_word == 0u);
+
+        // Duplicate module_id rejected with kAlreadyLoaded
+        const VAddr nro_dup_va = heap_base + 0x40000;
+        const VAddr bss_dup_va = heap_base + 0x50000;
+        CHECK(mem.WriteBytes(nro_dup_va, nro1.data(), nro1.size()));
+        CHECK(mem.WriteBytes(bss_dup_va, dirty_bss.data(), dirty_bss.size()));
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(0).SetSendPid().Push<u64>(0)
+                          .Push<u64>(nro_dup_va).Push<u64>(0x4000)
+                          .Push<u64>(bss_dup_va).Push<u64>(0x1000),
+                      resp));
+        CHECK(resp.result == ro_result::kAlreadyLoaded);
+
+        // 2b. FW 23.0.0+ FlagCompress (flags = 3) with NRA0 + LZ4 Frame uncompressed block + SHA-256
+        std::vector<u8> payload(0x3000, 0x33u);  // [0x1000..0x4000) decompressed payload
+        const u32 ret_insn = 0xD65F03C0u;
+        std::memcpy(payload.data(), &ret_insn, 4);
+        const fs::Sha256Digest payload_hash = fs::Sha256::Hash(payload.data(), payload.size());
+
+        // Build minimal LZ4 Frame: magic(4) + FLG(0x60) + BD(0x40) + HC(0) + blk(uncompressed) + end(0)
+        std::vector<u8> frame;
+        auto push32 = [&](u32 v) {
+            u8 b[4]; std::memcpy(b, &v, 4);
+            frame.insert(frame.end(), b, b + 4);
+        };
+        push32(0x184D2204u);
+        frame.push_back(0x60u);
+        frame.push_back(0x40u);
+        frame.push_back(0x00u);
+        push32(0x80000000u | static_cast<u32>(payload.size()));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        push32(0u);
+
+        const u32 comp_total = static_cast<u32>(0x1000 + frame.size());
+        const u32 comp_nro_sz = (comp_total + 0xFFFu) & ~0xFFFu;  // 0x5000? Wait: payload=0x3000 -> frame=0x300F -> comp_nro_sz=0x5000 > image_end(0x4000)!
+        // Use larger decompressed image (0x6000) with a smaller LZ4-compressed block (<=0x1000) so nro_size (0x2000) < image_end (0x6000)!
+        (void)comp_nro_sz;
+        {
+            std::vector<u8> big_payload(0x5000, 0x55u);
+            std::memcpy(big_payload.data(), &ret_insn, 4);
+            const fs::Sha256Digest big_hash = fs::Sha256::Hash(big_payload.data(), big_payload.size());
+            // Raw LZ4 block: 4 literals (ret_insn), then 1 literal (0x55), then match offset=1 len=0x5000-5!
+            std::vector<u8> lz4_blk;
+            const std::size_t match_len = big_payload.size() - 5;  // 20475
+            lz4_blk.push_back(static_cast<u8>((5u << 4) | 15u));   // 5 literals, extended match
+            lz4_blk.insert(lz4_blk.end(), big_payload.begin(), big_payload.begin() + 5);
+            lz4_blk.push_back(1u);  // offset lo = 1
+            lz4_blk.push_back(0u);  // offset hi = 0
+            std::size_t rem = match_len - 19;
+            while (rem >= 255) { lz4_blk.push_back(255u); rem -= 255; }
+            lz4_blk.push_back(static_cast<u8>(rem));
+
+            std::vector<u8> cframe;
+            auto cpush32 = [&](u32 v) {
+                u8 b[4]; std::memcpy(b, &v, 4);
+                cframe.insert(cframe.end(), b, b + 4);
+            };
+            cpush32(0x184D2204u);
+            cframe.push_back(0x60u);
+            cframe.push_back(0x40u);
+            cframe.push_back(0x00u);
+            cpush32(static_cast<u32>(lz4_blk.size()));
+            cframe.insert(cframe.end(), lz4_blk.begin(), lz4_blk.end());
+            cpush32(0u);
+
+            std::vector<u8> cnro(0x2000, 0);
+            auto cwr32 = [&](std::size_t o, u32 v) { std::memcpy(cnro.data() + o, &v, 4); };
+            cwr32(0x10, 0x304F524Eu);  // "NRO0"
+            cwr32(0x18, 0x2000u);      // compressed nro_size
+            cwr32(0x1C, 3u);           // FlagAlignedHeader | FlagCompress
+            cwr32(0x20, 0u);
+            cwr32(0x24, 0x3000u);      // text_size
+            cwr32(0x28, 0x3000u);      // ro_offset
+            cwr32(0x2C, 0x2000u);      // ro_size
+            cwr32(0x30, 0x5000u);      // data_offset
+            cwr32(0x34, 0x1000u);      // data_size (image_end = 0x6000)
+            cwr32(0x38, 0x1000u);      // bss_size
+            cwr32(0x3C, 0x80u);        // additional_header_offset
+            std::memset(cnro.data() + 0x40, 0xB2u, 0x20);
+            // NRA0 additional header at +0x80
+            cwr32(0x80 + 0x00, 0x3041524Eu);  // "NRA0"
+            cwr32(0x80 + 0x10, static_cast<u32>(0x1000 + cframe.size()));
+            cwr32(0x80 + 0x18, 0x20u);
+            cwr32(0x80 + 0x1C, 0xE0u);
+            std::memcpy(cnro.data() + 0x80 + 0x60, big_hash.data(), 0x20);
+            std::memcpy(cnro.data() + 0x1000, cframe.data(), cframe.size());
+
+            const VAddr cnro_va = heap_base + 0x60000;
+            const VAddr cbss_va = heap_base + 0x70000;
+            // Expanded bss_size = header.bss_size (0x1000) + (0x6000 - 0x2000) = 0x5000
+            CHECK(mem.WriteBytes(cnro_va, cnro.data(), cnro.size()));
+            CHECK(SendIpc(kernel, ctx, ro_h,
+                          IpcRequestBuilder().SetCommand(0).SetSendPid().Push<u64>(0)
+                              .Push<u64>(cnro_va).Push<u64>(0x2000)
+                              .Push<u64>(cbss_va).Push<u64>(0x5000),
+                          resp));
+            u64 base2 = 0;
+            CHECK(resp.result.IsSuccess() && resp.ReadOut(0, base2) && base2 != base1);
+            u32 first_code_word = 0;
+            CHECK(mem.ReadBytes(base2 + 0x1000, &first_code_word, 4) && first_code_word == ret_insn);
+            u8 tail_data_byte = 0;
+            CHECK(mem.ReadBytes(base2 + 0x5FFF, &tail_data_byte, 1) && tail_data_byte == 0x55u);
+            CHECK(loaded_events.size() == 2 && loaded_events[1].raw_nro_bytes.size() == 0x6000);
+
+            // Unload compressed NRO
+            CHECK(SendIpc(kernel, ctx, ro_h,
+                          IpcRequestBuilder().SetCommand(1).SetSendPid().Push<u64>(0).Push<u64>(base2),
+                          resp));
+            CHECK(resp.result.IsSuccess());
+            CHECK(unloaded_events.size() == 1 && unloaded_events[0] == base2);
+        }
+
+        // Unload first NRO and verify source heap is restored to RW unlocked
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(1).SetSendPid().Push<u64>(0).Push<u64>(base1),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(mem.QueryMemory(base1, mi, pi).IsSuccess() &&
+              mi.state == static_cast<u32>(MemoryState::Free));
+        CHECK(mem.QueryMemory(nro1_va, mi, pi).IsSuccess() &&
+              mi.permission == static_cast<u32>(MemoryPermission::ReadWrite) &&
+              mi.attribute == 0u);
+
+        // Unregister NRR0
+        CHECK(SendIpc(kernel, ctx, ro_h,
+                      IpcRequestBuilder().SetCommand(3).SetSendPid().Push<u64>(0).Push<u64>(nrr_va),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+    }
+
+    // 3. fsp-srv cmd=510 OpenSystemDataUpdateEventNotifier -> IEventNotifier -> GetEventHandle
+    {
+        Handle fsp_h = GetService(kernel, ctx, sm_h, "fsp-srv");
+        CHECK(SendIpc(kernel, ctx, fsp_h, IpcRequestBuilder().SetCommand(510), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle notifier_h = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, notifier_h, IpcRequestBuilder().SetCommand(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.copy_handles.size() == 1);
+    }
+
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3890,6 +4187,7 @@ int main() {
     TestBleHwopusAndPalmaServices();
     TestMultiSessionAudioOutMixer();
     TestCaptureBuffersObserverThumbnailsAndRomFsIndex();
+    TestHidNpadConditionAndRoDynamicLoader();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

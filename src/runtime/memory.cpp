@@ -720,6 +720,150 @@ Result GuestMemory::UnmapMemory(VAddr dst, VAddr src, u64 size) {
     return svc_result::kSuccess;
 }
 
+Result GuestMemory::MapCodeMemory(VAddr dst, VAddr src, u64 size) {
+    std::lock_guard lock(mutex_);
+    if (!IsPageAligned(dst) || !IsPageAligned(src)) return svc_result::kInvalidAddress;
+    if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
+    if (!IsValidVaRange(dst, size) || !IsValidVaRange(src, size)) {
+        return svc_result::kInvalidCurrentMemory;
+    }
+    if (!InRange(dst, size, abi::kCodeRegionBase, abi::kCodeRegionSize)) {
+        return svc_result::kInvalidMemoryRegion;
+    }
+    if (!IsRangeFreeLocked(dst, size)) {
+        return svc_result::kInvalidMemoryRegion;
+    }
+
+    VAddr cur = src;
+    const VAddr src_end = src + size;
+    while (cur < src_end) {
+        const MappedRegion* reg = FindRegionLocked(cur);
+        if (!reg) return svc_result::kInvalidCurrentMemory;
+        if (reg->state != MemoryState::Normal && reg->state != MemoryState::CodeData &&
+            reg->state != MemoryState::AliasCodeData) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        if (reg->permission != MemoryPermission::ReadWrite) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        if ((reg->attribute & MemoryAttribute::Locked) != MemoryAttribute::None) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        cur = std::min(src_end, reg->base + reg->size);
+    }
+
+    const u64 num_pages = size >> abi::kPageShift;
+    std::vector<PAddr> src_pages(static_cast<std::size_t>(num_pages));
+    for (u64 i = 0; i < num_pages; ++i) {
+        const VAddr page_va = src + (i << abi::kPageShift);
+        if ((ReadPte(page_va) & kPteDemandZero) != 0) {
+            if (!MaterializeDemandZeroLocked(page_va)) {
+                return svc_result::kOutOfMemory;
+            }
+        }
+        const PAddr pa = ReadPte(page_va) & abi::kPteAddrMask;
+        if (pa < abi::kGuestPhysAllocBase) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        src_pages[static_cast<std::size_t>(i)] = pa;
+    }
+
+    // Map temporarily RW as AliasCode so RO can decompress/zero .bss before setting final segment perms.
+    Result r = MapPhysicalPages(dst, src_pages, MemoryState::AliasCode,
+                                MemoryPermission::ReadWrite, MemoryAttribute::None);
+    if (r.IsFailure()) return r;
+
+    for (u64 i = 0; i < num_pages; ++i) {
+        SetPte(src + (i << abi::kPageShift), src_pages[static_cast<std::size_t>(i)],
+               MemoryPermission::None, false);
+    }
+    MappedRegion src_upd{};
+    src_upd.permission = MemoryPermission::None;
+    src_upd.attribute = MemoryAttribute::Locked;
+    UpdateRegionRangeLocked(src, size, &src_upd, false, true, true);
+    return svc_result::kSuccess;
+}
+
+Result GuestMemory::SetCodeMemoryPermission(VAddr va, u64 size, MemoryPermission perm) {
+    std::lock_guard lock(mutex_);
+    if (!IsPageAligned(va)) return svc_result::kInvalidAddress;
+    if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
+    if (!IsValidVaRange(va, size)) return svc_result::kInvalidMemoryRegion;
+    if (HasPerm(perm, MemoryPermission::Write) && HasPerm(perm, MemoryPermission::Execute)) {
+        return svc_result::kInvalidNewMemoryPerm;
+    }
+
+    VAddr cur = va;
+    const VAddr end = va + size;
+    while (cur < end) {
+        const MappedRegion* reg = FindRegionLocked(cur);
+        if (!reg || (reg->state != MemoryState::AliasCode && reg->state != MemoryState::AliasCodeData)) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        cur = std::min(end, reg->base + reg->size);
+    }
+
+    const u64 num_pages = size >> abi::kPageShift;
+    const bool valid = (perm != MemoryPermission::None);
+    for (u64 i = 0; i < num_pages; ++i) {
+        const VAddr page_va = va + (i << abi::kPageShift);
+        const PAddr pa = ReadPte(page_va) & abi::kPteAddrMask;
+        if (pa != 0) {
+            SetPte(page_va, pa, perm, valid);
+        }
+    }
+
+    MappedRegion upd{};
+    upd.state = HasPerm(perm, MemoryPermission::Write)
+        ? MemoryState::AliasCodeData
+        : MemoryState::AliasCode;
+    upd.permission = perm;
+    UpdateRegionRangeLocked(va, size, &upd, true, true, false);
+    return svc_result::kSuccess;
+}
+
+Result GuestMemory::UnmapCodeMemory(VAddr dst, VAddr src, u64 size) {
+    std::lock_guard lock(mutex_);
+    if (!IsPageAligned(dst) || !IsPageAligned(src)) return svc_result::kInvalidAddress;
+    if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
+    if (!IsValidVaRange(dst, size) || !IsValidVaRange(src, size)) {
+        return svc_result::kInvalidCurrentMemory;
+    }
+
+    VAddr cur = dst;
+    const VAddr dst_end = dst + size;
+    while (cur < dst_end) {
+        const MappedRegion* reg = FindRegionLocked(cur);
+        if (!reg || (reg->state != MemoryState::AliasCode && reg->state != MemoryState::AliasCodeData)) {
+            return svc_result::kInvalidCurrentMemory;
+        }
+        cur = std::min(dst_end, reg->base + reg->size);
+    }
+
+    const u64 num_pages = size >> abi::kPageShift;
+    for (u64 i = 0; i < num_pages; ++i) {
+        const PAddr dst_pa = ReadPte(dst + (i << abi::kPageShift)) & abi::kPteAddrMask;
+        const PAddr src_pa = ReadPte(src + (i << abi::kPageShift)) & abi::kPteAddrMask;
+        if (dst_pa == 0 || dst_pa != src_pa) {
+            return svc_result::kInvalidMemoryRegion;
+        }
+    }
+
+    Result r = UnmapPages(dst, size);
+    if (r.IsFailure()) return r;
+
+    for (u64 i = 0; i < num_pages; ++i) {
+        const VAddr page_va = src + (i << abi::kPageShift);
+        const PAddr src_pa = ReadPte(page_va) & abi::kPteAddrMask;
+        SetPte(page_va, src_pa, MemoryPermission::ReadWrite, true);
+    }
+    MappedRegion src_upd{};
+    src_upd.permission = MemoryPermission::ReadWrite;
+    src_upd.attribute = MemoryAttribute::None;
+    UpdateRegionRangeLocked(src, size, &src_upd, false, true, true);
+    return svc_result::kSuccess;
+}
+
 Result GuestMemory::MapSharedMemory(VAddr va, const std::vector<PAddr>& phys_pages, MemoryPermission perm) {
     if (perm == MemoryPermission::DontCare) {
         perm = MemoryPermission::ReadWrite;

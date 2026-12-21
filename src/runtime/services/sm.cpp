@@ -523,7 +523,8 @@ std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
         case 0x0100000000001011ULL:    // webAuth / wifiWebAuth
         case 0x0100000000001042ULL:    // systemWeb
         case 0x0100000000001043ULL: {  // openWeb
-            push_common_args(1u, 0x80000u);
+            const u32 web_lib_ver = (program_id == 0x0100000000001011ULL) ? 0u : 0x80000u;
+            push_common_args(1u, web_lib_ver);
             std::vector<u8> web_arg(0x2000, 0);
             u32 shim_kind = 5u;  // Web
             if (program_id == 0x010000000000100FULL) {
@@ -544,7 +545,14 @@ std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
                 off += 8 + sz;
                 ++tlv_count;
             };
-            if (shim_kind != 3u) {
+            if (shim_kind == 3u) {
+                const u32 doc_kind = 3u;  // SystemData (Help / EULA)
+                const u64 sysdata_id = 0x0100000000000804ULL;  // SystemDataId::Help
+                constexpr char kDocPath[] = "";
+                append_tlv(0x0007u, &doc_kind, sizeof(doc_kind));
+                append_tlv(0x0008u, &sysdata_id, sizeof(sysdata_id));
+                append_tlv(0x0006u, kDocPath, static_cast<u16>(sizeof(kDocPath)));
+            } else {
                 constexpr char kInitialUrl[] = "about:blank";
                 append_tlv(0x0001u, kInitialUrl, static_cast<u16>(sizeof(kInitialUrl)));
             }
@@ -2456,6 +2464,7 @@ void HorizonServices::RegisterAll() {
     RegisterApmSetTimeAccServices(kernel_, *this);
     RegisterAudrenServices(kernel_, *this);
     RegisterLmNvdrvMiscServices(kernel_, *this);
+    RegisterRoServices(kernel_, *this);
     RegisterSystemAppletServices(kernel_, *this);
 }
 

@@ -1876,7 +1876,6 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("codecctl", []() { return std::make_shared<GenericStubService>("codecctl"); });
     kernel.RegisterService("bt",       []() { return std::make_shared<BluetoothUserService>(); });
     kernel.RegisterService("btm:u",    []() { return std::make_shared<BtmUserService>(); });
-    kernel.RegisterService("ro:1",     []() { return std::make_shared<GenericStubService>("ro:1"); });
 
     if (services.AllowSystemAppletServices()) {
         kernel.RegisterService("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });

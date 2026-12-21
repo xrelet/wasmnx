@@ -680,6 +680,24 @@ private:
     std::size_t cursor_ = 0;
 };
 
+class EventNotifierService final : public IService {
+public:
+    EventNotifierService() : ev_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "IEventNotifier"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetEventHandle -> CopyHandle
+                return ctx.PushCopyHandle(ev_.readable);
+            default:
+                return sf_result::kUnknownCommandId;
+        }
+    }
+
+private:
+    KEventPair ev_;
+};
+
 // ============================================================================
 // fsp-srv (IFileSystemProxy)
 // ============================================================================
@@ -689,11 +707,43 @@ public:
     const char* Name() const override { return "fsp-srv"; }
 
     Result HandleCommand(IpcContext& ctx) override {
+        auto try_open_sysdata_fs = [&](u64 program_id, u32 fs_type) -> std::shared_ptr<IService> {
+            const bool is_sysdata = (program_id >= 0x0100000000000800ULL &&
+                                     program_id <= 0x0100000000000FFFULL);
+            if (is_sysdata || fs_type == 3u || fs_type == 6u) {
+                if (auto sys_st = services_.OpenSystemDataRomFs(program_id)) {
+                    auto rfs = std::make_shared<fs::RomFs>();
+                    if (rfs->Open(sys_st)) {
+                        return std::make_shared<RomFsFileSystemService>(std::move(rfs));
+                    }
+                }
+            }
+            return nullptr;
+        };
+
         switch (ctx.req.command_id) {
             case 1:  // SetCurrentProcess
                 return svc_result::kSuccess;
-            case 8:   // OpenFileSystemWithIdObsolete
-            case 10:  // OpenFileSystemWithId
+            case 7: {  // OpenFileSystemWithPatch(u32 fs_type @ 0, u64 program_id @ 8)
+                const u32 fs_type = ctx.req.ReadArgOr<u32>(0, 0);
+                const u64 program_id = ctx.req.ReadArgOr<u64>(8, 0);
+                if (auto fs_svc = try_open_sysdata_fs(program_id, fs_type)) {
+                    return ctx.PushInterface(std::move(fs_svc));
+                }
+                if (services_.MountedRomFs()) {
+                    return ctx.PushInterface(std::make_shared<RomFsFileSystemService>(services_.MountedRomFs()));
+                }
+                return ctx.PushInterface(std::make_shared<VirtualFileSystemService>(services_.SdCardFs()));
+            }
+            case 8:     // OpenFileSystemWithIdObsolete(u64 program_id @ 0, u32 fs_type @ 8)
+            case 10: {  // OpenFileSystemWithId(u64 program_id @ 0, u32 fs_type @ 8)
+                const u64 program_id = ctx.req.ReadArgOr<u64>(0, 0);
+                const u32 fs_type = ctx.req.ReadArgOr<u32>(8, 0);
+                if (auto fs_svc = try_open_sysdata_fs(program_id, fs_type)) {
+                    return ctx.PushInterface(std::move(fs_svc));
+                }
+                return ctx.PushInterface(std::make_shared<VirtualFileSystemService>(services_.SdCardFs()));
+            }
             case 11:  // OpenBisFileSystem
             case 17:  // OpenHostFileSystem
             case 18:  // OpenSdCardFileSystem
@@ -785,6 +835,8 @@ public:
                 }
                 return ctx.PushInterface(std::make_shared<StorageService>(services_.RomFsStorage()));
             }
+            case 510:  // OpenSystemDataUpdateEventNotifier -> IEventNotifier
+                return ctx.PushInterface(std::make_shared<EventNotifierService>());
             case 601:  // QuerySaveDataTotalSize
                 ctx.resp.Push<i64>(16LL * 1024 * 1024);
                 return svc_result::kSuccess;

@@ -35,7 +35,9 @@ const NsoSymbolInfo* LoadedNso::FindSymbol(std::string_view sym_name) const {
     return nullptr;
 }
 
-bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_t dst_size) {
+bool DecompressLz4BlockPartial(const u8* src, std::size_t src_size, u8* dst, std::size_t dst_cap,
+                               std::size_t& out_written) {
+    out_written = 0;
     std::size_t ip = 0;
     std::size_t op = 0;
 
@@ -49,7 +51,7 @@ bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_
                 if (b != 255) break;
             }
         }
-        if (ip + lit_len > src_size || op + lit_len > dst_size) return false;
+        if (ip + lit_len > src_size || op + lit_len > dst_cap) return false;
         if (lit_len > 0) {
             std::memcpy(dst + op, src + ip, lit_len);
             ip += lit_len;
@@ -70,7 +72,7 @@ bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_
                 if (b != 255) break;
             }
         }
-        if (op + match_len > dst_size) return false;
+        if (op + match_len > dst_cap) return false;
 
         // Byte-by-byte copy handles overlapping matches (offset < match_len)
         std::size_t match_pos = op - offset;
@@ -79,7 +81,13 @@ bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_
         }
     }
 
-    return op == dst_size;
+    out_written = op;
+    return true;
+}
+
+bool DecompressLz4Block(const u8* src, std::size_t src_size, u8* dst, std::size_t dst_size) {
+    std::size_t written = 0;
+    return DecompressLz4BlockPartial(src, src_size, dst, dst_size, written) && written == dst_size;
 }
 
 bool ParseNso(std::string_view name, std::span<const u8> raw_nso, LoadedNso& out_nso) {

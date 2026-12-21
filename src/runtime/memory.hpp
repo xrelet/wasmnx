@@ -172,6 +172,11 @@ public:
     Result MapMemory(VAddr dst, VAddr src, u64 size);
     Result UnmapMemory(VAddr dst, VAddr src, u64 size);
 
+    // Dynamic code aliasing for ldr:ro / ro:1 (MapCodeMemory / SetCodeMemoryPermission / UnmapCodeMemory)
+    Result MapCodeMemory(VAddr dst, VAddr src, u64 size);
+    Result SetCodeMemoryPermission(VAddr va, u64 size, MemoryPermission perm);
+    Result UnmapCodeMemory(VAddr dst, VAddr src, u64 size);
+
     // Shared memory / Transfer memory helpers
     Result MapSharedMemory(VAddr va, const std::vector<PAddr>& phys_pages, MemoryPermission perm);
     Result UnmapSharedMemory(VAddr va, const std::vector<PAddr>& phys_pages);

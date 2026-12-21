@@ -610,6 +610,45 @@ public:
     void SetSystemDataRomFsProvider(SystemDataRomFsProvider provider);
     std::shared_ptr<fs::IStorage> OpenSystemDataRomFs(u64 data_id) const;
 
+    // Dynamic NRO module loading hooks (ldr:ro / ro:1)
+    struct DynamicNroModuleInfo {
+        VAddr base_va = 0;
+        u64 total_size = 0;
+        u64 text_offset = 0;
+        u64 text_size = 0;
+        u64 ro_offset = 0;
+        u64 ro_size = 0;
+        u64 data_offset = 0;
+        u64 data_size = 0;
+        u64 bss_size = 0;
+        bool aligned_header = false;
+        std::array<u8, 0x20> module_id{};
+        std::vector<u8> raw_nro_bytes;  // Contiguous uncompressed NRO0 [0 .. data_offset + data_size)
+    };
+    using RoModuleLoadedCallback = std::function<void(DynamicNroModuleInfo&&)>;
+    using RoModuleUnloadedCallback = std::function<void(VAddr base_va, u64 total_size)>;
+    void SetRoModuleCallbacks(RoModuleLoadedCallback on_load, RoModuleUnloadedCallback on_unload) {
+        std::lock_guard lock(ro_cb_mutex_);
+        ro_loaded_cb_ = std::move(on_load);
+        ro_unloaded_cb_ = std::move(on_unload);
+    }
+    void NotifyRoModuleLoaded(DynamicNroModuleInfo&& info) {
+        RoModuleLoadedCallback cb;
+        {
+            std::lock_guard lock(ro_cb_mutex_);
+            cb = ro_loaded_cb_;
+        }
+        if (cb) cb(std::move(info));
+    }
+    void NotifyRoModuleUnloaded(VAddr base_va, u64 total_size) {
+        RoModuleUnloadedCallback cb;
+        {
+            std::lock_guard lock(ro_cb_mutex_);
+            cb = ro_unloaded_cb_;
+        }
+        if (cb) cb(base_va, total_size);
+    }
+
     // Virtual SD & SaveData access
     std::shared_ptr<VirtualFileSystem> SaveDataFs() const { return save_fs_; }
     std::shared_ptr<VirtualFileSystem> SdCardFs() const { return sd_fs_; }
@@ -624,6 +663,8 @@ public:
     void StartLrAssignmentMode();
     void StopLrAssignmentMode();
     void SetAssignSingleSlSr(bool enabled);
+    void SetNpadJoyHoldType(u32 hold_type);
+    u32 NpadJoyHoldType() const;
     void SetNpadJoyAssignmentMode(u32 npad_id, u32 mode);
     void MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2);
     void SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2);
@@ -779,6 +820,7 @@ private:
     u32 hid_home_button_hold_frames_ = 0;
     std::array<bool, 9> npad_connected_{false, false, false, false, false, false, false, false, true};
     std::array<u32, 9> npad_joy_assignment_mode_{0, 0, 0, 0, 0, 0, 0, 0, 0};
+    u32 npad_joy_hold_type_ = 1u;
     bool lr_assignment_mode_ = false;
     bool assign_single_sl_sr_ = false;
     std::vector<std::weak_ptr<KWritableEvent>> hid_style_update_events_;
@@ -856,6 +898,9 @@ private:
     u8 operation_mode_ = 0;  // 0 = Handheld, 1 = Docked
     mutable std::mutex settings_mutex_;
     SystemSettingsState settings_{};
+    mutable std::mutex ro_cb_mutex_;
+    RoModuleLoadedCallback ro_loaded_cb_;
+    RoModuleUnloadedCallback ro_unloaded_cb_;
     std::atomic<bool> settings_dirty_{false};
     i64 steady_boot_ns_ = 0;
     std::shared_ptr<KSharedMemory> time_shmem_;
@@ -883,6 +928,7 @@ void RegisterAmServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterAudrenServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& services);
+void RegisterRoServices(HorizonKernel& kernel, HorizonServices& services);
 void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& services);
 
 }  // namespace wasmnx::runtime
