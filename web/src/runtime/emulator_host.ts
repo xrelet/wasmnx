@@ -316,6 +316,23 @@ export interface BootProgressState {
   modules: readonly BootModuleProgress[];
 }
 
+export interface FatalErrorState {
+  codeText: string;
+  rawHex: string;
+  module: number;
+  description: number;
+  policy: number;
+  programId: string;
+  processName: string;
+  slotId: ProcessSlotId;
+  firmwareVersion: string | null;
+  pc: string | null;
+  lr: string | null;
+  sp: string | null;
+  startAddress: string | null;
+  backtrace: readonly string[];
+}
+
 export interface TelemetrySnapshot {
   initialized: boolean;
   initDetail: string;
@@ -344,6 +361,7 @@ export interface TelemetrySnapshot {
   dev: DevTelemetrySnapshot;
   loadingMessage: string | null;
   errorMessage: string | null;
+  fatalError: FatalErrorState | null;
 }
 
 export type HostListener = (snapshot: TelemetrySnapshot) => void;
@@ -548,6 +566,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_focus_state?(focusState: number): void;
   _wasmnx_emu_set_application_running?(titleId: bigint, running: number): void;
   _wasmnx_emu_pop_host_window_event?(): number;
+  _wasmnx_emu_fatal_error_json?(): bigint;
   _wasmnx_emu_overlay_status?(): number;
   _wasmnx_emu_home_button_block_mask?(): number;
   _wasmnx_emu_push_ovln_message?(tag: number): void;
@@ -947,6 +966,7 @@ export class EmulatorHost {
   #bootProgress: BootProgressState = createIdleBootProgress();
   #loadingMessage: string | null = null;
   #errorMessage: string | null = null;
+  #fatalError: FatalErrorState | null = null;
   #inspectorVisible = false;
   #unsubSettings: (() => void) | null = null;
 
@@ -1642,6 +1662,40 @@ export class EmulatorHost {
     return { startupUserAccount: 1, logoHandling: 0 };
   }
 
+  #registerGameMetadataOnEmulator(emu: WasmNxEmulatorModule, rec: VgcTitleRecord): void {
+    if (typeof emu._wasmnx_emu_register_vgc_title !== 'function') return;
+    const tidHex = normalizeTitleId(rec.titleId);
+    if (!tidHex) return;
+    const tid = BigInt(`0x${tidHex}`);
+    const nacpBytes = rec.nacpBase64 ? base64ToBytes(rec.nacpBase64) : new Uint8Array(0);
+    const iconBytes = rec.iconBase64 ? base64ToBytes(rec.iconBase64) : new Uint8Array(0);
+    const namePtr = this.#allocCString(emu, rec.name || `Title ${tidHex}`);
+    const authorPtr = this.#allocCString(emu, rec.author || 'Unknown');
+    const verPtr = this.#allocCString(emu, rec.displayVersion || '1.0.0');
+    const nacpPtr = this.#allocBytes(emu, nacpBytes);
+    const iconPtr = this.#allocBytes(emu, iconBytes);
+    try {
+      emu._wasmnx_emu_register_vgc_title(
+        tid,
+        rec.version >>> 0,
+        1,
+        BigInt(namePtr),
+        BigInt(authorPtr),
+        BigInt(verPtr),
+        BigInt(nacpPtr),
+        nacpBytes.byteLength,
+        BigInt(iconPtr),
+        iconBytes.byteLength,
+      );
+    } finally {
+      emu._free(namePtr);
+      emu._free(authorPtr);
+      emu._free(verPtr);
+      if (nacpPtr !== 0) emu._free(nacpPtr);
+      if (iconPtr !== 0) emu._free(iconPtr);
+    }
+  }
+
   #clearOverlayLogoState(): void {
     if (this.#overlayLogoFallbackTimer !== 0) {
       window.clearTimeout(this.#overlayLogoFallbackTimer);
@@ -1881,6 +1935,7 @@ export class EmulatorHost {
       loadingMessage: this.#loadingMessage,
       errorMessage:
         this.#errorMessage && this.#errorMessage.trim().length > 0 ? this.#errorMessage : null,
+      fatalError: this.#fatalError,
     };
   }
 
@@ -2461,6 +2516,14 @@ export class EmulatorHost {
 
   clearError(): void {
     if (this.#errorMessage !== null) {
+      this.#errorMessage = null;
+      this.#emitTelemetry();
+    }
+  }
+
+  dismissFatalError(): void {
+    if (this.#fatalError !== null) {
+      this.#fatalError = null;
       this.#errorMessage = null;
       this.#emitTelemetry();
     }
@@ -3906,6 +3969,9 @@ export class EmulatorHost {
           }
           if (!gameSlot.titleIdHex && rec.titleId) {
             gameSlot.titleIdHex = normalizeTitleId(rec.titleId) ?? '';
+          }
+          if (!gameSlot.stopRequested && !gameSlot.exited) {
+            this.#registerGameMetadataOnEmulator(gameSlot.emu, rec);
           }
         }
         this.#emitTelemetry();
@@ -5653,6 +5719,7 @@ export class EmulatorHost {
     const keepExisting = Boolean(options?.keepExistingSlots);
 
     if (!keepExisting) {
+      this.#fatalError = null;
       this.stopGuestThreads();
     } else {
       // Replace only the target slot (and if booting a new game, close any stale child applet).
@@ -6214,6 +6281,10 @@ export class EmulatorHost {
       // overlayDisp is alive, immediately start the authentic Nintendo Switch boot logo animation
       // while the game's NSOs compile in parallel workers!
       if (slotId === 'game' && target.kind === 'nsp') {
+        const libRec = slot.titleIdHex ? this.#titleLibrary.getTitle(slot.titleIdHex) : null;
+        if (libRec) {
+          this.#registerGameMetadataOnEmulator(emu, libRec);
+        }
         const nacpFlags = this.#extractNacpLaunchFlags(slot.titleIdHex);
         slot.nacpStartupUserAccount = nacpFlags.startupUserAccount;
         slot.nacpLogoHandling = nacpFlags.logoHandling;
@@ -7033,6 +7104,9 @@ export class EmulatorHost {
       void promisingRun(ctxPtr)
         .then(() => {
           this.#drainSlotOutputs(slot);
+          if (this.#fatalError) {
+            return;
+          }
           const stillOwned = this.#slots.get(slot.id) === slot;
           const hr = stillOwned
             ? getDv().getUint32(Number(ctxPtr) + CPU_CTX_OFFSETS.HALT_REASON, true)
@@ -7390,8 +7464,75 @@ export class EmulatorHost {
     }
   }
 
+  #checkSlotFatalError(slot: GuestProcessSlot): boolean {
+    if (this.#fatalError) return true;
+    const emu = slot.emu;
+    if (typeof emu._wasmnx_emu_fatal_error_json !== 'function') {
+      return false;
+    }
+    const ptr = Number(emu._wasmnx_emu_fatal_error_json());
+    if (ptr === 0) return false;
+    const raw = emu.UTF8ToString(ptr).trim();
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as {
+        codeText?: string;
+        rawHex?: string;
+        module?: number;
+        description?: number;
+        policy?: number;
+        programId?: string;
+        pc?: string;
+        lr?: string;
+        sp?: string;
+        startAddress?: string;
+        backtrace?: string[];
+      };
+      const codeText = parsed.codeText || '2000-0000';
+      const rawHex = parsed.rawHex || '0x00000000';
+      const programId = (parsed.programId || slot.titleIdHex || '0000000000000000').toUpperCase();
+      const nonZeroHex = (v: string | undefined): string | null =>
+        v && v !== '0x0' && v !== '0x00000000' ? v : null;
+      const fwVer = this.#vault.getSummary().firmwareDisplayVersion ?? null;
+      this.#fatalError = {
+        codeText,
+        rawHex,
+        module: parsed.module ?? 0,
+        description: parsed.description ?? 0,
+        policy: parsed.policy ?? 0,
+        programId,
+        processName: slot.name,
+        slotId: slot.id,
+        firmwareVersion: fwVer,
+        pc: nonZeroHex(parsed.pc),
+        lr: nonZeroHex(parsed.lr),
+        sp: nonZeroHex(parsed.sp),
+        startAddress: nonZeroHex(parsed.startAddress),
+        backtrace: Array.isArray(parsed.backtrace) ? parsed.backtrace.slice(0, 16) : [],
+      };
+      this.#appendLog(
+        'SYS',
+        'error',
+        `System Fatal Error ${codeText} (${rawHex}) in ${slot.name} [Program ${programId}]${this.#fatalError.pc ? ` at PC=${this.#fatalError.pc}` : ''}.`,
+      );
+      this.stopGuestThreads();
+      this.#runMode = 'idle';
+      this.#paused = false;
+      this.#fps = 0;
+      this.#errorMessage = null;
+      void this.#audio.stop();
+      this.#emitTelemetry();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   #drainSlotOutputs(slot: GuestProcessSlot): void {
     const emu = slot.emu;
+    if (this.#checkSlotFatalError(slot)) {
+      return;
+    }
 
     if (slot.isOverlay && typeof emu._wasmnx_emu_overlay_status === 'function') {
       const mask = emu._wasmnx_emu_overlay_status();
@@ -7457,6 +7598,7 @@ export class EmulatorHost {
       slot.lastLogCursor += 1;
       if (line.length === 0) continue;
       const isCrashLine =
+        line.startsWith('[fatal:') ||
         line.startsWith('[svcBreak]') ||
         line.startsWith('[cpu] Unresolved') ||
         line.startsWith('[cpu] MemFault') ||
@@ -7769,6 +7911,7 @@ export class EmulatorHost {
     this.#fps = 0;
     this.#selfTestPhase = 0;
     this.#errorMessage = null;
+    this.#fatalError = null;
     this.#lastLogKey = '';
     this.#lastLogBase = '';
     this.#lastLogRepeat = 0;

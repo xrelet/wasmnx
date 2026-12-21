@@ -4470,7 +4470,98 @@ void TestAddressArbiterAndProcessMemoryAccounting() {
     CHECK(GetService(kernel, ctx0, sm_h, "pcm") != kInvalidHandle);
     CHECK(GetService(kernel, ctx0, sm_h, "jit:u") != kInvalidHandle);
 
-    // 4. Real main.npdm ACI0 Service Access Control (SAC) gating:
+    // 4. mii:u BuildDefault returns RFC 4122 UUID v4 create_id ((create_id[8] & 0xC0) == 0x80)
+    //    required by nn::mii::CreateId::IsValid() in retail games like Mario Kart 8 Deluxe.
+    {
+        Handle mii_h = GetService(kernel, ctx0, sm_h, "mii:u");
+        CHECK(mii_h != kInvalidHandle);
+        ParsedIpcResponse r{};
+        CHECK(SendIpc(kernel, ctx0, mii_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0), r));
+        CHECK(r.result.IsSuccess() && r.move_handles.size() == 1);
+        Handle db_h = r.move_handles[0];
+        CHECK(SendIpc(kernel, ctx0, db_h, IpcRequestBuilder().SetCommand(6).Push<u32>(0), r));
+        CHECK(r.result.IsSuccess() && r.raw_data.size() >= 0x58);
+        CHECK((r.raw_data[6] & 0xF0u) == 0x40u);
+        CHECK((r.raw_data[8] & 0xC0u) == 0x80u);
+    }
+
+    // 5. IApplicationFunctions::GetDisplayVersion returns the active title's NACP display_version.
+    {
+        InstalledTitleEntry mk8{};
+        mk8.title_id = kernel.Process().ProgramId();
+        mk8.name = "Test Title";
+        mk8.author = "Nintendo";
+        mk8.display_version = "4.0.1";
+        services.RegisterTitle(mk8);
+        Handle oe_h = GetService(kernel, ctx0, sm_h, "appletOE");
+        CHECK(oe_h != kInvalidHandle);
+        ParsedIpcResponse r{};
+        CHECK(SendIpc(kernel, ctx0, oe_h,
+                      IpcRequestBuilder().SetCommand(0).SetSendPid(true).AddCopyHandle(kCurrentProcessHandle).Push<u64>(0),
+                      r));
+        CHECK(r.result.IsSuccess() && r.move_handles.size() == 1);
+        Handle proxy_h = r.move_handles[0];
+        CHECK(SendIpc(kernel, ctx0, proxy_h, IpcRequestBuilder().SetCommand(20), r));
+        CHECK(r.result.IsSuccess() && r.move_handles.size() == 1);
+        Handle app_fn_h = r.move_handles[0];
+        CHECK(SendIpc(kernel, ctx0, app_fn_h, IpcRequestBuilder().SetCommand(23), r));
+        CHECK(r.result.IsSuccess() && r.raw_data.size() >= 16);
+        CHECK(std::strcmp(reinterpret_cast<const char*>(r.raw_data.data()), "4.0.1") == 0);
+    }
+
+    // 6. fatal:u ThrowFatalWithCpuContext records Atmosphere 2MMM-DDDD report; policy=1 (ErrorReport) does not halt.
+    {
+        Handle fatal_h = GetService(kernel, ctx0, sm_h, "fatal:u");
+        CHECK(fatal_h != kInvalidHandle);
+        ParsedIpcResponse r{};
+        CHECK(SendIpc(kernel, ctx0, fatal_h,
+                      IpcRequestBuilder().SetCommand(1).Push<u32>(0x202u).Push<u32>(0u).Push<u64>(0u).Push<u32>(1u),
+                      r));
+        CHECK(r.result.IsSuccess());
+        CHECK(!services.HasFatalError());
+
+        std::vector<u8> fctx(0x248, 0);
+        const u64 f_lr = 0x8210998ULL;
+        const u64 f_sp = 0x700012340ULL;
+        const u64 f_pc = 0x8251010ULL;
+        const u64 f_bt0 = 0x820fcbcULL;
+        const u64 f_bt1 = 0x8801e04ULL;
+        const u64 f_base = 0x8004000ULL;
+        const u32 f_bt_cnt = 2;
+        std::memcpy(fctx.data() + 0x0F0, &f_lr, 8);
+        std::memcpy(fctx.data() + 0x0F8, &f_sp, 8);
+        std::memcpy(fctx.data() + 0x100, &f_pc, 8);
+        std::memcpy(fctx.data() + 0x130, &f_bt0, 8);
+        std::memcpy(fctx.data() + 0x138, &f_bt1, 8);
+        std::memcpy(fctx.data() + 0x230, &f_base, 8);
+        std::memcpy(fctx.data() + 0x240, &f_bt_cnt, 4);
+        const VAddr fctx_va = abi::kHeapRegionBase + 0x22000;
+        CHECK(mem.WriteBytes(fctx_va, fctx.data(), fctx.size()));
+        CHECK(SendIpc(kernel, ctx0, fatal_h,
+                      IpcRequestBuilder()
+                          .SetCommand(2)
+                          .Push<u32>(0x202u)
+                          .Push<u32>(0u)
+                          .Push<u64>(0u)
+                          .Push<u32>(0u)
+                          .AddSendBuffer(fctx_va, fctx.size()),
+                      r));
+        CHECK(r.result.IsSuccess());
+        CHECK(services.HasFatalError());
+        const auto rep = services.CopyFatalError();
+        CHECK(rep.error_code == 0x202u);
+        CHECK((rep.error_code & 0x1FFu) == 2u);
+        CHECK(((rep.error_code >> 9) & 0x1FFFu) == 1u);
+        CHECK(rep.pc == f_pc);
+        CHECK(rep.lr == f_lr);
+        CHECK(rep.sp == f_sp);
+        CHECK(rep.start_address == f_base);
+        CHECK(rep.backtrace.size() == 2 && rep.backtrace[0] == f_bt0 && rep.backtrace[1] == f_bt1);
+        services.ClearFatalError();
+        CHECK(!services.HasFatalError());
+    }
+
+    // 7. Real main.npdm ACI0 Service Access Control (SAC) gating:
     // Build minimal META + ACI0 + SAC allowing "pctl:r", "prepo:*", "vi:u" (and server entry "srv:x").
     std::vector<u8> sac;
     auto push_sac = [&](const char* s, bool is_server) {

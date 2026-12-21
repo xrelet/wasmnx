@@ -21,6 +21,7 @@ struct IpcContext {
     KClientSession& session;
     const ParsedIpcRequest& req;
     BuiltIpcResponse& resp;
+    const abi::CpuContext* cpu = nullptr;
 
     // Add a sub-interface return value: automatically adds a domain object ID if session is in
     // Domain mode, or creates a new KClientSession move handle if session is in standard mode!

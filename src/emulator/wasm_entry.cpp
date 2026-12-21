@@ -35,6 +35,7 @@ std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
 std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
 std::string g_firmware_applets_json;
 std::string g_firmware_manifest_json;
+std::string g_fatal_error_json;
 std::string g_firmware_display_title;
 std::string g_firmware_display_version;
 std::array<uint32_t, 21> g_exported_font_table{};
@@ -132,6 +133,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_extracted_applet_nsos = {};
     g_firmware_applets_json = {};
     g_firmware_manifest_json = {};
+    g_fatal_error_json = {};
     g_firmware_display_title = {};
     g_firmware_display_version = {};
     g_last_sysdata_romfs = {};
@@ -952,6 +954,40 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_clear_requested_launch_title_id() {
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_host_window_event() {
     return g_emu ? static_cast<uint32_t>(g_emu->Services().PopHostWindowEvent()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_fatal_error_json() {
+    g_fatal_error_json.clear();
+    if (!g_emu || !g_emu->Services().HasFatalError()) {
+        return "";
+    }
+    const auto rep = g_emu->Services().CopyFatalError();
+    const uint32_t mod = rep.error_code & 0x1FFu;
+    const uint32_t desc = (rep.error_code >> 9) & 0x1FFFu;
+    char head[320];
+    std::snprintf(
+        head, sizeof(head),
+        "{\"errorCode\":%u,\"codeText\":\"%u-%04u\",\"rawHex\":\"0x%08x\","
+        "\"module\":%u,\"description\":%u,\"policy\":%u,"
+        "\"programId\":\"%016llx\",\"pc\":\"0x%llx\",\"lr\":\"0x%llx\","
+        "\"sp\":\"0x%llx\",\"startAddress\":\"0x%llx\",\"backtrace\":[",
+        rep.error_code, 2000u + mod, desc, rep.error_code,
+        mod, desc, rep.policy,
+        static_cast<unsigned long long>(rep.program_id),
+        static_cast<unsigned long long>(rep.pc),
+        static_cast<unsigned long long>(rep.lr),
+        static_cast<unsigned long long>(rep.sp),
+        static_cast<unsigned long long>(rep.start_address));
+    g_fatal_error_json = head;
+    for (std::size_t i = 0; i < rep.backtrace.size(); ++i) {
+        if (i > 0) g_fatal_error_json += ',';
+        char frame[32];
+        std::snprintf(frame, sizeof(frame), "\"0x%llx\"",
+                      static_cast<unsigned long long>(rep.backtrace[i]));
+        g_fatal_error_json += frame;
+    }
+    g_fatal_error_json += "]}";
+    return g_fatal_error_json.c_str();
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_overlay_status() {

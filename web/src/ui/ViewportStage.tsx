@@ -1,5 +1,5 @@
 import type { ComponentChildren, JSX, RefObject } from 'preact';
-import type { BootProgressState } from '../runtime/emulator_host';
+import type { BootProgressState, FatalErrorState } from '../runtime/emulator_host';
 import { BootOverlay } from './BootOverlay';
 
 export interface ViewportStageProps {
@@ -13,6 +13,7 @@ export interface ViewportStageProps {
   initDetail: string;
   initPercent: number;
   bootProgress: BootProgressState;
+  fatalError: FatalErrorState | null;
   errorText: string | null;
   onDragOver: (event: JSX.TargetedDragEvent<HTMLElement>) => void;
   onDragLeave: (event: JSX.TargetedDragEvent<HTMLElement>) => void;
@@ -22,6 +23,7 @@ export interface ViewportStageProps {
     active: boolean,
   ) => void;
   onCancelBoot: () => void;
+  onDismissFatal: () => void;
   onViewErrorLogs: () => void;
   onDismissError: () => void;
   children?: ComponentChildren;
@@ -38,18 +40,20 @@ export function ViewportStage({
   initDetail,
   initPercent,
   bootProgress,
+  fatalError,
   errorText,
   onDragOver,
   onDragLeave,
   onDrop,
   onCanvasPointer,
   onCancelBoot,
+  onDismissFatal,
   onViewErrorLogs,
   onDismissError,
   children,
 }: ViewportStageProps) {
   const showBlockingBootOverlay = bootProgress.active && !bootProgress.immersive;
-  const hasOverlay = showBlockingBootOverlay || showInit;
+  const hasOverlay = showBlockingBootOverlay || showInit || Boolean(fatalError);
 
   return (
     <div
@@ -121,6 +125,86 @@ export function ViewportStage({
 
             {showBlockingBootOverlay && (
               <BootOverlay progress={bootProgress} onCancel={onCancelBoot} />
+            )}
+
+            {fatalError && (
+              <div
+                class="fatal-screen"
+                id="fatal-error-screen"
+                role="alertdialog"
+                aria-labelledby="fatal-error-heading"
+              >
+                <div class="fatal-screen-inner">
+                  <div class="fatal-header">
+                    <h2 class="fatal-title" id="fatal-error-heading">
+                      A fatal error occurred when running Horizon OS.
+                    </h2>
+                    <div class="fatal-code mono-val" id="fatal-error-code">
+                      Error Code: {fatalError.codeText} ({fatalError.rawHex})
+                    </div>
+                  </div>
+                  <dl class="fatal-meta mono-val">
+                    <div>
+                      <dt>Program</dt>
+                      <dd>
+                        {fatalError.programId} ({fatalError.processName})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Firmware</dt>
+                      <dd>
+                        {fatalError.firmwareVersion
+                          ? `${fatalError.firmwareVersion} (WasmNX)`
+                          : 'WasmNX'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Result</dt>
+                      <dd>
+                        Module {fatalError.module}, Description {fatalError.description}
+                      </dd>
+                    </div>
+                    {(fatalError.pc || fatalError.lr || fatalError.sp) && (
+                      <div>
+                        <dt>Registers</dt>
+                        <dd>
+                          {[
+                            fatalError.pc ? `PC=${fatalError.pc}` : null,
+                            fatalError.lr ? `LR=${fatalError.lr}` : null,
+                            fatalError.sp ? `SP=${fatalError.sp}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join('  ')}
+                        </dd>
+                      </div>
+                    )}
+                    {fatalError.backtrace.length > 0 && (
+                      <div>
+                        <dt>Backtrace</dt>
+                        <dd class="fatal-bt">{fatalError.backtrace.slice(0, 8).join('  ')}</dd>
+                      </div>
+                    )}
+                  </dl>
+                  <div class="fatal-actions">
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      id="btn-fatal-library"
+                      onClick={onDismissFatal}
+                    >
+                      Return to Library
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      id="btn-fatal-logs"
+                      onClick={onViewErrorLogs}
+                    >
+                      View Logs
+                    </button>
+                  </div>
+                </div>
+              </div>
             )}
           </section>
         </div>

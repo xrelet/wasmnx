@@ -115,7 +115,8 @@ export function App() {
     ? 92
     : Math.min(88, Math.max(8, telemetry.initPercent));
   const showInit = isInitializing && !telemetry.bootProgress.active && !isRunning;
-  const showHomePage = !isInitializing && !telemetry.bootProgress.active && !isRunning;
+  const showHomePage =
+    !isInitializing && !telemetry.bootProgress.active && !isRunning && !telemetry.fatalError;
   const errorText = gpu.compatGateOpen ? null : telemetry.errorMessage?.trim() || null;
 
   const openSection = useCallback(
@@ -223,12 +224,14 @@ export function App() {
             initDetail={initDetail}
             initPercent={initPercent}
             bootProgress={telemetry.bootProgress}
+            fatalError={telemetry.fatalError}
             errorText={errorText}
             onDragOver={files.handleDragOver}
             onDragLeave={files.handleDragLeave}
             onDrop={files.handleDrop}
             onCanvasPointer={viewport.handleCanvasPointer}
             onCancelBoot={() => host.abortBoot()}
+            onDismissFatal={() => host.dismissFatalError()}
             onViewErrorLogs={handleViewErrorLogs}
             onDismissError={() => host.clearError()}
           >

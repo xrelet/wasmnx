@@ -1044,9 +1044,11 @@ static_assert(sizeof(MiiCharInfoElement) == 0x5C);
 
 MiiCharInfo MakeDefaultMii(u32 seed, const char* ascii_name) {
     MiiCharInfo m{};
+    // RFC 4122 UUID v4: byte 6 high nibble = 0x4 (0x49 = 'I'), byte 8 top two bits = 0b10 (0x80).
+    // nn::mii::CreateId::IsValid() checks (create_id[8] & 0xC0) == 0x80.
     m.create_id = {
         0x57, 0x41, 0x53, 0x4D, 0x4D, 0x49, 0x49, 0x00,
-        0x40, 0x00, 0x80, 0x00,
+        0x80, 0x00, 0x00, 0x00,
         static_cast<u8>(seed & 0xFFu),
         static_cast<u8>((seed >> 8) & 0xFFu),
         static_cast<u8>((seed >> 16) & 0xFFu),
@@ -2064,16 +2066,99 @@ public:
 
 class FatalUserService final : public IService {
 public:
-    const char* Name() const override { return "fatal:u"; }
+    explicit FatalUserService(HorizonServices& services, const char* name = "fatal:u")
+        : services_(services), name_(name) {}
+
+    const char* Name() const override { return name_; }
 
     Result HandleCommand(IpcContext& ctx) override {
-        u32 err = ctx.req.ReadArgOr<u32>(0, 0);
+        const u32 err = ctx.req.ReadArgOr<u32>(0, 0);
+        // FatalPolicy: 0 = ErrorReportAndErrorScreen, 1 = ErrorReport (non-halting), 2 = ErrorScreen.
+        u32 policy = 0;
+        if (ctx.req.command_id == 1 || ctx.req.command_id == 2) {
+            if (ctx.req.raw_data.size() >= 20) {
+                policy = ctx.req.ReadArgOr<u32>(16, 0);
+            } else if (ctx.req.raw_data.size() >= 8) {
+                policy = ctx.req.ReadArgOr<u32>(4, 0);
+            }
+        }
         if (err != 0) ctx.kernel.SetLastTerminateResult(err);
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "[fatal:u] cmd=%u error=0x%08x", ctx.req.command_id, err);
+
+        const u32 module = err & 0x1FFu;
+        const u32 desc = (err >> 9) & 0x1FFFu;
+        const u64 prog_id = ctx.kernel.Process().ProgramId();
+
+        FatalErrorReport report{};
+        report.active = true;
+        report.error_code = err;
+        report.policy = policy;
+        report.program_id = prog_id;
+
+        // Command 2 (ThrowFatalWithCpuContext) passes a 0x248-byte AArch64 FatalCpuContext in buffer 0.
+        if (ctx.req.command_id == 2) {
+            std::vector<u8> cpu_buf = ctx.ReadInBuffer(0);
+            if (cpu_buf.empty()) {
+                cpu_buf = ctx.ReadInAutoBuffer(0);
+            }
+            if (cpu_buf.size() >= 0x244) {
+                auto rd64 = [&](std::size_t off) -> u64 {
+                    u64 v = 0;
+                    std::memcpy(&v, cpu_buf.data() + off, sizeof(v));
+                    return v;
+                };
+                u32 bt_cnt = 0;
+                std::memcpy(&bt_cnt, cpu_buf.data() + 0x240, sizeof(bt_cnt));
+                report.lr = rd64(0x0F0);
+                report.sp = rd64(0x0F8);
+                report.pc = rd64(0x100);
+                report.start_address = rd64(0x230);
+                const u32 n = std::min<u32>(bt_cnt, 32u);
+                for (u32 i = 0; i < n; ++i) {
+                    const u64 addr = rd64(0x130 + static_cast<std::size_t>(i) * 8u);
+                    if (addr != 0) report.backtrace.push_back(addr);
+                }
+            }
+        }
+
+        if (ctx.cpu) {
+            if (report.pc == 0) report.pc = ctx.cpu->pc;
+            if (report.lr == 0) report.lr = ctx.cpu->x[30];
+            if (report.sp == 0) report.sp = ctx.cpu->sp;
+            if (report.backtrace.empty()) {
+                u64 fp = ctx.cpu->x[29];
+                for (int depth = 0; depth < 12 && fp >= 0x10000ULL && (fp & 7ULL) == 0ULL; ++depth) {
+                    u64 next_fp = 0;
+                    u64 ret_lr = 0;
+                    if (!ctx.memory.ReadBytes(fp, &next_fp, 8) ||
+                        !ctx.memory.ReadBytes(fp + 8, &ret_lr, 8) ||
+                        ret_lr == 0) {
+                        break;
+                    }
+                    report.backtrace.push_back(ret_lr);
+                    if (next_fp <= fp) break;
+                    fp = next_fp;
+                }
+            }
+        }
+
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[%s] cmd=%u code=%u-%04u (0x%08x) policy=%u prog=%016llx pc=0x%llx",
+                      name_, ctx.req.command_id, 2000u + module, desc, err, policy,
+                      static_cast<unsigned long long>(prog_id),
+                      static_cast<unsigned long long>(report.pc));
         ctx.kernel.AppendLog(buf);
+
+        // FatalPolicy::ErrorReport (1) logs an error report without halting the console.
+        if (policy != 1u) {
+            services_.RecordFatalError(std::move(report));
+        }
         return svc_result::kSuccess;
     }
+
+private:
+    HorizonServices& services_;
+    const char* name_;
 };
 
 class NgcService final : public IService {
@@ -2869,7 +2954,7 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("sfdnsres", []() { return std::make_shared<SfdnsresService>(); });
     kernel.RegisterService("spl:",     []() { return std::make_shared<SplGeneralService>(); });
     kernel.RegisterService("irs",      [&kernel]() { return std::make_shared<IrSensorServerService>(kernel); });
-    kernel.RegisterService("fatal:u",  []() { return std::make_shared<FatalUserService>(); });
+    kernel.RegisterService("fatal:u",  [&services]() { return std::make_shared<FatalUserService>(services, "fatal:u"); });
     kernel.RegisterService("ngc:u",    []() { return std::make_shared<NgcService>(); });
     kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
     kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
@@ -2879,6 +2964,7 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     };
 
     reg_priv("nsd:a", [&services]() { return std::make_shared<NsdManagerService>(services); });
+    reg_priv("fatal:p", [&services]() { return std::make_shared<FatalUserService>(services, "fatal:p"); });
     kernel.RegisterService("stpl:u",   []() { return std::make_shared<StplService>("stpl:u", false); });
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });

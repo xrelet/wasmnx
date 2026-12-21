@@ -1751,7 +1751,19 @@ public:
                 services_.SetHomeButtonDoubleClickEnabled(false);
                 return svc_result::kSuccess;
             case 23: {  // GetDisplayVersion -> char[16]
-                char ver[16] = "1.0.0";
+                char ver[16]{};
+                std::string dv;
+                const u64 pid = ctx.kernel.Process().ProgramId();
+                if (const auto* t = services_.FindTitle(pid); t && !t->display_version.empty()) {
+                    dv = t->display_version;
+                } else if (const auto* bt = services_.FindTitle(pid & ~0xFFFULL);
+                           bt && !bt->display_version.empty()) {
+                    dv = bt->display_version;
+                } else {
+                    dv = "1.0.0";
+                }
+                const std::size_t n = std::min<std::size_t>(dv.size(), sizeof(ver) - 1);
+                std::memcpy(ver, dv.data(), n);
                 ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), ver, ver + 16);
                 return svc_result::kSuccess;
             }

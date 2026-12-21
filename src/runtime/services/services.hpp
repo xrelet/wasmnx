@@ -204,6 +204,18 @@ struct AccountProfileRecord {
 };
 
 // Mutable Horizon System Settings & RTC/TimeZone state (persisted via browser JSON bridge)
+struct FatalErrorReport {
+    bool active = false;
+    u32 error_code = 0;
+    u32 policy = 0;
+    u64 program_id = 0;
+    u64 pc = 0;
+    u64 lr = 0;
+    u64 sp = 0;
+    u64 start_address = 0;
+    std::vector<u64> backtrace;
+};
+
 struct SystemSettingsState {
     std::string language_code = "en-US";
     u32 color_set_id = 1;               // 0 = BasicWhite (Light), 1 = BasicBlack (Dark)
@@ -494,6 +506,27 @@ public:
 
     void PushHostWindowEvent(HostWindowEvent ev);
     HostWindowEvent PopHostWindowEvent();
+
+    // Horizon fatal:u / fatal:p system crash state (Atmosphere 2MMM-DDDD reporting).
+    void RecordFatalError(FatalErrorReport report) {
+        std::lock_guard lock(applet_mutex_);
+        if (!fatal_error_.active) {
+            fatal_error_ = std::move(report);
+            fatal_error_.active = true;
+        }
+    }
+    bool HasFatalError() const {
+        std::lock_guard lock(applet_mutex_);
+        return fatal_error_.active;
+    }
+    FatalErrorReport CopyFatalError() const {
+        std::lock_guard lock(applet_mutex_);
+        return fatal_error_;
+    }
+    void ClearFatalError() {
+        std::lock_guard lock(applet_mutex_);
+        fatal_error_ = {};
+    }
 
     // OverlayDisplay (0x010000000000100C) visibility & short-home-button watch state
     void SetOverlayWindowVisible(bool visible) {
@@ -904,6 +937,7 @@ private:
     std::vector<std::function<bool(u32)>> applet_message_sinks_;
     std::vector<std::function<bool()>> app_exit_sinks_;
     std::deque<HostWindowEvent> host_window_events_;
+    FatalErrorReport fatal_error_{};
     std::atomic<u8> current_focus_state_{1};
     std::atomic<bool> focus_notify_enabled_{false};
     std::atomic<bool> bg_notify_enabled_{false};

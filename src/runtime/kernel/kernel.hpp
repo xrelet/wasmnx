@@ -73,7 +73,8 @@ public:
     u32 PollWaitingThreads(bool expire_earliest_timeout_if_stalled = false);
 
     // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
-    Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size);
+    Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
+                             const abi::CpuContext* caller_ctx = nullptr);
 
     // On-demand streaming blob read coordinator (owned by WasmNxEmulator)
     void SetBlobCoordinator(fs::BlobReadCoordinator* coord) { blob_coord_ = coord; }

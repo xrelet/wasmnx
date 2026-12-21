@@ -1316,7 +1316,8 @@ bool HorizonKernel::HasPendingBlobRead() const {
     return blob_coord_ && blob_coord_->HasPendingRead();
 }
 
-Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size) {
+Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
+                                        const abi::CpuContext* caller_ctx) {
     if (blob_coord_) {
         blob_coord_->ClearPending();
     }
@@ -1406,7 +1407,7 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             AppendLog(b);
         }
     } else {
-        IpcContext ipc_ctx{*this, memory_, *session, req, resp};
+        IpcContext ipc_ctx{*this, memory_, *session, req, resp, caller_ctx};
         resp.result = target->HandleCommand(ipc_ctx);
         if (HasPendingBlobRead()) {
             // Abort without writing IPC response so guest TLS/user buffer remains
@@ -1446,7 +1447,7 @@ void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
     Handle session_handle = static_cast<Handle>(ctx->x[0]);
     VAddr tls_va = ctx->tpidrro_el0;
     current_pending_read_progress_ = 0;
-    Result r = HandleSyncRequest(session_handle, tls_va, 0x100);
+    Result r = HandleSyncRequest(session_handle, tls_va, 0x100, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
@@ -1462,7 +1463,7 @@ void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
     u64 buf_size = ctx->x[1];
     Handle session_handle = static_cast<Handle>(ctx->x[2]);
     current_pending_read_progress_ = 0;
-    Result r = HandleSyncRequest(session_handle, buf_addr, buf_size);
+    Result r = HandleSyncRequest(session_handle, buf_addr, buf_size, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
@@ -1488,7 +1489,7 @@ bool HorizonKernel::RetryPendingSvc(abi::CpuContext* ctx) {
         pending = it->second;
     }
     current_pending_read_progress_ = pending.read_progress;
-    Result r = HandleSyncRequest(pending.session_handle, pending.msg_buf_va, pending.msg_buf_size);
+    Result r = HandleSyncRequest(pending.session_handle, pending.msg_buf_va, pending.msg_buf_size, ctx);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id].read_progress = current_pending_read_progress_;
