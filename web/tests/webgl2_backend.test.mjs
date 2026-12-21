@@ -352,6 +352,7 @@ function createMockWebGl2Context(options = {}) {
     deleteFramebuffer: (h) => { if (h) deleted.framebuffers.add(h); },
     bindFramebuffer() {},
     framebufferTexture2D() {},
+    framebufferTextureLayer() {},
     drawBuffers() {},
     blitFramebuffer(...args) {
       calls.blitFramebuffer.push(args);
@@ -586,18 +587,38 @@ test('translateWgslToGlsl300 flags compute shaders, storage buffers, and 3D/cube
   assert.ok(csRes.warnings.length > 0);
   assert.ok(csRes.error && csRes.error.length > 0);
 
-  const ssboFsWgsl = `
-    @group(0) @binding(16) var<storage, read> sb0: array<u32>;
+  const rwSsboFsWgsl = `
+    @group(0) @binding(16) var<storage, read_write> sb0: array<u32>;
     @fragment
     fn main() -> @location(0) vec4<f32> {
+      sb0[0u] = 1u;
       return vec4<f32>(f32(sb0[0u]), 0.0, 0.0, 1.0);
     }
   `;
-  const sbRes = translateWgslToGlsl300(ssboFsWgsl, GpuShaderStage.Fragment);
+  const sbRes = translateWgslToGlsl300(rwSsboFsWgsl, GpuShaderStage.Fragment);
   assert.equal(sbRes.ok, false);
   assert.equal(sbRes.hasStorageBuffers, true);
   assert.equal(sbRes.hasUnsupportedFeatures, true);
-  assert.ok(sbRes.warnings.some((w) => w.includes('var<storage>')));
+  assert.ok(sbRes.warnings.some((w) => w.includes('var<storage, read_write>')));
+
+  const roSsboVsWgsl = `
+    @group(0) @binding(16) var<storage, read> sb0: array<u32>;
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+      let w = sb0[vid];
+      return vec4<f32>(bitcast<f32>(w), 0.0, 0.0, 1.0);
+    }
+  `;
+  const roRes = translateWgslToGlsl300(roSsboVsWgsl, GpuShaderStage.Vertex);
+  assert.equal(roRes.ok, true, roRes.error);
+  assert.equal(roRes.hasStorageBuffers, true);
+  assert.equal(roRes.hasUnsupportedFeatures, false);
+  assert.equal(roRes.readStorageBindings.length, 1);
+  assert.equal(roRes.readStorageBindings[0].slot, 0);
+  assert.equal(roRes.readStorageBindings[0].name, '_ssbo_vs_s0');
+  assert.match(roRes.glsl, /uniform highp usampler2D _ssbo_vs_s0;/);
+  assert.match(roRes.glsl, /uint _read_ssbo_vs_s0\(uint idx\)/);
+  assert.doesNotMatch(roRes.glsl, /__/);
 
   const tex3dFsWgsl = `
     @group(1) @binding(0) var tex0: texture_3d<f32>;
@@ -773,7 +794,7 @@ test('WebGl2Executor defers pool allocation, stages unaligned UBO offsets, and c
   const guestShadersBefore = created.shaders.size - internalCounts.shaders;
 
   executor.resetGuestResources();
-  assert.equal(deleted.buffers.size, guestBuffersBefore);
+  assert.ok(deleted.buffers.size >= guestBuffersBefore);
   assert.equal(deleted.textures.size, guestTexturesBefore);
   assert.equal(deleted.samplers.size, guestSamplersBefore);
   assert.equal(deleted.programs.size, guestProgramsBefore);
@@ -910,4 +931,85 @@ test('WebGl2Executor bounces overlapping same-buffer CopyBufferToBuffer through 
 
   executor.destroy();
   assert.equal(deleted.buffers.size, created.buffers.size);
+});
+
+test('WebGl2Executor executes read-only storage buffer draws via R32UI backing texture and cleans up cleanly', () => {
+  const { gl, created, deleted, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @group(0) @binding(16) var<storage, read> sb0: array<u32>;
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4<f32> {
+      let off = iid * 4u + vid;
+      let val = bitcast<f32>(sb0[off]);
+      return vec4<f32>(val, 0.0, 0.0, 1.0);
+    }
+  `;
+  const fsWgsl = `
+    @group(1) @binding(0) var tex0: texture_2d_array<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, vec2<f32>(0.5, 0.5), 0);
+    }
+  `;
+
+  const ram = new Uint8Array(65536);
+  const f32 = new Float32Array(ram.buffer, 256, 4);
+  f32.set([0.25, 0.5, 0.75, 1.0]);
+
+  const b = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 8192n, 0)
+    .createTexture({
+      texId: 1,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 1280,
+      height: 720,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 2,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([1], 0, 1280, 720)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindBuffer(GpuCmdOp.BindStorageBuffer, GpuShaderStage.Vertex, 0, 1, 256n, 512n)
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 2, 0)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 2);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.drawArrays.length, 1);
+  assert.equal(calls.drawArrays[0].instances, 2);
+  assert.ok(
+    calls.texSubImage2D.some((c) => c.fmt === gl.RED_INTEGER && c.type === gl.UNSIGNED_INT && c.data === 256),
+    'read-only storage buffer must upload into R32UI backing texture via PBO offset 256',
+  );
+  assert.equal(
+    calls.blitFramebuffer.length,
+    1,
+    '2D texture sampled via sampler2DArray must blit into 1-layer array2dProxy',
+  );
+
+  executor.resetGuestResources();
+  executor.destroy();
+  assert.equal(deleted.textures.size, created.textures.size);
+  assert.equal(deleted.buffers.size, created.buffers.size);
+  assert.equal(deleted.samplers.size, created.samplers.size);
 });

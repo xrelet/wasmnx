@@ -15,6 +15,13 @@ export interface GlslTextureBinding {
   isDepth: boolean;
 }
 
+export interface GlslReadStorageBinding {
+  binding: number;
+  slot: number;
+  name: string;
+  wgslName: string;
+}
+
 export interface GlslStageVarInfo {
   location: number;
   glslType: string;
@@ -27,6 +34,7 @@ export interface GlslTranslationResult {
   error?: string;
   uniformBindings: GlslUniformBinding[];
   textureBindings: GlslTextureBinding[];
+  readStorageBindings: GlslReadStorageBinding[];
   hasStorageBuffers: boolean;
   hasUnsupportedFeatures: boolean;
   warnings: string[];
@@ -95,6 +103,14 @@ interface TypedExpr {
   type: WgslType;
   isAbstractInt?: boolean;
   rawInt?: string;
+  readStorageVar?: string;
+}
+
+interface ReadStorageVarInfo {
+  wgslName: string;
+  samplerName: string;
+  helperName: string;
+  elemType: WgslType;
 }
 
 type TokKind = 'eof' | 'ident' | 'number' | 'punct';
@@ -519,6 +535,9 @@ class WgslToGlslTranslator {
   #uboStructNames = new Set<string>();
   #uniformBindings: GlslUniformBinding[] = [];
   #textureBindings: GlslTextureBinding[] = [];
+  #readStorageBindings: GlslReadStorageBinding[] = [];
+  #readStorageVars = new Map<string, ReadStorageVarInfo>();
+  #readStorageHelperLines: string[] = [];
   #textureTypes = new Map<string, { texKind: string; sampledType?: ScalarKind }>();
   #samplerNames = new Set<string>();
   #globalVarTypes = new Map<string, WgslType>();
@@ -853,10 +872,14 @@ class WgslToGlslTranslator {
   #parseModuleVar(attrs: ParsedAttr[]): void {
     this.#expect('var');
     let addrSpace = '';
+    let accessMode = '';
     if (this.#match('<')) {
       addrSpace = this.#advance().text;
+      if (this.#match(',')) {
+        accessMode = this.#advance().text;
+      }
       while (this.#match(',')) {
-        this.#advance(); // access mode (read, read_write)
+        this.#advance();
       }
       this.#consumeCloseAngle();
     }
@@ -885,7 +908,84 @@ class WgslToGlslTranslator {
 
     if (addrSpace === 'storage') {
       this.#hasStorageBuffers = true;
-      this.#flagUnsupported(`Storage buffer var<storage> '${varName}' is not supported by WebGL2`);
+      if (accessMode === 'read_write') {
+        this.#flagUnsupported(
+          `Writable storage buffer var<storage, read_write> '${varName}' is not supported by WebGL2`,
+        );
+        return;
+      }
+      if (
+        varType.kind !== 'array' ||
+        !(
+          (varType.elem.kind === 'scalar' &&
+            (varType.elem.name === 'u32' ||
+              varType.elem.name === 'i32' ||
+              varType.elem.name === 'f32')) ||
+          (varType.elem.kind === 'vec' &&
+            varType.elem.len === 4 &&
+            (varType.elem.elem === 'u32' ||
+              varType.elem.elem === 'i32' ||
+              varType.elem.elem === 'f32'))
+        )
+      ) {
+        this.#flagUnsupported(
+          `Storage buffer var<storage> '${varName}' element type is not supported by WebGL2`,
+        );
+        return;
+      }
+      const stageTag = this.#stage === GpuShaderStage.Vertex ? 'vs' : 'fs';
+      const slot = binding >= 16 ? binding - 16 : binding;
+      const samplerName = `_ssbo_${stageTag}_s${slot}`;
+      const helperName = `_read_ssbo_${stageTag}_s${slot}`;
+      this.#readStorageBindings.push({
+        binding,
+        slot,
+        name: samplerName,
+        wgslName: varName,
+      });
+      this.#readStorageVars.set(varName, {
+        wgslName: varName,
+        samplerName,
+        helperName,
+        elemType: varType.elem,
+      });
+      this.#globalVarTypes.set(varName, varType);
+      this.#textureDeclLines.push(`uniform highp usampler2D ${samplerName};`);
+      if (varType.elem.kind === 'scalar') {
+        const retGlsl = scalarToGlsl(varType.elem.name);
+        const convert =
+          varType.elem.name === 'f32'
+            ? 'uintBitsToFloat(w)'
+            : varType.elem.name === 'i32'
+              ? 'int(w)'
+              : 'w';
+        this.#readStorageHelperLines.push(
+          `${retGlsl} ${helperName}(uint idx) {\n` +
+            `  uint w = texelFetch(${samplerName}, ivec2(int(idx & 1023u), int(idx >> 10u)), 0).r;\n` +
+            `  return ${convert};\n` +
+            `}`,
+        );
+      } else {
+        const vecElem = varType.elem.elem;
+        const retGlsl = vecToGlsl(4, vecElem);
+        const convert =
+          vecElem === 'f32'
+            ? 'uintBitsToFloat(v)'
+            : vecElem === 'i32'
+              ? 'ivec4(v)'
+              : 'v';
+        this.#readStorageHelperLines.push(
+          `${retGlsl} ${helperName}(uint idx) {\n` +
+            `  uint b = idx << 2u;\n` +
+            `  uint w0 = texelFetch(${samplerName}, ivec2(int(b & 1023u), int(b >> 10u)), 0).r;\n` +
+            `  uint w1 = texelFetch(${samplerName}, ivec2(int((b + 1u) & 1023u), int((b + 1u) >> 10u)), 0).r;\n` +
+            `  uint w2 = texelFetch(${samplerName}, ivec2(int((b + 2u) & 1023u), int((b + 2u) >> 10u)), 0).r;\n` +
+            `  uint w3 = texelFetch(${samplerName}, ivec2(int((b + 3u) & 1023u), int((b + 3u) >> 10u)), 0).r;\n` +
+            `  uvec4 v = uvec4(w0, w1, w2, w3);\n` +
+            `  return ${convert};\n` +
+            `}`,
+        );
+      }
       return;
     }
 
@@ -1846,6 +1946,17 @@ class WgslToGlslTranslator {
       if (this.#match('[')) {
         const idx = this.#parseExpression();
         this.#expect(']');
+        if (cur.readStorageVar) {
+          const rs = this.#readStorageVars.get(cur.readStorageVar);
+          if (rs) {
+            const idxU32 =
+              idx.type.kind === 'scalar' && idx.type.name === 'u32' && !idx.isAbstractInt
+                ? idx.code
+                : `uint(${idx.code})`;
+            cur = { code: `${rs.helperName}(${idxU32})`, type: rs.elemType };
+            continue;
+          }
+        }
         let elemType: WgslType = { kind: 'unknown' };
         if (cur.type.kind === 'array') elemType = cur.type.elem;
         else if (cur.type.kind === 'vec') elemType = { kind: 'scalar', name: cur.type.elem };
@@ -1966,6 +2077,13 @@ class WgslToGlslTranslator {
       // Variable / identifier
       if (this.#ptrParams.has(name)) {
         return { code: sanitizeIdent(name), type: this.#lookupVarType(name) };
+      }
+      if (this.#readStorageVars.has(name)) {
+        return {
+          code: this.#readStorageVars.get(name)!.samplerName,
+          type: this.#lookupVarType(name),
+          readStorageVar: name,
+        };
       }
       return {
         code: this.#lookupVarCode(name),
@@ -2245,6 +2363,18 @@ class WgslToGlslTranslator {
         code: `_wgsl_firstLeadingBit_u32(${args[0]!.code})`,
         type: { kind: 'scalar', name: 'u32' },
       };
+    }
+
+    if (name === 'arrayLength' && args.length === 1 && args[0]!.readStorageVar) {
+      const rs = this.#readStorageVars.get(args[0]!.readStorageVar);
+      if (rs) {
+        const wordsPerElem = rs.elemType.kind === 'vec' ? 4 : 1;
+        const sizeExpr = `uint(textureSize(${rs.samplerName}, 0).x * textureSize(${rs.samplerName}, 0).y)`;
+        return {
+          code: wordsPerElem === 1 ? sizeExpr : `(${sizeExpr} >> 2u)`,
+          type: { kind: 'scalar', name: 'u32' },
+        };
+      }
     }
 
     // Barriers / atomics -> unsupported in WebGL2
@@ -2689,6 +2819,9 @@ class WgslToGlslTranslator {
 
     const bitHelpers = this.#buildBitHelperCode();
     if (bitHelpers.length > 0) sections.push(bitHelpers.join('\n\n'));
+    if (this.#readStorageHelperLines.length > 0) {
+      sections.push(this.#readStorageHelperLines.join('\n\n'));
+    }
     if (this.#helperFuncBlocks.length > 0) sections.push(this.#helperFuncBlocks.join('\n\n'));
     sections.push(this.#entryMainBody);
 
@@ -2702,6 +2835,7 @@ class WgslToGlslTranslator {
       error,
       uniformBindings: this.#uniformBindings.sort((a, b) => a.binding - b.binding),
       textureBindings: this.#textureBindings.sort((a, b) => a.binding - b.binding),
+      readStorageBindings: this.#readStorageBindings.sort((a, b) => a.binding - b.binding),
       hasStorageBuffers: this.#hasStorageBuffers,
       hasUnsupportedFeatures: this.#hasUnsupportedFeatures,
       warnings: this.#warnings,
