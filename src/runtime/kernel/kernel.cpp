@@ -381,7 +381,14 @@ const char* KernelResultName(u32 raw) {
         }
     }
     if (mod == result_module::kFs) return "FS::Error";
-    if (mod == result_module::kSm) return "SM::Error";
+    if (mod == result_module::kSm) {
+        switch (desc) {
+            case 6: return "SM::InvalidServiceName";
+            case 7: return "SM::NotRegistered";
+            case 8: return "SM::NotAllowed";
+            default: return "SM::Error";
+        }
+    }
     if (mod == result_module::kHipc) return "HIPC::Error";
     if (mod == result_module::kAm) return "AM::Error";
     if (mod == result_module::kVi) return "VI::Error";
@@ -397,6 +404,7 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
     const u64 pre_x2 = ctx->x[2];
     const u64 pre_x3 = ctx->x[3];
     const VAddr pre_pc = ctx->pc;
+    last_sync_was_close_ = false;
 
     switch (svc_id) {
         case 0x01: SvcSetHeapSize(ctx); break;
@@ -466,7 +474,8 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
         svc_id != 0x07 && svc_id != 0x0A && svc_id != 0x0B &&
         svc_id != 0x10 && svc_id != 0x1E && svc_id != 0x26 &&
         svc_id != 0x27 && svc_id != 0x2A && svc_id != 0x36;
-    if (returns_result && ctx->halt_reason != static_cast<u32>(abi::HaltReason::Yield)) {
+    if (returns_result && ctx->halt_reason != static_cast<u32>(abi::HaltReason::Yield) &&
+        !HasPendingBlobRead() && !last_sync_was_close_) {
         const u32 res = static_cast<u32>(ctx->x[0]);
         if (res != 0 && res != svc_result::kTimedOut.raw && res != svc_result::kCancelled.raw) {
             last_failed_svc_ = LastFailedSvc{true, svc_id, res, pre_x0, pre_x1, pre_pc};
@@ -1324,6 +1333,7 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             AppendLog(b);
         }
         session->Close();
+        last_sync_was_close_ = true;
         return svc_result::kSessionClosed;
     }
 
@@ -1373,7 +1383,14 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             return svc_result::kSuccess;
         }
         if (resp.result.IsFailure() && resp.result != am_result::kNoMessages) {
-            last_failed_ipc_ = LastFailedIpc{true, target->Name(), req.command_id, resp.result.raw};
+            LastFailedIpc entry{true, target->Name(), req.command_id, resp.result.raw, {}};
+            if (target->Name() && std::strcmp(target->Name(), "sm:") == 0 &&
+                req.command_id == 1 && req.raw_data.size() >= 8) {
+                char svc_buf[9]{};
+                std::memcpy(svc_buf, req.raw_data.data(), 8);
+                std::snprintf(entry.detail, sizeof(entry.detail), "%s", svc_buf);
+            }
+            last_failed_ipc_ = entry;
         }
         if (trace_ipc_) {
             u64 arg0 = req.raw_data.size() >= 8 ? req.ReadArgOr<u64>(0, 0)
@@ -1506,10 +1523,14 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
                               res_name ? ")" : "");
         if (last_failed_ipc_.valid && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
             const char* ipc_name = KernelResultName(last_failed_ipc_.result);
+            const bool has_detail = last_failed_ipc_.detail[0] != '\0';
             int m = std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
-                                  " | last_ipc: %s cmd=%u -> 0x%x%s%s%s",
+                                  " | last_ipc: %s cmd=%u%s%s%s -> 0x%x%s%s%s",
                                   last_failed_ipc_.service ? last_failed_ipc_.service : "?",
                                   last_failed_ipc_.command_id,
+                                  has_detail ? " (" : "",
+                                  has_detail ? last_failed_ipc_.detail : "",
+                                  has_detail ? ")" : "",
                                   last_failed_ipc_.result,
                                   ipc_name ? " (" : "",
                                   ipc_name ? ipc_name : "",

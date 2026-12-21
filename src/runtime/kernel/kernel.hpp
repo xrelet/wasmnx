@@ -177,8 +177,10 @@ private:
         const char* service = nullptr;
         u32 command_id = 0;
         u32 result = 0;
+        char detail[24]{};
     };
     LastFailedIpc last_failed_ipc_{};
+    bool last_sync_was_close_ = false;
 
     struct PendingBlobSvc {
         Handle session_handle = kInvalidHandle;
