@@ -217,6 +217,7 @@ struct GpuCmdSetRenderTargets {
     u32 width;
     u32 height;
     u32 color_tex_ids[8];
+    u8 color_view_formats[8];  // GpuFormat override per RT (0 = use texture base format)
 };
 
 struct GpuCmdSetViewport {

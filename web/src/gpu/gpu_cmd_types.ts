@@ -188,7 +188,7 @@ export const GPU_CMD_SIZES = {
   CreateSampler: 56,
   DestroySampler: 16,
   CreateShaderModuleHeader: 24,
-  SetRenderTargets: 56,
+  SetRenderTargets: 64,
   SetViewport: 32,
   SetScissor: 24,
   SetPipelineState: 72,
@@ -264,6 +264,7 @@ export const GPU_CMD_OFFSETS = {
     width: 0x10,
     height: 0x14,
     colorTexIds: 0x18,
+    colorViewFormats: 0x38,
   },
   SetViewport: { x: 0x08, y: 0x0c, w: 0x10, h: 0x14, zNear: 0x18, zFar: 0x1c },
   SetScissor: { x: 0x08, y: 0x0c, w: 0x10, h: 0x14 },
@@ -882,7 +883,13 @@ export class GpuCmdStreamBuilder {
     return this;
   }
 
-  setRenderTargets(colorTexIds: readonly number[], depthTexId: number, width: number, height: number): this {
+  setRenderTargets(
+    colorTexIds: readonly number[],
+    depthTexId: number,
+    width: number,
+    height: number,
+    colorViewFormats?: readonly number[],
+  ): this {
     const base = this.#beginPacket(GpuCmdOp.SetRenderTargets, GPU_CMD_SIZES.SetRenderTargets);
     const o = GPU_CMD_OFFSETS.SetRenderTargets;
     const count = Math.min(colorTexIds.length, 8);
@@ -892,6 +899,9 @@ export class GpuCmdStreamBuilder {
     this.#view.setUint32(base + o.height, height, true);
     for (let i = 0; i < count; i += 1) {
       this.#view.setUint32(base + o.colorTexIds + i * 4, colorTexIds[i]!, true);
+      if (colorViewFormats && i < colorViewFormats.length) {
+        this.#view.setUint8(base + o.colorViewFormats + i, (colorViewFormats[i] ?? 0) & 0xff);
+      }
     }
     return this;
   }

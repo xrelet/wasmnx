@@ -282,6 +282,7 @@ interface PipelineStateSnapshot {
 interface RenderTargetState {
   colorCount: number;
   colorTexIds: number[];
+  colorViewFormats: number[];
   depthTexId: number;
   width: number;
   height: number;
@@ -727,6 +728,7 @@ export class WebGl2Executor implements GpuExecutor {
   #rtState: RenderTargetState = {
     colorCount: 0,
     colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+    colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
     depthTexId: 0,
     width: 1280,
     height: 720,
@@ -1062,6 +1064,7 @@ export class WebGl2Executor implements GpuExecutor {
       rtState: {
         colorCount: 0,
         colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+        colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
         depthTexId: 0,
         width: 1280,
         height: 720,
@@ -2898,8 +2901,13 @@ export class WebGl2Executor implements GpuExecutor {
         let width = view.getUint32(base + o.width, true);
         let height = view.getUint32(base + o.height, true);
         const colorTexIds = [0, 0, 0, 0, 0, 0, 0, 0];
+        const colorViewFormats = [0, 0, 0, 0, 0, 0, 0, 0];
+        const hasViewFormats = pkt.byteSize >= o.colorViewFormats + 8;
         for (let i = 0; i < colorCount; i += 1) {
           colorTexIds[i] = view.getUint32(base + o.colorTexIds + i * 4, true);
+          if (hasViewFormats) {
+            colorViewFormats[i] = view.getUint8(base + o.colorViewFormats + i);
+          }
           if ((width === 0 || height === 0) && colorTexIds[i] !== 0) {
             const t = this.#textures.get(colorTexIds[i]!);
             if (t) {
@@ -2916,7 +2924,7 @@ export class WebGl2Executor implements GpuExecutor {
           }
         }
 
-        this.#rtState = { colorCount, colorTexIds, depthTexId, width, height };
+        this.#rtState = { colorCount, colorTexIds, colorViewFormats, depthTexId, width, height };
         this.#fboDirty = true;
         return;
       }

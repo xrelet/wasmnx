@@ -690,6 +690,8 @@ interface TextureEntry {
   view: GPUTextureView;
   view2dArray: GPUTextureView | null;
   attachmentView: GPUTextureView | null;
+  altSrgbFormat: GPUTextureFormat | null;
+  altSrgbAttachmentView: GPUTextureView | null;
   presentView: GPUTextureView | null;
   feedbackCopy: GPUTexture | null;
   feedbackCopyView: GPUTextureView | null;
@@ -828,6 +830,7 @@ interface PipelineStateSnapshot {
 interface RenderTargetState {
   colorCount: number;
   colorTexIds: number[];
+  colorViewFormats: number[];
   depthTexId: number;
   width: number;
   height: number;
@@ -1230,6 +1233,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #rtState: RenderTargetState = {
     colorCount: 0,
     colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+    colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
     depthTexId: 0,
     width: 1280,
     height: 720,
@@ -1637,6 +1641,7 @@ export class WebGpuExecutor implements GpuExecutor {
       rtState: {
         colorCount: 0,
         colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
+        colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
         depthTexId: 0,
         width: 1280,
         height: 720,
@@ -2400,12 +2405,16 @@ export class WebGpuExecutor implements GpuExecutor {
           usage |= GPUTextureUsage.RENDER_ATTACHMENT;
         }
 
-        const presentUnormFormat: GPUTextureFormat | null =
+        const altSrgbFormat: GPUTextureFormat | null =
           canBeRenderAttachment && webgpuFormat === 'rgba8unorm-srgb'
             ? 'rgba8unorm'
-            : canBeRenderAttachment && webgpuFormat === 'bgra8unorm-srgb'
-              ? 'bgra8unorm'
-              : null;
+            : canBeRenderAttachment && webgpuFormat === 'rgba8unorm'
+              ? 'rgba8unorm-srgb'
+              : canBeRenderAttachment && webgpuFormat === 'bgra8unorm-srgb'
+                ? 'bgra8unorm'
+                : canBeRenderAttachment && webgpuFormat === 'bgra8unorm'
+                  ? 'bgra8unorm-srgb'
+                  : null;
 
         const texDesc: GPUTextureDescriptor = {
           label: this.#slotLabel(`tex-${texId}`),
@@ -2415,8 +2424,8 @@ export class WebGpuExecutor implements GpuExecutor {
           format: webgpuFormat,
           usage,
         };
-        if (presentUnormFormat) {
-          texDesc.viewFormats = [presentUnormFormat];
+        if (altSrgbFormat) {
+          texDesc.viewFormats = [altSrgbFormat];
         }
         const texture = device.createTexture(texDesc);
 
@@ -2429,9 +2438,9 @@ export class WebGpuExecutor implements GpuExecutor {
               arrayLayerCount: 1,
             })
           : null;
-        const presentView = presentUnormFormat
+        const altSrgbAttachmentView = altSrgbFormat
           ? texture.createView({
-              format: presentUnormFormat,
+              format: altSrgbFormat,
               dimension: '2d',
               baseMipLevel: 0,
               mipLevelCount: 1,
@@ -2439,6 +2448,10 @@ export class WebGpuExecutor implements GpuExecutor {
               arrayLayerCount: 1,
             })
           : null;
+        const presentView =
+          webgpuFormat === 'rgba8unorm-srgb' || webgpuFormat === 'bgra8unorm-srgb'
+            ? altSrgbAttachmentView
+            : null;
 
         this.#textures.set(texId, {
           id: texId,
@@ -2453,6 +2466,8 @@ export class WebGpuExecutor implements GpuExecutor {
           }),
           view2dArray: null,
           attachmentView,
+          altSrgbFormat,
+          altSrgbAttachmentView,
           presentView,
           feedbackCopy: null,
           feedbackCopyView: null,
@@ -2870,8 +2885,13 @@ export class WebGpuExecutor implements GpuExecutor {
         let width = view.getUint32(base + o.width, true);
         let height = view.getUint32(base + o.height, true);
         const colorTexIds = [0, 0, 0, 0, 0, 0, 0, 0];
+        const colorViewFormats = [0, 0, 0, 0, 0, 0, 0, 0];
+        const hasViewFormats = pkt.byteSize >= o.colorViewFormats + 8;
         for (let i = 0; i < colorCount; i += 1) {
           colorTexIds[i] = view.getUint32(base + o.colorTexIds + i * 4, true);
+          if (hasViewFormats) {
+            colorViewFormats[i] = view.getUint8(base + o.colorViewFormats + i);
+          }
           if ((width === 0 || height === 0) && colorTexIds[i] !== 0) {
             const t = this.#textures.get(colorTexIds[i]!);
             if (t) {
@@ -2888,10 +2908,16 @@ export class WebGpuExecutor implements GpuExecutor {
           }
         }
 
-        const nextKey = this.#buildRenderTargetKey(colorCount, colorTexIds, depthTexId);
+        const nextKey = this.#buildRenderTargetKey(
+          colorCount,
+          colorTexIds,
+          colorViewFormats,
+          depthTexId,
+        );
         const curKey = this.#buildRenderTargetKey(
           this.#rtState.colorCount,
           this.#rtState.colorTexIds,
+          this.#rtState.colorViewFormats,
           this.#rtState.depthTexId,
         );
         if (nextKey !== curKey) {
@@ -2901,7 +2927,7 @@ export class WebGpuExecutor implements GpuExecutor {
           this.#endActiveRenderPass();
         }
 
-        this.#rtState = { colorCount, colorTexIds, depthTexId, width, height };
+        this.#rtState = { colorCount, colorTexIds, colorViewFormats, depthTexId, width, height };
         return;
       }
 
@@ -3456,12 +3482,35 @@ export class WebGpuExecutor implements GpuExecutor {
     }
   }
 
-  #buildRenderTargetKey(colorCount: number, colorTexIds: readonly number[], depthTexId: number): string {
+  #buildRenderTargetKey(
+    colorCount: number,
+    colorTexIds: readonly number[],
+    colorViewFormats: readonly number[],
+    depthTexId: number,
+  ): string {
     const ids: string[] = [];
     for (let i = 0; i < colorCount; i += 1) {
-      ids.push(String(colorTexIds[i] ?? 0));
+      const tid = colorTexIds[i] ?? 0;
+      const vfmt = colorViewFormats[i] ?? 0;
+      ids.push(vfmt !== 0 ? `${tid}@${vfmt}` : String(tid));
     }
     return `${ids.join(',')}|d:${depthTexId}`;
+  }
+
+  #resolveColorAttachment(
+    tex: TextureEntry,
+    viewFormatOverride: number,
+  ): { view: GPUTextureView; format: GPUTextureFormat } | null {
+    if (!tex.attachmentView) {
+      return null;
+    }
+    if (viewFormatOverride !== 0 && tex.altSrgbFormat && tex.altSrgbAttachmentView) {
+      const overrideWebGpu = getGpuFormatInfo(viewFormatOverride as GpuFormat).webgpuFormat;
+      if (overrideWebGpu === tex.altSrgbFormat) {
+        return { view: tex.altSrgbAttachmentView, format: tex.altSrgbFormat };
+      }
+    }
+    return { view: tex.attachmentView, format: tex.webgpuFormat };
   }
 
   #resolveActiveAttachments(): ResolvedAttachments {
@@ -3583,12 +3632,19 @@ export class WebGpuExecutor implements GpuExecutor {
 
     const colorAttachments: Array<GPURenderPassColorAttachment | null> =
       resolved.colorTextures.map((tex, i) => {
-        if (!tex || !tex.attachmentView) {
+        if (!tex) {
+          return null;
+        }
+        const resolvedColor = this.#resolveColorAttachment(
+          tex,
+          this.#rtState.colorViewFormats[i] ?? 0,
+        );
+        if (!resolvedColor) {
           return null;
         }
         const clear = this.#pendingColorClears.get(i);
         return {
-          view: tex.attachmentView,
+          view: resolvedColor.view,
           loadOp: clear ? 'clear' : 'load',
           storeOp: 'store',
           clearValue: clear ? { r: clear.r, g: clear.g, b: clear.b, a: clear.a } : undefined,
@@ -3661,6 +3717,7 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#activePassTargetKey = this.#buildRenderTargetKey(
       this.#rtState.colorCount,
       this.#rtState.colorTexIds,
+      this.#rtState.colorViewFormats,
       this.#rtState.depthTexId,
     );
     this.#boundPipelineKey = '';
@@ -3846,9 +3903,14 @@ export class WebGpuExecutor implements GpuExecutor {
         : undefined;
 
     const resolved = this.#resolveActiveAttachments();
-    const colorFormats: Array<GPUTextureFormat | null> = resolved.colorTextures.map((tex) =>
-      tex ? tex.webgpuFormat : null,
-    );
+    const colorFormats: Array<GPUTextureFormat | null> = resolved.colorTextures.map((tex, i) => {
+      if (!tex) return null;
+      const resolvedColor = this.#resolveColorAttachment(
+        tex,
+        this.#rtState.colorViewFormats[i] ?? 0,
+      );
+      return resolvedColor ? resolvedColor.format : null;
+    });
     const depthFormat = resolved.depthTexture ? resolved.depthTexture.webgpuFormat : '';
 
     const colorOp = mapBlendOp(ps.blendOpRgb);

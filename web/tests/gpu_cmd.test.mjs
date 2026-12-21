@@ -134,7 +134,7 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_SIZES.CreateBufferPool, 32);
   assert.equal(GPU_CMD_SIZES.CreateTexture, 56);
   assert.equal(GPU_CMD_SIZES.UploadTexture, 48);
-  assert.equal(GPU_CMD_SIZES.SetRenderTargets, 56);
+  assert.equal(GPU_CMD_SIZES.SetRenderTargets, 64);
   assert.equal(GPU_CMD_SIZES.SetViewport, 32);
   assert.equal(GPU_CMD_SIZES.SetScissor, 24);
   assert.equal(GPU_CMD_SIZES.SetPipelineState, 72);
@@ -155,6 +155,7 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_OFFSETS.UploadTexture.guestRamOffset, 0x20);
   assert.equal(GPU_CMD_OFFSETS.UploadTexture.byteSize, 0x28);
   assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorTexIds, 0x18);
+  assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorViewFormats, 0x38);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.colorWriteMask, 0x44);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.offset, 0x18);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.size, 0x20);
@@ -3410,6 +3411,139 @@ fn main() -> @location(0) vec4<f32> {
   assert.ok(
     boundGroup1Views.some((b) => b.binding === 0 && b.label === 'tex-12-depth-color'),
     'bind group 1 binding 0 must bind resolved depth-color texture instead of dummy',
+  );
+  exec.destroy();
+});
+
+test('WebGpuExecutor honors SetRenderTargets sRGB/UNORM color view format overrides', () => {
+  const createdTextures = [];
+  const createdPipelines = [];
+  const boundPipelines = [];
+  const renderPasses = [];
+  const mockDevice = {
+    features: new Set(),
+    createBuffer: (desc) => ({ label: desc.label ?? '', size: desc.size, destroy() {} }),
+    createTexture(desc) {
+      createdTextures.push(desc);
+      return {
+        label: desc.label ?? '',
+        format: desc.format,
+        usage: desc.usage,
+        createView: (vd = {}) => ({
+          textureLabel: desc.label ?? '',
+          format: vd.format ?? desc.format,
+          ...vd,
+        }),
+        destroy() {},
+      };
+    },
+    createSampler: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => ({ label: desc.label ?? '', code: desc.code }),
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { ...desc, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder() {
+      return {
+        beginRenderPass(desc) {
+          renderPasses.push(desc);
+          return {
+            setPipeline(p) {
+              boundPipelines.push(p);
+            },
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer() {},
+            draw() {},
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+`;
+  const fsWgsl = `
+@fragment
+fn main() -> @location(0) vec4<f32> {
+  return vec4<f32>(0.2, 0.3, 0.9, 1.0);
+}
+`;
+  const ram = new Uint8Array(4096);
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createTexture({
+      texId: 27,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 1280,
+      height: 720,
+      format: GpuFormat.RGBA8UnormSrgb,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 28,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 1280,
+      height: 720,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    // Pass 1: 3D draw into sRGB texture with default sRGB format
+    .setRenderTargets([27], 0, 1280, 720)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Pass 2: 2D UI draw into same sRGB texture with UNORM view format override
+    .setRenderTargets([27], 0, 1280, 720, [GpuFormat.RGBA8Unorm])
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    // Pass 3: UNORM texture with sRGB view format override
+    .setRenderTargets([28], 0, 1280, 720, [GpuFormat.RGBA8UnormSrgb])
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const srgbTex = createdTextures.find((t) => t.label === 'tex-27');
+  assert.deepEqual(srgbTex?.viewFormats, ['rgba8unorm']);
+  const unormTex = createdTextures.find((t) => t.label === 'tex-28');
+  assert.deepEqual(unormTex?.viewFormats, ['rgba8unorm-srgb']);
+
+  assert.equal(renderPasses.length, 3, 'view format switch must start a new render pass');
+  assert.equal(renderPasses[0].colorAttachments[0]?.view?.format, 'rgba8unorm-srgb');
+  assert.equal(renderPasses[1].colorAttachments[0]?.view?.format, 'rgba8unorm');
+  assert.equal(renderPasses[2].colorAttachments[0]?.view?.format, 'rgba8unorm-srgb');
+
+  const drawPipelines = createdPipelines.filter(
+    (p) => p.label?.includes('rp-v1-f2') && p.fragment?.targets?.[0]?.format,
+  );
+  assert.equal(drawPipelines.length, 2, 'Pass 3 should reuse the cached rgba8unorm-srgb pipeline');
+  assert.equal(drawPipelines[0].fragment.targets[0].format, 'rgba8unorm-srgb');
+  assert.equal(drawPipelines[1].fragment.targets[0].format, 'rgba8unorm');
+  assert.deepEqual(
+    boundPipelines.map((p) => p.fragment?.targets?.[0]?.format),
+    ['rgba8unorm-srgb', 'rgba8unorm', 'rgba8unorm-srgb'],
   );
   exec.destroy();
 });

@@ -2167,20 +2167,32 @@ void NvnRuntime::CommandBufferSetSamplerPool(const GuestMemCallbacks& mem, VAddr
 
 void NvnRuntime::CommandBufferSetRenderTargets(
     const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_colors,
-    VAddr colors, VAddr, VAddr depth, VAddr) {
+    VAddr colors, VAddr color_views, VAddr depth, VAddr) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording) return;
     const u32 n = static_cast<u32>(std::clamp(num_colors, 0, 8));
     RecordedCommand c{};
     c.op = RecordedOp::SetRenderTargets;
     c.u0 = n;
-    c.words.resize(8, 0);
+    c.words.resize(16, 0);
     u32 rt_w = 0, rt_h = 0;
 
     for (u32 i = 0; i < n; ++i) {
         const VAddr tex_obj = colors != 0 ? mem.Read<u64>(colors + i * 8ULL) : 0;
         const u32 tid = tex_obj != 0 ? mem.Read<u32>(tex_obj + nvn_off::kTexHostId) : 0;
         c.words[i] = tid;
+        if (color_views != 0) {
+            const VAddr view_obj = mem.Read<u64>(color_views + i * 8ULL);
+            if (view_obj != 0) {
+                const u64 word = mem.Read<u64>(view_obj);
+                if (word & (1ULL << 58)) {  // ViewHasFormat
+                    const i32 vf = mem.Read<i32>(view_obj + 8);
+                    if (vf != 0) {
+                        c.words[8 + i] = static_cast<u32>(NvnFormatToGpuFormat(vf));
+                    }
+                }
+            }
+        }
         auto it = textures_.find(tid);
         if (it != textures_.end() && rt_w == 0) {
             rt_w = it->second.width;
@@ -3078,6 +3090,9 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 pkt.height = cmd.u3;
                 for (u32 i = 0; i < 8 && i < cmd.words.size(); ++i) {
                     pkt.color_tex_ids[i] = cmd.words[i];
+                    if (8 + i < cmd.words.size()) {
+                        pkt.color_view_formats[i] = static_cast<u8>(cmd.words[8 + i] & 0xFFu);
+                    }
                     if (auto tit = textures_.find(pkt.color_tex_ids[i]); tit != textures_.end()) {
                         tit->second.gpu_rendered = true;
                         tit->second.dirty_upload = false;
