@@ -190,6 +190,8 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA32Float), 'float32x4');
   assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA8Unorm), 'unorm8x4');
   assert.equal(gpuFormatToVertexFormat(GpuFormat.RGBA16Float), 'float16x4');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGB10A2Unorm), 'unorm10-10-10-2');
+  assert.equal(gpuFormatToVertexFormat(GpuFormat.RGB10A2Snorm), 'uint32');
   assert.equal(gpuFormatToVertexFormat(GpuFormat.Unknown), 'float32x3');
 });
 
@@ -4251,6 +4253,122 @@ test('WebGpuExecutor honors ClearColor mask/scissor, guards empty RTs, promotes 
     scissorCalls.some((s) => s.x === 10 && s.y === 12 && s.w === 40 && s.h === 30),
     'scissored ClearColor must apply clamped scissor rect',
   );
+
+  exec.destroy();
+});
+
+test('WebGpuExecutor unpacks RGB10A2Snorm vertex attributes to signed [-1, 1] normals in VS', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdModules = [];
+  const createdPipelines = [];
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer: (desc) => ({ label: desc.label ?? 'buf', size: desc.size, destroy() {} }),
+    createTexture: (desc) => ({ label: desc.label, createView: () => ({}), destroy() {} }),
+    createSampler: () => ({}),
+    createShaderModule(desc) {
+      createdModules.push(desc);
+      return { label: desc.label, code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder: () => ({
+      clearBuffer() {},
+      copyBufferToBuffer() {},
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setViewport() {},
+        setScissorRect() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        draw() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@location(0) pos: vec4<f32>, @location(1) nrm: vec4<f32>) -> @builtin(position) vec4<f32> {
+  return pos + nrm;
+}
+`;
+  const fsWgsl = `@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }`;
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 640,
+      height: 360,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([10], 0, 640, 360)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA16Float },
+        { location: 1, stream: 0, offset: 8, format: GpuFormat.RGB10A2Snorm },
+      ],
+      [{ stride: 16, divisor: 0 }],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 256n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const drawPipe = createdPipelines.find((p) => p.label?.startsWith('rp-'));
+  assert.ok(drawPipe, 'render pipeline must be created');
+  assert.equal(drawPipe.vertex.buffers[0].attributes[1].format, 'uint32');
+  const patchedVs = createdModules.find((m) => m.label?.includes('u1:snorm10x3a2'));
+  assert.ok(patchedVs, 'VS must be patched to unpack RGB10A2Snorm');
+  assert.ok(patchedVs.code.includes('@location(1) wasmnx_vi_1: u32'));
+  assert.ok(patchedVs.code.includes('extractBits(wasmnx_vi_s_1, 0u, 10u)) / 511.0f'));
+  assert.ok(patchedVs.code.includes('extractBits(wasmnx_vi_s_1, 20u, 10u)) / 511.0f'));
+  assert.ok(patchedVs.code.includes('let nrm: vec4<f32> = wasmnx_vi_u_1;'));
 
   exec.destroy();
 });

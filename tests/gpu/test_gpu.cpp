@@ -1954,6 +1954,158 @@ void TestNvnCommandListReclamation() {
     EXPECT_EQ(mem.Read<u32>(dst_tex + nvn_off::kTexHostId), orig_id);
 }
 
+void TestNvnDeferredAndSeparateBindings() {
+    std::cout << "[Test] NVN deferred & separate texture/sampler/UBO bindings..." << std::endl;
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4 * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x2000;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x5000;
+    const VAddr pool = kRamBase + 0x5100;
+    const VAddr pool_storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, pool_storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+    const u64 pool_gpu_addr = rt.MemoryPoolGetBufferAddress(mem, pool);
+
+    const VAddr q_b = kRamBase + 0x6000;
+    const VAddr q = kRamBase + 0x6100;
+    rt.QueueBuilderSetDefaults(mem, q_b);
+    rt.QueueBuilderSetDevice(mem, q_b, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, q_b), 1);
+
+    const VAddr tex_pool = kRamBase + 0x7000;
+    const VAddr samp_pool = kRamBase + 0x7100;
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, tex_pool, pool, 0x10000, 64), 1);
+    EXPECT_EQ(rt.SamplerPoolInitialize(mem, samp_pool, pool, 0x20000, 64), 1);
+
+    const VAddr tb = kRamBase + 0x7200;
+    const VAddr tex_a = kRamBase + 0x7300;
+    const VAddr tex_b = kRamBase + 0x7400;
+    for (int i = 0; i < 2; ++i) {
+        rt.TextureBuilderSetDefaults(mem, tb);
+        rt.TextureBuilderSetDevice(mem, tb, dev);
+        rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+        rt.TextureBuilderSetSize2D(mem, tb, 16, 16);
+        rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+        rt.TextureBuilderSetStorage(mem, tb, pool, 0x30000 + static_cast<u64>(i) * 0x10000);
+        EXPECT_EQ(rt.TextureInitialize(mem, i == 0 ? tex_a : tex_b, tb), 1);
+    }
+    const u32 tex_a_id = mem.Read<u32>(tex_a + nvn_off::kTexHostId);
+    const u32 tex_b_id = mem.Read<u32>(tex_b + nvn_off::kTexHostId);
+    rt.TexturePoolRegisterTexture(mem, tex_pool, 2, tex_a, 0);
+    rt.TexturePoolRegisterTexture(mem, tex_pool, 3, tex_b, 0);
+
+    const VAddr sb = kRamBase + 0x7500;
+    const VAddr samp_a = kRamBase + 0x7600;
+    rt.SamplerBuilderSetDefaults(mem, sb);
+    rt.SamplerBuilderSetDevice(mem, sb, dev);
+    EXPECT_EQ(rt.SamplerInitialize(mem, samp_a, sb), 1);
+    const u32 samp_a_id = mem.Read<u32>(samp_a + nvn_off::kSampHostId);
+    rt.SamplerPoolRegisterSampler(mem, samp_pool, 5, samp_a);
+
+    const VAddr cb = kRamBase + 0x8000;
+    const VAddr ctrl = kRamBase + 0x9000;
+    const VAddr def_tex_arr = kRamBase + 0xA000;
+    const VAddr def_ubo_arr = kRamBase + 0xA100;
+    const VAddr def_sep_tex_arr = kRamBase + 0xA200;
+    const VAddr def_sep_samp_arr = kRamBase + 0xA300;
+    const VAddr sub_arr = kRamBase + 0xA400;
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    // Record with zeroed deferred arrays so record-time dereference would bind nothing.
+    mem.Write<u64>(def_tex_arr, 0);
+    mem.Write<u64>(def_ubo_arr, 0);
+    mem.Write<u64>(def_ubo_arr + 8, 0);
+    mem.Write<u64>(def_sep_tex_arr, 0);
+    mem.Write<u64>(def_sep_samp_arr, 0);
+
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferSetTexturePool(mem, cb, tex_pool);
+    rt.CommandBufferSetSamplerPool(mem, cb, samp_pool);
+    rt.CommandBufferBindTexturesDeferred(mem, cb, 1 /* FRAGMENT */, 0, 1, def_tex_arr);
+    rt.CommandBufferBindUniformBuffersDeferred(mem, cb, 1 /* FRAGMENT */, 2, 1, def_ubo_arr);
+    rt.CommandBufferBindSeparateTexturesDeferred(mem, cb, 1 /* FRAGMENT */, 4, 1, def_sep_tex_arr);
+    rt.CommandBufferBindSeparateSamplersDeferred(mem, cb, 1 /* FRAGMENT */, 4, 1, def_sep_samp_arr);
+    const u64 cmd_h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, cmd_h);
+
+    auto submit_and_find = [&](u32& out_slot0_tex, u32& out_slot0_samp,
+                               u32& out_slot4_tex, u32& out_slot4_samp,
+                               u64& out_ubo_off, u64& out_ubo_sz) {
+        rt.DrainCommands();
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        const auto stream = rt.DrainCommands();
+        out_slot0_tex = out_slot0_samp = out_slot4_tex = out_slot4_samp = 0;
+        out_ubo_off = out_ubo_sz = 0;
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::BindTextureSampler &&
+                hdr.byte_size >= sizeof(GpuCmdBindTextureSampler)) {
+                GpuCmdBindTextureSampler pkt{};
+                std::memcpy(&pkt, stream.data() + off, sizeof(pkt));
+                if (pkt.slot == 0u) {
+                    out_slot0_tex = pkt.tex_id;
+                    out_slot0_samp = pkt.sampler_id;
+                } else if (pkt.slot == 4u) {
+                    out_slot4_tex = pkt.tex_id;
+                    out_slot4_samp = pkt.sampler_id;
+                }
+            } else if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::BindUniformBuffer &&
+                       hdr.byte_size >= sizeof(GpuCmdBindBuffer)) {
+                GpuCmdBindBuffer pkt{};
+                std::memcpy(&pkt, stream.data() + off, sizeof(pkt));
+                if (pkt.slot == 5u /* bank 2 + 3 */) {
+                    out_ubo_off = pkt.offset;
+                    out_ubo_sz = pkt.size;
+                }
+            }
+            off += hdr.byte_size;
+        }
+    };
+
+    // Submit 1: populate deferred arrays with tex_a / samp_a / UBO @ +0x50000.
+    mem.Write<u64>(def_tex_arr, rt.DeviceGetTextureHandle(2, 5));
+    mem.Write<u64>(def_ubo_arr, pool_gpu_addr + 0x50000);
+    mem.Write<u64>(def_ubo_arr + 8, 256);
+    mem.Write<u64>(def_sep_tex_arr, rt.DeviceGetSeparateTextureHandle(3));
+    mem.Write<u64>(def_sep_samp_arr, rt.DeviceGetSeparateSamplerHandle(5));
+
+    u32 s0_t = 0, s0_s = 0, s4_t = 0, s4_s = 0;
+    u64 ubo_off = 0, ubo_sz = 0;
+    submit_and_find(s0_t, s0_s, s4_t, s4_s, ubo_off, ubo_sz);
+    EXPECT_EQ(s0_t, tex_a_id);
+    EXPECT_EQ(s0_s, samp_a_id);
+    EXPECT_EQ(s4_t, tex_b_id);
+    EXPECT_EQ(s4_s, samp_a_id);
+    EXPECT_EQ(ubo_off, 0x50000ULL);
+    EXPECT_EQ(ubo_sz, 256ULL);
+
+    // Submit 2 (same recorded handle): update deferred arrays to tex_b and UBO @ +0x60000.
+    mem.Write<u64>(def_tex_arr, rt.DeviceGetTextureHandle(3, 5));
+    mem.Write<u64>(def_ubo_arr, pool_gpu_addr + 0x60000);
+    mem.Write<u64>(def_ubo_arr + 8, 512);
+    submit_and_find(s0_t, s0_s, s4_t, s4_s, ubo_off, ubo_sz);
+    EXPECT_EQ(s0_t, tex_b_id);
+    EXPECT_EQ(s0_s, samp_a_id);
+    EXPECT_EQ(ubo_off, 0x60000ULL);
+    EXPECT_EQ(ubo_sz, 512ULL);
+
+    rt.DeviceFinalizeCommandHandle(cmd_h);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1967,6 +2119,7 @@ int main(int argc, char** argv) {
     TestNvnCpuNoAccessShaderPoolCb1Upload();
     TestBcnTextureRecompression();
     TestNvnCommandListReclamation();
+    TestNvnDeferredAndSeparateBindings();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

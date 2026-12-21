@@ -227,6 +227,17 @@ void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
     }
     out.texture_count = 0;
     out.texture_cbuf_offsets.clear();
+
+    struct ResolvedTexDecl {
+        u32 slot = 0;
+        u32 bind_slot = 0xFFFFFFFFu;
+        u32 offset = 0;
+        std::string type;
+        bool is_depth = false;
+    };
+    std::vector<ResolvedTexDecl> decls;
+    u64 used_bindings = 0;
+
     for (const auto& desc : info.texture_descriptors) {
         if (!desc.count || desc.count > kMaxTextures - out.texture_count) {
             throw std::invalid_argument("Invalid texture count for WebGPU");
@@ -245,11 +256,37 @@ void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
                 throw std::invalid_argument("Texture handle exceeds constant buffer");
             }
             const auto slot = out.texture_count++;
+            // NVN combined texture handles live in the bound texture constant buffer at
+            // byte offset 0x20 + 8 * nvn_slot (slots 0..31). Preserve the real sparse NVN
+            // slot in @group(1) @binding(2*bind_slot) so shaders with sparse texture bindings
+            // (e.g. slots 4, 11, 13) match CommandBufferBindTexture instead of dense 0, 1, 2.
+            u32 bind_slot = 0xFFFFFFFFu;
+            if ((desc.cbuf_index == 0u || desc.cbuf_index == 2u) &&
+                offset >= 0x20u && ((offset - 0x20u) & 7u) == 0u) {
+                const u64 candidate = (offset - 0x20u) >> 3u;
+                if (candidate < 32u && (used_bindings & (1ULL << candidate)) == 0u) {
+                    bind_slot = static_cast<u32>(candidate);
+                    used_bindings |= (1ULL << bind_slot);
+                }
+            }
             out.texture_cbuf_offsets.push_back(static_cast<u32>(offset));
-            out.wgsl += format("@group(1) @binding({}) var tex{}: {};\n", 2 * slot, slot, type);
-            out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * slot + 1,
-                               slot, desc.is_depth ? "sampler_comparison" : "sampler");
+            decls.push_back({slot, bind_slot, static_cast<u32>(offset), type, desc.is_depth});
         }
+    }
+
+    for (auto& d : decls) {
+        if (d.bind_slot == 0xFFFFFFFFu) {
+            for (u32 s = 0; s < 64u; ++s) {
+                if ((used_bindings & (1ULL << s)) == 0u) {
+                    d.bind_slot = s;
+                    used_bindings |= (1ULL << s);
+                    break;
+                }
+            }
+        }
+        out.wgsl += format("@group(1) @binding({}) var tex{}: {};\n", 2 * d.bind_slot, d.slot, d.type);
+        out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * d.bind_slot + 1,
+                           d.slot, d.is_depth ? "sampler_comparison" : "sampler");
     }
 }
 

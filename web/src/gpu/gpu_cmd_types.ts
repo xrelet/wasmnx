@@ -134,6 +134,7 @@ export const GpuFormat = {
   ASTC10x10Srgb: 91,
   ASTC12x10Srgb: 92,
   ASTC12x12Srgb: 93,
+  RGB10A2Snorm: 94,
 } as const;
 export type GpuFormat = (typeof GpuFormat)[keyof typeof GpuFormat];
 
@@ -381,6 +382,7 @@ const FORMAT_TABLE: Readonly<Record<number, GpuFormatInfo>> = {
   [GpuFormat.BGRA8Unorm]: { webgpuFormat: 'bgra8unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.BGRA8UnormSrgb]: { webgpuFormat: 'bgra8unorm-srgb', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB10A2Unorm]: { webgpuFormat: 'rgb10a2unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB10A2Snorm]: { webgpuFormat: 'rgb10a2unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RG11B10Float]: { webgpuFormat: 'rg11b10ufloat', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RG32Float]: { webgpuFormat: 'rg32float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGBA16Float]: { webgpuFormat: 'rgba16float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
@@ -518,6 +520,8 @@ export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
       return 'float16x4';
     case GpuFormat.RGB10A2Unorm:
       return 'unorm10-10-10-2';
+    case GpuFormat.RGB10A2Snorm:
+      return 'uint32';
     case GpuFormat.R32Float:
       return 'float32';
     case GpuFormat.R32Uint:
