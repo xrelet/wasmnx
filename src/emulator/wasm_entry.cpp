@@ -34,6 +34,7 @@ wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
 std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
 std::string g_firmware_applets_json;
+std::string g_firmware_manifest_json;
 std::string g_firmware_display_title;
 std::string g_firmware_display_version;
 std::array<uint32_t, 21> g_exported_font_table{};
@@ -130,6 +131,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_pending_completion_out_data = {};
     g_extracted_applet_nsos = {};
     g_firmware_applets_json = {};
+    g_firmware_manifest_json = {};
     g_firmware_display_title = {};
     g_firmware_display_version = {};
     g_last_sysdata_romfs = {};
@@ -342,6 +344,76 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_retry_pending_svc(wasmnx::abi::CpuContext* c
     }
 }
 
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_take(uint8_t* zip_bytes, uint64_t zip_len,
+                                                       const char* prod_keys) {
+    g_last_exception.clear();
+    if (!zip_bytes || zip_len == 0) {
+        if (zip_bytes) std::free(zip_bytes);
+        return 0;
+    }
+    auto storage = std::make_shared<wasmnx::runtime::fs::OwnedMallocStorage>(
+        zip_bytes, static_cast<size_t>(zip_len));
+    if (!g_emu) return 0;
+    try {
+        const bool ok = g_emu->LoadFirmwareZipStorage(std::move(storage), prod_keys ? prod_keys : "");
+        if (ok) {
+            g_firmware_display_title = g_emu->FirmwareDisplayTitle();
+            g_firmware_display_version = g_emu->FirmwareDisplayVersion();
+        }
+        return ok ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_load_firmware_take", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_load_firmware_take");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_manifest_json() {
+    g_firmware_manifest_json.clear();
+    if (!g_emu || !g_emu->Firmware()) {
+        g_firmware_manifest_json = "{}";
+        return g_firmware_manifest_json.c_str();
+    }
+    const auto* fw = g_emu->Firmware();
+    std::string out = "{\"applets\":{";
+    bool first = true;
+    for (const auto& a : fw->Applets()) {
+        if (!first) out += ',';
+        first = false;
+        char pid_buf[24];
+        std::snprintf(pid_buf, sizeof(pid_buf), "%016llx",
+                      static_cast<unsigned long long>(a.program_id));
+        out += '"';
+        out += pid_buf;
+        out += "\":\"";
+        out += EscapeJsonString(a.nca_entry);
+        out += '"';
+    }
+    out += "},\"sysdata\":{";
+    first = true;
+    for (const auto& [did, info] : fw->SystemDataEntries()) {
+        if (!first) out += ',';
+        first = false;
+        char did_buf[24];
+        std::snprintf(did_buf, sizeof(did_buf), "%016llx",
+                      static_cast<unsigned long long>(did));
+        out += '"';
+        out += did_buf;
+        out += "\":{\"entry\":\"";
+        out += EscapeJsonString(info.nca_entry);
+        out += "\",\"size\":";
+        out += std::to_string(info.nca_size);
+        out += '}';
+    }
+    out += "},\"browserCoreDll\":\"";
+    out += EscapeJsonString(fw->BrowserCoreDllEntry());
+    out += "\"}";
+    g_firmware_manifest_json = std::move(out);
+    return g_firmware_manifest_json.c_str();
+}
+
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware(const uint8_t* zip_bytes, uint64_t zip_len,
                                                   const char* prod_keys) {
     g_last_exception.clear();
@@ -456,6 +528,32 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_attach_preloaded_sysdata(uint64_t data_id,
         return 0;
     } catch (...) {
         RecordUnknownException("wasmnx_emu_attach_preloaded_sysdata");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_applet_take(uint64_t program_id,
+                                                              uint8_t* zip_bytes, uint64_t zip_len,
+                                                              const char* prod_keys) {
+    g_last_exception.clear();
+    std::shared_ptr<wasmnx::runtime::fs::IStorage> storage;
+    if (zip_bytes && zip_len > 0) {
+        storage = std::make_shared<wasmnx::runtime::fs::OwnedMallocStorage>(
+            zip_bytes, static_cast<size_t>(zip_len));
+    } else if (zip_bytes) {
+        std::free(zip_bytes);
+    }
+    if (!g_emu) return 0;
+    try {
+        return g_emu->LoadFirmwareAppletStorage(program_id, std::move(storage),
+                                                prod_keys ? prod_keys : "")
+                   ? 1
+                   : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_load_firmware_applet_take", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_load_firmware_applet_take");
         return 0;
     }
 }

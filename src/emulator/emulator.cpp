@@ -504,12 +504,17 @@ void WasmNxEmulator::ReleaseBootScratch() {
     std::vector<u8>{}.swap(loaded_logo_gif_);
 }
 
-bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text) {
+bool WasmNxEmulator::LoadFirmwareZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                            std::string_view prod_keys_text) {
     if (!prod_keys_text.empty()) {
         keys_.LoadProdKeysText(prod_keys_text);
     }
+    if (!zip_storage) {
+        last_error_ = "Firmware ZIP storage is empty";
+        return false;
+    }
     auto fw = std::make_unique<firmware::FirmwarePackage>();
-    if (!fw->LoadFromZipMemory(zip_bytes, keys_)) {
+    if (!fw->LoadFromZipStorage(std::move(zip_storage), keys_)) {
         last_error_ = "Failed to load firmware ZIP: " + fw->LastError();
         return false;
     }
@@ -532,6 +537,12 @@ bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_
     firmware_ = std::move(fw);
     InstallSystemDataRomFsProvider();
     return true;
+}
+
+bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text) {
+    auto storage = std::make_shared<runtime::fs::MemoryStorage>(
+        std::vector<u8>(zip_bytes.begin(), zip_bytes.end()));
+    return LoadFirmwareZipStorage(std::move(storage), prod_keys_text);
 }
 
 bool WasmNxEmulator::AttachPreloadedFirmware(std::span<const u8> system_version_raw,
@@ -586,11 +597,22 @@ std::string WasmNxEmulator::FirmwareDisplayVersion() const {
 bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
                                         std::span<const u8> zip_bytes,
                                         std::string_view prod_keys_text) {
+    std::shared_ptr<runtime::fs::IStorage> storage;
+    if (!zip_bytes.empty()) {
+        storage = std::make_shared<runtime::fs::MemoryStorage>(
+            std::vector<u8>(zip_bytes.begin(), zip_bytes.end()));
+    }
+    return LoadFirmwareAppletStorage(program_id, std::move(storage), prod_keys_text);
+}
+
+bool WasmNxEmulator::LoadFirmwareAppletStorage(u64 program_id,
+                                               std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                               std::string_view prod_keys_text) {
     if (!prod_keys_text.empty()) {
         keys_.LoadProdKeysText(prod_keys_text);
     }
-    if (!zip_bytes.empty() || !firmware_) {
-        if (!LoadFirmwareZip(zip_bytes, prod_keys_text)) {
+    if (zip_storage || !firmware_) {
+        if (!LoadFirmwareZipStorage(std::move(zip_storage), prod_keys_text)) {
             return false;
         }
     }

@@ -132,6 +132,14 @@ public:
     bool HasAllSharedFonts() const { return shared_fonts_.IsPacked() && shared_fonts_.HasAllFonts(); }
 
     const std::vector<FirmwareAppletInfo>& Applets() const { return applets_; }
+    const std::string& BrowserCoreDllEntry() const { return browser_core_dll_entry_; }
+    struct SystemDataEntryInfo {
+        std::string nca_entry;
+        u64 nca_size = 0;
+    };
+    const std::unordered_map<u64, SystemDataEntryInfo>& SystemDataEntries() const {
+        return system_data_entries_;
+    }
     const FirmwareAppletInfo* FindApplet(u64 program_id) const;
     bool LoadApplet(u64 program_id, const runtime::fs::KeyStore& keys, FirmwareAppletPackage& out) const;
 
@@ -167,10 +175,6 @@ private:
     std::vector<FirmwareAppletInfo> applets_;
     std::string browser_core_dll_entry_;
     u64 browser_core_dll_nca_size_ = 0;
-    struct SystemDataEntryInfo {
-        std::string nca_entry;
-        u64 nca_size = 0;
-    };
     std::unordered_map<u64, SystemDataEntryInfo> system_data_entries_;
 
     std::size_t scanned_nca_count_ = 0;

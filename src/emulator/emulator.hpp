@@ -88,6 +88,8 @@ public:
 
     // Configure optional firmware ZIP (extracts SharedFonts -> pl:u, SystemVersion -> set:sys)
     bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
+    bool LoadFirmwareZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                std::string_view prod_keys_text);
     bool AttachPreloadedFirmware(std::span<const u8> system_version_raw,
                                  std::span<const u8> shared_font_mem,
                                  const std::array<runtime::SharedFontEntryInfo, 7>& entries);
@@ -102,6 +104,9 @@ public:
     bool LoadFirmwareApplet(u64 program_id,
                             std::span<const u8> zip_bytes,
                             std::string_view prod_keys_text);
+    bool LoadFirmwareAppletStorage(u64 program_id,
+                                   std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                   std::string_view prod_keys_text);
 
     // List indexed firmware applets and extract raw NSO binaries from the already-loaded firmware
     // without reloading or replacing the active guest process (used for background AOT pre-translation).

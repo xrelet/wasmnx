@@ -8,6 +8,7 @@ import {
   GpuTextureTarget,
 } from '../src/gpu/gpu_cmd_types.ts';
 import { WebGpuExecutor } from '../src/gpu/webgpu_executor.ts';
+import { extractZipSubset, readZipEntries, writeZipArchive } from '../src/runtime/zip_archive.ts';
 
 test('WebGpuExecutor detaches uncapturederror listener, unconfigures context, and cleans scratch on reset/destroy', () => {
   const prevBufUsage = globalThis.GPUBufferUsage;
@@ -237,4 +238,20 @@ test('AudrenSink deduplicates concurrent start() and closes cancelled AudioConte
     globalThis.AudioContext = prevAudioContext;
     globalThis.AudioWorkletNode = prevWorkletNode;
   }
+});
+
+test('extractZipSubset builds a valid minimal ZIP without decompressing unselected entries', async () => {
+  const full = await writeZipArchive([
+    { name: 'a.nca', data: new Uint8Array([1, 2, 3, 4, 5]) },
+    { name: 'nested/b.nca', data: new Uint8Array(4096).fill(0x5a) },
+    { name: 'c.nca', data: new Uint8Array([9, 8, 7]) },
+  ]);
+  const subset = extractZipSubset(full, new Set(['nested/b.nca']));
+  assert.ok(subset !== null && subset.byteLength < full.byteLength);
+  const entries = await readZipEntries(subset);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'nested/b.nca');
+  assert.equal(entries[0].data.byteLength, 4096);
+  assert.equal(entries[0].data[0], 0x5a);
+  assert.equal(entries[0].data[4095], 0x5a);
 });

@@ -20,6 +20,7 @@ export interface ZipWriteEntry {
 }
 
 interface CentralDirEntry {
+  rawName: string;
   name: string;
   isDirectory: boolean;
   flags: number;
@@ -203,6 +204,7 @@ function parseCentralDirectory(bytes: Uint8Array): CentralDirEntry[] {
     const norm = normalizeZipEntryName(rawName);
     const dosDirBit = (extAttrs & 0x10) !== 0 && uncompressedSize === 0;
     entries.push({
+      rawName,
       name: norm.name,
       isDirectory: norm.isDirectory || dosDirBit,
       flags,
@@ -518,5 +520,132 @@ export async function writeZipArchive(entries: readonly ZipWriteEntry[]): Promis
   dv.setUint32(pos + 16, cdOffset, true);
   dv.setUint16(pos + 20, 0, true);
 
+  return out;
+}
+
+/**
+ * Extracts a compact valid ZIP containing only the requested entries by copying their raw
+ * compressed payloads directly (zero decompression/recompression). Returns null if the input
+ * is invalid or none of the wanted entries were found.
+ */
+export function extractZipSubset(
+  bytes: Uint8Array,
+  wantedNames: ReadonlySet<string>,
+): Uint8Array | null {
+  if (wantedNames.size === 0 || bytes.byteLength < 22) {
+    return null;
+  }
+  let entries: CentralDirEntry[];
+  try {
+    entries = parseCentralDirectory(bytes);
+  } catch {
+    return null;
+  }
+  const dvIn = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  interface RawSubsetItem {
+    nameBytes: Uint8Array;
+    flags: number;
+    method: number;
+    crc32: number;
+    compressedSize: number;
+    uncompressedSize: number;
+    payload: Uint8Array;
+    localOffset: number;
+  }
+
+  const items: RawSubsetItem[] = [];
+  let localSectionBytes = 0;
+  let centralDirBytes = 0;
+
+  for (const e of entries) {
+    if (e.isDirectory) continue;
+    if (!wantedNames.has(e.rawName) && !wantedNames.has(e.name)) continue;
+    if (e.localHeaderOffset + 30 > bytes.byteLength) return null;
+    if (dvIn.getUint32(e.localHeaderOffset, true) !== SIG_LOCAL_HEADER) return null;
+    const lNameLen = dvIn.getUint16(e.localHeaderOffset + 26, true);
+    const lExtraLen = dvIn.getUint16(e.localHeaderOffset + 28, true);
+    const payloadStart = e.localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const payloadEnd = payloadStart + e.compressedSize;
+    if (payloadEnd > bytes.byteLength) return null;
+
+    const nameBytes = TEXT_ENCODER.encode(e.rawName);
+    items.push({
+      nameBytes,
+      // Clear data-descriptor bit (bit 3) since exact sizes and crc32 are written in local header
+      flags: (e.flags & ~0x0008) | FLAG_UTF8,
+      method: e.method,
+      crc32: e.crc32,
+      compressedSize: e.compressedSize,
+      uncompressedSize: e.uncompressedSize,
+      payload: bytes.subarray(payloadStart, payloadEnd),
+      localOffset: localSectionBytes,
+    });
+    localSectionBytes += 30 + nameBytes.byteLength + e.compressedSize;
+    centralDirBytes += 46 + nameBytes.byteLength;
+  }
+
+  if (items.length === 0) {
+    return null;
+  }
+  if (localSectionBytes + centralDirBytes + 22 > 0x7fffffff) {
+    return null;
+  }
+
+  const out = new Uint8Array(localSectionBytes + centralDirBytes + 22);
+  const dv = new DataView(out.buffer);
+  let pos = 0;
+
+  for (const item of items) {
+    dv.setUint32(pos, SIG_LOCAL_HEADER, true);
+    dv.setUint16(pos + 4, 20, true);
+    dv.setUint16(pos + 6, item.flags, true);
+    dv.setUint16(pos + 8, item.method, true);
+    dv.setUint16(pos + 10, 0, true);
+    dv.setUint16(pos + 12, 0x5821, true);
+    dv.setUint32(pos + 14, item.crc32, true);
+    dv.setUint32(pos + 18, item.compressedSize, true);
+    dv.setUint32(pos + 22, item.uncompressedSize, true);
+    dv.setUint16(pos + 26, item.nameBytes.byteLength, true);
+    dv.setUint16(pos + 28, 0, true);
+    pos += 30;
+    out.set(item.nameBytes, pos);
+    pos += item.nameBytes.byteLength;
+    out.set(item.payload, pos);
+    pos += item.payload.byteLength;
+  }
+
+  const cdOffset = pos;
+  for (const item of items) {
+    dv.setUint32(pos, SIG_CENTRAL_DIR, true);
+    dv.setUint16(pos + 4, 20, true);
+    dv.setUint16(pos + 6, 20, true);
+    dv.setUint16(pos + 8, item.flags, true);
+    dv.setUint16(pos + 10, item.method, true);
+    dv.setUint16(pos + 12, 0, true);
+    dv.setUint16(pos + 14, 0x5821, true);
+    dv.setUint32(pos + 16, item.crc32, true);
+    dv.setUint32(pos + 20, item.compressedSize, true);
+    dv.setUint32(pos + 24, item.uncompressedSize, true);
+    dv.setUint16(pos + 28, item.nameBytes.byteLength, true);
+    dv.setUint16(pos + 30, 0, true);
+    dv.setUint16(pos + 32, 0, true);
+    dv.setUint16(pos + 34, 0, true);
+    dv.setUint16(pos + 36, 0, true);
+    dv.setUint32(pos + 38, 0, true);
+    dv.setUint32(pos + 42, item.localOffset, true);
+    pos += 46;
+    out.set(item.nameBytes, pos);
+    pos += item.nameBytes.byteLength;
+  }
+
+  dv.setUint32(pos, SIG_EOCD, true);
+  dv.setUint16(pos + 4, 0, true);
+  dv.setUint16(pos + 6, 0, true);
+  dv.setUint16(pos + 8, items.length, true);
+  dv.setUint16(pos + 10, items.length, true);
+  dv.setUint32(pos + 12, centralDirBytes, true);
+  dv.setUint32(pos + 16, cdOffset, true);
+  dv.setUint16(pos + 20, 0, true);
   return out;
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -56,6 +57,35 @@ public:
 private:
     std::vector<u8> owned_;
     const u8* ptr_ = nullptr;
+    u64 size_ = 0;
+};
+
+// Owns a malloc()-allocated buffer directly (calls std::free in destructor) so WASM/JS
+// callers can hand off large archives without a second full-size memcpy inside C++.
+class OwnedMallocStorage final : public IStorage {
+public:
+    OwnedMallocStorage(void* ptr, std::size_t size)
+        : ptr_(static_cast<u8*>(ptr)), size_(static_cast<u64>(size)) {}
+    ~OwnedMallocStorage() override {
+        if (ptr_) {
+            std::free(ptr_);
+            ptr_ = nullptr;
+        }
+    }
+    OwnedMallocStorage(const OwnedMallocStorage&) = delete;
+    OwnedMallocStorage& operator=(const OwnedMallocStorage&) = delete;
+
+    u64 GetSize() const override { return size_; }
+
+    std::size_t Read(u64 offset, void* dst, std::size_t size) const override {
+        if (!ptr_ || offset >= size_ || size == 0) return 0;
+        std::size_t avail = static_cast<std::size_t>(std::min<u64>(size, size_ - offset));
+        std::memcpy(dst, ptr_ + offset, avail);
+        return avail;
+    }
+
+private:
+    u8* ptr_ = nullptr;
     u64 size_ = 0;
 };
 
