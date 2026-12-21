@@ -2770,18 +2770,16 @@ void RegisterApmSetTimeAccServices(HorizonKernel& kernel, HorizonServices& servi
         return std::make_shared<AccountService>(services, "acc:u1", true);
     });
 
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("set:sys", [&services]() { return std::make_shared<SetSysService>(services); });
-        kernel.RegisterService("time:s", [&services]() { return std::make_shared<TimeStaticService>(services, "time:s"); });
-        kernel.RegisterService("time:a", [&services]() { return std::make_shared<TimeStaticService>(services, "time:a"); });
-        kernel.RegisterService("time:r", [&services]() { return std::make_shared<TimeStaticService>(services, "time:r"); });
-        kernel.RegisterService("acc:su", [&services]() {
-            return std::make_shared<AccountService>(services, "acc:su", true);
-        });
-        kernel.RegisterService("acc:aa", []() {
-            return std::make_shared<BaasAccessTokenAccessorService>();
-        });
-    }
+    RegisterPrivilegedOrProfileService(kernel, services, "set:sys", [&services]() { return std::make_shared<SetSysService>(services); });
+    RegisterPrivilegedOrProfileService(kernel, services, "time:s", [&services]() { return std::make_shared<TimeStaticService>(services, "time:s"); });
+    RegisterPrivilegedOrProfileService(kernel, services, "time:a", [&services]() { return std::make_shared<TimeStaticService>(services, "time:a"); });
+    RegisterPrivilegedOrProfileService(kernel, services, "time:r", [&services]() { return std::make_shared<TimeStaticService>(services, "time:r"); });
+    RegisterPrivilegedOrProfileService(kernel, services, "acc:su", [&services]() {
+        return std::make_shared<AccountService>(services, "acc:su", true);
+    });
+    RegisterPrivilegedOrProfileService(kernel, services, "acc:aa", []() {
+        return std::make_shared<BaasAccessTokenAccessorService>();
+    });
 }
 
 }  // namespace wasmnx::runtime

@@ -2455,6 +2455,61 @@ void HorizonServices::SignalVsync() {
     }
 }
 
+void HorizonServices::SetAllowedServicesFromNpdm(std::span<const u8> npdm_bytes) {
+    sac_allowed_services_.clear();
+    has_npdm_sac_ = false;
+    if (npdm_bytes.size() < 0x80 || std::memcmp(npdm_bytes.data(), "META", 4) != 0) {
+        return;
+    }
+    u32 aci0_off = 0, aci0_size = 0;
+    std::memcpy(&aci0_off, npdm_bytes.data() + 0x70, 4);
+    std::memcpy(&aci0_size, npdm_bytes.data() + 0x74, 4);
+    if (aci0_size < 0x30 || static_cast<u64>(aci0_off) + aci0_size > npdm_bytes.size()) {
+        return;
+    }
+    const u8* aci0 = npdm_bytes.data() + aci0_off;
+    if (std::memcmp(aci0, "ACI0", 4) != 0) {
+        return;
+    }
+    u32 sac_off = 0, sac_size = 0;
+    std::memcpy(&sac_off, aci0 + 0x28, 4);
+    std::memcpy(&sac_size, aci0 + 0x2C, 4);
+    if (sac_size == 0 || static_cast<u64>(sac_off) + sac_size > aci0_size) {
+        return;
+    }
+    const u8* sac = aci0 + sac_off;
+    u32 pos = 0;
+    while (pos < sac_size) {
+        const u8 ctrl = sac[pos++];
+        const u32 len = static_cast<u32>(ctrl & 0x07u) + 1u;
+        const bool is_server = (ctrl & 0x80u) != 0;
+        if (pos + len > sac_size) break;
+        if (!is_server) {
+            std::string entry(reinterpret_cast<const char*>(sac + pos), len);
+            while (!entry.empty() && entry.back() == '\0') entry.pop_back();
+            if (!entry.empty()) {
+                sac_allowed_services_.push_back(std::move(entry));
+            }
+        }
+        pos += len;
+    }
+    has_npdm_sac_ = !sac_allowed_services_.empty();
+}
+
+bool HorizonServices::IsServiceAllowedBySac(std::string_view name) const {
+    if (!has_npdm_sac_) return true;
+    for (const auto& entry : sac_allowed_services_) {
+        if (entry == "*") return true;
+        if (!entry.empty() && entry.back() == '*') {
+            std::string_view prefix(entry.data(), entry.size() - 1);
+            if (name.starts_with(prefix)) return true;
+        } else if (entry == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void HorizonServices::RegisterAll() {
     RegisterSmService(kernel_, *this);
     RegisterFspSrvService(kernel_, *this);
@@ -2503,6 +2558,29 @@ public:
                 std::string_view svc_name(name_buf);
                 if (svc_name.empty()) {
                     return fail_get_service(sm_result::kInvalidServiceName);
+                }
+
+                // Enforce real Horizon ACI0 SAC from main.npdm when loaded.
+                if (services_.HasNpdmSac()) {
+                    if (!services_.IsServiceAllowedBySac(svc_name)) {
+                        if (ctx.kernel.TraceIpcEnabled() &&
+                            denied_logged_.insert(std::string(svc_name)).second) {
+                            ctx.kernel.AppendLog(std::string("[sm:] Denied by NPDM SAC: ") +
+                                                 std::string(svc_name));
+                        }
+                        return fail_get_service(sm_result::kNotAllowed);
+                    }
+                    auto svc = ctx.kernel.CreateServiceByName(svc_name);
+                    if (!svc) {
+                        svc = ctx.kernel.CreatePrivilegedServiceByName(svc_name);
+                    }
+                    if (!svc) {
+                        ctx.kernel.AppendLog(std::string("[sm:] Unregistered service requested: ") +
+                                             std::string(svc_name));
+                        return fail_get_service(sm_result::kNotRegistered);
+                    }
+                    auto sub_session = std::make_shared<KClientSession>(std::move(svc));
+                    return ctx.PushMoveHandle(std::move(sub_session));
                 }
 
                 auto svc = ctx.kernel.CreateServiceByName(svc_name);

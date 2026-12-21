@@ -615,11 +615,9 @@ void RegisterRoServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("ro:1", [&services, shared]() {
         return std::make_shared<RoService>("ro:1", 1u, services, shared);
     });
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("ro:dmnt", [shared]() {
-            return std::make_shared<RoDmntService>(shared);
-        });
-    }
+    RegisterPrivilegedOrProfileService(kernel, services, "ro:dmnt", [shared]() {
+        return std::make_shared<RoDmntService>(shared);
+    });
 }
 
 }  // namespace wasmnx::runtime

@@ -1438,7 +1438,11 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
-            case 0:   // SetTerminateResult
+            case 0: {  // SetTerminateResult
+                const u32 term = ctx.req.ReadArgOr<u32>(0, 0);
+                if (term != 0) ctx.kernel.SetLastTerminateResult(term);
+                return svc_result::kSuccess;
+            }
             case 11:  // WriteThemeStorage
             case 20:  // PushToAppletBoundChannel
             case 42:  // SetDisplayMagnification
@@ -1720,7 +1724,11 @@ public:
                 ctx.resp.Push<u64>(services_.LanguageCode());
                 return svc_result::kSuccess;
             }
-            case 22:  // SetTerminateResult
+            case 22: {  // SetTerminateResult
+                const u32 term = ctx.req.ReadArgOr<u32>(0, 0);
+                if (term != 0) ctx.kernel.SetLastTerminateResult(term);
+                return svc_result::kSuccess;
+            }
             case 60:  // SetMediaPlaybackStateForApplication
             case 66:  // InitializeGamePlayRecording
             case 67:  // SetGamePlayRecordingState
@@ -2172,9 +2180,9 @@ private:
 
 void RegisterAmServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("appletOE", [&services]() { return std::make_shared<AppletOEService>(services); });
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("appletAE", [&services]() { return std::make_shared<AllSystemAppletProxiesService>(services); });
-    }
+    RegisterPrivilegedOrProfileService(kernel, services, "appletAE", [&services]() {
+        return std::make_shared<AllSystemAppletProxiesService>(services);
+    });
 }
 
 }  // namespace wasmnx::runtime

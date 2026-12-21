@@ -2068,6 +2068,7 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         u32 err = ctx.req.ReadArgOr<u32>(0, 0);
+        if (err != 0) ctx.kernel.SetLastTerminateResult(err);
         char buf[96];
         std::snprintf(buf, sizeof(buf), "[fatal:u] cmd=%u error=0x%08x", ctx.req.command_id, err);
         ctx.kernel.AppendLog(buf);
@@ -2873,9 +2874,11 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("ngct:u",   []() { return std::make_shared<NgctService>("ngct:u"); });
     kernel.RegisterService("audin:u",  []() { return std::make_shared<AudInManagerService>(); });
     kernel.RegisterService("nsd:u",    [&services]() { return std::make_shared<NsdManagerService>(services); });
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("nsd:a", [&services]() { return std::make_shared<NsdManagerService>(services); });
-    }
+    auto reg_priv = [&](const std::string& name, HorizonKernel::ServiceFactory factory) {
+        RegisterPrivilegedOrProfileService(kernel, services, name, std::move(factory));
+    };
+
+    reg_priv("nsd:a", [&services]() { return std::make_shared<NsdManagerService>(services); });
     kernel.RegisterService("stpl:u",   []() { return std::make_shared<StplService>("stpl:u", false); });
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
@@ -2890,64 +2893,57 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("pcm",      []() { return std::make_shared<StubSubService>("pcm"); });
     kernel.RegisterService("jit:u",    []() { return std::make_shared<StubSubService>("jit:u"); });
 
-    // CRITICAL: Only unlock privileged System Applet services under ServiceProfile::SystemApplet!
-    if (!services.AllowSystemAppletServices()) {
-        return;
-    }
-
-    // Core Home Menu / Library Applet services
-    kernel.RegisterService("ns:am2",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
-    kernel.RegisterService("ns:su",   []() { return std::make_shared<NsSystemUpdateService>(); });
-    kernel.RegisterService("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
-    kernel.RegisterService("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
-    kernel.RegisterService("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
-    kernel.RegisterService("hid:sys", [&services]() { return std::make_shared<HidSystemServerService>(services); });
-    kernel.RegisterService("lbl",     []() { return std::make_shared<LblControllerService>(); });
-
-    // Remaining qlaunch / swkbd / miiEdit / starter / splay SAC services
-    kernel.RegisterService("pdm:qry",  []() { return std::make_shared<PdmQueryService>(); });
-    kernel.RegisterService("pdm:ntfy", []() { return std::make_shared<StubSubService>("pdm:ntfy"); });
-    kernel.RegisterService("news:m",   []() { return std::make_shared<NewsServiceCreator>("news:m"); });
-    kernel.RegisterService("news:p",   []() { return std::make_shared<NewsServiceCreator>("news:p"); });
-    kernel.RegisterService("news:c",   []() { return std::make_shared<NewsServiceCreator>("news:c"); });
-    kernel.RegisterService("news:a",   []() { return std::make_shared<NewsServiceCreator>("news:a"); });
-    kernel.RegisterService("news:v",   []() { return std::make_shared<NewsServiceCreator>("news:v"); });
-    kernel.RegisterService("caps:a",   []() { return std::make_shared<CapsAlbumAccessorService>(); });
-    kernel.RegisterService("notif:s",  []() { return std::make_shared<NotifSystemService>(); });
-    kernel.RegisterService("bcat:m",   []() { return std::make_shared<BcatServiceCreator>(); });
-    kernel.RegisterService("nim:shp",  []() { return std::make_shared<NimShopService>(); });
-    kernel.RegisterService("olsc:s",   []() { return std::make_shared<OlscSystemService>(); });
-    kernel.RegisterService("ovln:snd", [&services]() { return std::make_shared<OvlnSenderService>(services); });
-    kernel.RegisterService("ovln:rcv", [&services]() { return std::make_shared<OvlnReceiverService>(services); });
-    kernel.RegisterService("npns:s",   []() { return std::make_shared<NpnsSystemService>(); });
-    kernel.RegisterService("btm:sys",  []() { return std::make_shared<BtmSystemService>(); });
-    kernel.RegisterService("erpt:r",   []() { return std::make_shared<ErptReportSessionService>(); });
-    kernel.RegisterService("ngct:s",   []() { return std::make_shared<NgctService>("ngct:s"); });
-    kernel.RegisterService("ldn:m",    []() { return std::make_shared<LdnCreatorService>("ldn:m"); });
-    kernel.RegisterService("ldn:s",    []() { return std::make_shared<LdnCreatorService>("ldn:s"); });
-    kernel.RegisterService("lp2p:m",   []() { return std::make_shared<LdnCreatorService>("lp2p:m"); });
-    kernel.RegisterService("nfc:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfc:sys"); });
-    kernel.RegisterService("nfp:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfp:sys"); });
-    kernel.RegisterService("audctl",   []() { return std::make_shared<AudCtlService>(); });
-    kernel.RegisterService("ntc",      []() { return std::make_shared<NtcStaticService>(); });
-    kernel.RegisterService("htc",      []() { return std::make_shared<StubSubService>("htc"); });
-    kernel.RegisterService("htc:tenv", []() { return std::make_shared<HtcTenvManagerService>(); });
-    kernel.RegisterService("htcs:sys", []() { return std::make_shared<StubSubService>("htcs:sys"); });
-    kernel.RegisterService("htcs",     []() { return std::make_shared<StubSubService>("htcs"); });
-    kernel.RegisterService("capmtp",   []() { return std::make_shared<StubSubService>("capmtp"); });
-    kernel.RegisterService("mig:usr",  []() { return std::make_shared<StubSubService>("mig:usr"); });
-    kernel.RegisterService("eupld:r",  []() { return std::make_shared<StubSubService>("eupld:r"); });
-    kernel.RegisterService("banana",   []() { return std::make_shared<StubSubService>("banana"); });
-    kernel.RegisterService("stpl:sys", []() { return std::make_shared<StplService>("stpl:sys", true); });
-    kernel.RegisterService("wlan:lcl", []() { return std::make_shared<WlanStubService>("wlan:lcl"); });
-    kernel.RegisterService("wlan:lg",  []() { return std::make_shared<WlanStubService>("wlan:lg"); });
-    kernel.RegisterService("wlan:lga", []() { return std::make_shared<WlanStubService>("wlan:lga"); });
-    kernel.RegisterService("wlan:sg",  []() { return std::make_shared<WlanStubService>("wlan:sg"); });
-    kernel.RegisterService("wlan:soc", []() { return std::make_shared<WlanStubService>("wlan:soc"); });
-    kernel.RegisterService("wlan:dtc", []() { return std::make_shared<WlanStubService>("wlan:dtc"); });
-    kernel.RegisterService("wlan:p",   []() { return std::make_shared<WlanStubService>("wlan:p"); });
-    kernel.RegisterService("wlan:nd",  []() { return std::make_shared<WlanStubService>("wlan:nd"); });
-    kernel.RegisterService("btdrv",    []() { return std::make_shared<BtdrvStubService>(); });
+    // Privileged System Applet / SAC-gated services
+    reg_priv("ns:am2",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
+    reg_priv("ns:su",   []() { return std::make_shared<NsSystemUpdateService>(); });
+    reg_priv("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
+    reg_priv("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
+    reg_priv("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
+    reg_priv("hid:sys", [&services]() { return std::make_shared<HidSystemServerService>(services); });
+    reg_priv("lbl",     []() { return std::make_shared<LblControllerService>(); });
+    reg_priv("pdm:qry",  []() { return std::make_shared<PdmQueryService>(); });
+    reg_priv("pdm:ntfy", []() { return std::make_shared<StubSubService>("pdm:ntfy"); });
+    reg_priv("news:m",   []() { return std::make_shared<NewsServiceCreator>("news:m"); });
+    reg_priv("news:p",   []() { return std::make_shared<NewsServiceCreator>("news:p"); });
+    reg_priv("news:c",   []() { return std::make_shared<NewsServiceCreator>("news:c"); });
+    reg_priv("news:a",   []() { return std::make_shared<NewsServiceCreator>("news:a"); });
+    reg_priv("news:v",   []() { return std::make_shared<NewsServiceCreator>("news:v"); });
+    reg_priv("caps:a",   []() { return std::make_shared<CapsAlbumAccessorService>(); });
+    reg_priv("notif:s",  []() { return std::make_shared<NotifSystemService>(); });
+    reg_priv("bcat:m",   []() { return std::make_shared<BcatServiceCreator>(); });
+    reg_priv("nim:shp",  []() { return std::make_shared<NimShopService>(); });
+    reg_priv("olsc:s",   []() { return std::make_shared<OlscSystemService>(); });
+    reg_priv("ovln:snd", [&services]() { return std::make_shared<OvlnSenderService>(services); });
+    reg_priv("ovln:rcv", [&services]() { return std::make_shared<OvlnReceiverService>(services); });
+    reg_priv("npns:s",   []() { return std::make_shared<NpnsSystemService>(); });
+    reg_priv("btm:sys",  []() { return std::make_shared<BtmSystemService>(); });
+    reg_priv("erpt:r",   []() { return std::make_shared<ErptReportSessionService>(); });
+    reg_priv("ngct:s",   []() { return std::make_shared<NgctService>("ngct:s"); });
+    reg_priv("ldn:m",    []() { return std::make_shared<LdnCreatorService>("ldn:m"); });
+    reg_priv("ldn:s",    []() { return std::make_shared<LdnCreatorService>("ldn:s"); });
+    reg_priv("lp2p:m",   []() { return std::make_shared<LdnCreatorService>("lp2p:m"); });
+    reg_priv("nfc:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfc:sys"); });
+    reg_priv("nfp:sys",  []() { return std::make_shared<NfcNfpManagerService>("nfp:sys"); });
+    reg_priv("audctl",   []() { return std::make_shared<AudCtlService>(); });
+    reg_priv("ntc",      []() { return std::make_shared<NtcStaticService>(); });
+    reg_priv("htc",      []() { return std::make_shared<StubSubService>("htc"); });
+    reg_priv("htc:tenv", []() { return std::make_shared<HtcTenvManagerService>(); });
+    reg_priv("htcs:sys", []() { return std::make_shared<StubSubService>("htcs:sys"); });
+    reg_priv("htcs",     []() { return std::make_shared<StubSubService>("htcs"); });
+    reg_priv("capmtp",   []() { return std::make_shared<StubSubService>("capmtp"); });
+    reg_priv("mig:usr",  []() { return std::make_shared<StubSubService>("mig:usr"); });
+    reg_priv("eupld:r",  []() { return std::make_shared<StubSubService>("eupld:r"); });
+    reg_priv("banana",   []() { return std::make_shared<StubSubService>("banana"); });
+    reg_priv("stpl:sys", []() { return std::make_shared<StplService>("stpl:sys", true); });
+    reg_priv("wlan:lcl", []() { return std::make_shared<WlanStubService>("wlan:lcl"); });
+    reg_priv("wlan:lg",  []() { return std::make_shared<WlanStubService>("wlan:lg"); });
+    reg_priv("wlan:lga", []() { return std::make_shared<WlanStubService>("wlan:lga"); });
+    reg_priv("wlan:sg",  []() { return std::make_shared<WlanStubService>("wlan:sg"); });
+    reg_priv("wlan:soc", []() { return std::make_shared<WlanStubService>("wlan:soc"); });
+    reg_priv("wlan:dtc", []() { return std::make_shared<WlanStubService>("wlan:dtc"); });
+    reg_priv("wlan:p",   []() { return std::make_shared<WlanStubService>("wlan:p"); });
+    reg_priv("wlan:nd",  []() { return std::make_shared<WlanStubService>("wlan:nd"); });
+    reg_priv("btdrv",    []() { return std::make_shared<BtdrvStubService>(); });
 }
 
 }  // namespace wasmnx::runtime

@@ -4469,6 +4469,56 @@ void TestAddressArbiterAndProcessMemoryAccounting() {
     CHECK(GetService(kernel, ctx0, sm_h, "nfc:mf:u") != kInvalidHandle);
     CHECK(GetService(kernel, ctx0, sm_h, "pcm") != kInvalidHandle);
     CHECK(GetService(kernel, ctx0, sm_h, "jit:u") != kInvalidHandle);
+
+    // 4. Real main.npdm ACI0 Service Access Control (SAC) gating:
+    // Build minimal META + ACI0 + SAC allowing "pctl:r", "prepo:*", "vi:u" (and server entry "srv:x").
+    std::vector<u8> sac;
+    auto push_sac = [&](const char* s, bool is_server) {
+        const std::size_t len = std::strlen(s);
+        sac.push_back(static_cast<u8>((is_server ? 0x80u : 0x00u) | ((len - 1u) & 0x07u)));
+        sac.insert(sac.end(), s, s + len);
+    };
+    push_sac("pctl:r", false);
+    push_sac("prepo:*", false);
+    push_sac("vi:u", false);
+    push_sac("vi:m", true);  // server-only entry must NOT grant client access!
+
+    std::vector<u8> npdm(0x80 + 0x30 + sac.size(), 0);
+    std::memcpy(npdm.data(), "META", 4);
+    const u32 aci0_off = 0x80u;
+    const u32 aci0_sz = static_cast<u32>(0x30 + sac.size());
+    std::memcpy(npdm.data() + 0x70, &aci0_off, 4);
+    std::memcpy(npdm.data() + 0x74, &aci0_sz, 4);
+    std::memcpy(npdm.data() + aci0_off, "ACI0", 4);
+    const u32 sac_off = 0x30u;
+    const u32 sac_sz = static_cast<u32>(sac.size());
+    std::memcpy(npdm.data() + aci0_off + 0x28, &sac_off, 4);
+    std::memcpy(npdm.data() + aci0_off + 0x2C, &sac_sz, 4);
+    std::memcpy(npdm.data() + aci0_off + sac_off, sac.data(), sac.size());
+
+    services.SetAllowedServicesFromNpdm(npdm);
+    CHECK(services.HasNpdmSac());
+    CHECK(services.IsServiceAllowedBySac("pctl:r"));
+    CHECK(services.IsServiceAllowedBySac("prepo:a2"));
+    CHECK(services.IsServiceAllowedBySac("vi:u"));
+    CHECK(!services.IsServiceAllowedBySac("vi:m"));
+    CHECK(!services.IsServiceAllowedBySac("pctl:s"));
+    // SAC-granted privileged services MUST succeed even under ServiceProfile::Application!
+    CHECK(GetService(kernel, ctx0, sm_h, "pctl:r") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "prepo:a2") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "vi:u") != kInvalidHandle);
+    // Services outside SAC MUST return SM::NotAllowed (0x1015)!
+    auto expect_sm_denied = [&](const char* name) {
+        u8 name8[8]{};
+        std::memcpy(name8, name, std::min<std::size_t>(std::strlen(name), 8));
+        u64 packed = 0;
+        std::memcpy(&packed, name8, 8);
+        ParsedIpcResponse r{};
+        CHECK(SendIpc(kernel, ctx0, sm_h, IpcRequestBuilder().SetCommand(1).Push<u64>(packed), r));
+        CHECK(r.result == sm_result::kNotAllowed);
+    };
+    expect_sm_denied("vi:m");
+    expect_sm_denied("pctl:s");
     std::printf("  PASS\n");
 }
 

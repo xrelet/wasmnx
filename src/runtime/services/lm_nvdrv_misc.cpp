@@ -1877,33 +1877,37 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("bt",       []() { return std::make_shared<BluetoothUserService>(); });
     kernel.RegisterService("btm:u",    []() { return std::make_shared<BtmUserService>(); });
 
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });
-        kernel.RegisterService("nvdrv:s",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:s", services); });
-        kernel.RegisterService("nvdrv:t",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:t", services); });
-        kernel.RegisterService("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
-        kernel.RegisterService("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
-        kernel.RegisterService("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
-        kernel.RegisterService("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
-        kernel.RegisterService("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
-        kernel.RegisterService("friend:s", []() { return std::make_shared<FriendFactoryService>("friend:s"); });
-        kernel.RegisterService("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
-        kernel.RegisterService("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
-        kernel.RegisterService("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });
-        kernel.RegisterService("nifm:a",   []() { return std::make_shared<NifmStaticService>("nifm:a"); });
-        kernel.RegisterService("nifm:s",   []() { return std::make_shared<NifmStaticService>("nifm:s"); });
-        kernel.RegisterService("pl:s",     [&services]() { return std::make_shared<SharedFontService>(services); });
-        kernel.RegisterService("ssl:s",    []() { return std::make_shared<SslService>("ssl:s"); });
-        kernel.RegisterService("bsd:a",    []() { return std::make_shared<BsdSocketService>("bsd:a"); });
-        kernel.RegisterService("bsd:s",    []() { return std::make_shared<BsdSocketService>("bsd:s"); });
-        kernel.RegisterService("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
-        kernel.RegisterService("caps:ss",  []() { return std::make_shared<GenericStubService>("caps:ss"); });
-        kernel.RegisterService("caps:sc",  []() { return std::make_shared<GenericStubService>("caps:sc"); });
-        kernel.RegisterService("caps:c",   []() { return std::make_shared<GenericStubService>("caps:c"); });
-        kernel.RegisterService("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
-        kernel.RegisterService("ectx:w",   []() { return std::make_shared<EctxWriterService>("ectx:w"); });
-        kernel.RegisterService("ectx:r",   []() { return std::make_shared<GenericStubService>("ectx:r"); });
-    }
+    auto reg_priv = [&](const std::string& name, HorizonKernel::ServiceFactory factory) {
+        RegisterPrivilegedOrProfileService(kernel, services, name, std::move(factory));
+    };
+    reg_priv("nvdrv:a",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:a", services); });
+    reg_priv("nvdrv:s",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:s", services); });
+    reg_priv("nvdrv:t",  [&services]() { return std::make_shared<NvDrvService>("nvdrv:t", services); });
+    reg_priv("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
+    reg_priv("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
+    reg_priv("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
+    reg_priv("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
+    reg_priv("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
+    reg_priv("friend:s", []() { return std::make_shared<FriendFactoryService>("friend:s"); });
+    reg_priv("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
+    reg_priv("prepo:a2", []() { return std::make_shared<GenericStubService>("prepo:a2"); });
+    reg_priv("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });
+    reg_priv("prepo:s",  []() { return std::make_shared<GenericStubService>("prepo:s"); });
+    reg_priv("bcat:a",   []() { return std::make_shared<BcatUserCreatorService>(); });
+    reg_priv("bcat:s",   []() { return std::make_shared<BcatUserCreatorService>(); });
+    reg_priv("nifm:a",   []() { return std::make_shared<NifmStaticService>("nifm:a"); });
+    reg_priv("nifm:s",   []() { return std::make_shared<NifmStaticService>("nifm:s"); });
+    reg_priv("pl:s",     [&services]() { return std::make_shared<SharedFontService>(services); });
+    reg_priv("ssl:s",    []() { return std::make_shared<SslService>("ssl:s"); });
+    reg_priv("bsd:a",    []() { return std::make_shared<BsdSocketService>("bsd:a"); });
+    reg_priv("bsd:s",    []() { return std::make_shared<BsdSocketService>("bsd:s"); });
+    reg_priv("bsdcfg",   []() { return std::make_shared<GenericStubService>("bsdcfg"); });
+    reg_priv("caps:ss",  []() { return std::make_shared<GenericStubService>("caps:ss"); });
+    reg_priv("caps:sc",  []() { return std::make_shared<GenericStubService>("caps:sc"); });
+    reg_priv("caps:c",   []() { return std::make_shared<GenericStubService>("caps:c"); });
+    reg_priv("pcv",      []() { return std::make_shared<GenericStubService>("pcv"); });
+    reg_priv("ectx:w",   []() { return std::make_shared<EctxWriterService>("ectx:w"); });
+    reg_priv("ectx:r",   []() { return std::make_shared<GenericStubService>("ectx:r"); });
 }
 
 }  // namespace wasmnx::runtime

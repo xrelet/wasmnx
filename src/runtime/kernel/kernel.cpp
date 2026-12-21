@@ -199,10 +199,22 @@ void HorizonKernel::RegisterService(const std::string& name, ServiceFactory fact
     services_[name] = std::move(factory);
 }
 
+void HorizonKernel::RegisterPrivilegedService(const std::string& name, ServiceFactory factory) {
+    std::lock_guard lock(mutex_);
+    privileged_services_[name] = std::move(factory);
+}
+
 std::shared_ptr<IService> HorizonKernel::CreateServiceByName(std::string_view name) const {
     std::lock_guard lock(mutex_);
     auto it = services_.find(std::string(name));
     if (it == services_.end() || !it->second) return nullptr;
+    return it->second();
+}
+
+std::shared_ptr<IService> HorizonKernel::CreatePrivilegedServiceByName(std::string_view name) const {
+    std::lock_guard lock(mutex_);
+    auto it = privileged_services_.find(std::string(name));
+    if (it == privileged_services_.end() || !it->second) return nullptr;
     return it->second();
 }
 
@@ -1540,6 +1552,16 @@ void HorizonKernel::SvcBreak(abi::CpuContext* ctx) {
                               res_name ? " (" : "",
                               res_name ? res_name : "",
                               res_name ? ")" : "");
+        if (last_terminate_result_ != 0 && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
+            const u32 term_mod = last_terminate_result_ & 0x1FFu;
+            const u32 term_desc = (last_terminate_result_ >> 9) & 0x1FFFu;
+            int m = std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                                  " | terminate=0x%x (mod=%u desc=%u)",
+                                  last_terminate_result_, term_mod, term_desc);
+            if (m > 0) {
+                n += std::min<int>(m, static_cast<int>(sizeof(buf) - static_cast<std::size_t>(n) - 1));
+            }
+        }
         if (last_failed_ipc_.valid && n > 0 && static_cast<std::size_t>(n) + 16 < sizeof(buf)) {
             const char* ipc_name = KernelResultName(last_failed_ipc_.result);
             const bool has_detail = last_failed_ipc_.detail[0] != '\0';

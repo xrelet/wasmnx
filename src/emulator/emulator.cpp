@@ -107,8 +107,10 @@ PAddr GpuMemTranslate(void* user, VAddr va) {
 
 struct ParsedNpdmHeader {
     u32 stack_size = 0;
+    u32 system_resource_size = 0;
     bool is_64bit = true;
     bool valid = false;
+    std::vector<u8> raw_bytes;
 };
 
 ParsedNpdmHeader ParseMainNpdmHeader(const runtime::fs::NspPackage& nsp) {
@@ -116,13 +118,17 @@ ParsedNpdmHeader ParseMainNpdmHeader(const runtime::fs::NspPackage& nsp) {
     runtime::fs::Pfs0 exefs;
     if (!nsp.OpenExeFs(exefs)) return info;
     auto f = exefs.OpenFile("main.npdm");
-    if (!f || f->GetSize() < 0x20) return info;
-    std::array<u8, 0x20> hdr{};
-    if (f->Read(0, hdr.data(), hdr.size()) != hdr.size()) return info;
-    if (std::memcmp(hdr.data(), "META", 4) != 0) return info;
+    if (!f || f->GetSize() < 0x20 || f->GetSize() > 65536u) return info;
+    info.raw_bytes.resize(static_cast<std::size_t>(f->GetSize()));
+    if (f->Read(0, info.raw_bytes.data(), info.raw_bytes.size()) != info.raw_bytes.size()) {
+        info.raw_bytes.clear();
+        return info;
+    }
+    if (std::memcmp(info.raw_bytes.data(), "META", 4) != 0) return info;
     info.valid = true;
-    info.is_64bit = (hdr[0x0C] & 1u) != 0;
-    std::memcpy(&info.stack_size, hdr.data() + 0x1C, 4);
+    info.is_64bit = (info.raw_bytes[0x0C] & 1u) != 0;
+    std::memcpy(&info.system_resource_size, info.raw_bytes.data() + 0x14, 4);
+    std::memcpy(&info.stack_size, info.raw_bytes.data() + 0x1C, 4);
     return info;
 }
 
@@ -678,6 +684,7 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         }
     }
     kernel_.SetSystemResourceSize(sys_res_sz);
+    services_.SetAllowedServicesFromNpdm(applet.npdm_bytes);
 
     if (!LoadLoadedNsosAndLink(applet.nsos, raws, program_id, stack_sz)) {
         return false;
@@ -1073,6 +1080,10 @@ bool WasmNxEmulator::LoadNspFiles(const std::string& base_nsp_path,
         last_error_ = kUnsupported32BitError;
         return false;
     }
+    if (npdm.valid) {
+        kernel_.SetSystemResourceSize(npdm.system_resource_size);
+        services_.SetAllowedServicesFromNpdm(npdm.raw_bytes);
+    }
     u64 stack_sz = npdm.stack_size;
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
 
@@ -1178,6 +1189,10 @@ bool WasmNxEmulator::LoadNspBuffers(std::span<const u8> base_nsp,
     if (npdm.valid && !npdm.is_64bit) {
         last_error_ = kUnsupported32BitError;
         return false;
+    }
+    if (npdm.valid) {
+        kernel_.SetSystemResourceSize(npdm.system_resource_size);
+        services_.SetAllowedServicesFromNpdm(npdm.raw_bytes);
     }
     u64 stack_sz = npdm.stack_size;
     if (stack_sz < 0x100000ULL) stack_sz = 0x100000ULL;
@@ -1304,19 +1319,24 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
             case StreamedLoadStage::ReadNpdm: {
                 streamed_stack_size_ = 0x100000ULL;
                 if (auto f = streamed_exefs_.OpenFile("main.npdm")) {
-                    if (f->GetSize() >= 0x20) {
-                        std::array<u8, 0x20> hdr{};
-                        const std::size_t got = f->Read(0, hdr.data(), hdr.size());
+                    const u64 fsz = f->GetSize();
+                    if (fsz >= 0x20 && fsz <= 65536u) {
+                        std::vector<u8> npdm_buf(static_cast<std::size_t>(fsz), 0);
+                        const std::size_t got = f->Read(0, npdm_buf.data(), npdm_buf.size());
                         if (blob_coord_->HasPendingRead()) return 2;
-                        if (got == hdr.size() && std::memcmp(hdr.data(), "META", 4) == 0) {
-                            if ((hdr[0x0C] & 1u) == 0) {
+                        if (got == npdm_buf.size() && std::memcmp(npdm_buf.data(), "META", 4) == 0) {
+                            if ((npdm_buf[0x0C] & 1u) == 0) {
                                 cleanup_temp();
                                 streamed_stage_ = StreamedLoadStage::Idle;
                                 last_error_ = kUnsupported32BitError;
                                 return 0;
                             }
+                            u32 sysres_sz = 0;
                             u32 stack_sz = 0;
-                            std::memcpy(&stack_sz, hdr.data() + 0x1C, 4);
+                            std::memcpy(&sysres_sz, npdm_buf.data() + 0x14, 4);
+                            std::memcpy(&stack_sz, npdm_buf.data() + 0x1C, 4);
+                            kernel_.SetSystemResourceSize(sysres_sz);
+                            services_.SetAllowedServicesFromNpdm(npdm_buf);
                             if (stack_sz > streamed_stack_size_) {
                                 streamed_stack_size_ = stack_sz;
                             }

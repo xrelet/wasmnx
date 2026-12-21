@@ -52,8 +52,11 @@ public:
     // Named port & SM service registration
     void RegisterNamedPort(const std::string& name, ServiceFactory factory);
     void RegisterService(const std::string& name, ServiceFactory factory);
+    void RegisterPrivilegedService(const std::string& name, ServiceFactory factory);
     std::shared_ptr<IService> CreateServiceByName(std::string_view name) const;
+    std::shared_ptr<IService> CreatePrivilegedServiceByName(std::string_view name) const;
     bool HasService(std::string_view name) const;
+    void SetLastTerminateResult(u32 res) { last_terminate_result_ = res; }
 
     // Host logging hook (captures svcOutputDebugString and lm::Log packets)
     void SetLogCallback(LogCallback cb) { log_callback_ = std::move(cb); }
@@ -149,6 +152,8 @@ private:
 
     std::unordered_map<std::string, std::shared_ptr<KClientPort>> named_ports_;
     std::unordered_map<std::string, ServiceFactory> services_;
+    std::unordered_map<std::string, ServiceFactory> privileged_services_;
+    u32 last_terminate_result_ = 0;
 
     // Mutex, CondVar & AddressArbiter wait queues (keyed by guest VA)
     std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> mutex_waiters_;

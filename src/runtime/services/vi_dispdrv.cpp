@@ -710,10 +710,8 @@ private:
 void RegisterViAndBinderServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("vi:u", [&services]() { return std::make_shared<ViRootService>("vi:u", services); });
     kernel.RegisterService("dispdrv", [&services]() { return std::make_shared<HosBinderDriverService>(services); });
-    if (services.AllowSystemAppletServices()) {
-        kernel.RegisterService("vi:m", [&services]() { return std::make_shared<ViRootService>("vi:m", services); });
-        kernel.RegisterService("vi:s", [&services]() { return std::make_shared<ViRootService>("vi:s", services); });
-    }
+    RegisterPrivilegedOrProfileService(kernel, services, "vi:m", [&services]() { return std::make_shared<ViRootService>("vi:m", services); });
+    RegisterPrivilegedOrProfileService(kernel, services, "vi:s", [&services]() { return std::make_shared<ViRootService>("vi:s", services); });
 }
 
 Result HorizonServices::EnsureSharedBufferSession() {

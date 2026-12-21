@@ -270,6 +270,15 @@ public:
     ServiceProfile Profile() const { return profile_; }
     bool AllowSystemAppletServices() const { return profile_ == ServiceProfile::SystemApplet; }
 
+    // Real Horizon ACI0 Service Access Control (SAC) parsed from main.npdm
+    void SetAllowedServicesFromNpdm(std::span<const u8> npdm_bytes);
+    bool HasNpdmSac() const { return has_npdm_sac_; }
+    bool IsServiceAllowedBySac(std::string_view name) const;
+    void ClearNpdmSac() {
+        sac_allowed_services_.clear();
+        has_npdm_sac_ = false;
+    }
+
     // Title registry (served via ns:am2 for Home Menu & application control data)
     void RegisterTitle(InstalledTitleEntry entry);
     const std::vector<InstalledTitleEntry>& Titles() const { return titles_; }
@@ -954,7 +963,20 @@ private:
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x57, 0x41, 0x53, 0x4D, 0x4E, 0x58, 0x00, 0x01
     };
+    std::vector<std::string> sac_allowed_services_;
+    bool has_npdm_sac_ = false;
 };
+
+inline void RegisterPrivilegedOrProfileService(HorizonKernel& kernel,
+                                               const HorizonServices& services,
+                                               const std::string& name,
+                                               HorizonKernel::ServiceFactory factory) {
+    if (services.AllowSystemAppletServices()) {
+        kernel.RegisterService(name, std::move(factory));
+    } else {
+        kernel.RegisterPrivilegedService(name, std::move(factory));
+    }
+}
 
 // Individual service registration functions (implemented across src/runtime/services/*.cpp)
 void RegisterSmService(HorizonKernel& kernel, HorizonServices& services);
