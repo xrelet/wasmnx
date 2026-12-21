@@ -4181,6 +4181,7 @@ test('WebGpuExecutor honors ClearColor mask/scissor, guards empty RTs, promotes 
   const ram = new Uint8Array(64 * 1024);
 
   // 1. Empty RT draw must NOT call createRenderPipeline ("No attachment was specified.")
+  // 1b. ClearColor on an empty/invalid RT must NOT leak loadOp='clear' across SetRenderTargets onto tex-20
   // 2. RGBA8Snorm 2D RT must promote to renderable rgba16float
   // 3. ClearColor with mask=0x8 (alpha-only) must use loadOp='load' + masked draw (writeMask=0x8)
   // 4. ClearColor with full mask=0xF under partial scissor must use loadOp='load' + scissored draw
@@ -4189,6 +4190,7 @@ test('WebGpuExecutor honors ClearColor mask/scissor, guards empty RTs, promotes 
     .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
     .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
     .setRenderTargets([], 0, 1280, 720)
+    .clearColor(0, 0, 0, 0, 0, 0xf)
     .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
     .drawArrays(GpuTopology.TriangleList, 0, 3)
     .createTexture({

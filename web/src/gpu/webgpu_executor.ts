@@ -4366,6 +4366,8 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
   #flushPendingClears(_device: GPUDevice): void {
     if (this.#pendingColorClears.size > 0 || this.#pendingDepthClear !== null) {
       this.#ensureRenderPass();
+      this.#pendingColorClears.clear();
+      this.#pendingDepthClear = null;
     }
   }
 

@@ -1904,6 +1904,54 @@ void TestNvnCommandListReclamation() {
     }
     EXPECT_TRUE(saw_rt_mip);
     EXPECT_TRUE(saw_masked_clear);
+
+    // Verify NVNtexture POD copy + TextureFinalize(&tmp) does NOT destroy the original live texture,
+    // and bitwise move (dst = src; TextureFinalize(&src)) transparently recovers dst on next use.
+    const VAddr tmp_tex = kRamBase + 0xFA00;
+    const VAddr dst_tex = kRamBase + 0xFB00;
+    u8 raw_tex[0x80]{};
+    EXPECT_TRUE(mem.ReadBytes(mip_tex, raw_tex, sizeof(raw_tex)));
+    mem.WriteBytes(tmp_tex, raw_tex, sizeof(raw_tex));
+    rt.DrainCommands();
+    rt.TextureFinalize(mem, tmp_tex);
+    const auto tmp_fin_stream = rt.DrainCommands();
+    u32 tmp_destroys = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= tmp_fin_stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, tmp_fin_stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::DestroyTexture) ++tmp_destroys;
+        off += hdr.byte_size;
+    }
+    EXPECT_EQ(tmp_destroys, 0u);
+    EXPECT_EQ(mem.Read<u32>(tmp_tex + nvn_off::kTexHostId), 0u);
+    EXPECT_TRUE(mem.Read<u32>(mip_tex + nvn_off::kTexHostId) != 0u);
+
+    // Bitwise move dst = mip_tex, finalize original mip_tex, then bind dst as RT -> must recover same tex_id.
+    const u32 orig_id = mem.Read<u32>(mip_tex + nvn_off::kTexHostId);
+    mem.WriteBytes(dst_tex, raw_tex, sizeof(raw_tex));
+    rt.TextureFinalize(mem, mip_tex);
+    rt.DrainCommands();
+    mem.Write<u64>(rt_colors_arr, dst_tex);
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, frame_ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_colors_arr, 0, 0, 0);
+    const u64 rec_h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, rec_h);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+    rt.DeviceFinalizeCommandHandle(rec_h);
+    const auto rec_stream = rt.DrainCommands();
+    u32 rec_creates = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= rec_stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, rec_stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::CreateTexture) ++rec_creates;
+        off += hdr.byte_size;
+    }
+    EXPECT_EQ(rec_creates, 1u);
+    EXPECT_EQ(mem.Read<u32>(dst_tex + nvn_off::kTexHostId), orig_id);
 }
 
 }  // namespace

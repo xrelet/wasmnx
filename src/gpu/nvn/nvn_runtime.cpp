@@ -1060,37 +1060,119 @@ void NvnRuntime::EmitCreateTextureForInfo(const NvnTextureInfo& info) {
     cmd_writer_.EmitCreateTexture(pkt);
 }
 
+u32 NvnRuntime::EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture) {
+    if (texture == 0) {
+        return 0;
+    }
+    const u32 existing_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
+    if (existing_id != 0 && textures_.find(existing_id) != textures_.end()) {
+        return existing_id;
+    }
+    // Recover bitwise-moved NVNtexture descriptors whose original source struct was finalized.
+    const i32 fmt_id = mem.Read<i32>(texture + nvn_off::kTexFormat);
+    const i32 w = mem.Read<i32>(texture + nvn_off::kTexWidth);
+    const i32 h = mem.Read<i32>(texture + nvn_off::kTexHeight);
+    if (fmt_id <= 0 || w <= 0 || h <= 0) {
+        return 0;
+    }
+    const VAddr pool = mem.Read<u64>(texture + nvn_off::kTexPool);
+    const u64 offset = mem.Read<u64>(texture + nvn_off::kTexOffset);
+    const u64 gpu_addr = mem.Read<u64>(texture + nvn_off::kTexAddress);
+    const u64 storage_size = mem.Read<u64>(texture + nvn_off::kTexStorageSize);
+    const i32 flags = mem.Read<i32>(texture + nvn_off::kTexFlags);
+    const i32 target = mem.Read<i32>(texture + nvn_off::kTexTarget);
+    const i32 d = mem.Read<i32>(texture + nvn_off::kTexDepth);
+    const i32 levels = mem.Read<i32>(texture + nvn_off::kTexLevels);
+    const i32 stride = mem.Read<i32>(texture + nvn_off::kTexStride);
+    const u32 gob_y = mem.Read<u8>(texture + nvn_off::kTexGobY);
+    const u32 gob_z = mem.Read<u8>(texture + nvn_off::kTexGobZ);
+    const u32 layer_size = mem.Read<u32>(texture + nvn_off::kTexLayerSize);
+
+    u32 uw = 1, uh = 1, ud = 1, ulayers = 1, ulevels = 1;
+    GetTexStorageExtents(target, w, h, d, levels, uw, uh, ud, ulayers, ulevels);
+
+    const u32 pool_id = pool != 0 ? mem.Read<u32>(pool + nvn_off::kPoolHostId) : 0;
+    const VAddr pool_storage = pool != 0 ? mem.Read<u64>(pool + nvn_off::kPoolStorage) : 0;
+    const VAddr cpu_va = pool_storage != 0 ? (pool_storage + offset) : 0;
+    const PAddr ram_off = cpu_va != 0 ? mem.Translate(cpu_va) : 0;
+    const bool is_pitch =
+        (target == kNvnTargetBuffer) ||
+        ((flags & (kNvnTexFlagLinear | kNvnTexFlagLinearRenderTarget)) != 0);
+
+    const u32 tex_id = (existing_id != 0 && existing_id < next_tex_id_) ? existing_id : next_tex_id_++;
+    mem.Write<u32>(texture + nvn_off::kTexHostId, tex_id);
+
+    NvnTextureInfo info{};
+    info.tex_id = tex_id;
+    info.pool_id = pool_id;
+    info.guest_tex_obj = texture;
+    info.pool_offset = offset;
+    info.gpu_va = gpu_addr;
+    info.cpu_va = cpu_va;
+    info.guest_ram_offset = ram_off;
+    info.storage_size = storage_size;
+    info.width = uw;
+    info.height = uh;
+    info.depth = ud;
+    info.levels = ulevels;
+    info.layers = ulayers;
+    info.nvn_format = fmt_id;
+    info.gpu_format = NvnFormatToGpuFormat(fmt_id);
+    info.nvn_target = target;
+    info.gpu_target = NvnTargetToGpuTarget(target);
+    info.flags = flags;
+    info.stride = static_cast<u32>(std::max(0, stride));
+    info.gob_y_log2 = gob_y;
+    info.gob_z_log2 = gob_z;
+    info.layer_size = layer_size;
+    info.is_pitch = is_pitch;
+    for (u32 i = 0; i < 4; ++i) {
+        info.swizzle[i] = mem.Read<u8>(texture + nvn_off::kTexSwizzle + i);
+    }
+
+    textures_[tex_id] = info;
+    RegisterTextureInPoolIndex(info.pool_id, tex_id);
+    EmitCreateTextureForInfo(info);
+    return tex_id;
+}
+
 void NvnRuntime::TextureFinalize(const GuestMemCallbacks& mem, VAddr texture) {
     const u32 tex_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
-    if (tex_id != 0) {
-        std::vector<u32> alias_ids;
-        for (const auto& [tid, tinfo] : textures_) {
-            if (tinfo.base_tex_id == tex_id) {
-                alias_ids.push_back(tid);
-            }
-        }
-        for (u32 aid : alias_ids) {
-            if (auto ait = textures_.find(aid); ait != textures_.end()) {
-                UnregisterTextureFromPoolIndex(ait->second.pool_id, aid);
-                textures_.erase(ait);
-            }
-            cmd_writer_.EmitDestroyTexture(aid);
-        }
-        for (auto it = tex_view_aliases_.begin(); it != tex_view_aliases_.end(); ) {
-            const u32 target_id = it->second;
-            if (target_id == tex_id || textures_.find(target_id) == textures_.end()) {
-                it = tex_view_aliases_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
-            UnregisterTextureFromPoolIndex(tit->second.pool_id, tex_id);
-            textures_.erase(tit);
-        }
-        cmd_writer_.EmitDestroyTexture(tex_id);
-        mem.Write<u32>(texture + nvn_off::kTexHostId, 0);
+    if (tex_id == 0) {
+        return;
     }
+    mem.Write<u32>(texture + nvn_off::kTexHostId, 0);
+    auto tit = textures_.find(tex_id);
+    if (tit == textures_.end() || tit->second.guest_tex_obj != texture) {
+        // NVNtexture is a POD descriptor on Switch hardware; engines such as agl
+        // bitwise-copy a live NVNtexture into a temporary wrapper and call
+        // nvnTextureFinalize on the copy. Never destroy the original host texture.
+        return;
+    }
+    std::vector<u32> alias_ids;
+    for (const auto& [tid, tinfo] : textures_) {
+        if (tinfo.base_tex_id == tex_id) {
+            alias_ids.push_back(tid);
+        }
+    }
+    for (u32 aid : alias_ids) {
+        if (auto ait = textures_.find(aid); ait != textures_.end()) {
+            UnregisterTextureFromPoolIndex(ait->second.pool_id, aid);
+            textures_.erase(ait);
+        }
+        cmd_writer_.EmitDestroyTexture(aid);
+    }
+    for (auto it = tex_view_aliases_.begin(); it != tex_view_aliases_.end(); ) {
+        const u32 target_id = it->second;
+        if (target_id == tex_id || textures_.find(target_id) == textures_.end()) {
+            it = tex_view_aliases_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    UnregisterTextureFromPoolIndex(tit->second.pool_id, tex_id);
+    textures_.erase(tit);
+    cmd_writer_.EmitDestroyTexture(tex_id);
 }
 
 i32   NvnRuntime::TextureGetFlags(const GuestMemCallbacks& mem, VAddr t) { return mem.Read<i32>(t + nvn_off::kTexFlags); }
@@ -1110,7 +1192,7 @@ u64   NvnRuntime::TextureGetMemoryOffset(const GuestMemCallbacks& mem, VAddr t) 
 void NvnRuntime::TextureWriteTexels(
     const GuestMemCallbacks& mem, VAddr texture, VAddr view, VAddr region, VAddr data,
     i64 row_stride, i64 img_stride) {
-    const u32 tex_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
+    const u32 tex_id = EnsureTextureAlive(mem, texture);
     auto it = textures_.find(tex_id);
     if (it == textures_.end() || it->second.cpu_va == 0 || region == 0 || data == 0) return;
     NvnTextureInfo& info = it->second;
@@ -1182,7 +1264,7 @@ void NvnRuntime::TextureWriteTexels(
 void NvnRuntime::TextureReadTexels(
     const GuestMemCallbacks& mem, VAddr texture, VAddr view, VAddr region, VAddr data,
     i64 row_stride, i64 img_stride) {
-    const u32 tex_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
+    const u32 tex_id = EnsureTextureAlive(mem, texture);
     auto it = textures_.find(tex_id);
     if (it == textures_.end() || it->second.cpu_va == 0 || region == 0 || data == 0) return;
     const NvnTextureInfo& info = it->second;
@@ -1242,7 +1324,7 @@ void NvnRuntime::TextureReadTexels(
 }
 
 void NvnRuntime::TextureFlushTexels(const GuestMemCallbacks& mem, VAddr texture, VAddr, VAddr) {
-    const u32 tex_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
+    const u32 tex_id = EnsureTextureAlive(mem, texture);
     auto it = textures_.find(tex_id);
     if (it != textures_.end()) MarkTextureDirty(it->second);
 }
@@ -1330,7 +1412,7 @@ void NvnRuntime::TexturePoolFinalize(const GuestMemCallbacks& mem, VAddr tex_poo
 
 void NvnRuntime::TexturePoolRegisterTexture(const GuestMemCallbacks& mem, VAddr tex_pool, i32 slot, VAddr texture, VAddr view) {
     const u32 pool_id = mem.Read<u32>(tex_pool + nvn_off::kDescPoolHostId);
-    const u32 base_tex_id = texture != 0 ? mem.Read<u32>(texture + nvn_off::kTexHostId) : 0;
+    const u32 base_tex_id = EnsureTextureAlive(mem, texture);
     auto it = tex_pools_.find(pool_id);
     if (it == tex_pools_.end() || slot < 0) {
         return;
@@ -2394,7 +2476,7 @@ void NvnRuntime::CommandBufferSetRenderTargets(
 
     for (u32 i = 0; i < n; ++i) {
         const VAddr tex_obj = colors != 0 ? mem.Read<u64>(colors + i * 8ULL) : 0;
-        const u32 tid = tex_obj != 0 ? mem.Read<u32>(tex_obj + nvn_off::kTexHostId) : 0;
+        const u32 tid = EnsureTextureAlive(mem, tex_obj);
         c.words[i] = tid;
         u32 mip = 0;
         u32 layer = 0;
@@ -2424,7 +2506,7 @@ void NvnRuntime::CommandBufferSetRenderTargets(
             rt_h = std::max(1u, it->second.height >> std::min(mip, 15u));
         }
     }
-    const u32 depth_id = depth != 0 ? mem.Read<u32>(depth + nvn_off::kTexHostId) : 0;
+    const u32 depth_id = EnsureTextureAlive(mem, depth);
     u32 depth_mip = 0;
     u32 depth_layer = 0;
     if (depth_view != 0) {
@@ -2608,7 +2690,7 @@ void NvnRuntime::CommandBufferCopyBufferToTexture(
     RecordedCommand c{};
     c.op = RecordedOp::CopyBufferToTexture;
     c.a0 = src;
-    c.u0 = mem.Read<u32>(dst_tex + nvn_off::kTexHostId);
+    c.u0 = EnsureTextureAlive(mem, dst_tex);
     c.u1 = static_cast<u32>(mem.Read<i32>(dst_region + 0));
     c.u2 = static_cast<u32>(mem.Read<i32>(dst_region + 4));
     c.u3 = static_cast<u32>(mem.Read<i32>(dst_region + 8));
@@ -2635,8 +2717,8 @@ void NvnRuntime::CommandBufferCopyTextureToTexture(
     if (!cb || !cb->recording || src_tex == 0 || dst_tex == 0 || src_region == 0 || dst_region == 0) return;
     RecordedCommand c{};
     c.op = RecordedOp::CopyTextureToTexture;
-    c.u0 = mem.Read<u32>(src_tex + nvn_off::kTexHostId);
-    c.u1 = mem.Read<u32>(dst_tex + nvn_off::kTexHostId);
+    c.u0 = EnsureTextureAlive(mem, src_tex);
+    c.u1 = EnsureTextureAlive(mem, dst_tex);
     c.words = {
         static_cast<u32>(mem.Read<i32>(src_region + 0)),
         static_cast<u32>(mem.Read<i32>(src_region + 4)),
@@ -2661,7 +2743,7 @@ void NvnRuntime::CommandBufferCopyTextureToBuffer(
     if (!cb || !cb->recording || src_tex == 0 || src_region == 0 || dst == 0) return;
     RecordedCommand c{};
     c.op = RecordedOp::CopyTextureToBuffer;
-    c.u0 = mem.Read<u32>(src_tex + nvn_off::kTexHostId);
+    c.u0 = EnsureTextureAlive(mem, src_tex);
     c.u1 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 0)));
     c.u2 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 4)));
     c.u3 = static_cast<u32>(std::max(0, mem.Read<i32>(src_region + 8)));
@@ -3812,7 +3894,7 @@ i32 NvnRuntime::WindowInitialize(const GuestMemCallbacks& mem, VAddr window, VAd
     for (i32 i = 0; i < w.num_textures; ++i) {
         const VAddr tobj = tex_arr != 0 ? mem.Read<u64>(tex_arr + static_cast<u64>(i) * 8ULL) : 0;
         w.texture_objs[static_cast<size_t>(i)] = tobj;
-        w.texture_ids[static_cast<size_t>(i)] = tobj != 0 ? mem.Read<u32>(tobj + nvn_off::kTexHostId) : 0;
+        w.texture_ids[static_cast<size_t>(i)] = EnsureTextureAlive(mem, tobj);
     }
     const i32 num_act = mem.Read<i32>(builder + nvn_off::kWinBuilderNumActive);
     w.num_active_textures = num_act != 0 ? std::min(num_act, w.num_textures) : w.num_textures;

@@ -730,6 +730,7 @@ private:
                              std::optional<bool> flip_y_override = std::nullopt);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
     void EmitCreateTextureForInfo(const NvnTextureInfo& info);
+    u32 EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     void MarkPoolDirty(NvnPoolInfo& pool);
     void MarkTextureDirty(NvnTextureInfo& tex);
