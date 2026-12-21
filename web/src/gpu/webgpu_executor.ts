@@ -1368,6 +1368,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #pendingColorClears = new Map<number, PendingClearColor>();
   #pendingDepthClear: PendingClearDepth | null = null;
   #activeEncoder: GPUCommandEncoder | null = null;
+  #streamAborted = false;
   #activePass: GPURenderPassEncoder | null = null;
   #activePassTargetKey = '';
   #activePassWidth = 1280;
@@ -2043,7 +2044,16 @@ export class WebGpuExecutor implements GpuExecutor {
   }
 
   resetGuestResources(): void {
+    this.#streamAborted = true;
     this.#endActiveRenderPass();
+    if (this.#activeEncoder) {
+      // Discard any in-progress command encoder without submitting (e.g., mid-stream fatal error).
+      this.#activeEncoder = null;
+      this.#activePass = null;
+      this.#activePassTargetKey = '';
+      this.#encoderHasCommands = false;
+      this.#blitWrittenInEncoder = false;
+    }
     this.#flushDeferredDestroys();
     this.#saveActiveSlot();
     for (const slot of this.#slots.values()) {
@@ -2053,6 +2063,15 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#renderPipelines.clear();
     this.#computePipelines.clear();
     this.#clearColorPipelines.clear();
+    this.#uniformStagingBuffer?.destroy();
+    this.#uniformStagingBuffer = null;
+    this.#uniformStagingCapacity = 0;
+    this.#uniformStagingCursor = 0;
+    this.#bufferUploadStaging?.destroy();
+    this.#bufferUploadStaging = null;
+    this.#bufferUploadStagingCpu = null;
+    this.#bufferUploadStagingCapacity = 0;
+    this.#bufferUploadStagingCursor = 0;
     this.#copyBufferScratch?.destroy();
     this.#copyBufferScratch = null;
     this.#copyBufferScratchCapacity = 0;
@@ -2077,6 +2096,7 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#activeEncoderUsesStaging = false;
     this.#encoderTouchedPools.clear();
     this.#currentGuestRam = null;
+    this.#flushDeferredDestroys();
     const defaultSlot = this.#createEmptySlot('default');
     this.#slots.set('default', defaultSlot);
     this.#loadSlot(defaultSlot);
@@ -2086,8 +2106,6 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#overlaySlotId = null;
     this.#overlayVisible = false;
     this.#boundPipelineKey = '';
-    this.#uniformStagingCursor = 0;
-    this.#bufferUploadStagingCursor = 0;
     this.#selfTestInitialized = false;
     this.#clearSwapchain();
   }
@@ -2199,6 +2217,7 @@ export class WebGpuExecutor implements GpuExecutor {
     const view = reader.view;
     const cursor: StreamPacketCursor = { op: GpuCmdOp.Nop, flags: 0, byteSize: 0, offset: 0 };
 
+    this.#streamAborted = false;
     this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-stream' });
     this.#activePass = null;
     this.#activePassTargetKey = '';
@@ -2215,11 +2234,16 @@ export class WebGpuExecutor implements GpuExecutor {
 
     try {
       while (reader.next(cursor)) {
+        if (this.#streamAborted || this.#deviceLost) {
+          break;
+        }
         this.#dispatchPacket(device, view, guestRam, cursor);
       }
-      this.#flushPendingClears(device);
-      this.#endActiveRenderPass();
-      this.#submitPendingWork(device);
+      if (!this.#streamAborted && !this.#deviceLost) {
+        this.#flushPendingClears(device);
+        this.#endActiveRenderPass();
+        this.#submitPendingWork(device);
+      }
     } finally {
       this.#activePass = null;
       this.#activeEncoder = null;
@@ -2324,6 +2348,16 @@ export class WebGpuExecutor implements GpuExecutor {
 
         const writeUpload = (srcOff: number, roundedLen: number, paddedCopyBytes = -1): void => {
           const enc = this.#activeEncoder;
+          if (!this.#bufferUploadStaging && enc && typeof enc.copyBufferToBuffer === 'function') {
+            this.#bufferUploadStagingCapacity = 16 * 1024 * 1024;
+            this.#bufferUploadStagingCursor = 0;
+            this.#bufferUploadStagingCpu = new Uint8Array(this.#bufferUploadStagingCapacity);
+            this.#bufferUploadStaging = device.createBuffer({
+              label: 'wasmnx-buffer-upload-staging',
+              size: this.#bufferUploadStagingCapacity,
+              usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+            });
+          }
           const staging = this.#bufferUploadStaging;
           const stagingCpu = this.#bufferUploadStagingCpu;
           // Batch uploads into #bufferUploadStagingCpu (flushed in one queue.writeBuffer on submit).
@@ -2656,6 +2690,10 @@ export class WebGpuExecutor implements GpuExecutor {
           texDesc.viewFormats = [altSrgbFormat];
         }
         const texture = device.createTexture(texDesc);
+        if (this.#streamAborted || this.#deviceLost) {
+          texture.destroy();
+          return;
+        }
 
         const attachViewDesc: GPUTextureViewDescriptor =
           dimension === '3d'

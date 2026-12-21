@@ -365,8 +365,58 @@ interface Wasm64MemoryDescriptor {
   address: 'i64';
 }
 
+interface WasmJspiNamespace {
+  Suspending?: new (fn: (...args: unknown[]) => unknown) => unknown;
+  promising?: <T extends (...args: unknown[]) => unknown>(
+    fn: T,
+  ) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
+}
+
+// Minimal module importing a 64-bit shared memory ("e"."m", limits flags=0x07, min=1, max=2)
+// and executing `i64.const 0; i32.load` in exported function "p".
+const WASM64_SHARED_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type 0: () -> i32
+  0x02, 0x09, 0x01, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x07, 0x01, 0x02, // import e.m: memory64 shared 1..2
+  0x03, 0x02, 0x01, 0x00, // func 0: type 0
+  0x07, 0x05, 0x01, 0x01, 0x70, 0x00, 0x00, // export "p": func 0
+  0x0a, 0x09, 0x01, 0x07, 0x00, 0x42, 0x00, 0x28, 0x02, 0x00, 0x0b, // i64.const 0; i32.load; end
+]);
+
+// Minimal SIMD128 module returning lane 0 (42) of a v128.const via i32x4.extract_lane.
+const WASM_SIMD_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type 0: () -> i32
+  0x03, 0x02, 0x01, 0x00, // func 0: type 0
+  0x07, 0x05, 0x01, 0x01, 0x70, 0x00, 0x00, // export "p": func 0
+  0x0a, 0x19, 0x01, 0x17, 0x00,
+  0xfd, 0x0c,
+  0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0xfd, 0x1b, 0x00,
+  0x0b,
+]);
+
+// Minimal JSPI module importing "e"."f": () -> i32 and forwarding from export "g": () -> i32.
+const WASM_JSPI_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type 0: () -> i32
+  0x02, 0x07, 0x01, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00, // import func e.f: type 0
+  0x03, 0x02, 0x01, 0x00, // func 1: type 0
+  0x07, 0x05, 0x01, 0x01, 0x67, 0x00, 0x01, // export "g": func 1
+  0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b, // call 0; end
+]);
+
+let cachedWasm64SharedSupport: boolean | null = null;
+let cachedWasmSimdSupport: boolean | null = null;
+let cachedWasmJspiSupport: boolean | null = null;
+
 export function probeWasm64SharedMemory(): boolean {
+  if (cachedWasm64SharedSupport !== null) {
+    return cachedWasm64SharedSupport;
+  }
   if (typeof WebAssembly === 'undefined' || typeof SharedArrayBuffer === 'undefined') {
+    cachedWasm64SharedSupport = false;
     return false;
   }
   try {
@@ -377,28 +427,82 @@ export function probeWasm64SharedMemory(): boolean {
       address: 'i64',
     };
     const mem = new WebAssembly.Memory(desc as unknown as WebAssembly.MemoryDescriptor);
-    return mem.buffer instanceof SharedArrayBuffer;
+    if (!(mem.buffer instanceof SharedArrayBuffer)) {
+      cachedWasm64SharedSupport = false;
+      return false;
+    }
+    // Compiling and instantiating a module that imports 64-bit shared memory (flags=0x07)
+    // rejects engines that ignore `address: 'i64'` and silently allocate a 32-bit memory.
+    const mod = new WebAssembly.Module(WASM64_SHARED_PROBE_BYTES);
+    const inst = new WebAssembly.Instance(mod, { e: { m: mem } });
+    const probe = inst.exports.p as (() => number) | undefined;
+    cachedWasm64SharedSupport = typeof probe === 'function' && probe() === 0;
+    return cachedWasm64SharedSupport;
   } catch {
+    cachedWasm64SharedSupport = false;
     return false;
   }
 }
 
 export function probeWasmSimd(): boolean {
+  if (cachedWasmSimdSupport !== null) {
+    return cachedWasmSimdSupport;
+  }
   if (typeof WebAssembly === 'undefined') {
+    cachedWasmSimdSupport = false;
     return false;
   }
-  // Minimal module with a v128.const instruction.
-  const simdProbeBytes = new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
-    0x03, 0x02, 0x01, 0x00,
-    0x0a, 0x16, 0x01, 0x14, 0x00,
-    0xfd, 0x0c,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x0b,
-  ]);
-  return WebAssembly.validate(simdProbeBytes);
+  try {
+    const mod = new WebAssembly.Module(WASM_SIMD_PROBE_BYTES);
+    const inst = new WebAssembly.Instance(mod);
+    const probe = inst.exports.p as (() => number) | undefined;
+    cachedWasmSimdSupport = typeof probe === 'function' && probe() === 42;
+    return cachedWasmSimdSupport;
+  } catch {
+    cachedWasmSimdSupport = false;
+    return false;
+  }
+}
+
+export function probeWasmJspi(): boolean {
+  if (cachedWasmJspiSupport !== null) {
+    return cachedWasmJspiSupport;
+  }
+  if (typeof WebAssembly === 'undefined') {
+    cachedWasmJspiSupport = false;
+    return false;
+  }
+  const wa = WebAssembly as unknown as WasmJspiNamespace;
+  if (typeof wa.Suspending !== 'function' || typeof wa.promising !== 'function') {
+    cachedWasmJspiSupport = false;
+    return false;
+  }
+  try {
+    const mod = new WebAssembly.Module(WASM_JSPI_PROBE_BYTES);
+    const suspending = new wa.Suspending(() => Promise.resolve(42));
+    const inst = new WebAssembly.Instance(mod, {
+      e: { f: suspending as WebAssembly.ImportValue },
+    });
+    const fn = inst.exports.g as (() => number) | undefined;
+    if (typeof fn !== 'function') {
+      cachedWasmJspiSupport = false;
+      return false;
+    }
+    const promisingFn = wa.promising(fn);
+    const result = promisingFn();
+    const isPromiseLike =
+      result !== null &&
+      (typeof result === 'object' || typeof result === 'function') &&
+      typeof (result as Promise<unknown>).then === 'function';
+    if (isPromiseLike) {
+      void (result as Promise<unknown>).catch(() => {});
+    }
+    cachedWasmJspiSupport = isPromiseLike;
+    return cachedWasmJspiSupport;
+  } catch {
+    cachedWasmJspiSupport = false;
+    return false;
+  }
 }
 
 const WASM_PAGE_BYTES = 65536n;

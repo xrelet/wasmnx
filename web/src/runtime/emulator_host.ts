@@ -19,6 +19,7 @@ import {
   CPU_CTX_OFFSETS,
   parseNsoHeader,
   probeWasm64SharedMemory,
+  probeWasmJspi,
   probeWasmSimd,
 } from './memory_layout';
 import {
@@ -797,8 +798,7 @@ function formatGameSubtitle(
 }
 
 function hasWasmJspi(): boolean {
-  const wa = WebAssembly as unknown as WasmJspiNamespace;
-  return typeof wa.Suspending === 'function' && typeof wa.promising === 'function';
+  return probeWasmJspi();
 }
 
 function probeWebGl2Support(): boolean {
@@ -992,6 +992,7 @@ export class EmulatorHost {
   #loadingMessage: string | null = null;
   #errorMessage: string | null = null;
   #fatalError: FatalErrorState | null = null;
+  #handlingFatalGpuError = false;
   #inspectorVisible = false;
   #unsubSettings: (() => void) | null = null;
 
@@ -1524,6 +1525,7 @@ export class EmulatorHost {
     this.#paused = false;
     this.#fps = 0;
     this.#selfTestPhase = 0;
+    this.#handlingFatalGpuError = false;
     void this.#audio.stop();
 
     if (this.#gpu) {
@@ -2699,6 +2701,35 @@ export class EmulatorHost {
     }
   }
 
+  #cleanupAfterCrash(options?: {
+    preserveError?: boolean;
+    preserveFatal?: boolean;
+    preserveModules?: boolean;
+  }): void {
+    this.#bootGeneration += 1;
+    this.#terminateWorkerPool();
+    this.#bootProgress = createIdleBootProgress();
+    this.#loadingMessage = null;
+    this.stopGuestThreads();
+    if (!options?.preserveModules) {
+      this.#loadedModules = this.#loadedModules.filter((m) => m.format === 'FW');
+      for (const listener of this.#moduleListeners) {
+        listener(this.#loadedModules);
+      }
+    }
+    this.#runMode = 'idle';
+    this.#paused = false;
+    this.#fps = 0;
+    this.#selfTestPhase = 0;
+    if (!options?.preserveError) {
+      this.#errorMessage = null;
+    }
+    if (!options?.preserveFatal) {
+      this.#fatalError = null;
+    }
+    void this.#audio.stop();
+  }
+
   #handleGpuError(errorMsg: string): void {
     const normalizedMsg = this.#normalizeErrorText(errorMsg, 'Unknown graphics backend error');
     const lower = normalizedMsg.toLowerCase();
@@ -2713,15 +2744,18 @@ export class EmulatorHost {
       lower.includes('device is destroyed');
 
     const backendLabel = this.#gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
-    this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
     if (isFatal) {
-      this.stopGuestThreads();
-      this.#runMode = 'idle';
-      this.#paused = false;
-      void this.#audio.stop();
+      if (this.#handlingFatalGpuError) {
+        return;
+      }
+      this.#handlingFatalGpuError = true;
+      this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
+      this.#cleanupAfterCrash({ preserveError: false, preserveFatal: false });
       this.#errorMessage = `${backendLabel} fatal error (emulation stopped): ${normalizedMsg}`;
       this.#emitTelemetry();
+      return;
     }
+    this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
   }
 
   #formatGuestCrash(line: string): string {
@@ -3119,7 +3153,12 @@ export class EmulatorHost {
         this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Failed to boot ${label}: ${this.#errorMessage}`);
         if (options?.callerSlotId) {
+          this.#terminateWorkerPool();
           this.#resumeCallerAfterAppletAbort(options.callerSlotId);
+        } else if (!this.#getForegroundSlot()) {
+          this.#cleanupAfterCrash({ preserveError: true, preserveFatal: true });
+        } else {
+          this.#terminateWorkerPool();
         }
       }
     } finally {
@@ -3831,6 +3870,11 @@ export class EmulatorHost {
       if (!this.#isBootCancelled(gen)) {
         this.#errorMessage = this.#formatError(err);
         this.#appendLog('SYS', 'error', `Failed to load ${file.name}: ${this.#errorMessage}`);
+        if (!this.#getForegroundSlot()) {
+          this.#cleanupAfterCrash({ preserveError: true, preserveFatal: true });
+        } else {
+          this.#terminateWorkerPool();
+        }
       }
     } finally {
       if (!this.#isBootCancelled(gen)) {
@@ -4030,6 +4074,15 @@ export class EmulatorHost {
           compileMs: null,
           detail: this.#errorMessage,
         });
+        if (!this.#getForegroundSlot()) {
+          this.#cleanupAfterCrash({
+            preserveError: true,
+            preserveFatal: true,
+            preserveModules: true,
+          });
+        } else {
+          this.#terminateWorkerPool();
+        }
       }
     } finally {
       if (!this.#isBootCancelled(gen)) {
@@ -5860,6 +5913,7 @@ export class EmulatorHost {
   ): Promise<void> {
     const silent = Boolean(options?.silent);
     const keepExisting = Boolean(options?.keepExistingSlots);
+    this.#handlingFatalGpuError = false;
 
     if (!keepExisting) {
       this.#fatalError = null;
@@ -7499,7 +7553,7 @@ export class EmulatorHost {
       }
       if (stillOwned) this.#destroySlot(slot.id);
       if (!this.#getForegroundSlot()) {
-        this.#runMode = 'idle';
+        this.#cleanupAfterCrash({ preserveError: true, preserveFatal: true });
       }
       this.#emitTelemetry();
       return;
@@ -7559,7 +7613,7 @@ export class EmulatorHost {
     }
 
     if (!this.#getForegroundSlot()) {
-      this.#runMode = 'idle';
+      this.#cleanupAfterCrash({ preserveError: true, preserveFatal: true });
     }
     this.#emitTelemetry();
   }
@@ -7984,12 +8038,7 @@ export class EmulatorHost {
         'error',
         `System Fatal Error ${codeText} (${rawHex}) in ${slot.name} [Program ${programId}]${this.#fatalError.pc ? ` at PC=${this.#fatalError.pc}` : ''}.`,
       );
-      this.stopGuestThreads();
-      this.#runMode = 'idle';
-      this.#paused = false;
-      this.#fps = 0;
-      this.#errorMessage = null;
-      void this.#audio.stop();
+      this.#cleanupAfterCrash({ preserveError: false, preserveFatal: true });
       this.#emitTelemetry();
       return true;
     } catch {
@@ -8397,6 +8446,7 @@ export class EmulatorHost {
     this.#selfTestPhase = 0;
     this.#errorMessage = null;
     this.#fatalError = null;
+    this.#handlingFatalGpuError = false;
     this.#lastLogKey = '';
     this.#lastLogBase = '';
     this.#lastLogRepeat = 0;
