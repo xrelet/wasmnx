@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "common/types.hpp"
@@ -55,6 +56,8 @@ public:
 private:
     bool ReadDirAt(u32 pos, RomFsDirEntry& out) const;
     bool ReadFileAt(u32 pos, RomFsFileEntry& out) const;
+    void BuildPathIndices();
+    static std::string NormalizePath(std::string_view path);
     static std::vector<std::string_view> SplitPath(std::string_view path);
 
     bool open_ = false;
@@ -62,6 +65,8 @@ private:
     u64 body_offset_ = 0;
     std::vector<u8> dir_entries_;
     std::vector<u8> file_entries_;
+    std::unordered_map<std::string, u32> dir_index_;
+    std::unordered_map<std::string, u32> file_index_;
 };
 
 }  // namespace wasmnx::runtime::fs

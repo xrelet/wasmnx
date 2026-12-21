@@ -121,7 +121,7 @@ class AesCtrStorage final : public IStorage {
 public:
     // counter_base_offset is the absolute offset in the NCA where offset 0 of `base` begins.
     AesCtrStorage(std::shared_ptr<IStorage> base, Key128 key, u64 upper_iv, u64 counter_base_offset)
-        : base_(std::move(base)), key_(key), upper_iv_(upper_iv), counter_base_offset_(counter_base_offset) {}
+        : base_(std::move(base)), aes_(key), upper_iv_(upper_iv), counter_base_offset_(counter_base_offset) {}
 
     u64 GetSize() const override { return base_ ? base_->GetSize() : 0; }
 
@@ -130,14 +130,14 @@ public:
         std::size_t n = base_->Read(offset, dst, size);
         if (n > 0) {
             u8* out = static_cast<u8*>(dst);
-            Aes128CtrCryptSection(key_, upper_iv_, counter_base_offset_ + offset, out, out, n);
+            aes_.CtrCryptSection(upper_iv_, counter_base_offset_ + offset, out, out, n);
         }
         return n;
     }
 
 private:
     std::shared_ptr<IStorage> base_;
-    Key128 key_{};
+    Aes128 aes_;
     u64 upper_iv_ = 0;
     u64 counter_base_offset_ = 0;
 };
@@ -197,7 +197,7 @@ struct PendingBlobRead {
 class BlobReadCoordinator {
 public:
     static constexpr u64 kBlockSize = 1ULL << 20;        // 1 MiB
-    static constexpr std::size_t kMaxCachedBlocks = 48;  // 48 MiB max cached blocks
+    static constexpr std::size_t kMaxCachedBlocks = 96;  // 96 MiB max cached blocks
 
     bool HasPendingRead() const {
         std::lock_guard lock(mutex_);

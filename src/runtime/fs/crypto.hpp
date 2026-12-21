@@ -22,6 +22,8 @@ public:
     void SetKey(const Key128& key);
     void EncryptBlock(const u8 in[16], u8 out[16]) const;
     void DecryptBlock(const u8 in[16], u8 out[16]) const;
+    void CtrCryptSection(u64 upper_iv, u64 section_file_offset,
+                         const u8* in, u8* out, std::size_t len) const;
 
 private:
     std::array<u32, 44> enc_rk_{};

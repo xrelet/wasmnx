@@ -33,6 +33,8 @@ bool RomFs::Open(std::shared_ptr<IStorage> storage) {
     open_ = false;
     dir_entries_.clear();
     file_entries_.clear();
+    dir_index_.clear();
+    file_index_.clear();
     storage_ = std::move(storage);
     if (!storage_ || storage_->GetSize() < sizeof(RomFsHeaderRaw)) return false;
 
@@ -68,7 +70,98 @@ bool RomFs::Open(std::shared_ptr<IStorage> storage) {
     }
 
     open_ = true;
+    BuildPathIndices();
     return true;
+}
+
+std::string RomFs::NormalizePath(std::string_view path) {
+    std::string out;
+    out.reserve(path.size());
+    std::size_t i = 0;
+    while (i < path.size()) {
+        while (i < path.size() && (path[i] == '/' || path[i] == '\\')) ++i;
+        if (i >= path.size()) break;
+        std::size_t j = i;
+        while (j < path.size() && path[j] != '/' && path[j] != '\\') ++j;
+        std::string_view comp = path.substr(i, j - i);
+        if (!comp.empty() && comp != ".") {
+            if (!out.empty()) out.push_back('/');
+            out.append(comp);
+        }
+        i = j;
+    }
+    return out;
+}
+
+void RomFs::BuildPathIndices() {
+    dir_index_.clear();
+    file_index_.clear();
+    if (!open_ || dir_entries_.size() < 24) return;
+
+    struct Frame {
+        u32 dir_pos;
+        std::string prefix;
+    };
+    std::vector<Frame> stack;
+    stack.reserve(256);
+    stack.push_back(Frame{0u, {}});
+    dir_index_.emplace(std::string{}, 0u);
+
+    std::size_t visited_dirs = 0;
+    const std::size_t max_dirs = (dir_entries_.size() / 24u) + 1u;
+    const std::size_t max_files = (file_entries_.size() / 32u) + 1u;
+    dir_index_.reserve(std::min<std::size_t>(max_dirs, 16384u));
+    file_index_.reserve(std::min<std::size_t>(max_files, 65536u));
+
+    while (!stack.empty() && visited_dirs < max_dirs) {
+        Frame cur = std::move(stack.back());
+        stack.pop_back();
+        ++visited_dirs;
+
+        if (static_cast<std::size_t>(cur.dir_pos) + 24u > dir_entries_.size()) continue;
+        const u8* dp = dir_entries_.data() + cur.dir_pos;
+        u32 child_dir = LoadLE<u32>(dp + 8);
+        u32 child_file = LoadLE<u32>(dp + 12);
+
+        std::size_t fguard = 0;
+        while (child_file != kInvalidPos && fguard < max_files) {
+            if (static_cast<std::size_t>(child_file) + 32u > file_entries_.size()) break;
+            const u8* fp = file_entries_.data() + child_file;
+            const u32 sibling = LoadLE<u32>(fp + 4);
+            const u32 name_size = LoadLE<u32>(fp + 28);
+            if (static_cast<std::size_t>(child_file) + 32u + name_size > file_entries_.size()) break;
+            std::string full;
+            full.reserve(cur.prefix.size() + (cur.prefix.empty() ? 0u : 1u) + name_size);
+            if (!cur.prefix.empty()) {
+                full.append(cur.prefix);
+                full.push_back('/');
+            }
+            full.append(reinterpret_cast<const char*>(fp + 32), name_size);
+            file_index_.emplace(std::move(full), child_file);
+            child_file = sibling;
+            ++fguard;
+        }
+
+        std::size_t dguard = 0;
+        while (child_dir != kInvalidPos && dguard < max_dirs) {
+            if (static_cast<std::size_t>(child_dir) + 24u > dir_entries_.size()) break;
+            const u8* cp = dir_entries_.data() + child_dir;
+            const u32 sibling = LoadLE<u32>(cp + 4);
+            const u32 name_size = LoadLE<u32>(cp + 20);
+            if (static_cast<std::size_t>(child_dir) + 24u + name_size > dir_entries_.size()) break;
+            std::string full;
+            full.reserve(cur.prefix.size() + (cur.prefix.empty() ? 0u : 1u) + name_size);
+            if (!cur.prefix.empty()) {
+                full.append(cur.prefix);
+                full.push_back('/');
+            }
+            full.append(reinterpret_cast<const char*>(cp + 24), name_size);
+            dir_index_.emplace(full, child_dir);
+            stack.push_back(Frame{child_dir, std::move(full)});
+            child_dir = sibling;
+            ++dguard;
+        }
+    }
 }
 
 bool RomFs::ReadDirAt(u32 pos, RomFsDirEntry& out) const {
@@ -126,65 +219,24 @@ std::vector<std::string_view> RomFs::SplitPath(std::string_view path) {
 
 std::optional<RomFsDirEntry> RomFs::FindDirectory(std::string_view path, u32* out_pos) const {
     if (!open_) return std::nullopt;
+    const std::string key = NormalizePath(path);
+    auto it = dir_index_.find(key);
+    if (it == dir_index_.end()) return std::nullopt;
     RomFsDirEntry cur{};
-    u32 cur_pos = 0;  // root dir is always at offset 0
-    if (!ReadDirAt(cur_pos, cur)) return std::nullopt;
-
-    auto parts = SplitPath(path);
-    for (std::string_view comp : parts) {
-        u32 child = cur.first_child_dir;
-        bool found = false;
-        while (child != kInvalidPos) {
-            RomFsDirEntry entry{};
-            if (!ReadDirAt(child, entry)) return std::nullopt;
-            if (entry.name == comp) {
-                cur = std::move(entry);
-                cur_pos = child;
-                found = true;
-                break;
-            }
-            child = entry.sibling;
-        }
-        if (!found) return std::nullopt;
-    }
-    if (out_pos) *out_pos = cur_pos;
+    if (!ReadDirAt(it->second, cur)) return std::nullopt;
+    if (out_pos) *out_pos = it->second;
     return cur;
 }
 
 std::optional<RomFsFileEntry> RomFs::FindFile(std::string_view path) const {
     if (!open_) return std::nullopt;
-    auto parts = SplitPath(path);
-    if (parts.empty()) return std::nullopt;
-
-    RomFsDirEntry cur{};
-    if (!ReadDirAt(0, cur)) return std::nullopt;
-
-    for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
-        u32 child = cur.first_child_dir;
-        bool found = false;
-        while (child != kInvalidPos) {
-            RomFsDirEntry entry{};
-            if (!ReadDirAt(child, entry)) return std::nullopt;
-            if (entry.name == parts[i]) {
-                cur = std::move(entry);
-                found = true;
-                break;
-            }
-            child = entry.sibling;
-        }
-        if (!found) return std::nullopt;
-    }
-
-    u32 file_pos = cur.first_file;
-    while (file_pos != kInvalidPos) {
-        RomFsFileEntry f{};
-        if (!ReadFileAt(file_pos, f)) return std::nullopt;
-        if (f.name == parts.back()) {
-            return f;
-        }
-        file_pos = f.sibling;
-    }
-    return std::nullopt;
+    const std::string key = NormalizePath(path);
+    if (key.empty()) return std::nullopt;
+    auto it = file_index_.find(key);
+    if (it == file_index_.end()) return std::nullopt;
+    RomFsFileEntry f{};
+    if (!ReadFileAt(it->second, f)) return std::nullopt;
+    return f;
 }
 
 bool RomFs::ListDirectory(std::string_view path, std::vector<RomFsListItem>& out_items) const {

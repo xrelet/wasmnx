@@ -45,14 +45,22 @@ public:
                     const VAddr out_va = ctx.req.recv_buffers[0].address;
                     if (out_va != 0) {
                         constexpr std::size_t kChunkSize = 1ULL << 20;  // 1 MiB
-                        std::vector<u8> tmp(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                        constexpr std::size_t kStackBufSize = 4096;
+                        alignas(16) u8 stack_buf[kStackBufSize];
+                        std::vector<u8> heap_buf;
+                        u8* tmp_ptr = stack_buf;
+                        std::size_t tmp_cap = kStackBufSize;
+                        if (to_read > kStackBufSize) {
+                            heap_buf.resize(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                            tmp_ptr = heap_buf.data();
+                            tmp_cap = heap_buf.size();
+                        }
                         u64 done = std::min<u64>(ctx.kernel.CurrentPendingReadProgress(), to_read);
                         while (done < to_read) {
                             const std::size_t chunk = static_cast<std::size_t>(
-                                std::min<u64>(to_read - done, tmp.size()));
-                            std::fill_n(tmp.begin(), chunk, static_cast<u8>(0));
+                                std::min<u64>(to_read - done, tmp_cap));
                             const std::size_t got = storage_->Read(
-                                static_cast<u64>(offset) + done, tmp.data(), chunk);
+                                static_cast<u64>(offset) + done, tmp_ptr, chunk);
                             if (ctx.kernel.HasPendingBlobRead()) {
                                 ctx.kernel.SetCurrentPendingReadProgress(done);
                                 return svc_result::kSuccess;
@@ -60,7 +68,7 @@ public:
                             if (got == 0) {
                                 return fs_result::kDataCorrupted;
                             }
-                            ctx.memory.WriteBytes(out_va + done, tmp.data(), got);
+                            ctx.memory.WriteBytes(out_va + done, tmp_ptr, got);
                             done += got;
                             if (got < chunk) {
                                 break;
@@ -153,19 +161,28 @@ public:
                     const VAddr out_va = ctx.req.recv_buffers[0].address;
                     if (out_va != 0) {
                         constexpr std::size_t kChunkSize = 1ULL << 20;  // 1 MiB
-                        std::vector<u8> tmp(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                        constexpr std::size_t kStackBufSize = 4096;
+                        alignas(16) u8 stack_buf[kStackBufSize];
+                        std::vector<u8> heap_buf;
+                        u8* tmp_ptr = stack_buf;
+                        std::size_t tmp_cap = kStackBufSize;
+                        if (to_read > kStackBufSize) {
+                            heap_buf.resize(static_cast<std::size_t>(std::min<u64>(to_read, kChunkSize)));
+                            tmp_ptr = heap_buf.data();
+                            tmp_cap = heap_buf.size();
+                        }
                         done = std::min<u64>(ctx.kernel.CurrentPendingReadProgress(), to_read);
                         while (done < to_read) {
                             const std::size_t chunk = static_cast<std::size_t>(
-                                std::min<u64>(to_read - done, tmp.size()));
+                                std::min<u64>(to_read - done, tmp_cap));
                             const std::size_t got = storage_->Read(
-                                static_cast<u64>(offset) + done, tmp.data(), chunk);
+                                static_cast<u64>(offset) + done, tmp_ptr, chunk);
                             if (ctx.kernel.HasPendingBlobRead()) {
                                 ctx.kernel.SetCurrentPendingReadProgress(done);
                                 return svc_result::kSuccess;
                             }
                             if (got > 0) {
-                                ctx.memory.WriteBytes(out_va + done, tmp.data(), got);
+                                ctx.memory.WriteBytes(out_va + done, tmp_ptr, got);
                                 done += got;
                             }
                             if (got < chunk) {

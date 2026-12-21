@@ -49,9 +49,32 @@ constexpr std::array<u8, 10> kRcon = {
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
 };
 
-inline u8 XTime(u8 x) {
+constexpr u8 XTime(u8 x) {
     return static_cast<u8>((x << 1) ^ ((x & 0x80) ? 0x1b : 0x00));
 }
+
+struct AesEncTables {
+    std::array<u32, 256> te0{};
+    std::array<u32, 256> te1{};
+    std::array<u32, 256> te2{};
+    std::array<u32, 256> te3{};
+};
+
+constexpr AesEncTables MakeAesEncTables() {
+    AesEncTables t{};
+    for (int i = 0; i < 256; ++i) {
+        const u32 s = kSbox[static_cast<std::size_t>(i)];
+        const u32 s2 = XTime(static_cast<u8>(s));
+        const u32 s3 = s2 ^ s;
+        t.te0[static_cast<std::size_t>(i)] = (s2 << 24) | (s << 16) | (s << 8) | s3;
+        t.te1[static_cast<std::size_t>(i)] = (s3 << 24) | (s2 << 16) | (s << 8) | s;
+        t.te2[static_cast<std::size_t>(i)] = (s << 24) | (s3 << 16) | (s2 << 8) | s;
+        t.te3[static_cast<std::size_t>(i)] = (s << 24) | (s << 16) | (s3 << 8) | s2;
+    }
+    return t;
+}
+
+constexpr AesEncTables kAesTe = MakeAesEncTables();
 
 inline u8 GfMul(u8 a, u8 b) {
     u8 p = 0;
@@ -164,37 +187,60 @@ void Aes128::SetKey(const Key128& key) {
 }
 
 void Aes128::EncryptBlock(const u8 in[16], u8 out[16]) const {
-    u8 s[16];
-    std::memcpy(s, in, 16);
-    AddRoundKey(s, enc_rk_.data());
+    const u32* rk = enc_rk_.data();
+    u32 s0 = LoadBE32(in + 0) ^ rk[0];
+    u32 s1 = LoadBE32(in + 4) ^ rk[1];
+    u32 s2 = LoadBE32(in + 8) ^ rk[2];
+    u32 s3 = LoadBE32(in + 12) ^ rk[3];
 
-    for (int r = 1; r <= 10; ++r) {
-        // SubBytes
-        for (int i = 0; i < 16; ++i) s[i] = kSbox[s[i]];
+    const auto& te0 = kAesTe.te0;
+    const auto& te1 = kAesTe.te1;
+    const auto& te2 = kAesTe.te2;
+    const auto& te3 = kAesTe.te3;
 
-        // ShiftRows (column-major state)
-        u8 t;
-        t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
-        t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
-        t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    u32 t0, t1, t2, t3;
+    for (int r = 1; r <= 7; r += 2) {
+        const u32* k1 = rk + r * 4;
+        t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFFu] ^ te2[(s2 >> 8) & 0xFFu] ^ te3[s3 & 0xFFu] ^ k1[0];
+        t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFFu] ^ te2[(s3 >> 8) & 0xFFu] ^ te3[s0 & 0xFFu] ^ k1[1];
+        t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFFu] ^ te2[(s0 >> 8) & 0xFFu] ^ te3[s1 & 0xFFu] ^ k1[2];
+        t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xFFu] ^ te2[(s1 >> 8) & 0xFFu] ^ te3[s2 & 0xFFu] ^ k1[3];
 
-        // MixColumns (except final round)
-        if (r < 10) {
-            for (int c = 0; c < 4; ++c) {
-                u8* col = s + c * 4;
-                u8 a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
-                u8 xo = static_cast<u8>(a0 ^ a1 ^ a2 ^ a3);
-                col[0] ^= xo ^ XTime(static_cast<u8>(a0 ^ a1));
-                col[1] ^= xo ^ XTime(static_cast<u8>(a1 ^ a2));
-                col[2] ^= xo ^ XTime(static_cast<u8>(a2 ^ a3));
-                col[3] ^= xo ^ XTime(static_cast<u8>(a3 ^ a0));
-            }
-        }
-
-        AddRoundKey(s, enc_rk_.data() + r * 4);
+        const u32* k2 = k1 + 4;
+        s0 = te0[t0 >> 24] ^ te1[(t1 >> 16) & 0xFFu] ^ te2[(t2 >> 8) & 0xFFu] ^ te3[t3 & 0xFFu] ^ k2[0];
+        s1 = te0[t1 >> 24] ^ te1[(t2 >> 16) & 0xFFu] ^ te2[(t3 >> 8) & 0xFFu] ^ te3[t0 & 0xFFu] ^ k2[1];
+        s2 = te0[t2 >> 24] ^ te1[(t3 >> 16) & 0xFFu] ^ te2[(t0 >> 8) & 0xFFu] ^ te3[t1 & 0xFFu] ^ k2[2];
+        s3 = te0[t3 >> 24] ^ te1[(t0 >> 16) & 0xFFu] ^ te2[(t1 >> 8) & 0xFFu] ^ te3[t2 & 0xFFu] ^ k2[3];
     }
 
-    std::memcpy(out, s, 16);
+    // Round 9
+    t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFFu] ^ te2[(s2 >> 8) & 0xFFu] ^ te3[s3 & 0xFFu] ^ rk[36];
+    t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFFu] ^ te2[(s3 >> 8) & 0xFFu] ^ te3[s0 & 0xFFu] ^ rk[37];
+    t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFFu] ^ te2[(s0 >> 8) & 0xFFu] ^ te3[s1 & 0xFFu] ^ rk[38];
+    t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xFFu] ^ te2[(s1 >> 8) & 0xFFu] ^ te3[s2 & 0xFFu] ^ rk[39];
+
+    // Round 10 (SubBytes + ShiftRows + AddRoundKey, no MixColumns)
+    s0 = (static_cast<u32>(kSbox[t0 >> 24]) << 24) |
+         (static_cast<u32>(kSbox[(t1 >> 16) & 0xFFu]) << 16) |
+         (static_cast<u32>(kSbox[(t2 >> 8) & 0xFFu]) << 8) |
+         static_cast<u32>(kSbox[t3 & 0xFFu]);
+    s1 = (static_cast<u32>(kSbox[t1 >> 24]) << 24) |
+         (static_cast<u32>(kSbox[(t2 >> 16) & 0xFFu]) << 16) |
+         (static_cast<u32>(kSbox[(t3 >> 8) & 0xFFu]) << 8) |
+         static_cast<u32>(kSbox[t0 & 0xFFu]);
+    s2 = (static_cast<u32>(kSbox[t2 >> 24]) << 24) |
+         (static_cast<u32>(kSbox[(t3 >> 16) & 0xFFu]) << 16) |
+         (static_cast<u32>(kSbox[(t0 >> 8) & 0xFFu]) << 8) |
+         static_cast<u32>(kSbox[t1 & 0xFFu]);
+    s3 = (static_cast<u32>(kSbox[t3 >> 24]) << 24) |
+         (static_cast<u32>(kSbox[(t0 >> 16) & 0xFFu]) << 16) |
+         (static_cast<u32>(kSbox[(t1 >> 8) & 0xFFu]) << 8) |
+         static_cast<u32>(kSbox[t2 & 0xFFu]);
+
+    StoreBE32(out + 0, s0 ^ rk[40]);
+    StoreBE32(out + 4, s1 ^ rk[41]);
+    StoreBE32(out + 8, s2 ^ rk[42]);
+    StoreBE32(out + 12, s3 ^ rk[43]);
 }
 
 void Aes128::DecryptBlock(const u8 in[16], u8 out[16]) const {
@@ -261,10 +307,9 @@ void Aes128CtrCrypt(const Key128& key, const u8 iv[16], const u8* in, u8* out, s
     }
 }
 
-void Aes128CtrCryptSection(const Key128& key, u64 upper_iv, u64 section_file_offset,
-                           const u8* in, u8* out, std::size_t len) {
+void Aes128::CtrCryptSection(u64 upper_iv, u64 section_file_offset,
+                             const u8* in, u8* out, std::size_t len) const {
     if (len == 0) return;
-    Aes128 aes(key);
     u64 block_idx = section_file_offset >> 4;
     std::size_t sub_off = static_cast<std::size_t>(section_file_offset & 0xF);
 
@@ -274,17 +319,45 @@ void Aes128CtrCryptSection(const Key128& key, u64 upper_iv, u64 section_file_off
 
     u8 keystream[16];
     std::size_t pos = 0;
-    while (pos < len) {
-        aes.EncryptBlock(ctr, keystream);
+    if (sub_off != 0) {
+        EncryptBlock(ctr, keystream);
         IncrementBE128(ctr);
-        std::size_t avail = 16 - sub_off;
-        std::size_t chunk = std::min(avail, len - pos);
+        const std::size_t chunk = std::min<std::size_t>(16 - sub_off, len);
         for (std::size_t i = 0; i < chunk; ++i) {
-            out[pos + i] = static_cast<u8>(in[pos + i] ^ keystream[sub_off + i]);
+            out[i] = static_cast<u8>(in[i] ^ keystream[sub_off + i]);
         }
         pos += chunk;
-        sub_off = 0;
     }
+
+    while (pos + 16 <= len) {
+        EncryptBlock(ctr, keystream);
+        IncrementBE128(ctr);
+        u64 a0, a1, k0, k1;
+        std::memcpy(&a0, in + pos, 8);
+        std::memcpy(&a1, in + pos + 8, 8);
+        std::memcpy(&k0, keystream, 8);
+        std::memcpy(&k1, keystream + 8, 8);
+        a0 ^= k0;
+        a1 ^= k1;
+        std::memcpy(out + pos, &a0, 8);
+        std::memcpy(out + pos + 8, &a1, 8);
+        pos += 16;
+    }
+
+    if (pos < len) {
+        EncryptBlock(ctr, keystream);
+        const std::size_t rem = len - pos;
+        for (std::size_t i = 0; i < rem; ++i) {
+            out[pos + i] = static_cast<u8>(in[pos + i] ^ keystream[i]);
+        }
+    }
+}
+
+void Aes128CtrCryptSection(const Key128& key, u64 upper_iv, u64 section_file_offset,
+                           const u8* in, u8* out, std::size_t len) {
+    if (len == 0) return;
+    Aes128 aes(key);
+    aes.CtrCryptSection(upper_iv, section_file_offset, in, out, len);
 }
 
 void Aes128XtsDecrypt(const Key128& data_key, const Key128& tweak_key,
