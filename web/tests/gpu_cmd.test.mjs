@@ -3547,3 +3547,160 @@ fn main() -> @location(0) vec4<f32> {
   );
   exec.destroy();
 });
+
+test('WebGpuExecutor batches disjoint UploadBufferData without splitting render pass and splits on WAR overlap', () => {
+  let renderPassCount = 0;
+  let stagingWrites = 0;
+  const submittedBatches = [];
+
+  const mockDevice = {
+    features: new Set(),
+    limits: { maxStorageBufferBindingSize: 128 * 1024 * 1024, maxVertexBuffers: 16 },
+    addEventListener() {},
+    createBuffer(desc) {
+      return { label: desc.label ?? '', size: desc.size, usage: desc.usage, destroy() {} };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label ?? '',
+        width: desc.size.width,
+        height: desc.size.height,
+        format: desc.format,
+        createView: () => ({}),
+        destroy() {},
+      };
+    },
+    createSampler() {
+      return {};
+    },
+    createShaderModule() {
+      return {};
+    },
+    createRenderPipeline(desc) {
+      return {
+        label: desc.label,
+        getBindGroupLayout: () => ({}),
+      };
+    },
+    createBindGroup() {
+      return {};
+    },
+    createCommandEncoder(desc) {
+      const label = desc?.label ?? '';
+      const ops = [];
+      return {
+        label,
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          ops.push({ op: 'copyB2B', src: src.label, srcOff, dst: dst.label, dstOff, size });
+        },
+        beginRenderPass() {
+          renderPassCount += 1;
+          ops.push({ op: 'beginRenderPass' });
+          return {
+            setViewport() {},
+            setScissorRect() {},
+            setPipeline() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setBindGroup() {},
+            draw() { ops.push({ op: 'draw' }); },
+            drawIndexed() { ops.push({ op: 'drawIndexed' }); },
+            end() { ops.push({ op: 'endRenderPass' }); },
+          };
+        },
+        finish() {
+          return { label, ops };
+        },
+      };
+    },
+    queue: {
+      writeBuffer(buf) {
+        if (buf.label === 'wasmnx-buffer-upload-staging') {
+          stagingWrites += 1;
+        }
+      },
+      writeTexture() {},
+      submit(cmdBufs) {
+        submittedBatches.push(cmdBufs);
+      },
+    },
+  };
+
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+struct Ubo { color: vec4<f32> };
+@group(0) @binding(3) var<uniform> ubo: Ubo;
+@vertex
+fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(ubo.color.x, 0.0, 0.0, 1.0);
+}
+`;
+  const fsWgsl = `
+@fragment
+fn main() -> @location(0) vec4<f32> {
+  return vec4<f32>(0.2, 0.8, 0.4, 1.0);
+}
+`;
+  const ram = new Uint8Array(16384);
+  const b = new GpuCmdStreamBuilder(16384, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 640,
+      height: 360,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .setRenderTargets([10], 0, 640, 360);
+
+  // 10 draws reading 10 disjoint 256-byte UBO slices in pool 1 -> MUST stay in 1 render pass!
+  for (let i = 0; i < 10; i += 1) {
+    const off = BigInt(i * 256);
+    b.uploadBufferData(1, off, 64n, off)
+      .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Vertex, 3, 1, off, 64n)
+      .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+  }
+  const stream1 = b.finish();
+  exec.executeStream(stream1.buffer, ram, stream1.byteOffset, stream1.byteLength);
+
+  assert.equal(renderPassCount, 1, '10 disjoint UploadBufferData draws must not split render pass');
+  assert.equal(stagingWrites, 1, '10 disjoint uploads must coalesce into 1 queue.writeBuffer');
+  assert.equal(submittedBatches.length, 1);
+  assert.equal(submittedBatches[0].length, 2, 'must submit [uploadEncoder, renderEncoder]');
+  assert.equal(submittedBatches[0][0].label, 'wasmnx-upload');
+  assert.equal(submittedBatches[0][0].ops.length, 10);
+
+  // Now verify WAR hazard: overwriting offset 0 after Draw 0 read offset 0 MUST split the pass!
+  renderPassCount = 0;
+  stagingWrites = 0;
+  submittedBatches.length = 0;
+  const b2 = new GpuCmdStreamBuilder(4096, true)
+    .setRenderTargets([10], 0, 640, 360)
+    .uploadBufferData(1, 0n, 64n, 0n)
+    .bindBuffer(GpuCmdOp.BindUniformBuffer, GpuShaderStage.Vertex, 3, 1, 0n, 64n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    .uploadBufferData(1, 0n, 64n, 256n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+  const stream2 = b2.finish();
+  exec.executeStream(stream2.buffer, ram, stream2.byteOffset, stream2.byteLength);
+
+  assert.equal(renderPassCount, 2, 'overlapping WAR upload must split render pass for exact ordering');
+  assert.equal(stagingWrites, 1, 'both uploads still coalesce into 1 staging writeBuffer');
+  exec.destroy();
+});

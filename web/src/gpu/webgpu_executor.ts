@@ -1190,8 +1190,13 @@ export class WebGpuExecutor implements GpuExecutor {
   #uniformStagingCapacity = 0;
   #uniformStagingCursor = 0;
   #bufferUploadStaging: GPUBuffer | null = null;
+  #bufferUploadStagingCpu: Uint8Array<ArrayBuffer> | null = null;
   #bufferUploadStagingCapacity = 0;
   #bufferUploadStagingCursor = 0;
+  #deferredUploadCopies: Array<{ stageOff: number; dstBuf: GPUBuffer; dstOff: number; len: number }> = [];
+  #activeEncoderUsesStaging = false;
+  #encoderTouchedPools = new Map<number, Array<{ start: number; end: number }>>();
+  #supportsDepthClipControl = false;
   #copyBufferScratch: GPUBuffer | null = null;
   #copyBufferScratchCapacity = 0;
   #rwStorageScratch = new Map<number, { buffer: GPUBuffer; capacity: number }>();
@@ -1329,6 +1334,7 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#supportsRg11b10ufloatRenderable = adapter.features.has(
       'rg11b10ufloat-renderable' as GPUFeatureName,
     );
+    this.#supportsDepthClipControl = adapter.features.has('depth-clip-control');
 
     const requiredFeatures: GPUFeatureName[] = [];
     if (this.#supportsBc) {
@@ -1348,6 +1354,9 @@ export class WebGpuExecutor implements GpuExecutor {
     }
     if (this.#supportsRg11b10ufloatRenderable) {
       requiredFeatures.push('rg11b10ufloat-renderable' as GPUFeatureName);
+    }
+    if (this.#supportsDepthClipControl) {
+      requiredFeatures.push('depth-clip-control');
     }
 
     const device = await adapter.requestDevice({
@@ -1478,8 +1487,12 @@ export class WebGpuExecutor implements GpuExecutor {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    this.#bufferUploadStagingCapacity = 8 * 1024 * 1024;
+    this.#bufferUploadStagingCapacity = 16 * 1024 * 1024;
     this.#bufferUploadStagingCursor = 0;
+    this.#bufferUploadStagingCpu = new Uint8Array(this.#bufferUploadStagingCapacity);
+    this.#deferredUploadCopies = [];
+    this.#activeEncoderUsesStaging = false;
+    this.#encoderTouchedPools.clear();
     this.#bufferUploadStaging = device.createBuffer({
       label: 'wasmnx-buffer-upload-staging',
       size: this.#bufferUploadStagingCapacity,
@@ -2017,6 +2030,9 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#blitWrittenInEncoder = false;
     this.#uniformStagingCursor = 0;
     this.#bufferUploadStagingCursor = 0;
+    this.#deferredUploadCopies.length = 0;
+    this.#activeEncoderUsesStaging = false;
+    this.#encoderTouchedPools.clear();
     this.#currentGuestRam = guestRam;
     this.#streamSeq += 1;
 
@@ -2026,16 +2042,15 @@ export class WebGpuExecutor implements GpuExecutor {
       }
       this.#flushPendingClears(device);
       this.#endActiveRenderPass();
-      if (this.#encoderHasCommands) {
-        this.#submitCommandBuffer(device, this.#activeEncoder.finish());
-      } else {
-        this.#activeEncoder.finish();
-        this.#flushDeferredDestroys();
-      }
+      this.#submitPendingWork(device);
     } finally {
       this.#activePass = null;
       this.#activeEncoder = null;
       this.#encoderHasCommands = false;
+      this.#deferredUploadCopies.length = 0;
+      this.#activeEncoderUsesStaging = false;
+      this.#bufferUploadStagingCursor = 0;
+      this.#encoderTouchedPools.clear();
       this.#currentGuestRam = null;
       this.#flushDeferredDestroys();
     }
@@ -2102,6 +2117,7 @@ export class WebGpuExecutor implements GpuExecutor {
             this.#deferredDestroyBuffers.push(entry.buffer);
           }
           this.#pools.delete(poolId);
+          this.#encoderTouchedPools.delete(poolId);
           this.#bindGroupCache.clear();
         }
         return;
@@ -2132,33 +2148,51 @@ export class WebGpuExecutor implements GpuExecutor {
         const writeUpload = (srcOff: number, roundedLen: number, paddedCopyBytes = -1): void => {
           const enc = this.#activeEncoder;
           const staging = this.#bufferUploadStaging;
-          // Mid-encoder upload: stage into a disjoint slice of #bufferUploadStaging and
-          // encode copyBufferToBuffer so we avoid flushing/submitting the GPU encoder per draw!
+          const stagingCpu = this.#bufferUploadStagingCpu;
+          // Batch uploads into #bufferUploadStagingCpu (flushed in one queue.writeBuffer on submit).
+          // Disjoint uploads record into #deferredUploadCopies (submitted BEFORE #activeEncoder)
+          // so active render passes are NOT split on every draw; overlapping WAR/WAW uploads
+          // split the active render pass and copy in-order on #activeEncoder.
           if (
-            this.#encoderHasCommands &&
             enc &&
             typeof enc.copyBufferToBuffer === 'function' &&
             staging &&
+            stagingCpu &&
             roundedLen <= this.#bufferUploadStagingCapacity
           ) {
             if (this.#bufferUploadStagingCursor + roundedLen > this.#bufferUploadStagingCapacity) {
               this.#flushEncoderBeforeQueueWrite(device);
-              this.#bufferUploadStagingCursor = 0;
             }
             const curEnc = this.#activeEncoder;
-            if (this.#encoderHasCommands && curEnc) {
-              this.#endActiveRenderPass();
+            if (curEnc) {
               const stageOff = this.#bufferUploadStagingCursor;
-              this.#bufferUploadStagingCursor += alignUp4(roundedLen);
+              const alignedLen = alignUp4(roundedLen);
+              this.#bufferUploadStagingCursor += alignedLen;
               if (paddedCopyBytes >= 0) {
-                const padded = new Uint8Array(roundedLen);
-                padded.set(guestRam.subarray(srcOff, srcOff + paddedCopyBytes), 0);
-                device.queue.writeBuffer(staging, stageOff, padded, 0, roundedLen);
+                stagingCpu.set(guestRam.subarray(srcOff, srcOff + paddedCopyBytes), stageOff);
+                if (roundedLen > paddedCopyBytes) {
+                  stagingCpu.fill(0, stageOff + paddedCopyBytes, stageOff + roundedLen);
+                }
               } else {
-                this.#writeBufferFromGuestRam(device, staging, stageOff, guestRam, srcOff, roundedLen);
+                stagingCpu.set(guestRam.subarray(srcOff, srcOff + roundedLen), stageOff);
               }
+              const hasHazard =
+                this.#encoderHasCommands &&
+                this.#overlapsPoolRangeTouched(poolId, alignedPoolOff, alignedPoolOff + roundedLen);
+              if (!hasHazard) {
+                this.#deferredUploadCopies.push({
+                  stageOff,
+                  dstBuf: buffer,
+                  dstOff: alignedPoolOff,
+                  len: roundedLen,
+                });
+                return;
+              }
+              this.#endActiveRenderPass();
               curEnc.copyBufferToBuffer(staging, stageOff, buffer, alignedPoolOff, roundedLen);
               this.#encoderHasCommands = true;
+              this.#activeEncoderUsesStaging = true;
+              this.#markPoolRangeTouched(poolId, alignedPoolOff, alignedPoolOff + roundedLen);
               return;
             }
           }
@@ -3165,11 +3199,15 @@ export class WebGpuExecutor implements GpuExecutor {
                   this.#activeEncoder.copyBufferToBuffer(srcBuf, srcOff, scratch, 0, size);
                   this.#activeEncoder.copyBufferToBuffer(scratch, 0, dstBuf, dstOff, size);
                   this.#encoderHasCommands = true;
+                  this.#markPoolRangeTouched(srcPool.id, srcOff, srcOff + size);
+                  this.#markPoolRangeTouched(dstPool.id, dstOff, dstOff + size);
                 }
               }
             } else {
               this.#activeEncoder.copyBufferToBuffer(srcBuf, srcOff, dstBuf, dstOff, size);
               this.#encoderHasCommands = true;
+              this.#markPoolRangeTouched(srcPool.id, srcOff, srcOff + size);
+              this.#markPoolRangeTouched(dstPool.id, dstOff, dstOff + size);
             }
           }
         }
@@ -3409,6 +3447,7 @@ export class WebGpuExecutor implements GpuExecutor {
           { width: w, height: h, depthOrArrayLayers: d },
         );
         this.#encoderHasCommands = true;
+        this.#markPoolRangeTouched(srcPool.id, srcOff, srcPool.allocatedSize);
         this.#recordMipPopulated(dstTex, mip);
         return;
       }
@@ -3758,8 +3797,50 @@ export class WebGpuExecutor implements GpuExecutor {
     }
   }
 
-  #submitCommandBuffer(device: GPUDevice, cmdBuf: GPUCommandBuffer): void {
-    device.queue.submit([cmdBuf]);
+  #markPoolRangeTouched(poolId: number, start: number, end: number): void {
+    if (end <= start) return;
+    let list = this.#encoderTouchedPools.get(poolId);
+    if (!list) {
+      this.#encoderTouchedPools.set(poolId, [{ start, end }]);
+      return;
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      const r = list[i];
+      if (start <= r.end && r.start <= end) {
+        if (start < r.start) r.start = start;
+        if (end > r.end) r.end = end;
+        return;
+      }
+    }
+    if (list.length < 64) {
+      list.push({ start, end });
+    } else {
+      let lo = start;
+      let hi = end;
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].start < lo) lo = list[i].start;
+        if (list[i].end > hi) hi = list[i].end;
+      }
+      list.length = 1;
+      list[0].start = lo;
+      list[0].end = hi;
+    }
+  }
+
+  #overlapsPoolRangeTouched(poolId: number, start: number, end: number): boolean {
+    const list = this.#encoderTouchedPools.get(poolId);
+    if (!list) return false;
+    for (let i = 0; i < list.length; i += 1) {
+      const r = list[i];
+      if (start < r.end && r.start < end) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #submitCommandBuffers(device: GPUDevice, cmdBufs: GPUCommandBuffer[]): void {
+    device.queue.submit(cmdBufs);
     this.#flushDeferredDestroys();
     if (typeof device.queue.onSubmittedWorkDone === 'function') {
       this.#inFlightSubmits += 1;
@@ -3774,14 +3855,60 @@ export class WebGpuExecutor implements GpuExecutor {
     }
   }
 
+  #submitCommandBuffer(device: GPUDevice, cmdBuf: GPUCommandBuffer): void {
+    this.#submitCommandBuffers(device, [cmdBuf]);
+  }
+
+  #submitPendingWork(device: GPUDevice): void {
+    const hasDeferred = this.#deferredUploadCopies.length > 0;
+    const hasStagingBytes =
+      this.#bufferUploadStagingCursor > 0 && (hasDeferred || this.#activeEncoderUsesStaging);
+    if (hasStagingBytes && this.#bufferUploadStaging && this.#bufferUploadStagingCpu) {
+      const len = this.#bufferUploadStagingCursor;
+      device.queue.writeBuffer(
+        this.#bufferUploadStaging,
+        0,
+        this.#bufferUploadStagingCpu.subarray(0, len),
+        0,
+        len,
+      );
+    }
+    const cmdBufs: GPUCommandBuffer[] = [];
+    if (hasDeferred && this.#bufferUploadStaging) {
+      const uploadEnc = device.createCommandEncoder({ label: 'wasmnx-upload' });
+      for (let i = 0; i < this.#deferredUploadCopies.length; i += 1) {
+        const c = this.#deferredUploadCopies[i];
+        uploadEnc.copyBufferToBuffer(this.#bufferUploadStaging, c.stageOff, c.dstBuf, c.dstOff, c.len);
+      }
+      cmdBufs.push(uploadEnc.finish());
+    }
+    if (this.#activeEncoder) {
+      const finished = this.#activeEncoder.finish();
+      if (this.#encoderHasCommands) {
+        cmdBufs.push(finished);
+      }
+    }
+    this.#deferredUploadCopies.length = 0;
+    this.#activeEncoderUsesStaging = false;
+    this.#bufferUploadStagingCursor = 0;
+    this.#encoderTouchedPools.clear();
+    if (cmdBufs.length > 0) {
+      this.#submitCommandBuffers(device, cmdBufs);
+    } else {
+      this.#flushDeferredDestroys();
+    }
+  }
+
   #flushEncoderBeforeQueueWrite(device: GPUDevice): void {
     this.#endActiveRenderPass();
-    if (this.#activeEncoder && this.#encoderHasCommands) {
-      this.#submitCommandBuffer(device, this.#activeEncoder.finish());
+    if (
+      this.#activeEncoder &&
+      (this.#encoderHasCommands || this.#deferredUploadCopies.length > 0)
+    ) {
+      this.#submitPendingWork(device);
       this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-stream' });
       this.#encoderHasCommands = false;
       this.#blitWrittenInEncoder = false;
-      this.#bufferUploadStagingCursor = 0;
     }
   }
 
@@ -4755,6 +4882,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           MAX_UNIFORM_BINDING_BYTES,
           Math.max(alignUp16(rawSize), minBytes),
         );
+        this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
 
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           readOnlyBuffers.add(poolBuf);
@@ -4809,6 +4937,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           this.#maxStorageBufferBindingSize,
           Math.max(alignUp4(rawSize), minBytes),
         );
+        this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
 
         if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           readOnlyBuffers.add(poolBuf);
@@ -4868,6 +4997,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         this.#maxStorageBufferBindingSize,
         Math.max(alignUp4(rawSize), minBytes),
       );
+      this.#markPoolRangeTouched(binding.poolId, binding.offset, binding.offset + Math.max(rawSize, desiredSize));
       const canBindDirect =
         (binding.offset & 255) === 0 && desiredSize <= avail && !readOnlyBuffers.has(poolBuf);
 
@@ -5145,6 +5275,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         const avail = pool.allocatedSize - alignedOffset;
         const size = binding.size > 0 ? Math.min(binding.size, avail) : avail;
         pass.setVertexBuffer(gpuSlot, poolBuf, alignedOffset, size);
+        this.#markPoolRangeTouched(binding.poolId, alignedOffset, alignedOffset + size);
       } else if (this.#dummyUniformBuffer) {
         pass.setVertexBuffer(gpuSlot, this.#dummyUniformBuffer, 0, DUMMY_UNIFORM_BYTES);
       }
@@ -5261,6 +5392,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     this.#bindPreparedResources(device, pass, rp.pipeline, rp.key, prepared);
 
     pass.setIndexBuffer(poolBuf, effectiveType, totalOffset, pool.allocatedSize - totalOffset);
+    const idxTouchBytes = Math.min(
+      pool.allocatedSize - totalOffset,
+      Math.max(this.#indexBuffer.size, count * indexAlign),
+    );
+    this.#markPoolRangeTouched(this.#indexBuffer.poolId, totalOffset, totalOffset + idxTouchBytes);
     pass.drawIndexed(
       count,
       instanceCount,
@@ -6065,8 +6201,12 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     this.#uniformStagingCapacity = 0;
     this.#uniformStagingCursor = 0;
     this.#bufferUploadStaging = null;
+    this.#bufferUploadStagingCpu = null;
     this.#bufferUploadStagingCapacity = 0;
     this.#bufferUploadStagingCursor = 0;
+    this.#deferredUploadCopies.length = 0;
+    this.#activeEncoderUsesStaging = false;
+    this.#encoderTouchedPools.clear();
     this.#copyBufferScratch = null;
     this.#copyBufferScratchCapacity = 0;
     this.#blitUniformBuffer = null;

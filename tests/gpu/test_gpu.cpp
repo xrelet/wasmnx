@@ -1567,7 +1567,31 @@ void TestNvnCommandListReclamation() {
     // Ring recycling must keep live lists tiny (2 frame slices + 1 static secondary list)
     EXPECT_TRUE(rt.RecordedCommandListCount() <= 4);
     EXPECT_TRUE(rt.RecordedCommandListBytes() < 256ULL * 1024);
-    std::cout << "  After 5,000 frames: live lists=" << rt.RecordedCommandListCount()
+
+    // Explicit DeviceFinalizeCommandHandle must reclaim static list in O(1)
+    const u64 before_fin = rt.RecordedCommandListCount();
+    rt.DeviceFinalizeCommandHandle(static_handle);
+    EXPECT_EQ(rt.RecordedCommandListCount(), before_fin - 1);
+
+    // Verify >4096 (e.g. 8000) simultaneously live static command lists survive without premature eviction
+    std::vector<u64> many_handles;
+    many_handles.reserve(8000);
+    for (u32 i = 0; i < 8000; ++i) {
+        const u64 cmd_off = 0x10000ULL + static_cast<u64>(i) * 8ULL;
+        const VAddr ctrl_va = kRamBase + 0x200000ULL + static_cast<u64>(i) * 8ULL;
+        rt.CommandBufferAddCommandMemory(mem, static_cb, pool, cmd_off, 8);
+        rt.CommandBufferAddControlMemory(mem, static_cb, ctrl_va, 8);
+        rt.CommandBufferBeginRecording(mem, static_cb);
+        rt.CommandBufferBarrier(mem, static_cb, 1);
+        many_handles.push_back(rt.CommandBufferEndRecording(mem, static_cb));
+    }
+    EXPECT_TRUE(rt.RecordedCommandListCount() >= 8000);
+    for (u64 h : many_handles) {
+        rt.DeviceFinalizeCommandHandle(h);
+    }
+    EXPECT_TRUE(rt.RecordedCommandListCount() <= 4);
+    std::cout << "  After 5,000 frames + 8,000 static list roundtrip: live lists="
+              << rt.RecordedCommandListCount()
               << ", bytes=" << rt.RecordedCommandListBytes() << " (zero leak).\n";
 }
 

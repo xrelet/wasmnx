@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -87,6 +88,24 @@ struct NvnCommandList {
     u64 ctrl_end = 0;
     u64 last_used_seq = 0;
     u64 approx_bytes = 0;
+    std::multimap<u64, u64>::iterator cmd_idx_it{};
+    bool has_cmd_idx = false;
+    std::multimap<u64, u64>::iterator ctrl_idx_it{};
+    bool has_ctrl_idx = false;
+};
+
+struct NvnSliceKey {
+    u64 offset = 0;
+    u64 size = 0;
+    bool operator==(const NvnSliceKey& o) const { return offset == o.offset && size == o.size; }
+};
+
+struct NvnSliceKeyHash {
+    std::size_t operator()(const NvnSliceKey& k) const noexcept {
+        std::size_t h = std::hash<u64>{}(k.offset);
+        h ^= std::hash<u64>{}(k.size) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
 };
 
 struct NvnPoolInfo {
@@ -101,10 +120,32 @@ struct NvnPoolInfo {
     bool is_shared_buffer = false;
     bool cpu_mapped = false;
     bool phys_contiguous = false;
+    bool in_dirty_list = false;
+    u64 cpu_flush_epoch = 0;
     struct DirtyRange { u64 offset; u64 size; };
+    struct UploadedSliceState {
+        u64 submit_seq = 0;
+        u64 content_hash = 0;
+        u64 flush_epoch = 0;
+    };
     std::vector<DirtyRange> dirty_ranges;
     std::vector<DirtyRange> gpu_written_ranges;
     std::unordered_set<u64> uploaded_initial_slices;
+    std::unordered_map<NvnSliceKey, UploadedSliceState, NvnSliceKeyHash> uploaded_cpu_slices;
+
+    void InvalidateCpuSlices(u64 offset, u64 len) {
+        if (uploaded_cpu_slices.empty() || len == 0) return;
+        const u64 end = offset + len;
+        for (auto it = uploaded_cpu_slices.begin(); it != uploaded_cpu_slices.end();) {
+            const u64 s_start = it->first.offset;
+            const u64 s_end = s_start + it->first.size;
+            if (s_start < end && offset < s_end) {
+                it = uploaded_cpu_slices.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     bool OverlapsGpuWritten(u64 offset, u64 len) const {
         const u64 end = offset + len;
@@ -161,10 +202,12 @@ struct NvnTextureInfo {
     u32 layer_size = 0;
     bool is_pitch = false;
     bool dirty_upload = false;
+    bool in_dirty_list = false;
     bool initial_pool_upload = false;
     bool dirty_from_uncached_bind = false;
     bool uploaded_once = false;
     u64 last_upload_hash = 0;
+    u64 last_uncached_check_seq = 0;
     u8 swizzle[4] = {2, 3, 4, 5};
     bool host_video_owned = false;
     bool gpu_rendered = false;
@@ -357,6 +400,7 @@ public:
     u64  DeviceGetSeparateSamplerHandle(i32 samp_id);
     u64  DeviceGetCurrentTimestampInNanoseconds();
     i32  DeviceRegisterFastClear();
+    void DeviceFinalizeCommandHandle(u64 handle);
 
     // ---- MemoryPool ----
     void MemoryPoolBuilderSetDevice(const GuestMemCallbacks& mem, VAddr builder, VAddr device);
@@ -685,6 +729,10 @@ private:
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
     void EmitCreateTextureForInfo(const NvnTextureInfo& info);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
+    void MarkPoolDirty(NvnPoolInfo& pool);
+    void MarkTextureDirty(NvnTextureInfo& tex);
+    void RegisterTextureInPoolIndex(u32 pool_id, u32 tex_id);
+    void UnregisterTextureFromPoolIndex(u32 pool_id, u32 tex_id);
     PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset,
                                    bool force_snapshot = false);
     void EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const ResolvedBuffer& res,
@@ -699,21 +747,51 @@ private:
     std::vector<std::vector<u8>> overflow_staging_pending_;
     std::vector<std::vector<u8>> overflow_staging_drained_;
     size_t overflow_slab_cursor_ = 0;
+    std::vector<u8> slice_scratch_;
+    u64 submit_seq_ = 1;
 public:
     u64 RecordedCommandListCount() const { return recorded_lists_.size(); }
     u64 RecordedCommandListBytes() const { return recorded_lists_bytes_; }
 
 private:
+    void EraseRecordedList(u64 handle);
     void ReclaimRecordedListsForCommandRange(u32 pool_id, u64 start, u64 end);
     void ReclaimRecordedListsForControlRange(u64 start, u64 end);
     void ReclaimRecordedListsForPool(u32 pool_id);
     void EnforceRecordedListsBudget();
     static u64 EstimateCommandListBytes(const NvnCommandList& list);
 
-    static constexpr std::size_t kMaxRecordedLists = 4096;
-    static constexpr u64 kMaxRecordedListBytes = 64ULL * 1024 * 1024;
+    static constexpr std::size_t kMaxRecordedLists = 65536;
+    static constexpr u64 kMaxRecordedListBytes = 256ULL * 1024 * 1024;
     u64 recorded_list_lru_seq_ = 1;
     u64 recorded_lists_bytes_ = 0;
+
+    struct PoolCmdIndex {
+        std::multimap<u64, u64> by_start;
+        u64 max_span = 0;
+    };
+    std::unordered_map<u32, PoolCmdIndex> cmd_lists_by_pool_;
+    std::multimap<u64, u64> ctrl_lists_by_start_;
+    u64 max_ctrl_span_ = 0;
+
+    struct PoolGpuRange {
+        u64 gpu_start = 0;
+        u64 gpu_end = 0;
+        VAddr cpu_va = 0;
+        PAddr ram_offset = 0;
+        u32 pool_id = 0;
+        bool cpu_accessible = false;
+    };
+    void RebuildPoolGpuRangesIfDirty() const;
+    mutable std::vector<PoolGpuRange> pool_ranges_;
+    mutable bool pool_ranges_dirty_ = true;
+    mutable std::array<PoolGpuRange, 8> pool_mru_{};
+    mutable u32 pool_mru_count_ = 0;
+    mutable u32 pool_mru_next_ = 0;
+
+    std::vector<u32> dirty_pool_ids_;
+    std::vector<u32> dirty_tex_ids_;
+    std::unordered_map<u32, std::vector<u32>> textures_by_pool_;
 
     std::array<i32, 105> device_info_ = kNvnDeviceInfoValues;
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft

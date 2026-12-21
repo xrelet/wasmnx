@@ -163,7 +163,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnDeviceSetDebugLabel");
     NVN_NOOP("nvnDeviceInstallDebugCallback");
     NVN_NOOP("nvnDeviceSetIntermediateShaderCache");
-    NVN_NOOP("nvnDeviceFinalizeCommandHandle");
+    NVN_CUSTOM("nvnDeviceFinalizeCommandHandle", { (void)mem; d.runtime_.DeviceFinalizeCommandHandle(ctx.x[1]); });
     NVN_RET0("nvnDeviceIsExternalDebuggerAttached");
     NVN_RET0("nvnDeviceGenerateDebugDomainId");
     NVN_FN("nvnDeviceGetInteger", DeviceGetInteger);
