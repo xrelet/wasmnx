@@ -19,6 +19,7 @@ import {
   type SwitchLanguageCode,
   type ThemeModeSetting,
 } from '../runtime/system_settings';
+import { isSystemSaveTitleId } from '../runtime/save_store';
 import { getSystemTitleInfo } from '../runtime/system_titles';
 import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
 import { formatByteSize } from './BootOverlay';
@@ -253,7 +254,9 @@ export function ConsoleWorkspace({
     telemetry;
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [showSystemSaves, setShowSystemSaves] = useState<boolean>(false);
   const [newUserName, setNewUserName] = useState<string>('');
+  const [accountNameDrafts, setAccountNameDrafts] = useState<Record<string, string>>({});
   const [avatarNotice, setAvatarNotice] = useState<SaveFeedbackNotice | null>(null);
   const avatarUploadUidRef = useRef<string | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -335,6 +338,17 @@ export function ConsoleWorkspace({
   const isMounted = Boolean(library.mountedFolderName);
   const pressedButtons = formatPressedButtons(hid.buttons);
   const needsSetup = !vault.keysPersisted || !vault.firmwarePersisted;
+
+  const { visibleSaves, systemSaveCount } = useMemo(() => {
+    let sysCount = 0;
+    for (const s of saves) {
+      if (isSystemSaveTitleId(s.titleId)) sysCount += 1;
+    }
+    const list = showSystemSaves
+      ? saves
+      : saves.filter((s) => !isSystemSaveTitleId(s.titleId));
+    return { visibleSaves: list, systemSaveCount: sysCount };
+  }, [saves, showSystemSaves]);
 
   const insertedCount = library.titles.filter((t) => t.status === 'inserted').length;
   const ejectedCount = library.titles.length - insertedCount;
@@ -947,15 +961,33 @@ export function ConsoleWorkspace({
                               class="user-name-input"
                               aria-label={`Nickname for ${acc.nickname}`}
                               maxLength={32}
-                              value={acc.nickname}
+                              value={accountNameDrafts[acc.uid] ?? acc.nickname}
+                              onInput={(event) => {
+                                const val = (event.currentTarget as HTMLInputElement).value;
+                                setAccountNameDrafts((prev) => ({ ...prev, [acc.uid]: val }));
+                              }}
                               onBlur={(event) => {
                                 const val = (event.currentTarget as HTMLInputElement).value.trim();
+                                setAccountNameDrafts((prev) => {
+                                  if (!(acc.uid in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[acc.uid];
+                                  return next;
+                                });
                                 if (val && val !== acc.nickname) {
                                   onUpdateAccount(acc.uid, { nickname: val });
                                 }
                               }}
                               onKeyDown={(event) => {
                                 if (event.key === 'Enter') {
+                                  (event.currentTarget as HTMLInputElement).blur();
+                                } else if (event.key === 'Escape') {
+                                  setAccountNameDrafts((prev) => {
+                                    if (!(acc.uid in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[acc.uid];
+                                    return next;
+                                  });
                                   (event.currentTarget as HTMLInputElement).blur();
                                 }
                               }}
@@ -1263,9 +1295,11 @@ export function ConsoleWorkspace({
                 <div>
                   <h1 class="sys-page-heading">Save Data</h1>
                   <p class="sys-meta">
-                    {saves.length > 0
-                      ? `${saves.length} title${saves.length === 1 ? '' : 's'} saved · JKSV .zip export & import supported`
-                      : 'No save data stored yet · Import JKSV .zip backups or save folders'}
+                    {visibleSaves.length > 0
+                      ? `${visibleSaves.length} save${visibleSaves.length === 1 ? '' : 's'} shown · JKSV .zip export & import supported`
+                      : systemSaveCount > 0
+                        ? `No game saves yet (${systemSaveCount} system save${systemSaveCount === 1 ? '' : 's'} hidden) · JKSV .zip import supported`
+                        : 'No save data stored yet · Import JKSV .zip backups or save folders'}
                   </p>
                 </div>
                 <div class="sys-actions">
@@ -1310,13 +1344,15 @@ export function ConsoleWorkspace({
                 </div>
               )}
 
-              {saves.length === 0 ? (
+              {visibleSaves.length === 0 ? (
                 <div class="sys-empty">
-                  Game save data is stored automatically when titles commit changes, or imported from JKSV .zip backups and save folders.
+                  {systemSaveCount > 0 && !showSystemSaves
+                    ? 'No game save data stored yet. Enable "Show system saves" below to inspect Horizon OS system saves.'
+                    : 'Game save data is stored automatically when titles commit changes, or imported from JKSV .zip backups and save folders.'}
                 </div>
               ) : (
                 <ul class="save-list">
-                  {saves.map((save) => {
+                  {visibleSaves.map((save) => {
                     const titleRec = library.titles.find(
                       (t) => t.titleId.toUpperCase() === save.titleId.toUpperCase(),
                     );
@@ -1410,6 +1446,21 @@ export function ConsoleWorkspace({
                   })}
                 </ul>
               )}
+
+              <div class="save-manager-footer">
+                <label class="save-system-toggle" for="chk-show-system-saves">
+                  <input
+                    type="checkbox"
+                    id="chk-show-system-saves"
+                    checked={showSystemSaves}
+                    onChange={(e) => setShowSystemSaves((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>
+                    Show system saves
+                    {systemSaveCount > 0 ? ` (${systemSaveCount})` : ''}
+                  </span>
+                </label>
+              </div>
             </div>
           )}
 

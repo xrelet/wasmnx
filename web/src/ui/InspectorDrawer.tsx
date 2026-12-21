@@ -14,6 +14,7 @@ import {
   type SwitchLanguageCode,
   type ThemeModeSetting,
 } from '../runtime/system_settings';
+import { isSystemSaveTitleId } from '../runtime/save_store';
 import { getSystemTitleInfo } from '../runtime/system_titles';
 import { formatByteSize } from './BootOverlay';
 import { getTitleMonogram } from './ConsoleWorkspace';
@@ -123,6 +124,7 @@ export function InspectorDrawer({
   onResetSettings,
 }: InspectorDrawerProps) {
   const [logFilter, setLogFilter] = useState<LogFilter>('ALL');
+  const [showSystemSaves, setShowSystemSaves] = useState<boolean>(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'logged'>('idle');
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [nicknameDraft, setNicknameDraft] = useState<string>(
@@ -712,51 +714,78 @@ export function InspectorDrawer({
                     </button>
                   </div>
                 </div>
-                {saves.length === 0 ? (
-                  <div class="vault-card-summary">No saves yet.</div>
-                ) : (
-                  <div class="vgc-list">
-                    {saves.map((entry) => {
-                      const titleRec = library.titles.find(
-                        (t) => t.titleId.toUpperCase() === entry.titleId.toUpperCase(),
-                      );
-                      const sysInfo = getSystemTitleInfo(entry.titleId);
-                      const label = titleRec?.name || sysInfo?.name || entry.titleId;
-                      const profile = entry.accountUid
-                        ? settings.resolved.accounts.find((a) => a.uid === entry.accountUid)
-                        : null;
-                      return (
-                        <div key={entry.storageKey} class="vgc-list-item">
-                          <div class="vgc-item-info">
-                            <div class="vgc-item-title" title={label}>
-                              {profile ? `${label} (${profile.nickname})` : label}
-                            </div>
-                            <div class="vgc-item-meta">
-                              {entry.titleId} · {entry.fileCount} file
-                              {entry.fileCount === 1 ? '' : 's'} · {formatByteSize(entry.totalBytes)}
-                            </div>
-                          </div>
-                          <div class="sys-actions">
-                            <button
-                              type="button"
-                              class="btn-inline"
-                              onClick={() => onExportSave(entry.storageKey)}
-                            >
-                              Export
-                            </button>
-                            <button
-                              type="button"
-                              class="btn-inline"
-                              onClick={() => onDeleteSave(entry.storageKey)}
-                            >
-                              Delete
-                            </button>
-                          </div>
+                {(() => {
+                  const sysCount = saves.filter((e) => isSystemSaveTitleId(e.titleId)).length;
+                  const visible = showSystemSaves
+                    ? saves
+                    : saves.filter((e) => !isSystemSaveTitleId(e.titleId));
+                  return (
+                    <>
+                      {visible.length === 0 ? (
+                        <div class="vault-card-summary">
+                          {sysCount > 0 && !showSystemSaves
+                            ? `No game saves (${sysCount} system hidden).`
+                            : 'No saves yet.'}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      ) : (
+                        <div class="vgc-list">
+                          {visible.map((entry) => {
+                            const titleRec = library.titles.find(
+                              (t) => t.titleId.toUpperCase() === entry.titleId.toUpperCase(),
+                            );
+                            const sysInfo = getSystemTitleInfo(entry.titleId);
+                            const label = titleRec?.name || sysInfo?.name || entry.titleId;
+                            const profile = entry.accountUid
+                              ? settings.resolved.accounts.find((a) => a.uid === entry.accountUid)
+                              : null;
+                            return (
+                              <div key={entry.storageKey} class="vgc-list-item">
+                                <div class="vgc-item-info">
+                                  <div class="vgc-item-title" title={label}>
+                                    {profile ? `${label} (${profile.nickname})` : label}
+                                  </div>
+                                  <div class="vgc-item-meta">
+                                    {entry.titleId} · {entry.fileCount} file
+                                    {entry.fileCount === 1 ? '' : 's'} · {formatByteSize(entry.totalBytes)}
+                                  </div>
+                                </div>
+                                <div class="sys-actions">
+                                  <button
+                                    type="button"
+                                    class="btn-inline"
+                                    onClick={() => onExportSave(entry.storageKey)}
+                                  >
+                                    Export
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn-inline"
+                                    onClick={() => onDeleteSave(entry.storageKey)}
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <label class="save-system-toggle is-compact" for="chk-drawer-show-system-saves">
+                        <input
+                          type="checkbox"
+                          id="chk-drawer-show-system-saves"
+                          checked={showSystemSaves}
+                          onChange={(e) =>
+                            setShowSystemSaves((e.currentTarget as HTMLInputElement).checked)
+                          }
+                        />
+                        <span>
+                          Show system saves{sysCount > 0 ? ` (${sysCount})` : ''}
+                        </span>
+                      </label>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 

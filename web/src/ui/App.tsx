@@ -18,6 +18,7 @@ import {
   type BeforeInstallPromptEvent,
   type StoragePersistenceInfo,
 } from '../runtime/storage_persistence';
+import { TabInstanceLock, type TabLockState } from '../runtime/tab_lock';
 import { BootOverlay } from './BootOverlay';
 import { CompatGate } from './CompatGate';
 import {
@@ -157,6 +158,22 @@ export function App() {
   const [saveImportError, setSaveImportError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const tabLockRef = useRef<TabInstanceLock | null>(null);
+  const [tabLockState, setTabLockState] = useState<TabLockState>('acquiring');
+
+  useEffect(() => {
+    const lock = new TabInstanceLock(() => {
+      host.stopGuestThreads();
+    });
+    tabLockRef.current = lock;
+    const unsub = lock.subscribe((next) => setTabLockState(next));
+    lock.start();
+    return () => {
+      unsub();
+      lock.dispose();
+      tabLockRef.current = null;
+    };
+  }, [host]);
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => host.getTelemetry());
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
@@ -708,27 +725,35 @@ export function App() {
     ? 92
     : Math.min(88, Math.max(8, telemetry.initPercent));
 
+  const isGuestActive = telemetry.runMode === 'guest';
+  const hideWordmark = isGuestActive;
+  const formatGuestTitle = (): string => {
+    const fgName = telemetry.processes.foregroundName?.trim() || 'Running';
+    const fgVer = telemetry.processes.foregroundVersion?.trim() || null;
+    const fgTid = telemetry.processes.foregroundTitleId?.trim() || null;
+    const verPart = fgVer ? (fgVer.startsWith('v') || fgVer.startsWith('V') ? fgVer : `v${fgVer}`) : null;
+    const base = verPart ? `${fgName} ${verPart}` : fgName;
+    return fgTid ? `${base} [${fgTid}]` : base;
+  };
+
   let stateLabel = 'Idle';
   let stateAttr = 'idle';
   if (isInitializing) {
     stateLabel = 'Initializing';
     stateAttr = 'booting';
-  } else if (telemetry.bootProgress.active) {
+  } else if (telemetry.bootProgress.active && !isGuestActive) {
     stateLabel = 'Booting';
     stateAttr = 'booting';
+  } else if (telemetry.paused && isGuestActive) {
+    stateLabel = `Paused · ${formatGuestTitle()}`;
+    stateAttr = 'paused';
   } else if (telemetry.paused && telemetry.runMode !== 'idle') {
     stateLabel = 'Paused';
     stateAttr = 'paused';
-  } else if (telemetry.runMode === 'guest') {
-    const fgName = telemetry.processes.foregroundName;
-    stateLabel = fgName
-      ? `${fgName} · ${telemetry.fps} FPS`
-      : `Running · ${telemetry.fps} FPS`;
+  } else if (isGuestActive) {
+    stateLabel = formatGuestTitle();
     stateAttr = 'running';
-  } else if (telemetry.runMode === 'self-test-loop') {
-    stateLabel = `Self-Test · ${telemetry.fps} FPS`;
-    stateAttr = 'self-test';
-  } else if (telemetry.runMode === 'self-test-static') {
+  } else if (telemetry.runMode === 'self-test-loop' || telemetry.runMode === 'self-test-static') {
     stateLabel = 'Self-Test';
     stateAttr = 'self-test';
   }
@@ -862,9 +887,9 @@ export function App() {
     <div class="shell" id="app-shell" data-theme={uiTheme}>
       <header class="topbar">
         <div class="brand">
-          <img class="brand-logo" src="/icons/icon.svg" alt="" width={22} height={22} />
-          <span class="wordmark">WasmNX</span>
-          <span class="state-readout" id="topbar-state" data-state={stateAttr}>
+          <img class="brand-logo" src="/icons/icon.svg" alt="WasmNX" width={22} height={22} />
+          {!hideWordmark && <span class="wordmark">WasmNX</span>}
+          <span class="state-readout" id="topbar-state" data-state={stateAttr} title={stateLabel}>
             {stateLabel}
           </span>
         </div>
@@ -1458,6 +1483,51 @@ export function App() {
           onContinueDiagnosticsOnly={handleContinueDiagnosticsOnly}
           onCancel={compatAccepted ? () => setCompatGateOpen(false) : undefined}
         />
+      )}
+
+      {(tabLockState === 'conflict' || tabLockState === 'taken-over') && (
+        <div
+          class="sysmodal-backdrop"
+          id="tab-lock-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="tab-lock-title"
+        >
+          <div class="sysmodal" style={{ maxWidth: '460px', height: 'auto' }}>
+            <header class="sysmodal-header">
+              <div class="sysmodal-title" id="tab-lock-title">
+                {tabLockState === 'taken-over'
+                  ? 'Control Moved to Another Tab'
+                  : 'Another WasmNX Tab Is Open'}
+              </div>
+            </header>
+            <div class="sysmodal-body" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <p class="sys-meta" style={{ fontSize: '13.5px', lineHeight: 1.5, margin: 0 }}>
+                {tabLockState === 'taken-over'
+                  ? 'Another browser tab took over the active WasmNX session and this tab was stopped to prevent conflicting save data or cache writes.'
+                  : 'Another browser tab is already running WasmNX. Running two instances simultaneously can corrupt save data, settings, or cached modules.'}
+              </p>
+              <div class="sys-actions" style={{ justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-tab-lock-retry"
+                  onClick={() => void tabLockRef.current?.tryAcquire()}
+                >
+                  Check Again
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  id="btn-tab-lock-takeover"
+                  onClick={() => tabLockRef.current?.requestTakeover()}
+                >
+                  Use This Tab
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

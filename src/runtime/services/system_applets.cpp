@@ -1364,9 +1364,17 @@ public:
                 ctx.resp.Push<u32>(active);
                 return svc_result::kSuccess;
             }
-            case 307:  // GetNpadSystemExtStyle -> u64
-                ctx.resp.Push<u64>(0x3Fu);
+            case 307: {  // GetNpadSystemExtStyle(u32 npad_id) -> u64
+                const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
+                u64 style = 0u;
+                if (npad_id == 0x20u && services_.IsNpadConnected(8u)) {
+                    style = 1ULL << 1;  // NpadStyleHandheld
+                } else if (npad_id < 8u && services_.IsNpadConnected(npad_id)) {
+                    style = 1ULL << 0;  // NpadStyleFullKey
+                }
+                ctx.resp.Push<u64>(style);
                 return svc_result::kSuccess;
+            }
             case 309:  // GetNpadFullKeyGripColor -> u32 left, u32 right
                 ctx.resp.Push<u32>(0xFF2D2D2Du);
                 ctx.resp.Push<u32>(0xFF2D2D2Du);
@@ -1382,11 +1390,11 @@ public:
                 ctx.resp.Push<u8>(footer_ui_for_npad(npad_id));
                 return svc_result::kSuccess;
             }
-            case 315: {  // GetAppletDetailedUiType(u32 npad_id) -> {u32 ui_variant=0, u8 footer} (8B)
+            case 315: {  // GetAppletDetailedUiType(u32 npad_id) -> {u8 ui_variant=0, u8 pad[2], u8 footer} (4B)
                 const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
-                ctx.resp.Push<u32>(0u);
+                ctx.resp.Push<u8>(0u);
+                ctx.resp.PushZero(2);
                 ctx.resp.Push<u8>(footer_ui_for_npad(npad_id));
-                ctx.resp.PushZero(3);
                 return svc_result::kSuccess;
             }
             case 316: {  // GetNpadInterfaceType(u32 npad_id) -> u8 (1=Bluetooth, 3=Rail)

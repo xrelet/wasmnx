@@ -108,10 +108,10 @@ static_assert(offsetof(HidNpadTailMeta, applet_footer_ui_attributes) == 0x20);
 static_assert(offsetof(HidNpadTailMeta, applet_footer_ui_type) == 0x24);
 
 struct HidNpadCondition {
-    u32 unk00 = 0;
-    u32 is_initialized = 1;
-    u32 hold_type = 1;  // NpadJoyHoldType::Horizontal
-    u32 is_valid = 1;
+    u32 last_active_npad_id = 0;        // +0x00 (0..7 = No1..No8, 0x20 = Handheld)
+    u32 is_last_active_npad_valid = 1;  // +0x04 (bit 0 = 1 if a controller is connected)
+    u32 hold_type = 1;                  // +0x08 (0 = Vertical, 1 = Horizontal)
+    u32 is_hold_type_valid = 1;         // +0x0C (1 = valid)
 };
 static_assert(sizeof(HidNpadCondition) == 0x10);
 
@@ -262,6 +262,38 @@ std::optional<u32> NpadIdToIndex(u32 npad_id) {
     return std::nullopt;
 }
 
+void WriteNpadConditionLocked(KSharedMemory& shmem,
+                              const std::array<bool, 9>& npad_connected,
+                              u32 hold_type) {
+    HidNpadCondition cond{};
+    cond.hold_type = hold_type;
+    cond.is_hold_type_valid = 1u;
+    if (!npad_connected[0] && npad_connected[8]) {
+        cond.last_active_npad_id = 0x20u;  // NpadId::Handheld
+        cond.is_last_active_npad_valid = 1u;
+    } else {
+        bool found = false;
+        for (u32 i = 0; i < 8u; ++i) {
+            if (npad_connected[i]) {
+                cond.last_active_npad_id = i;
+                cond.is_last_active_npad_valid = 1u;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (npad_connected[8]) {
+                cond.last_active_npad_id = 0x20u;
+                cond.is_last_active_npad_valid = 1u;
+            } else {
+                cond.last_active_npad_id = 0u;
+                cond.is_last_active_npad_valid = 0u;
+            }
+        }
+    }
+    shmem.WriteHost(kHidNpadConditionOffset, &cond, sizeof(cond));
+}
+
 void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
                                  u32 idx,
                                  bool connected,
@@ -402,11 +434,8 @@ void InitHidSharedMemory(KSharedMemory& shmem, const std::array<bool, 9>& npad_c
         shmem.WriteHost(kHidGestureOffset + sizeof(HidRingLifoHeader), &init_gesture, sizeof(init_gesture));
     }
 
-    // NpadCondition at 0x3E200: {0, 1, Horizontal(1), 1}
-    {
-        HidNpadCondition cond{};
-        shmem.WriteHost(kHidNpadConditionOffset, &cond, sizeof(cond));
-    }
+    // NpadCondition at 0x3E200: active Npad ID (0x20 Handheld vs 0 No1) + hold type
+    WriteNpadConditionLocked(shmem, npad_connected, 1u);
 
     // Initialize all 10 Npad slots (0..7 players, 8 handheld, 9 other) based on OperationMode connected flags.
     for (u32 idx = 0; idx < 10; ++idx) {
@@ -560,7 +589,6 @@ public:
             case 103: // ActivateNpad
             case 104: // DeactivateNpad
             case 109: // ActivateNpadWithRevision
-            case 120: // SetNpadJoyHoldType
             case 128: // SetNpadHandheldActivationMode
             case 132: // EnableUnintendedHomeButtonInputProtection
             case 134: // SetNpadAnalogStickUseCenterClamp
@@ -598,8 +626,13 @@ public:
                 ctx.resp.Push<u64>(1);
                 return svc_result::kSuccess;
             }
-            case 121: {  // GetNpadJoyHoldType
-                ctx.resp.Push<u64>(joy_hold_type_);
+            case 120: {  // SetNpadJoyHoldType(u64 aruid @ 0, i64 hold_type @ 8)
+                const u64 hold_val = ctx.req.ReadArgOr<u64>(8, 1);
+                services_.SetNpadJoyHoldType(static_cast<u32>(hold_val));
+                return svc_result::kSuccess;
+            }
+            case 121: {  // GetNpadJoyHoldType -> i64
+                ctx.resp.Push<u64>(services_.NpadJoyHoldType());
                 return svc_result::kSuccess;
             }
             case 122:    // SetNpadJoyAssignmentModeSingleByDefault(u32 npad_id, u64 aruid)
@@ -699,7 +732,6 @@ public:
 private:
     HorizonServices& services_;
     u32 supported_style_set_ = 0x3Fu;
-    u64 joy_hold_type_ = 0;
     KEventPair style_update_event_;
     KEventPair palma_event_;
 };
@@ -732,6 +764,7 @@ void HorizonServices::SyncHidConnectionForOperationMode() {
                                         hid_sample_counters_, true);
             WriteNpadSlotMetadataLocked(*hid_shmem_, 8u, npad_connected_[8], npad_joy_assignment_mode_[8],
                                         hid_sample_counters_, true);
+            WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
     if (changed) {
@@ -755,6 +788,7 @@ void HorizonServices::DisconnectNpad(u32 npad_id) {
         npad_connected_[idx] = false;
         if (hid_shmem_) {
             WriteNpadSlotMetadataLocked(*hid_shmem_, idx, false, 0u, hid_sample_counters_, true);
+            WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
     SignalHidStyleUpdateEvents();
@@ -785,6 +819,7 @@ void HorizonServices::StopLrAssignmentMode() {
                 WriteNpadSlotMetadataLocked(*hid_shmem_, default_idx, true,
                                             npad_joy_assignment_mode_[default_idx],
                                             hid_sample_counters_, true);
+                WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
             }
             reconnected = true;
         }
@@ -798,6 +833,19 @@ void HorizonServices::StopLrAssignmentMode() {
 void HorizonServices::SetAssignSingleSlSr(bool enabled) {
     std::lock_guard lock(hid_mutex_);
     assign_single_sl_sr_ = enabled;
+}
+
+void HorizonServices::SetNpadJoyHoldType(u32 hold_type) {
+    std::lock_guard lock(hid_mutex_);
+    npad_joy_hold_type_ = hold_type;
+    if (hid_shmem_) {
+        WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
+    }
+}
+
+u32 HorizonServices::NpadJoyHoldType() const {
+    std::lock_guard lock(hid_mutex_);
+    return npad_joy_hold_type_;
 }
 
 void HorizonServices::SetNpadJoyAssignmentMode(u32 npad_id, u32 mode) {
@@ -832,6 +880,9 @@ void HorizonServices::MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2) {
                 WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, false, 0u, hid_sample_counters_, true);
             }
         }
+        if (hid_shmem_) {
+            WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
+        }
     }
     SignalHidStyleUpdateEvents();
     SignalHidFooterUpdateEvents();
@@ -850,6 +901,7 @@ void HorizonServices::SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2) {
                                         npad_joy_assignment_mode_[*idx1], hid_sample_counters_, true);
             WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, npad_connected_[*idx2],
                                         npad_joy_assignment_mode_[*idx2], hid_sample_counters_, true);
+            WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
     SignalHidStyleUpdateEvents();
@@ -1014,6 +1066,7 @@ void HorizonServices::SetPadInput(u32 controller_index, const HidPadInput& input
                 npad_connected_[0] = true;
                 WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, true, npad_joy_assignment_mode_[0],
                                             hid_sample_counters_, false);
+                WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
                 lr_reconnected = true;
             }
         }
