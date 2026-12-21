@@ -2106,6 +2106,111 @@ void TestNvnDeferredAndSeparateBindings() {
     rt.DeviceFinalizeCommandHandle(cmd_h);
 }
 
+void TestNvnTextureDeduplicationAndPoolFinalize() {
+    std::cout << "[Test] NVN texture deduplication, in-place overwrite, and pool finalize cleanup..." << std::endl;
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4 * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x2000;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x5000;
+    const VAddr pool = kRamBase + 0x5100;
+    const VAddr pool_storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, pool_storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr tb = kRamBase + 0x6000;
+    const VAddr primary_tex = kRamBase + 0x6100;
+    const VAddr stack_tex = kRamBase + 0x6200;
+    const VAddr qb = kRamBase + 0x8000;
+    const VAddr q = kRamBase + 0x8100;
+    const VAddr cb = kRamBase + 0x8200;
+    const VAddr rt_arr = kRamBase + 0x8300;
+    const VAddr sub_arr = kRamBase + 0x8400;
+    const VAddr ctrl_mem = kRamBase + 0x9000;
+
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    auto init_tex = [&](VAddr obj, u64 off, i32 w, i32 h) {
+        rt.TextureBuilderSetDefaults(mem, tb);
+        rt.TextureBuilderSetDevice(mem, tb, dev);
+        rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+        rt.TextureBuilderSetSize2D(mem, tb, w, h);
+        rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+        rt.TextureBuilderSetStorage(mem, tb, pool, off);
+        EXPECT_EQ(rt.TextureInitialize(mem, obj, tb), 1);
+    };
+
+    auto bind_as_rt = [&](VAddr obj) {
+        mem.Write<u64>(rt_arr, obj);
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl_mem, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_arr, 0, 0, 0);
+        const u64 h = rt.CommandBufferEndRecording(mem, cb);
+        mem.Write<u64>(sub_arr, h);
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        rt.DeviceFinalizeCommandHandle(h);
+    };
+
+    auto count_ops = [&](GpuCmdOp target_op) -> u32 {
+        const auto stream = rt.DrainCommands();
+        u32 n = 0;
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == target_op) ++n;
+            off += hdr.byte_size;
+        }
+        return n;
+    };
+
+    rt.DrainCommands();
+    init_tex(primary_tex, 0x10000, 1920, 1080);
+    const u32 primary_id = mem.Read<u32>(primary_tex + nvn_off::kTexHostId);
+    EXPECT_TRUE(primary_id != 0u);
+    // Unused textures are lazily materialized only when actually bound on the GPU.
+    EXPECT_EQ(count_ops(GpuCmdOp::CreateTexture), 0u);
+    bind_as_rt(primary_tex);
+    EXPECT_EQ(count_ops(GpuCmdOp::CreateTexture), 1u);
+
+    // 500 transient stack wrappers pointing at the exact same storage must reuse primary_id.
+    for (int i = 0; i < 500; ++i) {
+        const VAddr transient = stack_tex + static_cast<VAddr>((i & 7) * 0x100);
+        init_tex(transient, 0x10000, 1920, 1080);
+        EXPECT_EQ(mem.Read<u32>(transient + nvn_off::kTexHostId), primary_id);
+        rt.TextureFinalize(mem, transient);
+    }
+    EXPECT_EQ(count_ops(GpuCmdOp::CreateTexture), 0u);
+    // Finalizing transient wrappers must not have destroyed the primary texture.
+    EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x10000), primary_id);
+
+    // Overwriting primary_tex in place with a different offset must destroy old primary_id
+    // immediately, and lazily create second_id only once bound.
+    init_tex(primary_tex, 0x80000, 512, 512);
+    const u32 second_id = mem.Read<u32>(primary_tex + nvn_off::kTexHostId);
+    EXPECT_TRUE(second_id != 0u && second_id != primary_id);
+    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 1u);
+    bind_as_rt(primary_tex);
+    EXPECT_EQ(count_ops(GpuCmdOp::CreateTexture), 1u);
+
+    // Finalizing the owning MemoryPool must emit DestroyTexture for remaining live pool textures.
+    rt.MemoryPoolFinalize(mem, pool);
+    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 1u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2120,6 +2225,7 @@ int main(int argc, char** argv) {
     TestBcnTextureRecompression();
     TestNvnCommandListReclamation();
     TestNvnDeferredAndSeparateBindings();
+    TestNvnTextureDeduplicationAndPoolFinalize();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

@@ -115,7 +115,9 @@ void NvnRuntime::MarkTextureHostVideoOwned(u32 tex_id) {
     auto it = textures_.find(tex_id);
     if (it != textures_.end()) {
         it->second.dirty_upload = false;
+        it->second.initial_pool_upload = false;
         it->second.host_video_owned = true;
+        EnsureHostTextureCreated(it->second);
     }
 }
 
@@ -207,9 +209,27 @@ void NvnRuntime::MarkPoolDirty(NvnPoolInfo& pool) {
 
 void NvnRuntime::MarkTextureDirty(NvnTextureInfo& tex) {
     tex.dirty_upload = true;
-    if (!tex.in_dirty_list) {
+    if (tex.host_created && !tex.in_dirty_list) {
         tex.in_dirty_list = true;
         dirty_tex_ids_.push_back(tex.tex_id);
+    }
+}
+
+void NvnRuntime::EnsureHostTextureCreated(NvnTextureInfo& tex) {
+    if (!tex.host_created) {
+        tex.host_created = true;
+        EmitCreateTextureForInfo(tex);
+    }
+    if (tex.dirty_upload && !tex.host_video_owned && tex.storage_size > 0 && !tex.in_dirty_list) {
+        tex.in_dirty_list = true;
+        dirty_tex_ids_.push_back(tex.tex_id);
+    }
+}
+
+void NvnRuntime::EnsureHostTextureCreatedById(u32 tex_id) {
+    if (tex_id == 0) return;
+    if (auto it = textures_.find(tex_id); it != textures_.end()) {
+        EnsureHostTextureCreated(it->second);
     }
 }
 
@@ -559,7 +579,13 @@ void NvnRuntime::MemoryPoolFinalize(const GuestMemCallbacks& mem, VAddr pool) {
     const u32 pool_id = mem.Read<u32>(pool + nvn_off::kPoolHostId);
     if (pool_id != 0) {
         ReclaimRecordedListsForPool(pool_id);
-        textures_by_pool_.erase(pool_id);
+        if (auto it = textures_by_pool_.find(pool_id); it != textures_by_pool_.end()) {
+            const std::vector<u32> pool_tex_ids = it->second;
+            for (u32 tid : pool_tex_ids) {
+                DestroyTextureById(tid);
+            }
+            textures_by_pool_.erase(pool_id);
+        }
         pools_.erase(pool_id);
         pool_ranges_dirty_ = true;
         pool_mru_count_ = 0;
@@ -945,8 +971,28 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     const VAddr pool_storage = pool != 0 ? mem.Read<u64>(pool + nvn_off::kPoolStorage) : 0;
     const VAddr cpu_va = pool_storage != 0 ? (pool_storage + offset) : 0;
     const PAddr ram_off = cpu_va != 0 ? mem.Translate(cpu_va) : 0;
+    u8 swizzle[4] = {2, 3, 4, 5};
+    for (u32 i = 0; i < 4; ++i) {
+        swizzle[i] = static_cast<u8>(mem.Read<i32>(builder + nvn_off::kTexBuilderSwizzle + i * 4));
+    }
 
-    const u32 tex_id = next_tex_id_++;
+    // Deduplicate against an existing live texture backed by the exact same pool storage and
+    // layout (e.g. engines such as agl creating transient stack NVNtexture wrappers every frame
+    // around live render targets or BNTX textures). Reusing the backing tex_id prevents unbounded
+    // VRAM allocation and preserves GPU-rendered render-target contents across transient wrappers.
+    const u32 prev_id = mem.Read<u32>(texture + nvn_off::kTexHostId);
+    const u32 matched_id = FindMatchingPoolTexture(
+        pool_id, offset, uw, uh, ud, ulevels, ulayers, fmt_id, target, is_pitch, swizzle);
+
+    if (prev_id != 0 && prev_id != matched_id) {
+        auto pit = textures_.find(prev_id);
+        if (pit != textures_.end() && pit->second.guest_tex_obj == texture) {
+            DestroyTextureById(prev_id);
+        }
+    }
+
+    const bool reused_existing = (matched_id != 0);
+    const u32 tex_id = reused_existing ? matched_id : next_tex_id_++;
 
     mem.WriteZeroes(texture, 0x80);
     mem.Write<u64>(texture + nvn_off::kTexDevice, device);
@@ -963,8 +1009,7 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     mem.Write<i32>(texture + nvn_off::kTexFormat, fmt_id);
     mem.Write<i32>(texture + nvn_off::kTexSamples, samples);
     for (u32 i = 0; i < 4; ++i) {
-        mem.Write<u8>(texture + nvn_off::kTexSwizzle + i,
-                      static_cast<u8>(mem.Read<i32>(builder + nvn_off::kTexBuilderSwizzle + i * 4)));
+        mem.Write<u8>(texture + nvn_off::kTexSwizzle + i, swizzle[i]);
     }
     mem.Write<i32>(texture + nvn_off::kTexDsMode, mem.Read<i32>(builder + nvn_off::kTexBuilderDsMode));
     mem.Write<i32>(texture + nvn_off::kTexStride, stride);
@@ -973,6 +1018,20 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     mem.Write<u32>(texture + nvn_off::kTexLayerSize, layer_size);
     mem.Write<u64>(texture + nvn_off::kTexDebugId, debug_id_counter_++);
     mem.Write<u32>(texture + nvn_off::kTexHostId, tex_id);
+
+    const VAddr pkg = mem.Read<u64>(builder + nvn_off::kTexBuilderPkgData);
+    if (reused_existing) {
+        if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
+            if (pkg != 0 && cpu_va != 0 && storage_size > 0) {
+                std::vector<u8> tmp(static_cast<size_t>(storage_size));
+                if (mem.ReadBytes(pkg, tmp.data(), tmp.size())) {
+                    mem.WriteBytes(cpu_va, tmp.data(), tmp.size());
+                    MarkTextureDirty(tit->second);
+                }
+            }
+        }
+        return 1;
+    }
 
     NvnTextureInfo info{};
     info.tex_id = tex_id;
@@ -999,14 +1058,13 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     info.layer_size = layer_size;
     info.is_pitch = is_pitch;
     for (u32 i = 0; i < 4; ++i) {
-        info.swizzle[i] = static_cast<u8>(mem.Read<i32>(builder + nvn_off::kTexBuilderSwizzle + i * 4));
+        info.swizzle[i] = swizzle[i];
     }
 
     const bool from_shared_pool =
         (pool_id != 0 && pools_.count(pool_id) != 0 && pools_.at(pool_id).is_shared_buffer);
 
     // Copy packaged data if provided
-    const VAddr pkg = mem.Read<u64>(builder + nvn_off::kTexBuilderPkgData);
     if (pkg != 0 && cpu_va != 0 && storage_size > 0) {
         std::vector<u8> tmp(static_cast<size_t>(storage_size));
         if (mem.ReadBytes(pkg, tmp.data(), tmp.size())) {
@@ -1023,15 +1081,87 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     }
 
     const bool want_dirty = info.dirty_upload;
-    info.dirty_upload = false;
+    info.host_created = false;
+    info.dirty_upload = want_dirty;
+    info.in_dirty_list = false;
     textures_[tex_id] = info;
     RegisterTextureInPoolIndex(info.pool_id, tex_id);
-    if (want_dirty) {
-        MarkTextureDirty(textures_[tex_id]);
-    }
-    EmitCreateTextureForInfo(info);
 
     return 1;
+}
+
+u32 NvnRuntime::FindMatchingPoolTexture(
+    u32 pool_id, u64 pool_offset, u32 width, u32 height, u32 depth,
+    u32 levels, u32 layers, i32 nvn_format, i32 nvn_target,
+    bool is_pitch, const u8 swizzle[4]) const {
+    if (pool_id == 0) {
+        return 0;
+    }
+    auto pit = textures_by_pool_.find(pool_id);
+    if (pit == textures_by_pool_.end()) {
+        return 0;
+    }
+    for (u32 tid : pit->second) {
+        auto tit = textures_.find(tid);
+        if (tit == textures_.end()) continue;
+        const NvnTextureInfo& t = tit->second;
+        if (t.base_tex_id != 0) continue;
+        if (t.pool_offset == pool_offset &&
+            t.width == width &&
+            t.height == height &&
+            t.depth == depth &&
+            t.levels == levels &&
+            t.layers == layers &&
+            t.nvn_format == nvn_format &&
+            t.nvn_target == nvn_target &&
+            t.is_pitch == is_pitch &&
+            t.swizzle[0] == swizzle[0] &&
+            t.swizzle[1] == swizzle[1] &&
+            t.swizzle[2] == swizzle[2] &&
+            t.swizzle[3] == swizzle[3]) {
+            return tid;
+        }
+    }
+    return 0;
+}
+
+void NvnRuntime::DestroyTextureById(u32 tex_id) {
+    auto tit = textures_.find(tex_id);
+    if (tit == textures_.end()) {
+        return;
+    }
+    std::vector<u32> alias_ids;
+    for (const auto& [tid, tinfo] : textures_) {
+        if (tinfo.base_tex_id == tex_id) {
+            alias_ids.push_back(tid);
+        }
+    }
+    for (u32 aid : alias_ids) {
+        bool alias_host_created = false;
+        if (auto ait = textures_.find(aid); ait != textures_.end()) {
+            alias_host_created = ait->second.host_created;
+            UnregisterTextureFromPoolIndex(ait->second.pool_id, aid);
+            textures_.erase(ait);
+        }
+        if (alias_host_created) {
+            cmd_writer_.EmitDestroyTexture(aid);
+        }
+    }
+    for (auto it = tex_view_aliases_.begin(); it != tex_view_aliases_.end(); ) {
+        const u32 target_id = it->second;
+        if (target_id == tex_id || textures_.find(target_id) == textures_.end()) {
+            it = tex_view_aliases_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const u32 owner_pool = tit->second.pool_id;
+    const bool was_host_created = tit->second.host_created;
+    UnregisterTextureFromPoolIndex(owner_pool, tex_id);
+    textures_.erase(tit);
+    if (was_host_created) {
+        cmd_writer_.EmitDestroyTexture(tex_id);
+    }
 }
 
 void NvnRuntime::EmitCreateTextureForInfo(const NvnTextureInfo& info) {
@@ -1098,6 +1228,17 @@ u32 NvnRuntime::EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture) 
     const bool is_pitch =
         (target == kNvnTargetBuffer) ||
         ((flags & (kNvnTexFlagLinear | kNvnTexFlagLinearRenderTarget)) != 0);
+    u8 swizzle[4] = {2, 3, 4, 5};
+    for (u32 i = 0; i < 4; ++i) {
+        swizzle[i] = mem.Read<u8>(texture + nvn_off::kTexSwizzle + i);
+    }
+
+    if (const u32 matched_id = FindMatchingPoolTexture(
+            pool_id, offset, uw, uh, ud, ulevels, ulayers, fmt_id, target, is_pitch, swizzle);
+        matched_id != 0) {
+        mem.Write<u32>(texture + nvn_off::kTexHostId, matched_id);
+        return matched_id;
+    }
 
     const u32 tex_id = (existing_id != 0 && existing_id < next_tex_id_) ? existing_id : next_tex_id_++;
     mem.Write<u32>(texture + nvn_off::kTexHostId, tex_id);
@@ -1127,12 +1268,12 @@ u32 NvnRuntime::EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture) 
     info.layer_size = layer_size;
     info.is_pitch = is_pitch;
     for (u32 i = 0; i < 4; ++i) {
-        info.swizzle[i] = mem.Read<u8>(texture + nvn_off::kTexSwizzle + i);
+        info.swizzle[i] = swizzle[i];
     }
 
+    info.host_created = false;
     textures_[tex_id] = info;
     RegisterTextureInPoolIndex(info.pool_id, tex_id);
-    EmitCreateTextureForInfo(info);
     return tex_id;
 }
 
@@ -1149,30 +1290,7 @@ void NvnRuntime::TextureFinalize(const GuestMemCallbacks& mem, VAddr texture) {
         // nvnTextureFinalize on the copy. Never destroy the original host texture.
         return;
     }
-    std::vector<u32> alias_ids;
-    for (const auto& [tid, tinfo] : textures_) {
-        if (tinfo.base_tex_id == tex_id) {
-            alias_ids.push_back(tid);
-        }
-    }
-    for (u32 aid : alias_ids) {
-        if (auto ait = textures_.find(aid); ait != textures_.end()) {
-            UnregisterTextureFromPoolIndex(ait->second.pool_id, aid);
-            textures_.erase(ait);
-        }
-        cmd_writer_.EmitDestroyTexture(aid);
-    }
-    for (auto it = tex_view_aliases_.begin(); it != tex_view_aliases_.end(); ) {
-        const u32 target_id = it->second;
-        if (target_id == tex_id || textures_.find(target_id) == textures_.end()) {
-            it = tex_view_aliases_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    UnregisterTextureFromPoolIndex(tit->second.pool_id, tex_id);
-    textures_.erase(tit);
-    cmd_writer_.EmitDestroyTexture(tex_id);
+    DestroyTextureById(tex_id);
 }
 
 i32   NvnRuntime::TextureGetFlags(const GuestMemCallbacks& mem, VAddr t) { return mem.Read<i32>(t + nvn_off::kTexFlags); }
@@ -1486,6 +1604,17 @@ void NvnRuntime::TexturePoolRegisterTexture(const GuestMemCallbacks& mem, VAddr 
 
                 if (auto vit = tex_view_aliases_.find(key); vit != tex_view_aliases_.end()) {
                     resolved_tex_id = vit->second;
+                } else if (base.gpu_rendered &&
+                           eff_min_layer == 0 && eff_num_layers == base.layers &&
+                           eff_target == base.nvn_target &&
+                           eff_swizzle[0] == base.swizzle[0] &&
+                           eff_swizzle[1] == base.swizzle[1] &&
+                           eff_swizzle[2] == base.swizzle[2] &&
+                           eff_swizzle[3] == base.swizzle[3]) {
+                    // A separate GPUTexture alias cannot share GPU-rendered contents; reuse the
+                    // live render-target texture rather than sampling an empty duplicate.
+                    tex_view_aliases_[key] = base_tex_id;
+                    resolved_tex_id = base_tex_id;
                 } else if (base.registered_count == 0 && !base.uploaded_once &&
                            (base.flags & kNvnTexFlagDisplay) == 0 &&
                            eff_min_layer == 0 && eff_num_layers == base.layers) {
@@ -1496,7 +1625,9 @@ void NvnRuntime::TexturePoolRegisterTexture(const GuestMemCallbacks& mem, VAddr 
                     base.gpu_format = NvnFormatToGpuFormat(eff_fmt);
                     base.nvn_target = eff_target;
                     base.gpu_target = NvnTargetToGpuTarget(eff_target);
-                    EmitCreateTextureForInfo(base);
+                    if (base.host_created) {
+                        EmitCreateTextureForInfo(base);
+                    }
                     tex_view_aliases_[key] = base_tex_id;
                     resolved_tex_id = base_tex_id;
                 } else {
@@ -1512,18 +1643,15 @@ void NvnRuntime::TexturePoolRegisterTexture(const GuestMemCallbacks& mem, VAddr 
                     alias.gpu_target = NvnTargetToGpuTarget(eff_target);
                     alias.view_min_layer = eff_min_layer;
                     alias.layers = eff_num_layers;
+                    alias.host_created = false;
                     alias.uploaded_once = false;
                     alias.last_upload_hash = 0;
                     const bool alias_dirty = (alias.cpu_va != 0 && alias.storage_size > 0);
-                    alias.dirty_upload = false;
+                    alias.dirty_upload = alias_dirty;
                     alias.in_dirty_list = false;
                     alias.initial_pool_upload = alias_dirty;
                     textures_[alias_id] = alias;
                     RegisterTextureInPoolIndex(alias.pool_id, alias_id);
-                    if (alias_dirty) {
-                        MarkTextureDirty(textures_[alias_id]);
-                    }
-                    EmitCreateTextureForInfo(alias);
                     tex_view_aliases_[key] = alias_id;
                     resolved_tex_id = alias_id;
                 }
@@ -3192,7 +3320,7 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
             if (tit == textures_.end()) continue;
             auto& tex = tit->second;
             tex.in_dirty_list = false;
-            if (!tex.dirty_upload || tex.host_video_owned || tex.storage_size == 0) {
+            if (!tex.host_created || !tex.dirty_upload || tex.host_video_owned || tex.storage_size == 0) {
                 continue;
             }
             VAddr tex_cpu_va = 0;
@@ -3574,21 +3702,23 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                             samp_id = si->second;
                         }
                     }
-                    if (auto tit = textures_.find(tex_id);
-                        tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
-                        tit->second.last_uncached_check_seq != submit_seq_) {
-                        if (auto pit = pools_.find(tit->second.pool_id);
-                            pit != pools_.end() &&
-                            (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
-                            (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
-                            pit->second.cpu_va != 0 &&
-                            (pit->second.cpu_mapped || tit->second.is_pitch ||
-                             tit->second.storage_size <= (4ULL << 20))) {
-                            tit->second.last_uncached_check_seq = submit_seq_;
-                            if (!tit->second.dirty_upload) {
-                                tit->second.dirty_from_uncached_bind = true;
+                    if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
+                        EnsureHostTextureCreated(tit->second);
+                        if (!tit->second.host_video_owned && !tit->second.gpu_rendered &&
+                            tit->second.last_uncached_check_seq != submit_seq_) {
+                            if (auto pit = pools_.find(tit->second.pool_id);
+                                pit != pools_.end() &&
+                                (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                                (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                                pit->second.cpu_va != 0 &&
+                                (pit->second.cpu_mapped || tit->second.is_pitch ||
+                                 tit->second.storage_size <= (4ULL << 20))) {
+                                tit->second.last_uncached_check_seq = submit_seq_;
+                                if (!tit->second.dirty_upload) {
+                                    tit->second.dirty_from_uncached_bind = true;
+                                }
+                                MarkTextureDirty(tit->second);
                             }
-                            MarkTextureDirty(tit->second);
                         }
                     }
                     cmd_writer_.EmitBindTextureSampler(cmd.u0, cmd.u1 + i, tex_id, samp_id);
@@ -3608,21 +3738,23 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                             tex_id = ti->second;
                         }
                     }
-                    if (auto tit = textures_.find(tex_id);
-                        tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
-                        tit->second.last_uncached_check_seq != submit_seq_) {
-                        if (auto pit = pools_.find(tit->second.pool_id);
-                            pit != pools_.end() &&
-                            (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
-                            (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
-                            pit->second.cpu_va != 0 &&
-                            (pit->second.cpu_mapped || tit->second.is_pitch ||
-                             tit->second.storage_size <= (4ULL << 20))) {
-                            tit->second.last_uncached_check_seq = submit_seq_;
-                            if (!tit->second.dirty_upload) {
-                                tit->second.dirty_from_uncached_bind = true;
+                    if (auto tit = textures_.find(tex_id); tit != textures_.end()) {
+                        EnsureHostTextureCreated(tit->second);
+                        if (!tit->second.host_video_owned && !tit->second.gpu_rendered &&
+                            tit->second.last_uncached_check_seq != submit_seq_) {
+                            if (auto pit = pools_.find(tit->second.pool_id);
+                                pit != pools_.end() &&
+                                (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                                (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                                pit->second.cpu_va != 0 &&
+                                (pit->second.cpu_mapped || tit->second.is_pitch ||
+                                 tit->second.storage_size <= (4ULL << 20))) {
+                                tit->second.last_uncached_check_seq = submit_seq_;
+                                if (!tit->second.dirty_upload) {
+                                    tit->second.dirty_from_uncached_bind = true;
+                                }
+                                MarkTextureDirty(tit->second);
                             }
-                            MarkTextureDirty(tit->second);
                         }
                     }
                     const u32 dst_slot = cmd.u1 + i;
@@ -3649,6 +3781,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     const u32 dst_slot = cmd.u1 + i;
                     if (cmd.u0 < kNvnStageCount && dst_slot < 32) {
                         st.sep_samplers[cmd.u0][dst_slot] = samp_id;
+                        EnsureHostTextureCreatedById(st.sep_textures[cmd.u0][dst_slot]);
                         cmd_writer_.EmitBindTextureSampler(cmd.u0, dst_slot, st.sep_textures[cmd.u0][dst_slot], samp_id);
                     }
                 }
@@ -3675,6 +3808,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         tit->second.gpu_rendered = true;
                         tit->second.dirty_upload = false;
                         tit->second.initial_pool_upload = false;
+                        EnsureHostTextureCreated(tit->second);
                     }
                 }
                 if (33 < cmd.words.size()) {
@@ -3686,6 +3820,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         dit->second.gpu_rendered = true;
                         dit->second.dirty_upload = false;
                         dit->second.initial_pool_upload = false;
+                        EnsureHostTextureCreated(dit->second);
                     }
                 }
                 cmd_writer_.EmitSetRenderTargets(pkt);
@@ -3791,6 +3926,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         td.gpu_rendered = true;
                         td.dirty_upload = false;
                         td.initial_pool_upload = false;
+                        EnsureHostTextureCreated(td);
                         const NvnFormatInfo& fmt = GetNvnFormatInfo(td.nvn_format);
                         const u32 bw = std::max(1u, fmt.block_width);
                         const u32 bh = std::max(1u, fmt.block_height);
@@ -3837,10 +3973,16 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
             }
             case RecordedOp::CopyTextureToTexture: {
                 if (cmd.words.size() >= 13) {
+                    EnsureHostTextureCreatedById(cmd.u0);
+                    if (auto sit = textures_.find(cmd.u0);
+                        sit != textures_.end() && sit->second.dirty_upload) {
+                        FlushDirtyPoolsAndTextures(mem);
+                    }
                     if (auto dit = textures_.find(cmd.u1); dit != textures_.end()) {
                         dit->second.gpu_rendered = true;
                         dit->second.dirty_upload = false;
                         dit->second.initial_pool_upload = false;
+                        EnsureHostTextureCreated(dit->second);
                     }
                     GpuCmdCopyTextureToTexture pkt{};
                     pkt.src_tex = cmd.u0;
@@ -3855,6 +3997,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             }
             case RecordedOp::CopyTextureToBuffer: {
+                EnsureHostTextureCreatedById(cmd.u0);
                 FlushDirtyPoolsAndTextures(mem);
                 auto dst = ResolveGpuAddress(cmd.a0);
                 auto tit = textures_.find(cmd.u0);
@@ -3973,7 +4116,6 @@ void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, 
     NvnQueueHost* q = GetQueue(mem, queue);
     NvnWindowHost* w = GetWindow(mem, window);
     if (!q || !w) return;
-    FlushDirtyPoolsAndTextures(mem);
 
     u32 tex_id = 0;
     if (tex_index >= 0 && tex_index < w->num_textures && tex_index < 8) {
@@ -3981,6 +4123,8 @@ void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, 
     } else if (w->num_textures > 0) {
         tex_id = w->texture_ids[0];
     }
+    EnsureHostTextureCreatedById(tex_id);
+    FlushDirtyPoolsAndTextures(mem);
     const u16 present_flags = (window_origin_mode_ == 0) ? kGpuPresentFlagFlipY : 0u;
     cmd_writer_.EmitPresent(tex_id, w->crop_x, w->crop_y, w->crop_w, w->crop_h,
                             static_cast<u32>(std::max(0, w->present_interval)), present_flags);

@@ -206,6 +206,7 @@ struct NvnTextureInfo {
     u32 tile_x = 0;
     u32 layer_size = 0;
     bool is_pitch = false;
+    bool host_created = false;
     bool dirty_upload = false;
     bool in_dirty_list = false;
     bool initial_pool_upload = false;
@@ -769,6 +770,12 @@ private:
                              std::optional<bool> flip_y_override = std::nullopt);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
     void EmitCreateTextureForInfo(const NvnTextureInfo& info);
+    void EnsureHostTextureCreated(NvnTextureInfo& tex);
+    void EnsureHostTextureCreatedById(u32 tex_id);
+    u32 FindMatchingPoolTexture(u32 pool_id, u64 pool_offset, u32 width, u32 height, u32 depth,
+                                u32 levels, u32 layers, i32 nvn_format, i32 nvn_target,
+                                bool is_pitch, const u8 swizzle[4]) const;
+    void DestroyTextureById(u32 tex_id);
     u32 EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     void MarkPoolDirty(NvnPoolInfo& pool);
