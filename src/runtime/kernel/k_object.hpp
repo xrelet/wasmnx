@@ -226,6 +226,7 @@ private:
 class KClientSession final : public KAutoObject {
 public:
     struct DomainState {
+        mutable std::mutex mutex;
         bool is_domain = false;
         u32 next_domain_id = 2;
         std::unordered_map<u32, std::shared_ptr<IService>> objects;
@@ -246,10 +247,15 @@ public:
     }
 
     std::shared_ptr<IService> RootService() const { return root_service_; }
-    bool IsDomain() const { return domain_ && domain_->is_domain; }
+    bool IsDomain() const {
+        if (!domain_) return false;
+        std::lock_guard lock(domain_->mutex);
+        return domain_->is_domain;
+    }
 
     // Control cmd 0: ConvertCurrentObjectToDomain -> returns root domain object ID (1)
     u32 ConvertToDomain() {
+        std::lock_guard lock(domain_->mutex);
         if (!domain_->is_domain) {
             domain_->is_domain = true;
             domain_->next_domain_id = 2;
@@ -259,6 +265,7 @@ public:
     }
 
     u32 AddDomainObject(std::shared_ptr<IService> obj) {
+        std::lock_guard lock(domain_->mutex);
         u32 id = domain_->next_domain_id++;
         domain_->objects[id] = std::move(obj);
         return id;
@@ -266,24 +273,27 @@ public:
 
     std::shared_ptr<IService> GetDomainObject(u32 id) const {
         if (!domain_) return nullptr;
+        std::lock_guard lock(domain_->mutex);
         auto it = domain_->objects.find(id);
         return (it != domain_->objects.end()) ? it->second : nullptr;
     }
 
     bool RemoveDomainObject(u32 id) {
-        return domain_ && domain_->objects.erase(id) > 0;
+        if (!domain_) return false;
+        std::lock_guard lock(domain_->mutex);
+        return domain_->objects.erase(id) > 0;
     }
 
-    bool IsClosed() const { return closed_; }
+    bool IsClosed() const { return closed_.load(std::memory_order_acquire); }
     void Close() {
-        closed_ = true;
+        closed_.store(true, std::memory_order_release);
         root_service_.reset();
     }
 
 private:
     std::shared_ptr<IService> root_service_;
     std::shared_ptr<DomainState> domain_;
-    bool closed_ = false;
+    std::atomic<bool> closed_{false};
 };
 
 class KClientPort final : public KAutoObject {
@@ -340,28 +350,28 @@ public:
     Handle SelfHandle() const { return self_handle_; }
     void SetSelfHandle(Handle h) { self_handle_ = h; }
 
-    i32 Priority() const { return priority_; }
-    void SetPriority(i32 p) { priority_ = p; }
+    i32 Priority() const { return priority_.load(std::memory_order_relaxed); }
+    void SetPriority(i32 p) { priority_.store(p, std::memory_order_relaxed); }
 
-    i32 IdealCore() const { return ideal_core_; }
-    void SetIdealCore(i32 c) { ideal_core_ = c; }
+    i32 IdealCore() const { return ideal_core_.load(std::memory_order_relaxed); }
+    void SetIdealCore(i32 c) { ideal_core_.store(c, std::memory_order_relaxed); }
 
-    i32 CurrentCore() const { return current_core_; }
-    void SetCurrentCore(i32 c) { current_core_ = c; }
+    i32 CurrentCore() const { return current_core_.load(std::memory_order_relaxed); }
+    void SetCurrentCore(i32 c) { current_core_.store(c, std::memory_order_relaxed); }
 
-    u64 AffinityMask() const { return affinity_mask_; }
-    void SetAffinityMask(u64 m) { affinity_mask_ = m; }
+    u64 AffinityMask() const { return affinity_mask_.load(std::memory_order_relaxed); }
+    void SetAffinityMask(u64 m) { affinity_mask_.store(m, std::memory_order_relaxed); }
 
-    ThreadState State() const { return state_; }
+    ThreadState State() const { return state_.load(std::memory_order_acquire); }
     void SetState(ThreadState s) {
-        state_ = s;
+        state_.store(s, std::memory_order_release);
         if (s == ThreadState::Terminated) {
             Signal();  // Horizon signals thread synchronization object on exit
         }
     }
 
-    bool SyncCancelled() const { return sync_cancelled_; }
-    void SetSyncCancelled(bool c) { sync_cancelled_ = c; }
+    bool SyncCancelled() const { return sync_cancelled_.load(std::memory_order_acquire); }
+    void SetSyncCancelled(bool c) { sync_cancelled_.store(c, std::memory_order_release); }
 
     // Wait state for cooperative scheduler / mutex / condvar / sync arbitration
     VAddr WaitingMutexAddr() const { return wait_mutex_addr_; }
@@ -392,12 +402,12 @@ private:
     VAddr stack_top_ = 0;
     VAddr tls_va_ = 0;
     Handle self_handle_ = kInvalidHandle;
-    i32 priority_ = 44;
-    i32 ideal_core_ = 0;
-    i32 current_core_ = 0;
-    u64 affinity_mask_ = 0x7;
-    ThreadState state_ = ThreadState::Initialized;
-    bool sync_cancelled_ = false;
+    std::atomic<i32> priority_{44};
+    std::atomic<i32> ideal_core_{0};
+    std::atomic<i32> current_core_{0};
+    std::atomic<u64> affinity_mask_{0x7};
+    std::atomic<ThreadState> state_{ThreadState::Initialized};
+    std::atomic<bool> sync_cancelled_{false};
     VAddr wait_mutex_addr_ = 0;
     VAddr wait_cv_addr_ = 0;
     VAddr wait_addr_ = 0;
@@ -493,14 +503,32 @@ public:
     HandleTable& Handles() { return handles_; }
     const HandleTable& Handles() const { return handles_; }
 
-    bool IsExited() const { return exited_; }
+    bool IsExited() const { return exited_.load(std::memory_order_acquire); }
     void MarkExited() {
-        exited_ = true;
+        exited_.store(true, std::memory_order_release);
         Signal();
     }
 
     std::vector<std::shared_ptr<KThread>>& Threads() { return threads_; }
     const std::vector<std::shared_ptr<KThread>>& Threads() const { return threads_; }
+
+    // Thread-safe accessors for cross-worker / main-thread inspection
+    void AddThreadLocked(std::shared_ptr<KThread> t) {
+        std::lock_guard lock(threads_mutex_);
+        threads_.push_back(std::move(t));
+    }
+    u32 ThreadCountSafe() const {
+        std::lock_guard lock(threads_mutex_);
+        return static_cast<u32>(threads_.size());
+    }
+    std::shared_ptr<KThread> ThreadAtSafe(u32 idx) const {
+        std::lock_guard lock(threads_mutex_);
+        return idx < threads_.size() ? threads_[idx] : nullptr;
+    }
+    std::vector<std::shared_ptr<KThread>> ThreadsSnapshot() const {
+        std::lock_guard lock(threads_mutex_);
+        return threads_;
+    }
 
 private:
     u64 pid_ = 0x80;
@@ -508,8 +536,9 @@ private:
     u64 core_mask_ = 0x7ULL;                 // Cores 0, 1, 2 (Application cores on Switch)
     u64 priority_mask_ = 0xFFFFFFFFFFFF0000ULL;  // Priorities 16..63 allowed for apps
     HandleTable handles_;
+    mutable std::mutex threads_mutex_;
     std::vector<std::shared_ptr<KThread>> threads_;
-    bool exited_ = false;
+    std::atomic<bool> exited_{false};
 };
 
 }  // namespace wasmnx::runtime

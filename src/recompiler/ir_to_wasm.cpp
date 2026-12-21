@@ -11,6 +11,7 @@
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/a64_types.h"
+#include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -784,7 +785,7 @@ private:
             fb_.I32ConstU(interpose::kCooperativeYieldHookId);
             fb_.Call(HostFn(HostImport::Interpose));
             fb_.LocalGet(kParamCtx);
-            fb_.I32Load(2, abi::kOffHaltReason, kMemRam);
+            fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
             PushIf();
                 EmitReturnHotRegs();
             PopEnd();
@@ -1038,8 +1039,20 @@ private:
         }
     }
 
+    static bool IsOrderedAccType(Dynarmic::IR::AccType acc) {
+        switch (acc) {
+        case Dynarmic::IR::AccType::ATOMIC:
+        case Dynarmic::IR::AccType::ORDERED:
+        case Dynarmic::IR::AccType::ORDEREDRW:
+        case Dynarmic::IR::AccType::LIMITEDORDERED:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     // Memory access lowering (Direct & PageTable modes)
-    void EmitMemRead(const IRValue& va_val, u32 bytesize, u32 dst_loc) {
+    void EmitMemRead(const IRValue& va_val, u32 bytesize, u32 dst_loc, bool ordered = false) {
         if (opts_.memory_mode == abi::MemoryMode::Direct) {
             EmitValI64(va_val);
             switch (bytesize) {
@@ -1050,6 +1063,7 @@ private:
             case 16: fb_.SimdMem(SimdOp::V128Load, 0, 0, kMemRam); fb_.LocalSet(dst_loc); break;
             default: fb_.Drop(); break;
             }
+            if (ordered) fb_.AtomicFence();
             return;
         }
 
@@ -1096,12 +1110,24 @@ private:
                         fb_.I64ConstU(abi::kPageMask);
                         fb_.I64And();
                         fb_.I64Or();
-                        switch (bytesize) {
-                        case 1:  fb_.I32Load8U(0, 0, kMemRam); break;
-                        case 2:  fb_.I32Load16U(1, 0, kMemRam); break;
-                        case 4:  fb_.I32Load(2, 0, kMemRam); break;
-                        case 8:  fb_.I64Load(3, 0, kMemRam); break;
-                        case 16: fb_.SimdMem(SimdOp::V128Load, 4, 0, kMemRam); break;
+                        if (ordered && bytesize <= 8) {
+                            switch (bytesize) {
+                            case 1: fb_.AtomicMem(AtomicOp::I32AtomicLoad8U, 0, 0, kMemRam); break;
+                            case 2: fb_.AtomicMem(AtomicOp::I32AtomicLoad16U, 1, 0, kMemRam); break;
+                            case 4: fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, 0, kMemRam); break;
+                            case 8: fb_.AtomicMem(AtomicOp::I64AtomicLoad, 3, 0, kMemRam); break;
+                            }
+                        } else {
+                            switch (bytesize) {
+                            case 1:  fb_.I32Load8U(0, 0, kMemRam); break;
+                            case 2:  fb_.I32Load16U(1, 0, kMemRam); break;
+                            case 4:  fb_.I32Load(2, 0, kMemRam); break;
+                            case 8:  fb_.I64Load(3, 0, kMemRam); break;
+                            case 16:
+                                fb_.SimdMem(SimdOp::V128Load, 4, 0, kMemRam);
+                                if (ordered) fb_.AtomicFence();
+                                break;
+                            }
                         }
                         fb_.Br(2);
                     fb_.End();
@@ -1109,6 +1135,7 @@ private:
                 fb_.LocalGet(kParamCtx);
                 fb_.LocalGet(loc_tmp64_a_);
                 fb_.Call(helper_fn);
+                if (ordered) fb_.AtomicFence();
             fb_.End();
             fb_.LocalSet(dst_loc);
             return;
@@ -1125,11 +1152,13 @@ private:
         case 16: fb_.Call(helpers_.fn_pt_ld128); break;
         default: fb_.Drop(); fb_.Drop(); return;
         }
+        if (ordered) fb_.AtomicFence();
         fb_.LocalSet(dst_loc);
     }
 
-    void EmitMemWrite(const IRValue& va_val, const IRValue& data_val, u32 bytesize) {
+    void EmitMemWrite(const IRValue& va_val, const IRValue& data_val, u32 bytesize, bool ordered = false) {
         if (opts_.memory_mode == abi::MemoryMode::Direct) {
+            if (ordered) fb_.AtomicFence();
             EmitValI64(va_val);
             switch (bytesize) {
             case 1:  EmitValI32(data_val); fb_.I32Store8(0, 0, kMemRam); break;
@@ -1138,6 +1167,7 @@ private:
             case 8:  EmitValI64(data_val); fb_.I64Store(0, 0, kMemRam); break;
             case 16: EmitValV128(data_val); fb_.SimdMem(SimdOp::V128Store, 0, 0, kMemRam); break;
             }
+            if (ordered) fb_.AtomicFence();
             return;
         }
 
@@ -1181,6 +1211,7 @@ private:
                     fb_.I32ConstU(static_cast<u32>(abi::kPteValid | abi::kPteWrite));
                     fb_.I32Eq();
                     fb_.If(BlockType::Empty);
+                        if (ordered && bytesize == 16) fb_.AtomicFence();
                         fb_.LocalGet(loc_tmp64_b_);
                         fb_.I64ConstU(abi::kPteAddrMask);
                         fb_.I64And();
@@ -1191,22 +1222,28 @@ private:
                         if (bytesize == 16) {
                             fb_.LocalGet(loc_tmpv128_a_);
                             fb_.SimdMem(SimdOp::V128Store, 4, 0, kMemRam);
+                            if (ordered) fb_.AtomicFence();
                         } else if (bytesize == 8) {
                             fb_.LocalGet(loc_tmp64_c_);
-                            fb_.I64Store(3, 0, kMemRam);
+                            if (ordered) fb_.AtomicMem(AtomicOp::I64AtomicStore, 3, 0, kMemRam);
+                            else         fb_.I64Store(3, 0, kMemRam);
                         } else if (bytesize == 4) {
                             fb_.LocalGet(loc_tmp32_a_);
-                            fb_.I32Store(2, 0, kMemRam);
+                            if (ordered) fb_.AtomicMem(AtomicOp::I32AtomicStore, 2, 0, kMemRam);
+                            else         fb_.I32Store(2, 0, kMemRam);
                         } else if (bytesize == 2) {
                             fb_.LocalGet(loc_tmp32_a_);
-                            fb_.I32Store16(1, 0, kMemRam);
+                            if (ordered) fb_.AtomicMem(AtomicOp::I32AtomicStore16, 1, 0, kMemRam);
+                            else         fb_.I32Store16(1, 0, kMemRam);
                         } else {
                             fb_.LocalGet(loc_tmp32_a_);
-                            fb_.I32Store8(0, 0, kMemRam);
+                            if (ordered) fb_.AtomicMem(AtomicOp::I32AtomicStore8, 0, 0, kMemRam);
+                            else         fb_.I32Store8(0, 0, kMemRam);
                         }
                         fb_.Br(2);
                     fb_.End();
                 fb_.End();
+                if (ordered) fb_.AtomicFence();
                 fb_.LocalGet(kParamCtx);
                 fb_.LocalGet(loc_tmp64_a_);
                 if (bytesize == 16) {
@@ -1217,10 +1254,12 @@ private:
                     fb_.LocalGet(loc_tmp32_a_);
                 }
                 fb_.Call(helper_fn);
+                if (ordered) fb_.AtomicFence();
             fb_.End();
             return;
         }
 
+        if (ordered) fb_.AtomicFence();
         fb_.LocalGet(kParamCtx);
         EmitValI64(va_val);
         switch (bytesize) {
@@ -1231,6 +1270,7 @@ private:
         case 16: EmitValV128(data_val); fb_.Call(helpers_.fn_pt_st128); break;
         default: fb_.Drop(); fb_.Drop(); break;
         }
+        if (ordered) fb_.AtomicFence();
     }
 
     void EmitFpHelperCall(FpHelperOp op, u64 fixed_c_or_flag,
@@ -1733,17 +1773,17 @@ private:
             fb_.Call(HostFn(HostImport::ExclClear));
             break;
 
-        case IROp::A64ReadMemory8:   EmitMemRead(inst.GetArg(1), 1, GetOrAllocLocal(&inst)); break;
-        case IROp::A64ReadMemory16:  EmitMemRead(inst.GetArg(1), 2, GetOrAllocLocal(&inst)); break;
-        case IROp::A64ReadMemory32:  EmitMemRead(inst.GetArg(1), 4, GetOrAllocLocal(&inst)); break;
-        case IROp::A64ReadMemory64:  EmitMemRead(inst.GetArg(1), 8, GetOrAllocLocal(&inst)); break;
-        case IROp::A64ReadMemory128: EmitMemRead(inst.GetArg(1), 16, GetOrAllocLocal(&inst)); break;
+        case IROp::A64ReadMemory8:   EmitMemRead(inst.GetArg(1), 1, GetOrAllocLocal(&inst), IsOrderedAccType(inst.GetArg(2).GetAccType())); break;
+        case IROp::A64ReadMemory16:  EmitMemRead(inst.GetArg(1), 2, GetOrAllocLocal(&inst), IsOrderedAccType(inst.GetArg(2).GetAccType())); break;
+        case IROp::A64ReadMemory32:  EmitMemRead(inst.GetArg(1), 4, GetOrAllocLocal(&inst), IsOrderedAccType(inst.GetArg(2).GetAccType())); break;
+        case IROp::A64ReadMemory64:  EmitMemRead(inst.GetArg(1), 8, GetOrAllocLocal(&inst), IsOrderedAccType(inst.GetArg(2).GetAccType())); break;
+        case IROp::A64ReadMemory128: EmitMemRead(inst.GetArg(1), 16, GetOrAllocLocal(&inst), IsOrderedAccType(inst.GetArg(2).GetAccType())); break;
 
-        case IROp::A64WriteMemory8:   EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 1); break;
-        case IROp::A64WriteMemory16:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 2); break;
-        case IROp::A64WriteMemory32:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 4); break;
-        case IROp::A64WriteMemory64:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 8); break;
-        case IROp::A64WriteMemory128: EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 16); break;
+        case IROp::A64WriteMemory8:   EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 1, IsOrderedAccType(inst.GetArg(3).GetAccType())); break;
+        case IROp::A64WriteMemory16:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 2, IsOrderedAccType(inst.GetArg(3).GetAccType())); break;
+        case IROp::A64WriteMemory32:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 4, IsOrderedAccType(inst.GetArg(3).GetAccType())); break;
+        case IROp::A64WriteMemory64:  EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 8, IsOrderedAccType(inst.GetArg(3).GetAccType())); break;
+        case IROp::A64WriteMemory128: EmitMemWrite(inst.GetArg(1), inst.GetArg(2), 16, IsOrderedAccType(inst.GetArg(3).GetAccType())); break;
 
         case IROp::A64ExclusiveReadMemory8:
         case IROp::A64ExclusiveReadMemory16:
@@ -4772,9 +4812,9 @@ private:
     }
 
     void EmitContinueAfterCallOrSvc(VAddr expected_ret_pc) {
-        // Check halt_reason == 0
+        // Check halt_reason == 0 atomically so cross-core stop requests take effect immediately
         fb_.LocalGet(kParamCtx);
-        fb_.I32Load(2, abi::kOffHaltReason, kMemRam);
+        fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
         PushIf();
             EmitReturnHotRegs();
         PopEnd();
@@ -4925,7 +4965,7 @@ private:
                     PopEnd();
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckHalt>>) {
                     fb_.LocalGet(kParamCtx);
-                    fb_.I32Load(2, abi::kOffHaltReason, kMemRam);
+                    fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
                     fb_.I32Eqz();
                     PushIf();
                         EmitTerminal(t->else_, lb);
@@ -4977,7 +5017,7 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
             fb.I32ConstU(interpose::kCooperativeYieldHookId);
             fb.Call(static_cast<u32>(HostImport::Interpose));
             fb.LocalGet(kParamCtx);
-            fb.I32Load(2, abi::kOffHaltReason, kMemRam);
+            fb.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
             fb.If(BlockType::Empty);
                 fb.LocalGet(kParamX0);
                 fb.LocalGet(kParamX1);

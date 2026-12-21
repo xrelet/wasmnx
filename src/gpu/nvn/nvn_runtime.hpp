@@ -349,12 +349,35 @@ public:
     // Access serialized GpuCmdStream for WebGPU consumption
     GpuCmdWriter& CmdWriter() { return cmd_writer_; }
     const GpuCmdWriter& CmdWriter() const { return cmd_writer_; }
-    std::vector<u8> DrainCommands() {
-        overflow_staging_drained_.clear();
-        overflow_staging_drained_.swap(overflow_staging_pending_);
-        overflow_slab_cursor_ = 0;
-        upload_staging_cursor_ = 0;
+    std::vector<u8> DrainCommands(u32& out_bank) {
+        out_bank = active_staging_bank_;
+        staging_bank_in_use_[out_bank] = true;
+        const u32 next_bank = out_bank ^ 1u;
+        if (!staging_bank_in_use_[next_bank]) {
+            active_staging_bank_ = next_bank;
+            upload_staging_cursor_[next_bank] = 0;
+            overflow_staging_[next_bank].clear();
+            overflow_slab_cursor_[next_bank] = 0;
+        }
         return cmd_writer_.Drain();
+    }
+    void CompleteDrain(u32 bank) {
+        if (bank >= 2u) return;
+        staging_bank_in_use_[bank] = false;
+        if (bank != active_staging_bank_) {
+            overflow_staging_[bank].clear();
+            overflow_slab_cursor_[bank] = 0;
+            upload_staging_cursor_[bank] = 0;
+            if (staging_bank_in_use_[active_staging_bank_]) {
+                active_staging_bank_ = bank;
+            }
+        }
+    }
+    std::vector<u8> DrainCommands() {
+        const u32 prev_bank = active_staging_bank_ ^ 1u;
+        staging_bank_in_use_[prev_bank] = false;
+        u32 bank = 0;
+        return DrainCommands(bank);
     }
 
     // Inspect compiled WGSL by shader_id (useful for diagnostics & tests)
@@ -384,12 +407,16 @@ public:
         }
     }
     void EnableUploadStaging(size_t bytes) {
-        upload_staging_.assign(bytes, 0);
-        upload_staging_cursor_ = 0;
-        upload_staging_enabled_ = (bytes > 0);
-        overflow_staging_pending_.clear();
-        overflow_staging_drained_.clear();
-        overflow_slab_cursor_ = 0;
+        const size_t per_bank = bytes > 0 ? std::max<size_t>(bytes / 2u, 4096u) : 0u;
+        for (u32 b = 0; b < 2u; ++b) {
+            upload_staging_[b].assign(per_bank, 0);
+            upload_staging_cursor_[b] = 0;
+            overflow_staging_[b].clear();
+            overflow_slab_cursor_[b] = 0;
+            staging_bank_in_use_[b] = false;
+        }
+        active_staging_bank_ = 0;
+        upload_staging_enabled_ = (per_bank > 0);
     }
     void DeviceSetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device, i32 mode);
     i32  DeviceGetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device);
@@ -745,11 +772,12 @@ private:
 
     GpuCmdWriter cmd_writer_;
     bool upload_staging_enabled_ = false;
-    std::vector<u8> upload_staging_;
-    size_t upload_staging_cursor_ = 0;
-    std::vector<std::vector<u8>> overflow_staging_pending_;
-    std::vector<std::vector<u8>> overflow_staging_drained_;
-    size_t overflow_slab_cursor_ = 0;
+    u32 active_staging_bank_ = 0;
+    std::array<bool, 2> staging_bank_in_use_{false, false};
+    std::array<std::vector<u8>, 2> upload_staging_;
+    std::array<size_t, 2> upload_staging_cursor_{0, 0};
+    std::array<std::vector<std::vector<u8>>, 2> overflow_staging_;
+    std::array<size_t, 2> overflow_slab_cursor_{0, 0};
     std::vector<u8> slice_scratch_;
     u64 submit_seq_ = 1;
 public:

@@ -351,7 +351,7 @@ constexpr size_t kGlExtensionCount = sizeof(kGlExtensionsList) / sizeof(kGlExten
 
 GlesRuntime::GlesRuntime() : writer_(&owned_writer_) {
     vaos_[0] = GlVao{0, 0, {}};
-    upload_staging_.resize(2u * 1024u * 1024u, 0);  // 2 MiB default staging ring
+    EnableUploadStaging(2u * 1024u * 1024u);  // 2 MiB total (1 MiB per bank)
 }
 
 GlesRuntime::GlesRuntime(GpuCmdWriter& external_writer, u32 resource_id_base)
@@ -362,36 +362,46 @@ GlesRuntime::GlesRuntime(GpuCmdWriter& external_writer, u32 resource_id_base)
       next_host_shader_id_(resource_id_base),
       next_sync_id_(resource_id_base) {
     vaos_[0] = GlVao{0, 0, {}};
-    upload_staging_.resize(2u * 1024u * 1024u, 0);
+    EnableUploadStaging(2u * 1024u * 1024u);
 }
 
 void GlesRuntime::EnableUploadStaging(size_t bytes) {
-    upload_staging_.assign(bytes, 0);
-    upload_staging_cursor_ = 0;
-    overflow_staging_pending_.clear();
-    overflow_staging_drained_.clear();
-    overflow_slab_cursor_ = 0;
+    const size_t per_bank = bytes > 0 ? std::max<size_t>(bytes / 2u, 4096u) : 0u;
+    for (u32 b = 0; b < 2u; ++b) {
+        upload_staging_[b].assign(per_bank, 0);
+        upload_staging_cursor_[b] = 0;
+        overflow_staging_[b].clear();
+        overflow_slab_cursor_[b] = 0;
+        staging_bank_in_use_[b] = false;
+    }
+    active_staging_bank_ = 0;
 }
 
 u8* GlesRuntime::AllocUploadStaging(size_t size) {
     if (size == 0) return nullptr;
+    const u32 bank = active_staging_bank_;
+    auto& primary = upload_staging_[bank];
+    auto& cursor = upload_staging_cursor_[bank];
+    auto& overflow = overflow_staging_[bank];
+    auto& overflow_cursor = overflow_slab_cursor_[bank];
+
     const size_t aligned = (size + 15u) & ~size_t{15u};
-    if (upload_staging_cursor_ + aligned <= upload_staging_.size()) {
-        u8* dst = upload_staging_.data() + upload_staging_cursor_;
-        upload_staging_cursor_ += aligned;
+    if (cursor + aligned <= primary.size()) {
+        u8* dst = primary.data() + cursor;
+        cursor += aligned;
         return dst;
     }
-    if (!overflow_staging_pending_.empty() &&
-        overflow_slab_cursor_ + aligned <= overflow_staging_pending_.back().size()) {
-        u8* dst = overflow_staging_pending_.back().data() + overflow_slab_cursor_;
-        overflow_slab_cursor_ += aligned;
+    if (!overflow.empty() &&
+        overflow_cursor + aligned <= overflow.back().size()) {
+        u8* dst = overflow.back().data() + overflow_cursor;
+        overflow_cursor += aligned;
         return dst;
     }
     constexpr size_t kMinOverflowSlab = 4ULL * 1024 * 1024;
     const size_t slab_bytes = std::max(aligned, kMinOverflowSlab);
-    overflow_staging_pending_.emplace_back(slab_bytes);
-    overflow_slab_cursor_ = aligned;
-    return overflow_staging_pending_.back().data();
+    overflow.emplace_back(slab_bytes);
+    overflow_cursor = aligned;
+    return overflow.back().data();
 }
 
 void GlesRuntime::SetGuestScratchArena(VAddr base_va, size_t size) {
