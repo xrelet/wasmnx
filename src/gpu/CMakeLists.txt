@@ -1,5 +1,6 @@
 add_library(wasmnx_gpu STATIC
     texture/block_linear.cpp
+    texture/bcn_encoder.cpp
     shader/maxwell_decoder.cpp
     shader/wgsl_compiler.cpp
     nvn/nvn_runtime.cpp
@@ -15,6 +16,7 @@ target_include_directories(wasmnx_gpu PUBLIC
 )
 
 target_compile_features(wasmnx_gpu PUBLIC cxx_std_20)
+target_link_libraries(wasmnx_gpu PRIVATE wasmnx_bcn)
 if(TARGET shader_wgsl)
     target_link_libraries(wasmnx_gpu PUBLIC shader_wgsl)
     target_compile_definitions(wasmnx_gpu PRIVATE WASMNX_HAS_YUZU_SHADER_WGSL=1)
@@ -47,6 +49,10 @@ if(WASMNX_BUILD_GPU_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.c
         ${PROJECT_SOURCE_DIR}/tests/gpu/test_gpu.cpp
     )
     target_link_libraries(wasmnx_gpu_tests PRIVATE wasmnx_gpu)
+    if(TARGET wasmnx_bc7decomp)
+        target_link_libraries(wasmnx_gpu_tests PRIVATE wasmnx_bcn wasmnx_bc7decomp)
+        target_compile_definitions(wasmnx_gpu_tests PRIVATE WASMNX_HAS_BCN_TESTS=1)
+    endif()
     target_compile_features(wasmnx_gpu_tests PRIVATE cxx_std_20)
     if(EMSCRIPTEN)
         set_target_properties(wasmnx_gpu_tests PROPERTIES SUFFIX ".mjs")

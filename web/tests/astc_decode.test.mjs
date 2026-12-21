@@ -242,3 +242,101 @@ test('WebGpuExecutor software-decodes ASTC4x4Unorm/Srgb when texture-compression
   assert.deepEqual(Array.from(upload.data.subarray(0, 4)), [0x12, 0x34, 0x56, 0x78]);
   exec.destroy();
 });
+
+test('WebGpuExecutor recompresses ASTC to BC7/BC3 when encoder and BC feature are available', () => {
+  const createdTextures = [];
+  const writtenTextures = [];
+  const encoderCalls = [];
+  const mockDevice = {
+    features: new Set(['texture-compression-bc']),
+    createBuffer: (desc) => ({ label: desc.label ?? '', size: desc.size, destroy() {} }),
+    createTexture(desc) {
+      createdTextures.push(desc);
+      return {
+        label: desc.label ?? '',
+        format: desc.format,
+        usage: desc.usage,
+        createView: (vd = {}) => ({ textureLabel: desc.label ?? '', ...vd }),
+        destroy() {},
+      };
+    },
+    createSampler: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => ({ label: desc.label ?? '', code: desc.code }),
+    createRenderPipeline: (desc) => ({ ...desc, getBindGroupLayout: () => ({}) }),
+    createBindGroup: (desc) => ({ ...desc }),
+    createCommandEncoder: () => ({ finish: () => ({}) }),
+    queue: {
+      writeBuffer() {},
+      writeTexture(dst, data, layout, size) {
+        writtenTextures.push({
+          label: dst.texture.label,
+          data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice(),
+          layout,
+          size,
+        });
+      },
+      submit() {},
+    },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+  exec.setAstcRecompression('bc7', (mode, rgba, w, h) => {
+    encoderCalls.push({ mode, w, h, rgbaBytes: rgba.byteLength });
+    const out = new Uint8Array(Math.ceil(w / 4) * Math.ceil(h / 4) * 16);
+    out.fill(mode === 'bc7' ? 0x77 : 0x33);
+    return out;
+  });
+
+  const ram = new Uint8Array(4096);
+  writeBitsLE(ram, 0, 9, 0x1fc);
+  writeBitsLE(ram, 10, 2, 3);
+  writeBitsLE(ram, 12, 13, 0x1fff);
+  writeBitsLE(ram, 25, 13, 0x1fff);
+  writeBitsLE(ram, 38, 13, 0x1fff);
+  writeBitsLE(ram, 51, 13, 0x1fff);
+
+  const stream = new GpuCmdStreamBuilder(2048, true)
+    .createTexture({
+      texId: 88,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 8,
+      height: 8,
+      format: GpuFormat.ASTC4x4Srgb,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .uploadTexture({
+      texId: 88,
+      mipLevel: 0,
+      arrayLayer: 0,
+      isBlockLinear: false,
+      gobHeightLog2: 0,
+      rowStride: 32,
+      guestRamOffset: 0n,
+      byteSize: 64n,
+    })
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const tex = createdTextures.find((t) => t.label === 'tex-88');
+  assert.ok(tex);
+  assert.equal(tex.format, 'bc7-rgba-unorm-srgb');
+  assert.equal(encoderCalls.length, 1);
+  assert.deepEqual(encoderCalls[0], { mode: 'bc7', w: 8, h: 8, rgbaBytes: 256 });
+  const upload = writtenTextures.find((w) => w.label === 'tex-88');
+  assert.ok(upload);
+  assert.equal(upload.data.byteLength, 64); // 4x smaller than 256B RGBA8!
+  assert.equal(upload.layout.bytesPerRow, 32);
+  assert.equal(upload.data[0], 0x77);
+  exec.destroy();
+});

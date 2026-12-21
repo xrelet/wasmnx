@@ -14,6 +14,7 @@ import {
   SWITCH_LANGUAGES,
   SWITCH_REGIONS,
   getAccountColorHex,
+  type AstcRecompressionSetting,
   type OperationModeSetting,
   type SwitchLanguageCode,
   type ThemeModeSetting,
@@ -1483,6 +1484,30 @@ export function ConsoleWorkspace({
                         </button>
                       ))}
                     </div>
+                  </div>
+
+                  <div class="sys-field-row">
+                    <div class="sys-toggle-copy">
+                      <span class="sys-field-label">ASTC Texture Recompression</span>
+                      <span class="sys-field-desc">
+                        Recompresses ASTC textures into BC7 or BC3 on GPUs without native ASTC to cut VRAM usage by 4x.
+                      </span>
+                    </div>
+                    <select
+                      id="set-astc-recompression"
+                      class="setting-select"
+                      value={settings.stored.astcRecompression}
+                      onChange={(event) => {
+                        onUpdateSettings({
+                          astcRecompression: (event.currentTarget as HTMLSelectElement)
+                            .value as AstcRecompressionSetting,
+                        });
+                      }}
+                    >
+                      <option value="bc7">BC7 (High Quality)</option>
+                      <option value="bc3">BC3 (Fast)</option>
+                      <option value="off">Off (RGBA8)</option>
+                    </select>
                   </div>
 
                   <div class="sys-field-row">

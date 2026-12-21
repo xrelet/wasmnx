@@ -82,6 +82,7 @@ export const COMMON_TIMEZONES: readonly string[] = [
 export type ThemeModeSetting = 'auto' | 'light' | 'dark';
 export type RtcModeSetting = 'auto' | 'custom';
 export type OperationModeSetting = 'docked' | 'handheld';
+export type AstcRecompressionSetting = 'bc7' | 'bc3' | 'off';
 
 export const DEFAULT_ACCOUNT_UID_HEX = '01000000000000005741534D4E580001';
 export const DEFAULT_ACCOUNT_ICON_ID = 1;
@@ -214,6 +215,7 @@ export interface StoredSystemSettings {
   autoUpdate: boolean;
   skipAccountSelection: boolean;
   operationMode: OperationModeSetting;
+  astcRecompression: AstcRecompressionSetting;
   lowEndMode: boolean;
   initialLaunchFlags: number;
   setupWizardCompleted: boolean;
@@ -237,6 +239,7 @@ export interface ResolvedSystemSettings {
   autoUpdate: boolean;
   skipAccountSelection: boolean;
   operationMode: OperationModeSetting;
+  astcRecompression: AstcRecompressionSetting;
   lowEndMode: boolean;
   initialLaunchFlags: number;
   setupWizardCompleted: boolean;
@@ -471,6 +474,7 @@ export function createDefaultStoredSettings(): StoredSystemSettings {
     autoUpdate: false,
     skipAccountSelection: true,
     operationMode: 'docked',
+    astcRecompression: 'bc7',
     lowEndMode: false,
     initialLaunchFlags: INITIAL_LAUNCH_COMPLETED_FLAGS,
     setupWizardCompleted: false,
@@ -614,6 +618,12 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
       obj.operationMode === 'handheld' || obj.operationMode === 'docked'
         ? obj.operationMode
         : def.operationMode,
+    astcRecompression:
+      obj.astcRecompression === 'bc7' ||
+      obj.astcRecompression === 'bc3' ||
+      obj.astcRecompression === 'off'
+        ? obj.astcRecompression
+        : def.astcRecompression,
     lowEndMode: typeof obj.lowEndMode === 'boolean' ? obj.lowEndMode : def.lowEndMode,
     initialLaunchFlags,
     setupWizardCompleted:
@@ -739,6 +749,7 @@ export class SystemSettingsStore {
         autoUpdate: this.#stored.autoUpdate,
         skipAccountSelection: this.#stored.skipAccountSelection,
         operationMode: this.#stored.operationMode,
+        astcRecompression: this.#stored.astcRecompression,
         lowEndMode: this.#stored.lowEndMode,
         initialLaunchFlags: this.#stored.initialLaunchFlags,
         setupWizardCompleted: this.#stored.setupWizardCompleted,

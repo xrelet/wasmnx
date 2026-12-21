@@ -15,7 +15,12 @@
 #include "gpu/nvn/nvn_types.hpp"
 #include "gpu/shader/maxwell_decoder.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
+#include "gpu/texture/bcn_encoder.hpp"
 #include "gpu/texture/block_linear.hpp"
+#ifdef WASMNX_HAS_BCN_TESTS
+#include "bc7decomp.h"
+#include "rgbcx.h"
+#endif
 
 using namespace wasmnx;
 using namespace wasmnx::gpu;
@@ -1410,6 +1415,162 @@ void TestNvnCpuNoAccessShaderPoolCb1Upload() {
     std::cout << "  Verified non-contiguous CPU_NO_ACCESS pool guard + cb1 PTE-walked upload.\n";
 }
 
+void TestBcnTextureRecompression() {
+    std::cout << "[TEST] BCn texture recompression (rgbcx BC3 + bc7enc BC7)...\n";
+    constexpr u32 kW = 128;
+    constexpr u32 kH = 128;
+    std::vector<u8> src(kW * kH * 4u);
+    for (u32 y = 0; y < kH; ++y) {
+        for (u32 x = 0; x < kW; ++x) {
+            const size_t i = (y * kW + x) * 4u;
+            // Smooth RGB gradient + sharp circular alpha cutout (exercises both Mode 5 and Mode 6)
+            const f32 dx = static_cast<f32>(x) - 64.0f;
+            const f32 dy = static_cast<f32>(y) - 64.0f;
+            const f32 dist = std::sqrt(dx * dx + dy * dy);
+            src[i + 0] = static_cast<u8>((x * 2u) & 0xFFu);
+            src[i + 1] = static_cast<u8>((y * 2u) & 0xFFu);
+            src[i + 2] = static_cast<u8>(((x + y) & 0xFFu));
+            src[i + 3] = (dist < 40.0f) ? 255u : ((dist < 52.0f) ? static_cast<u8>(255.0f * (52.0f - dist) / 12.0f) : 0u);
+        }
+    }
+
+    const u32 expected_bytes = BcnCompressedByteSize(kW, kH);
+    EXPECT_EQ(expected_bytes, (kW / 4u) * (kH / 4u) * 16u);
+    EXPECT_EQ(expected_bytes * 4u, static_cast<u32>(src.size()));
+
+    std::vector<u8> out_bc3(expected_bytes);
+    std::vector<u8> out_bc7_fast(expected_bytes);
+    std::vector<u8> out_bc7_hq(expected_bytes);
+
+    InitBcnEncoder();
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(EncodeRgba8ToBcn(src.data(), kW, kH, BcnRecompressFormat::Bc3, out_bc3.data(), expected_bytes), expected_bytes);
+    auto t1 = std::chrono::steady_clock::now();
+    EXPECT_EQ(EncodeRgba8ToBcn(src.data(), kW, kH, BcnRecompressFormat::Bc7Fast, out_bc7_fast.data(), expected_bytes), expected_bytes);
+    auto t2 = std::chrono::steady_clock::now();
+    EXPECT_EQ(EncodeRgba8ToBcn(src.data(), kW, kH, BcnRecompressFormat::Bc7Quality, out_bc7_hq.data(), expected_bytes), expected_bytes);
+    auto t3 = std::chrono::steady_clock::now();
+
+    const double ms_bc3 = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double ms_bc7f = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double ms_bc7q = std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+    // Small non-multiple-of-4 sub-mip edge clamping (2x2 -> 1 block = 16 bytes)
+    const u8 mip2x2[16] = {
+        255, 0, 0, 255,   0, 255, 0, 200,
+        0, 0, 255, 128,   255, 255, 0, 64,
+    };
+    u8 mip_out[16]{};
+    EXPECT_EQ(EncodeRgba8ToBcn(mip2x2, 2, 2, BcnRecompressFormat::Bc7Fast, mip_out, sizeof(mip_out)), 16u);
+    EXPECT_EQ(EncodeRgba8ToBcn(mip2x2, 2, 2, BcnRecompressFormat::Bc3, mip_out, sizeof(mip_out)), 16u);
+    EXPECT_EQ(EncodeRgba8ToBcn(mip2x2, 2, 2, BcnRecompressFormat::None, mip_out, sizeof(mip_out)), 0u);
+    EXPECT_EQ(EncodeRgba8ToBcn(mip2x2, 2, 2, BcnRecompressFormat::Bc3, mip_out, 8u), 0u);
+
+#ifdef WASMNX_HAS_BCN_TESTS
+    auto compute_psnr = [&](const std::vector<u8>& decoded) -> double {
+        double mse = 0.0;
+        for (size_t i = 0; i < src.size(); ++i) {
+            const double d = static_cast<double>(src[i]) - static_cast<double>(decoded[i]);
+            mse += d * d;
+        }
+        mse /= static_cast<double>(src.size());
+        return (mse <= 1e-9) ? 99.0 : (10.0 * std::log10((255.0 * 255.0) / mse));
+    };
+
+    std::vector<u8> dec_bc3(src.size());
+    std::vector<u8> dec_bc7_fast(src.size());
+    std::vector<u8> dec_bc7_hq(src.size());
+    for (u32 by = 0; by < kH / 4u; ++by) {
+        for (u32 bx = 0; bx < kW / 4u; ++bx) {
+            const size_t blk_off = (by * (kW / 4u) + bx) * 16u;
+            u8 p3[64]{};
+            rgbcx::unpack_bc3(out_bc3.data() + blk_off, p3, rgbcx::bc1_approx_mode::cBC1Ideal);
+            bc7decomp::color_rgba p7f[16]{};
+            bc7decomp::color_rgba p7q[16]{};
+            EXPECT_TRUE(bc7decomp::unpack_bc7(out_bc7_fast.data() + blk_off, p7f));
+            EXPECT_TRUE(bc7decomp::unpack_bc7(out_bc7_hq.data() + blk_off, p7q));
+            for (u32 y = 0; y < 4u; ++y) {
+                const size_t row_off = ((by * 4u + y) * kW + bx * 4u) * 4u;
+                std::memcpy(dec_bc3.data() + row_off, p3 + y * 16u, 16u);
+                std::memcpy(dec_bc7_fast.data() + row_off, &p7f[y * 4u], 16u);
+                std::memcpy(dec_bc7_hq.data() + row_off, &p7q[y * 4u], 16u);
+            }
+        }
+    }
+
+    const double psnr_bc3 = compute_psnr(dec_bc3);
+    const double psnr_bc7f = compute_psnr(dec_bc7_fast);
+    const double psnr_bc7q = compute_psnr(dec_bc7_hq);
+    std::cout << "  128x128 RGBA8 -> BC3: " << ms_bc3 << " ms (PSNR=" << psnr_bc3
+              << " dB) | BC7Fast: " << ms_bc7f << " ms (PSNR=" << psnr_bc7f
+              << " dB) | BC7Quality: " << ms_bc7q << " ms (PSNR=" << psnr_bc7q << " dB)\n";
+    EXPECT_TRUE(psnr_bc3 > 38.0);
+    EXPECT_TRUE(psnr_bc7f > 44.0);
+    EXPECT_TRUE(psnr_bc7q >= psnr_bc7f);
+#endif
+}
+
+void TestNvnCommandListReclamation() {
+    std::cout << "[TEST] NVN command list reclamation & bounded memory budget...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(8ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev = kRamBase + 0x1000;
+    const VAddr dev_b = kRamBase + 0x5000;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x6000;
+    const VAddr pool = kRamBase + 0x7000;
+    const VAddr pool_storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, pool_storage, 0x40000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr cb = kRamBase + 0x8000;
+    const VAddr static_cb = kRamBase + 0x9000;
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, static_cb, dev), 1);
+
+    // Record a reusable static secondary command list in dedicated slice [0x20000, 0x30000)
+    const VAddr static_ctrl = kRamBase + 0x20000;
+    rt.CommandBufferAddCommandMemory(mem, static_cb, pool, 0x20000, 0x10000);
+    rt.CommandBufferAddControlMemory(mem, static_cb, static_ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, static_cb);
+    rt.CommandBufferBarrier(mem, static_cb, 1);
+    const u64 static_handle = rt.CommandBufferEndRecording(mem, static_cb);
+    EXPECT_TRUE(static_handle != 0);
+
+    // Simulate 5,000 frames recycling ring buffer slices [0, 0x8000) and [0x8000, 0x10000)
+    const VAddr frame_ctrl = kRamBase + 0x30000;
+    const VAddr ubo_data = kRamBase + 0x40000;
+    const VAddr call_arr = kRamBase + 0x50000;
+    mem.Write<u64>(call_arr, static_handle);
+    const u64 gpu_ubo = rt.MemoryPoolGetBufferAddress(mem, pool) + 0x30000;
+
+    for (u32 frame = 0; frame < 5000; ++frame) {
+        const u64 ring_off = (frame & 1u) ? 0x8000ULL : 0x0ULL;
+        const VAddr ctrl_off = frame_ctrl + ((frame & 1u) ? 0x1000ULL : 0x0ULL);
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, ring_off, 0x8000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl_off, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferUpdateUniformBuffer(mem, cb, gpu_ubo, 4096, 0, 4096, ubo_data);
+        rt.CommandBufferCallCommands(mem, cb, 1, call_arr);
+        const u64 h = rt.CommandBufferEndRecording(mem, cb);
+        EXPECT_TRUE(h != 0);
+    }
+
+    // Ring recycling must keep live lists tiny (2 frame slices + 1 static secondary list)
+    EXPECT_TRUE(rt.RecordedCommandListCount() <= 4);
+    EXPECT_TRUE(rt.RecordedCommandListBytes() < 256ULL * 1024);
+    std::cout << "  After 5,000 frames: live lists=" << rt.RecordedCommandListCount()
+              << ", bytes=" << rt.RecordedCommandListBytes() << " (zero leak).\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1421,6 +1582,8 @@ int main(int argc, char** argv) {
     TestNvnFullLifecycle();
     TestNvnCopyTextureToBufferReadback();
     TestNvnCpuNoAccessShaderPoolCb1Upload();
+    TestBcnTextureRecompression();
+    TestNvnCommandListReclamation();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";
