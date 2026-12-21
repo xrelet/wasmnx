@@ -310,9 +310,10 @@ public:
         WriteFixed(GpuCmdOp::BindTextureSampler, pkt);
     }
 
-    void EmitClearColor(u32 rt_index, f32 r, f32 g, f32 b, f32 a) {
+    void EmitClearColor(u32 rt_index, f32 r, f32 g, f32 b, f32 a, u32 mask = 0xFu) {
         GpuCmdClearColor pkt{};
         pkt.rt_index = rt_index;
+        pkt.mask = mask & 0xFu;
         pkt.r = r; pkt.g = g; pkt.b = b; pkt.a = a;
         WriteFixed(GpuCmdOp::ClearColor, pkt);
     }

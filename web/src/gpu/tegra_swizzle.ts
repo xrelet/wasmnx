@@ -595,3 +595,59 @@ export function expandUnormToSwizzledRgba8(
   }
   return out;
 }
+
+const SNORM8_TO_F16_LUT = (() => {
+  const lut = new Uint16Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    const s = i >= 128 ? i - 256 : i;
+    const f = Math.max(-1.0, s / 127.0);
+    lut[i] = float32ToFloat16Bits(f);
+  }
+  return lut;
+})();
+
+export function convertSnorm8ToFloat16(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number,
+  channels: 1 | 2 | 4,
+  swizzle: NvnSwizzleQuad | null = null,
+): Uint8Array {
+  const outChannels = swizzle ? 4 : channels;
+  const out = new Uint8Array(width * height * outChannels * 2);
+  const dstView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const srcLen = src.byteLength;
+  if (!swizzle) {
+    for (let y = 0; y < height; y += 1) {
+      const rowOff = y * bytesPerRow;
+      let d = y * width * channels * 2;
+      for (let x = 0; x < width; x += 1) {
+        const s = rowOff + x * channels;
+        for (let c = 0; c < channels; c += 1) {
+          const half = s + c < srcLen ? SNORM8_TO_F16_LUT[src[s + c]!]! : 0x0000;
+          dstView.setUint16(d, half, true);
+          d += 2;
+        }
+      }
+    }
+    return out;
+  }
+  const [sr, sg, sb, sa] = swizzle;
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * bytesPerRow;
+    let d = y * width * 8;
+    for (let x = 0; x < width; x += 1, d += 8) {
+      const s = rowOff + x * channels;
+      const r = s < srcLen ? SNORM8_TO_F16_LUT[src[s]!]! : 0x0000;
+      const g = channels >= 2 && s + 1 < srcLen ? SNORM8_TO_F16_LUT[src[s + 1]!]! : 0x0000;
+      const b = channels === 4 && s + 2 < srcLen ? SNORM8_TO_F16_LUT[src[s + 2]!]! : 0x0000;
+      const a = channels === 4 && s + 3 < srcLen ? SNORM8_TO_F16_LUT[src[s + 3]!]! : 0x3c00;
+      dstView.setUint16(d, pickSwizzleHalf(sr, r, g, b, a), true);
+      dstView.setUint16(d + 2, pickSwizzleHalf(sg, r, g, b, a), true);
+      dstView.setUint16(d + 4, pickSwizzleHalf(sb, r, g, b, a), true);
+      dstView.setUint16(d + 6, pickSwizzleHalf(sa, r, g, b, a), true);
+    }
+  }
+  return out;
+}

@@ -3058,15 +3058,29 @@ export class WebGl2Executor implements GpuExecutor {
       case GpuCmdOp.ClearColor: {
         const o = GPU_CMD_OFFSETS.ClearColor;
         const rtIndex = view.getUint32(base + o.rtIndex, true);
+        const rawMask = view.getUint32(base + o.mask, true);
+        const mask = rawMask === 0 ? 0xf : rawMask & 0xf;
         const fbo = this.#ensureFramebuffer(gl);
         if (!fbo || rtIndex >= fbo.colorCount) return;
         this.#clearColorScratch[0] = view.getFloat32(base + o.r, true);
         this.#clearColorScratch[1] = view.getFloat32(base + o.g, true);
         this.#clearColorScratch[2] = view.getFloat32(base + o.b, true);
         this.#clearColorScratch[3] = view.getFloat32(base + o.a, true);
+        gl.colorMask((mask & 1) !== 0, (mask & 2) !== 0, (mask & 4) !== 0, (mask & 8) !== 0);
+        if (this.#scissor.active) {
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(
+            Math.max(0, this.#scissor.x),
+            Math.max(0, this.#scissor.y),
+            Math.max(0, this.#scissor.w),
+            Math.max(0, this.#scissor.h),
+          );
+        } else {
+          gl.disable(gl.SCISSOR_TEST);
+        }
+        gl.clearBufferfv(gl.COLOR, rtIndex, this.#clearColorScratch);
         gl.colorMask(true, true, true, true);
         gl.disable(gl.SCISSOR_TEST);
-        gl.clearBufferfv(gl.COLOR, rtIndex, this.#clearColorScratch);
         return;
       }
 

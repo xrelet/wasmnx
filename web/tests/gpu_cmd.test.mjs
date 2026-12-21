@@ -134,7 +134,7 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_SIZES.CreateBufferPool, 32);
   assert.equal(GPU_CMD_SIZES.CreateTexture, 56);
   assert.equal(GPU_CMD_SIZES.UploadTexture, 48);
-  assert.equal(GPU_CMD_SIZES.SetRenderTargets, 64);
+  assert.equal(GPU_CMD_SIZES.SetRenderTargets, 96);
   assert.equal(GPU_CMD_SIZES.SetViewport, 32);
   assert.equal(GPU_CMD_SIZES.SetScissor, 24);
   assert.equal(GPU_CMD_SIZES.SetPipelineState, 72);
@@ -156,9 +156,14 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_OFFSETS.UploadTexture.byteSize, 0x28);
   assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorTexIds, 0x18);
   assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorViewFormats, 0x38);
+  assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorViewMips, 0x40);
+  assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.colorViewLayers, 0x48);
+  assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.depthViewMip, 0x58);
+  assert.equal(GPU_CMD_OFFSETS.SetRenderTargets.depthViewLayer, 0x5a);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.colorWriteMask, 0x44);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.offset, 0x18);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.size, 0x20);
+  assert.equal(GPU_CMD_OFFSETS.ClearColor.mask, 0x0c);
   assert.equal(GPU_CMD_OFFSETS.ClearColor.r, 0x10);
   assert.equal(GPU_CMD_OFFSETS.DrawElements.indexOffset, 0x20);
   assert.equal(GPU_CMD_OFFSETS.CopyTextureToTexture.srcTex, 0x08);
@@ -3861,4 +3866,389 @@ fn main() -> @location(0) vec4<f32> {
 
   exec.destroy();
   assert.ok(destroyedLabels.includes('wasmnx-vb-scratch-0'));
+});
+
+test('WebGpuExecutor widens uint8 index buffers and packs > maxVertexBuffers streams cleanly', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdPipelines = [];
+  const boundIndexBuffers = [];
+  const boundVertexSlots = [];
+  const computePipelineLabels = [];
+  const destroyedLabels = [];
+
+  const mockDevice = {
+    limits: { maxVertexBuffers: 8, maxVertexAttributes: 16, maxVertexBufferArrayStride: 2048 },
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer(desc) {
+      return {
+        label: desc.label ?? 'buf',
+        size: desc.size,
+        usage: desc.usage,
+        destroy() {
+          destroyedLabels.push(desc.label ?? 'buf');
+        },
+      };
+    },
+    createTexture(desc) {
+      return {
+        label: desc.label,
+        createView: () => ({ textureLabel: desc.label }),
+        destroy() {},
+      };
+    },
+    createSampler: () => ({}),
+    createShaderModule: (desc) => ({ label: desc.label, code: desc.code }),
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createComputePipeline(desc) {
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        beginComputePass() {
+          let curLabel = '';
+          return {
+            setPipeline(p) {
+              curLabel = p.label ?? '';
+            },
+            setBindGroup() {},
+            dispatchWorkgroups() {
+              computePipelineLabels.push(curLabel);
+            },
+            end() {},
+          };
+        },
+        beginRenderPass() {
+          return {
+            setPipeline() {},
+            setViewport() {},
+            setScissorRect() {},
+            setBindGroup() {},
+            setVertexBuffer(slot, buf, off, size) {
+              boundVertexSlots.push({ slot, label: buf.label, off, size });
+            },
+            setIndexBuffer(buf, format, off, size) {
+              boundIndexBuffers.push({ label: buf.label, format, off, size });
+            },
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  // 9 streams (1 vertex + 8 instance) exceeding maxVertexBuffers=8 + uint8 indexed draw at odd byte offset
+  const vsWgsl = `
+@vertex
+fn main(
+  @location(0) a0: vec4<f32>,
+  @location(1) a1: vec4<f32>,
+  @location(2) a2: vec4<f32>,
+  @location(3) a3: vec4<f32>,
+  @location(4) a4: vec4<f32>,
+  @location(5) a5: vec4<f32>,
+  @location(6) a6: vec4<f32>,
+  @location(7) a7: vec4<f32>,
+  @location(11) a11: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a11;
+}
+`;
+  const fsWgsl = `@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }`;
+  const ram = new Uint8Array(64 * 1024);
+  const b = new GpuCmdStreamBuilder(8192, true)
+    .createBufferPool(1, 0n, 8192n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 640,
+      height: 360,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([10], 0, 640, 360)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleStrip })
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 1, stream: 1, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 2, stream: 2, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 3, stream: 3, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 4, stream: 4, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 5, stream: 5, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 6, stream: 6, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 7, stream: 7, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 11, stream: 8, offset: 0, format: GpuFormat.RGBA32Float },
+      ],
+      [
+        { stride: 16, divisor: 0 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+        { stride: 16, divisor: 1 },
+      ],
+    );
+  for (let s = 0; s < 9; s += 1) {
+    b.bindBuffer(GpuCmdOp.BindVertexBuffer, 0, s, 1, BigInt(s * 256), 256n);
+  }
+  const stream = b
+    .bindBuffer(GpuCmdOp.BindIndexBuffer, 0, 0, 1, 4097n, 114n, GpuIndexType.Uint8)
+    .drawElements(GpuTopology.TriangleStrip, GpuIndexType.Uint8, 114, 0n, 0, 0, 4)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const drawPipelines = createdPipelines.filter((p) => p.label?.startsWith('rp-'));
+  assert.equal(drawPipelines.length, 1);
+  const vbs = drawPipelines[0].vertex.buffers;
+  assert.equal(vbs.length, 8, '9 streams must pack cleanly into maxVertexBuffers=8');
+  assert.equal(
+    vbs[0].attributes.length,
+    1,
+    'vertexBuffers[0] must NOT be polluted by overflow @location(11)',
+  );
+  const packedSlot = vbs[7];
+  assert.equal(packedSlot.arrayStride, 32, 'merged streams 7+8 must have combined stride 32');
+  assert.deepEqual(
+    packedSlot.attributes.map((a) => ({ loc: a.shaderLocation, off: a.offset })),
+    [
+      { loc: 7, off: 0 },
+      { loc: 11, off: 16 },
+    ],
+  );
+  assert.equal(
+    computePipelineLabels.filter((l) => l === 'wasmnx-vb-stride-scatter-pipe').length,
+    2,
+    'packed slot must scatter both source streams via compute',
+  );
+  assert.equal(
+    computePipelineLabels.filter((l) => l === 'wasmnx-index-u8-expand-pipe').length,
+    1,
+    'uint8 indexed draw must dispatch uint8->uint16 index widening compute pass',
+  );
+  assert.equal(boundIndexBuffers.length, 1);
+  assert.equal(boundIndexBuffers[0].label, 'wasmnx-index-u8-scratch');
+  assert.equal(boundIndexBuffers[0].format, 'uint16');
+  assert.equal(boundIndexBuffers[0].size, 114 * 2);
+  assert.ok(
+    boundVertexSlots.some((v) => v.slot === 7 && v.label === 'wasmnx-vb-scratch-7' && v.size === 4 * 32),
+  );
+
+  exec.destroy();
+  assert.ok(destroyedLabels.includes('wasmnx-index-u8-scratch'));
+  assert.ok(destroyedLabels.includes('wasmnx-vb-scratch-7'));
+});
+
+test('WebGpuExecutor honors ClearColor mask/scissor, guards empty RTs, promotes snorm RTs, and resolves RT mip/layer', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdTextures = [];
+  const createdViews = [];
+  const createdPipelines = [];
+  const renderPasses = [];
+  const scissorCalls = [];
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer: (desc) => ({ label: desc.label ?? 'buf', size: desc.size, destroy() {} }),
+    createTexture(desc) {
+      createdTextures.push(desc);
+      return {
+        label: desc.label,
+        createView(vdesc) {
+          createdViews.push({ texLabel: desc.label, desc: vdesc });
+          return { texLabel: desc.label, vdesc };
+        },
+        destroy() {},
+      };
+    },
+    createSampler: () => ({}),
+    createShaderModule: (desc) => ({ label: desc.label, code: desc.code }),
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        beginRenderPass(desc) {
+          const draws = [];
+          const rec = { desc, draws };
+          renderPasses.push(rec);
+          return {
+            setPipeline(p) {
+              rec.lastPipeline = p.label;
+            },
+            setViewport() {},
+            setScissorRect(x, y, w, h) {
+              scissorCalls.push({ x, y, w, h });
+            },
+            setBindGroup() {},
+            setVertexBuffer() {},
+            draw(count) {
+              draws.push({ pipeline: rec.lastPipeline, count });
+            },
+            end() {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `@vertex fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }`;
+  const fsWgsl = `@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }`;
+  const ram = new Uint8Array(64 * 1024);
+
+  // 1. Empty RT draw must NOT call createRenderPipeline ("No attachment was specified.")
+  // 2. RGBA8Snorm 2D RT must promote to renderable rgba16float
+  // 3. ClearColor with mask=0x8 (alpha-only) must use loadOp='load' + masked draw (writeMask=0x8)
+  // 4. ClearColor with full mask=0xF under partial scissor must use loadOp='load' + scissored draw
+  // 5. SetRenderTargets with mip=2, layer=1 must create mip-2/layer-1 view
+  const stream = new GpuCmdStreamBuilder(8192, true)
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([], 0, 1280, 720)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 3)
+    .createTexture({
+      texId: 20,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 480,
+      height: 272,
+      levels: 4,
+      layers: 2,
+      format: GpuFormat.RGBA8Snorm,
+      target: GpuTextureTarget.Tex2DArray,
+    })
+    .setRenderTargets([20], 0, 0, 0, [0], [2], [1])
+    .clearColor(0, 0, 0, 0, 1, 0x8)
+    .setScissor(10, 12, 40, 30)
+    .clearColor(0, 1, 0, 0, 1, 0xf)
+    .drawArrays(GpuTopology.TriangleList, 0, 3)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  const snormTex = createdTextures.find((t) => t.label === 'tex-20');
+  assert.ok(snormTex, 'tex-20 must be created');
+  assert.equal(snormTex.format, 'rgba16float', '2D RGBA8Snorm must promote to renderable rgba16float');
+  assert.ok(
+    (snormTex.usage & globalThis.GPUTextureUsage.RENDER_ATTACHMENT) !== 0,
+    'promoted snorm texture must have RENDER_ATTACHMENT usage',
+  );
+  assert.ok(
+    createdViews.some(
+      (v) =>
+        v.texLabel === 'tex-20' &&
+        v.desc?.dimension === '2d' &&
+        v.desc?.baseMipLevel === 2 &&
+        v.desc?.baseArrayLayer === 1,
+    ),
+    'SetRenderTargets mip=2/layer=1 must create subresource attachment view',
+  );
+  const drawPipelines2 = createdPipelines.filter((p) => p.label?.startsWith('rp-'));
+  assert.equal(drawPipelines2.length, 1, 'empty RT draw must be skipped; only valid snorm RT draw creates a pipeline');
+  assert.ok(
+    drawPipelines2.every((p) => (p.fragment?.targets?.length ?? 0) > 0 || p.depthStencil),
+    'empty RT draw must never call createRenderPipeline with zero attachments',
+  );
+  const alphaClearPipe = createdPipelines.find((p) => p.label === 'wasmnx-clear-pipe-0-m8');
+  assert.ok(alphaClearPipe, 'alpha-only ClearColor must build writeMask=0x8 clear pipeline');
+  assert.equal(alphaClearPipe.fragment.targets[0].writeMask, 0x8);
+  const scissorClearPipe = createdPipelines.find((p) => p.label === 'wasmnx-clear-pipe-0-m15');
+  assert.ok(scissorClearPipe, 'scissored ClearColor must build partial clear pipeline');
+  assert.equal(renderPasses.length, 1, 'alpha clear + scissored clear + draw stay in 1 load pass');
+  assert.equal(
+    renderPasses[0].desc.colorAttachments[0].loadOp,
+    'load',
+    'partial ClearColor must preserve existing framebuffer contents via loadOp=load',
+  );
+  assert.ok(
+    scissorCalls.some((s) => s.x === 10 && s.y === 12 && s.w === 40 && s.h === 30),
+    'scissored ClearColor must apply clamped scissor rect',
+  );
+
+  exec.destroy();
 });

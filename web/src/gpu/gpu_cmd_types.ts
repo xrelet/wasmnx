@@ -188,7 +188,7 @@ export const GPU_CMD_SIZES = {
   CreateSampler: 56,
   DestroySampler: 16,
   CreateShaderModuleHeader: 24,
-  SetRenderTargets: 64,
+  SetRenderTargets: 96,
   SetViewport: 32,
   SetScissor: 24,
   SetPipelineState: 72,
@@ -265,6 +265,10 @@ export const GPU_CMD_OFFSETS = {
     height: 0x14,
     colorTexIds: 0x18,
     colorViewFormats: 0x38,
+    colorViewMips: 0x40,
+    colorViewLayers: 0x48,
+    depthViewMip: 0x58,
+    depthViewLayer: 0x5a,
   },
   SetViewport: { x: 0x08, y: 0x0c, w: 0x10, h: 0x14, zNear: 0x18, zFar: 0x1c },
   SetScissor: { x: 0x08, y: 0x0c, w: 0x10, h: 0x14 },
@@ -289,7 +293,7 @@ export const GPU_CMD_OFFSETS = {
   SetVertexFormat: { attribCount: 0x08, streamCount: 0x0c, data: 0x10 },
   BindBuffer: { stage: 0x08, slot: 0x0c, poolId: 0x10, extra: 0x14, offset: 0x18, size: 0x20 },
   BindTextureSampler: { stage: 0x08, slot: 0x0c, texId: 0x10, samplerId: 0x14 },
-  ClearColor: { rtIndex: 0x08, r: 0x10, g: 0x14, b: 0x18, a: 0x1c },
+  ClearColor: { rtIndex: 0x08, mask: 0x0c, r: 0x10, g: 0x14, b: 0x18, a: 0x1c },
   ClearDepthStencil: { depth: 0x08, stencil: 0x0c, mask: 0x10 },
   DrawArrays: { topology: 0x08, first: 0x0c, count: 0x10, baseInstance: 0x14, instanceCount: 0x18 },
   DrawElements: {
@@ -889,6 +893,10 @@ export class GpuCmdStreamBuilder {
     width: number,
     height: number,
     colorViewFormats?: readonly number[],
+    colorViewMips?: readonly number[],
+    colorViewLayers?: readonly number[],
+    depthViewMip = 0,
+    depthViewLayer = 0,
   ): this {
     const base = this.#beginPacket(GpuCmdOp.SetRenderTargets, GPU_CMD_SIZES.SetRenderTargets);
     const o = GPU_CMD_OFFSETS.SetRenderTargets;
@@ -902,7 +910,15 @@ export class GpuCmdStreamBuilder {
       if (colorViewFormats && i < colorViewFormats.length) {
         this.#view.setUint8(base + o.colorViewFormats + i, (colorViewFormats[i] ?? 0) & 0xff);
       }
+      if (colorViewMips && i < colorViewMips.length) {
+        this.#view.setUint8(base + o.colorViewMips + i, (colorViewMips[i] ?? 0) & 0xff);
+      }
+      if (colorViewLayers && i < colorViewLayers.length) {
+        this.#view.setUint16(base + o.colorViewLayers + i * 2, (colorViewLayers[i] ?? 0) & 0xffff, true);
+      }
     }
+    this.#view.setUint8(base + o.depthViewMip, depthViewMip & 0xff);
+    this.#view.setUint16(base + o.depthViewLayer, depthViewLayer & 0xffff, true);
     return this;
   }
 
@@ -1030,10 +1046,11 @@ export class GpuCmdStreamBuilder {
     return this;
   }
 
-  clearColor(rtIndex: number, r: number, g: number, b: number, a: number): this {
+  clearColor(rtIndex: number, r: number, g: number, b: number, a: number, mask = 0xf): this {
     const base = this.#beginPacket(GpuCmdOp.ClearColor, GPU_CMD_SIZES.ClearColor);
     const o = GPU_CMD_OFFSETS.ClearColor;
     this.#view.setUint32(base + o.rtIndex, rtIndex, true);
+    this.#view.setUint32(base + o.mask, mask & 0xf, true);
     this.#view.setFloat32(base + o.r, r, true);
     this.#view.setFloat32(base + o.g, g, true);
     this.#view.setFloat32(base + o.b, b, true);

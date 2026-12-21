@@ -218,6 +218,12 @@ struct GpuCmdSetRenderTargets {
     u32 height;
     u32 color_tex_ids[8];
     u8 color_view_formats[8];  // GpuFormat override per RT (0 = use texture base format)
+    u8 color_view_mips[8];     // Base mip level per color RT
+    u16 color_view_layers[8];  // Base array layer / 3D depth slice per color RT
+    u8 depth_view_mip;         // Base mip level for depth RT
+    u8 reserved_pad;
+    u16 depth_view_layer;      // Base array layer for depth RT
+    u32 reserved_pad2;
 };
 
 struct GpuCmdSetViewport {
@@ -272,7 +278,7 @@ struct GpuCmdBindTextureSampler {
 struct GpuCmdClearColor {
     GpuCmdHeader hdr;
     u32 rt_index;
-    u32 reserved;
+    u32 mask;  // 4-bit RGBA write mask (0 treated as 0xF for backwards compatibility)
     f32 r, g, b, a;
 };
 

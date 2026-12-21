@@ -2382,20 +2382,22 @@ void NvnRuntime::CommandBufferSetSamplerPool(const GuestMemCallbacks& mem, VAddr
 
 void NvnRuntime::CommandBufferSetRenderTargets(
     const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_colors,
-    VAddr colors, VAddr color_views, VAddr depth, VAddr) {
+    VAddr colors, VAddr color_views, VAddr depth, VAddr depth_view) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording) return;
     const u32 n = static_cast<u32>(std::clamp(num_colors, 0, 8));
     RecordedCommand c{};
     c.op = RecordedOp::SetRenderTargets;
     c.u0 = n;
-    c.words.resize(16, 0);
+    c.words.resize(34, 0);
     u32 rt_w = 0, rt_h = 0;
 
     for (u32 i = 0; i < n; ++i) {
         const VAddr tex_obj = colors != 0 ? mem.Read<u64>(colors + i * 8ULL) : 0;
         const u32 tid = tex_obj != 0 ? mem.Read<u32>(tex_obj + nvn_off::kTexHostId) : 0;
         c.words[i] = tid;
+        u32 mip = 0;
+        u32 layer = 0;
         if (color_views != 0) {
             const VAddr view_obj = mem.Read<u64>(color_views + i * 8ULL);
             if (view_obj != 0) {
@@ -2406,21 +2408,42 @@ void NvnRuntime::CommandBufferSetRenderTargets(
                         c.words[8 + i] = static_cast<u32>(NvnFormatToGpuFormat(vf));
                     }
                 }
+                if (word & (1ULL << 56)) {  // ViewHasLevels
+                    mip = static_cast<u32>((word >> 32) & 0xFFu);
+                }
+                if (word & (1ULL << 57)) {  // ViewHasLayers
+                    layer = static_cast<u32>(word & 0xFFFFu);
+                }
             }
         }
+        c.words[16 + i] = mip;
+        c.words[24 + i] = layer;
         auto it = textures_.find(tid);
         if (it != textures_.end() && rt_w == 0) {
-            rt_w = it->second.width;
-            rt_h = it->second.height;
+            rt_w = std::max(1u, it->second.width >> std::min(mip, 15u));
+            rt_h = std::max(1u, it->second.height >> std::min(mip, 15u));
         }
     }
     const u32 depth_id = depth != 0 ? mem.Read<u32>(depth + nvn_off::kTexHostId) : 0;
+    u32 depth_mip = 0;
+    u32 depth_layer = 0;
+    if (depth_view != 0) {
+        const u64 word = mem.Read<u64>(depth_view);
+        if (word & (1ULL << 56)) {  // ViewHasLevels
+            depth_mip = static_cast<u32>((word >> 32) & 0xFFu);
+        }
+        if (word & (1ULL << 57)) {  // ViewHasLayers
+            depth_layer = static_cast<u32>(word & 0xFFFFu);
+        }
+    }
+    c.words[32] = depth_mip;
+    c.words[33] = depth_layer;
     c.u1 = depth_id;
     if (rt_w == 0 && depth_id != 0) {
         auto it = textures_.find(depth_id);
         if (it != textures_.end()) {
-            rt_w = it->second.width;
-            rt_h = it->second.height;
+            rt_w = std::max(1u, it->second.width >> std::min(depth_mip, 15u));
+            rt_h = std::max(1u, it->second.height >> std::min(depth_mip, 15u));
         }
     }
     c.u2 = rt_w;
@@ -3420,11 +3443,21 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (8 + i < cmd.words.size()) {
                         pkt.color_view_formats[i] = static_cast<u8>(cmd.words[8 + i] & 0xFFu);
                     }
+                    if (16 + i < cmd.words.size()) {
+                        pkt.color_view_mips[i] = static_cast<u8>(cmd.words[16 + i] & 0xFFu);
+                    }
+                    if (24 + i < cmd.words.size()) {
+                        pkt.color_view_layers[i] = static_cast<u16>(cmd.words[24 + i] & 0xFFFFu);
+                    }
                     if (auto tit = textures_.find(pkt.color_tex_ids[i]); tit != textures_.end()) {
                         tit->second.gpu_rendered = true;
                         tit->second.dirty_upload = false;
                         tit->second.initial_pool_upload = false;
                     }
+                }
+                if (33 < cmd.words.size()) {
+                    pkt.depth_view_mip = static_cast<u8>(cmd.words[32] & 0xFFu);
+                    pkt.depth_view_layer = static_cast<u16>(cmd.words[33] & 0xFFFFu);
                 }
                 if (pkt.depth_tex_id != 0) {
                     if (auto dit = textures_.find(pkt.depth_tex_id); dit != textures_.end()) {
@@ -3460,7 +3493,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 st.scissor_dirty = true;
                 break;
             case RecordedOp::ClearColor:
-                cmd_writer_.EmitClearColor(cmd.u0, cmd.f0, cmd.f1, cmd.f2, cmd.f3);
+                cmd_writer_.EmitClearColor(cmd.u0, cmd.f0, cmd.f1, cmd.f2, cmd.f3, cmd.u1);
                 break;
             case RecordedOp::ClearDepthStencil:
                 cmd_writer_.EmitClearDepthStencil(cmd.f0, cmd.u0, cmd.u1);

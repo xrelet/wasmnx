@@ -1836,6 +1836,74 @@ void TestNvnCommandListReclamation() {
     // CPU updates another minimap pixel -> MUST upload again
     mem.Write<u32>(lin_storage + 68, 0xFF00CC00u);
     EXPECT_EQ(submit_bind_lin_tex(), 1u);
+
+    // Verify ClearColor propagates NVNclearColorMask (e.g. 0x8 alpha-only) and SetRenderTargets
+    // forwards NVNtextureView baseMipLevel / baseArrayLayer with mip-scaled RT dimensions.
+    const VAddr mip_tex_b = kRamBase + 0xF600;
+    const VAddr mip_tex = kRamBase + 0xF700;
+    const VAddr mip_view = kRamBase + 0xF800;
+    const VAddr rt_colors_arr = kRamBase + 0xF900;
+    const VAddr rt_views_arr = kRamBase + 0xF940;
+    const VAddr clear_rgba = kRamBase + 0xF980;
+    rt.TextureBuilderSetDefaults(mem, mip_tex_b);
+    rt.TextureBuilderSetDevice(mem, mip_tex_b, dev);
+    rt.TextureBuilderSetTarget(mem, mip_tex_b, kNvnTarget2DArray);
+    rt.TextureBuilderSetSize3D(mem, mip_tex_b, 480, 272, 4);
+    rt.TextureBuilderSetLevels(mem, mip_tex_b, 5);
+    rt.TextureBuilderSetFormat(mem, mip_tex_b, 53 /* RGBA8 */);
+    rt.TextureBuilderSetStorage(mem, mip_tex_b, pool, 0x40000);
+    EXPECT_EQ(rt.TextureInitialize(mem, mip_tex, mip_tex_b), 1);
+
+    rt.TextureViewSetDefaults(mem, mip_view);
+    rt.TextureViewSetLevels(mem, mip_view, 2, 1);
+    rt.TextureViewSetLayers(mem, mip_view, 3, 1);
+    mem.Write<u64>(rt_colors_arr, mip_tex);
+    mem.Write<u64>(rt_views_arr, mip_view);
+    mem.Write<f32>(clear_rgba + 0, 0.25f);
+    mem.Write<f32>(clear_rgba + 4, 0.50f);
+    mem.Write<f32>(clear_rgba + 8, 0.75f);
+    mem.Write<f32>(clear_rgba + 12, 0.0f);
+
+    rt.DrainCommands();
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, frame_ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_colors_arr, rt_views_arr, 0, 0);
+    rt.CommandBufferClearColor(mem, cb, 0, clear_rgba, 0x8 /* alpha only */);
+    const u64 mask_h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, mask_h);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+    rt.DeviceFinalizeCommandHandle(mask_h);
+
+    const auto mask_stream = rt.DrainCommands();
+    bool saw_rt_mip = false;
+    bool saw_masked_clear = false;
+    size_t m_off = sizeof(GpuCmdStreamHeader);
+    while (m_off + sizeof(GpuCmdHeader) <= mask_stream.size()) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, mask_stream.data() + m_off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::SetRenderTargets &&
+            hdr.byte_size >= sizeof(GpuCmdSetRenderTargets)) {
+            GpuCmdSetRenderTargets pkt{};
+            std::memcpy(&pkt, mask_stream.data() + m_off, sizeof(pkt));
+            EXPECT_EQ(pkt.width, 120u);
+            EXPECT_EQ(pkt.height, 68u);
+            EXPECT_EQ(static_cast<u32>(pkt.color_view_mips[0]), 2u);
+            EXPECT_EQ(static_cast<u32>(pkt.color_view_layers[0]), 3u);
+            saw_rt_mip = true;
+        } else if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::ClearColor &&
+                   hdr.byte_size >= sizeof(GpuCmdClearColor)) {
+            GpuCmdClearColor pkt{};
+            std::memcpy(&pkt, mask_stream.data() + m_off, sizeof(pkt));
+            EXPECT_EQ(pkt.mask, 0x8u);
+            EXPECT_EQ(pkt.rt_index, 0u);
+            saw_masked_clear = true;
+        }
+        m_off += hdr.byte_size;
+    }
+    EXPECT_TRUE(saw_rt_mip);
+    EXPECT_TRUE(saw_masked_clear);
 }
 
 }  // namespace
