@@ -2032,33 +2032,68 @@ private:
                 std::string lod_arg = (blod == 3 || blod == 7) ? RegF32(rb + (is_b ? 1u : 0u)) : "0.0";
 
                 std::string sample_call;
+                const std::string dref = RegF32(rb + (is_b ? 1u : 0u));
                 if (dim == WgslTextureDim::Tex2D) {
                     const std::string uv = "vec2<f32>(" + RegF32(ra) + ", " + RegF32(ra + 1) + ")";
                     if (is_dc) {
-                        const std::string dref = RegF32(rb + (is_b ? 1u : 0u));
                         sample_call = force_explicit
                                           ? ("vec4<f32>(textureSampleCompareLevel(" + tex + ", " + samp + ", " + uv + ", " + dref + "), 0.0, 0.0, 1.0)")
                                           : ("vec4<f32>(textureSampleCompare(" + tex + ", " + samp + ", " + uv + ", " + dref + "), 0.0, 0.0, 1.0)");
                     } else if (force_explicit) {
                         sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uv + ", " + lod_arg + ")";
                     } else if (blod == 2 || blod == 6) {
-                        sample_call = "textureSampleBias(" + tex + ", " + samp + ", " + uv + ", " + RegF32(rb + (is_b ? 1u : 0u)) + ")";
+                        sample_call = "textureSampleBias(" + tex + ", " + samp + ", " + uv + ", " + dref + ")";
                     } else {
                         sample_call = "textureSample(" + tex + ", " + samp + ", " + uv + ")";
                     }
-                } else if (dim == WgslTextureDim::Tex2DArray) {
-                    const std::string uv = "vec2<f32>(" + RegF32(ra + 1) + ", " + RegF32(ra + 2) + ")";
+                } else if (dim == WgslTextureDim::Tex1DArray || dim == WgslTextureDim::Tex2DArray) {
+                    const std::string uv = (dim == WgslTextureDim::Tex1DArray)
+                                               ? ("vec2<f32>(" + RegF32(ra + 1) + ", 0.5)")
+                                               : ("vec2<f32>(" + RegF32(ra + 1) + ", " + RegF32(ra + 2) + ")");
                     const std::string layer = "i32(" + RegU32(ra) + " & 0xFFFFu)";
-                    sample_call = force_explicit
-                                      ? ("textureSampleLevel(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + lod_arg + ")")
-                                      : ("textureSample(" + tex + ", " + samp + ", " + uv + ", " + layer + ")");
+                    if (is_dc) {
+                        sample_call = force_explicit
+                                          ? ("vec4<f32>(textureSampleCompareLevel(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + dref + "), 0.0, 0.0, 1.0)")
+                                          : ("vec4<f32>(textureSampleCompare(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + dref + "), 0.0, 0.0, 1.0)");
+                    } else if (force_explicit) {
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + lod_arg + ")";
+                    } else if (blod == 2 || blod == 6) {
+                        sample_call = "textureSampleBias(" + tex + ", " + samp + ", " + uv + ", " + layer + ", " + dref + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uv + ", " + layer + ")";
+                    }
                 } else if (dim == WgslTextureDim::Tex3D || dim == WgslTextureDim::TexCube) {
                     const std::string uvw = "vec3<f32>(" + RegF32(ra) + ", " + RegF32(ra + 1) + ", " + RegF32(ra + 2) + ")";
-                    sample_call = force_explicit
-                                      ? ("textureSampleLevel(" + tex + ", " + samp + ", " + uvw + ", " + lod_arg + ")")
-                                      : ("textureSample(" + tex + ", " + samp + ", " + uvw + ")");
+                    if (is_dc && dim == WgslTextureDim::TexCube) {
+                        sample_call = force_explicit
+                                          ? ("vec4<f32>(textureSampleCompareLevel(" + tex + ", " + samp + ", " + uvw + ", " + dref + "), 0.0, 0.0, 1.0)")
+                                          : ("vec4<f32>(textureSampleCompare(" + tex + ", " + samp + ", " + uvw + ", " + dref + "), 0.0, 0.0, 1.0)");
+                    } else if (force_explicit) {
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uvw + ", " + lod_arg + ")";
+                    } else if (blod == 2 || blod == 6) {
+                        sample_call = "textureSampleBias(" + tex + ", " + samp + ", " + uvw + ", " + dref + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uvw + ")";
+                    }
+                } else if (dim == WgslTextureDim::TexCubeArray) {
+                    const std::string layer = "i32(" + RegU32(ra) + " & 0xFFFFu)";
+                    const std::string uvw = "vec3<f32>(" + RegF32(ra + 1) + ", " + RegF32(ra + 2) + ", " + RegF32(ra + 3) + ")";
+                    if (is_dc) {
+                        sample_call = force_explicit
+                                          ? ("vec4<f32>(textureSampleCompareLevel(" + tex + ", " + samp + ", " + uvw + ", " + layer + ", " + dref + "), 0.0, 0.0, 1.0)")
+                                          : ("vec4<f32>(textureSampleCompare(" + tex + ", " + samp + ", " + uvw + ", " + layer + ", " + dref + "), 0.0, 0.0, 1.0)");
+                    } else if (force_explicit) {
+                        sample_call = "textureSampleLevel(" + tex + ", " + samp + ", " + uvw + ", " + layer + ", " + lod_arg + ")";
+                    } else if (blod == 2 || blod == 6) {
+                        sample_call = "textureSampleBias(" + tex + ", " + samp + ", " + uvw + ", " + layer + ", " + dref + ")";
+                    } else {
+                        sample_call = "textureSample(" + tex + ", " + samp + ", " + uvw + ", " + layer + ")";
+                    }
                 } else {
-                    sample_call = "textureSample(" + tex + ", " + samp + ", " + RegF32(ra) + ")";
+                    const std::string u = RegF32(ra);
+                    sample_call = force_explicit
+                                      ? ("textureSampleLevel(" + tex + ", " + samp + ", " + u + ", 0.0)")
+                                      : ("textureSample(" + tex + ", " + samp + ", " + u + ")");
                 }
 
                 os << ind << "{ let tx_r: vec4<f32> = " << sample_call << ";\n";

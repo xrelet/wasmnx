@@ -527,6 +527,31 @@ void TestMaxwellToWgsl() {
     EXPECT_TRUE(fs_out.wgsl.find("discard;") != std::string::npos);
     EXPECT_TRUE(fs_out.wgsl.find("@location(0) color0: vec4<f32>") != std::string::npos);
 
+    // 2B-2. Fragment Shader: TEX.CUBE_ARRAY (type=7) & TEX.2D_ARRAY.DC (type=3, is_dc=1)
+    {
+        auto enc_tex = [](u32 rd, u32 ra, u32 rb, u32 cbuf_byte_off, u32 type, bool dc) -> u64 {
+            return (0xC000ULL << 48) |
+                   (dc ? (1ULL << 50) : 0ULL) |
+                   (static_cast<u64>((cbuf_byte_off / 4u) & 0x1FFFu) << 36) |
+                   (0xFULL << 31) | (static_cast<u64>(type & 7u) << 28) |
+                   (static_cast<u64>(rb & 0xFFu) << 20) |
+                   EncPred(7) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+        };
+        std::vector<u64> tex_insns = {
+            enc_tex(0, 4, 0, 0x20, 7u, false),  // TexCubeArray: layer=R4, uvw=R5..R7
+            enc_tex(8, 12, 16, 0x24, 3u, true), // Tex2DArray depth-compare: layer=R12, uv=R13..R14, dref=R16
+            EncEXIT(),
+        };
+        auto tex_bin = PackMaxwellCode(tex_insns, &fs_sph);
+        auto tex_out = CompileMaxwellToWgsl(tex_bin, fs_opts);
+        EXPECT_TRUE(tex_out.success);
+        EXPECT_TRUE(tex_out.wgsl.find("texture_cube_array<f32>") != std::string::npos);
+        EXPECT_TRUE(tex_out.wgsl.find("textureSample(tex0, samp0, vec3<f32>(") != std::string::npos);
+        EXPECT_TRUE(tex_out.wgsl.find("texture_depth_2d_array") != std::string::npos);
+        EXPECT_TRUE(tex_out.wgsl.find("sampler_comparison") != std::string::npos);
+        EXPECT_TRUE(tex_out.wgsl.find("textureSampleCompare(tex1, samp1, vec2<f32>(") != std::string::npos);
+    }
+
     // 2C. Compute Shader: full ALU + memory + bitops + barriers
     std::vector<u64> cs_insns = {
         EncS2R(0, 33),                  // R0 = tid.x
@@ -1593,6 +1618,57 @@ void TestNvnCommandListReclamation() {
     std::cout << "  After 5,000 frames + 8,000 static list roundtrip: live lists="
               << rt.RecordedCommandListCount()
               << ", bytes=" << rt.RecordedCommandListBytes() << " (zero leak).\n";
+
+    // Verify overlapping-slice cache invalidation in EnsureBufferSliceUploaded
+    const VAddr q_b = kRamBase + 0xA000;
+    const VAddr q = kRamBase + 0xB000;
+    const VAddr sub_arr = kRamBase + 0xC000;
+    rt.QueueBuilderSetDefaults(mem, q_b);
+    rt.QueueBuilderSetDevice(mem, q_b, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, q_b), 1);
+
+    auto count_uploads_in_stream = [&](const std::vector<u8>& stream) -> u32 {
+        u32 n = 0;
+        if (stream.size() < sizeof(GpuCmdStreamHeader)) return 0;
+        size_t off = sizeof(GpuCmdStreamHeader);
+        while (off + sizeof(GpuCmdHeader) <= stream.size()) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::UploadBufferData) ++n;
+            off += hdr.byte_size;
+        }
+        return n;
+    };
+
+    const u64 ubo_gpu = rt.MemoryPoolGetBufferAddress(mem, pool) + 0x38000;
+    const VAddr ubo_cpu = pool_storage + 0x38000;
+    auto submit_bind = [&](u64 sz) -> u32 {
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, frame_ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferBindUniformBuffer(mem, cb, kNvnStageVertex, 0, ubo_gpu, sz);
+        const u64 h = rt.CommandBufferEndRecording(mem, cb);
+        mem.Write<u64>(sub_arr, h);
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        rt.DeviceFinalizeCommandHandle(h);
+        return count_uploads_in_stream(rt.DrainCommands());
+    };
+
+    // Frame 1: bind [0..256) with pattern A -> 1 upload
+    std::vector<u8> pat_a(256, 0xAA);
+    std::vector<u8> pat_b(512, 0xBB);
+    mem.WriteBytes(ubo_cpu, pat_a.data(), pat_a.size());
+    EXPECT_EQ(submit_bind(256), 1u);
+    // Frame 2: same [0..256) with pattern A -> dedup hit (0 uploads)
+    EXPECT_EQ(submit_bind(256), 0u);
+    // Frame 3: overlapping [0..512) with pattern B -> 1 upload (invalidates [0..256))
+    mem.WriteBytes(ubo_cpu, pat_b.data(), pat_b.size());
+    EXPECT_EQ(submit_bind(512), 1u);
+    // Frame 4: restore pattern A in [0..256) -> MUST upload (1 upload, not stale hit!)
+    mem.WriteBytes(ubo_cpu, pat_a.data(), pat_a.size());
+    EXPECT_EQ(submit_bind(256), 1u);
 }
 
 }  // namespace
