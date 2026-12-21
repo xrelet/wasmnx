@@ -109,6 +109,7 @@ struct MappedRegion {
     MemoryAttribute attribute = MemoryAttribute::None;
     u32 ipc_count = 0;
     u32 device_count = 0;
+    bool is_alias = false;
 };
 
 // Manages WASM64 Memory 0 ("ram") and Memory 1 ("pt", 64 MiB flat 1-level page table),
@@ -149,6 +150,7 @@ public:
     void ReleasePhysicalPages(const std::vector<PAddr>& pages);
     u64 TotalPhysicalBytes() const;
     u64 UsedPhysicalBytes() const;
+    u64 UsedProcessMemoryBytes() const;
 
     // Virtual mapping operations
     Result MapPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
@@ -157,7 +159,8 @@ public:
                               MemoryAttribute attr = MemoryAttribute::None);
     Result MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pages,
                             MemoryState state, MemoryPermission perm,
-                            MemoryAttribute attr = MemoryAttribute::None);
+                            MemoryAttribute attr = MemoryAttribute::None,
+                            bool is_alias = false);
     Result UnmapPages(VAddr va, u64 size);
 
     Result SetPermission(VAddr va, u64 size, MemoryPermission perm);

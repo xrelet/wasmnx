@@ -4328,6 +4328,150 @@ void TestViSharedSurfacesAndSystemBufferSharing() {
     std::printf("  PASS\n");
 }
 
+void TestAddressArbiterAndProcessMemoryAccounting() {
+    std::printf("[Test 17] KAddressArbiter (svc 0x34/0x35), UsedProcessMemoryBytes, and retail SAC services...\n");
+
+    GuestMemory mem(16ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100152000022000ULL);
+    HorizonServices services(kernel, ServiceProfile::Application);
+    kernel.SetSystemResourceSize(0x400000ULL);
+
+    // Map code + main stack + shared memory (shared must NOT count toward UsedProcessMemoryBytes)
+    const VAddr code_va = abi::kCodeRegionBase;
+    CHECK(mem.MapPages(code_va, 0x20000ULL, MemoryState::Code, MemoryPermission::ReadExecute).IsSuccess());
+    const VAddr stack_va = abi::kStackRegionBase;
+    CHECK(mem.MapPages(stack_va, 0x10000ULL, MemoryState::Stack, MemoryPermission::ReadWrite).IsSuccess());
+    const VAddr shmem_va = abi::kAliasRegionBase + 0x100000ULL;
+    CHECK(mem.MapPages(shmem_va, 0x400000ULL, MemoryState::Shared, MemoryPermission::Read).IsSuccess());
+
+    Handle t0_h = kInvalidHandle;
+    Handle t1_h = kInvalidHandle;
+    std::shared_ptr<KThread> t0, t1;
+    CHECK(kernel.CreateThread(code_va, 0, stack_va + 0x10000ULL, 44, 0, t0_h, &t0).IsSuccess());
+    CHECK(kernel.CreateThread(code_va, 0, stack_va + 0x8000ULL, 44, 1, t1_h, &t1).IsSuccess());
+    t0->SetState(ThreadState::Running);
+    t1->SetState(ThreadState::Running);
+    abi::CpuContext* ctx0 = mem.GetCpuContext(t0->Slot());
+    abi::CpuContext* ctx1 = mem.GetCpuContext(t1->Slot());
+    CHECK(ctx0 != nullptr && ctx1 != nullptr);
+
+    // 1. SvcGetInfo(7/22) excludes Shared memory and counts full COW SetHeapSize + SvcGetInfo(16) returns sysres
+    auto get_info = [&](u32 info_type) -> u64 {
+        ctx0->x[0] = 0;
+        ctx0->x[1] = info_type;
+        ctx0->x[2] = kCurrentProcessHandle;
+        ctx0->x[3] = 0;
+        kernel.DispatchSvc(ctx0, 0x29);
+        CHECK(ctx0->x[0] == svc_result::kSuccess.raw);
+        return ctx0->x[1];
+    };
+    const u64 used_before_heap = get_info(22);
+    CHECK(used_before_heap == get_info(7));
+    // Must be code (0x20000) + stack (0x10000) + 2*TLS (0x2000) = 0x32000, NOT +0x400000 Shared!
+    CHECK(used_before_heap == 0x32000ULL);
+    CHECK(get_info(16) == 0x400000ULL);
+
+    VAddr heap_base = 0;
+    CHECK(mem.SetHeapSize(0x200000ULL, heap_base).IsSuccess());
+    const u64 used_after_heap = get_info(22);
+    CHECK(used_after_heap == used_before_heap + 0x200000ULL);
+
+    // Aliased thread stack (MapMemory) must NOT double-count physical memory in UsedProcessMemoryBytes
+    const VAddr alias_stack_va = abi::kStackRegionBase + 0x40000ULL;
+    CHECK(mem.MapMemory(alias_stack_va, heap_base + 0x10000ULL, 0x10000ULL).IsSuccess());
+    CHECK(get_info(22) == used_after_heap);
+
+    // 2. KAddressArbiter: WaitIfEqual (infinite timeout = -1) + SignalAndModifyByWaitingCountIfEqual (AutoClear)
+    const VAddr light_ev_va = heap_base + 0x20000ULL;
+    CHECK(mem.Write<i32>(light_ev_va, 1));  // LightEvent Waiting state
+
+    // WaitIfEqual mismatch -> kInvalidState
+    ctx0->x[0] = light_ev_va;
+    ctx0->x[1] = 2;  // WaitIfEqual
+    ctx0->x[2] = 0;  // mismatch (cur=1)
+    ctx0->x[3] = static_cast<u64>(-1LL);
+    kernel.DispatchSvc(ctx0, 0x34);
+    CHECK(ctx0->x[0] == svc_result::kInvalidState.raw);
+    CHECK(t0->State() == ThreadState::Running);
+
+    // WaitIfEqual match with infinite timeout -> Waiting, MUST NOT time out on PollWaitingThreads(true)
+    ctx0->halt_reason = 0;
+    ctx0->x[0] = light_ev_va;
+    ctx0->x[1] = 2;
+    ctx0->x[2] = 1;
+    ctx0->x[3] = static_cast<u64>(-1LL);
+    kernel.DispatchSvc(ctx0, 0x34);
+    CHECK(t0->State() == ThreadState::Waiting);
+    CHECK(ctx0->halt_reason == static_cast<u32>(abi::HaltReason::Yield));
+    CHECK(kernel.PollWaitingThreads(true) == 1u);  // only t1 running; t0 stays waiting!
+    CHECK(t0->State() == ThreadState::Waiting);
+
+    // t1 signals AutoClear LightEvent (SignalAndModifyByWaitingCountIfEqual, val=1, count=1):
+    // 1 waiter <= count(1) -> writes val-1 = 0 and wakes t0 with kSuccess!
+    ctx1->x[0] = light_ev_va;
+    ctx1->x[1] = 2;  // SignalAndModifyByWaitingCountIfEqual
+    ctx1->x[2] = 1;
+    ctx1->x[3] = 1;
+    kernel.DispatchSvc(ctx1, 0x35);
+    CHECK(ctx1->x[0] == svc_result::kSuccess.raw);
+    i32 ev_after = -1;
+    CHECK(mem.Read<i32>(light_ev_va, ev_after) && ev_after == 0);
+    CHECK(t0->State() == ThreadState::Running);
+    CHECK(ctx0->x[0] == svc_result::kSuccess.raw);
+
+    // SignalAndModifyByWaitingCountIfEqual with 0 waiters increments val -> val+1
+    CHECK(mem.Write<i32>(light_ev_va, 1));
+    ctx1->x[0] = light_ev_va;
+    ctx1->x[1] = 2;
+    ctx1->x[2] = 1;
+    ctx1->x[3] = 1;
+    kernel.DispatchSvc(ctx1, 0x35);
+    CHECK(ctx1->x[0] == svc_result::kSuccess.raw);
+    CHECK(mem.Read<i32>(light_ev_va, ev_after) && ev_after == 2);
+
+    // ManualClear: WaitIfEqual -> SignalAndIncrementIfEqual (val=1, count=-1) wakes t0 and writes 2
+    CHECK(mem.Write<i32>(light_ev_va, 1));
+    ctx0->x[0] = light_ev_va;
+    ctx0->x[1] = 2;
+    ctx0->x[2] = 1;
+    ctx0->x[3] = static_cast<u64>(-1LL);
+    kernel.DispatchSvc(ctx0, 0x34);
+    CHECK(t0->State() == ThreadState::Waiting);
+    ctx1->x[0] = light_ev_va;
+    ctx1->x[1] = 1;  // SignalAndIncrementIfEqual
+    ctx1->x[2] = 1;
+    ctx1->x[3] = static_cast<u64>(-1LL);
+    kernel.DispatchSvc(ctx1, 0x35);
+    CHECK(ctx1->x[0] == svc_result::kSuccess.raw);
+    CHECK(mem.Read<i32>(light_ev_va, ev_after) && ev_after == 2);
+    CHECK(t0->State() == ThreadState::Running && ctx0->x[0] == svc_result::kSuccess.raw);
+
+    // Finite timeout expires cleanly in PollWaitingThreads(true) with kTimedOut
+    CHECK(mem.Write<i32>(light_ev_va, 1));
+    t1->SetState(ThreadState::Waiting);  // stall all threads so expire_earliest fires
+    ctx0->x[0] = light_ev_va;
+    ctx0->x[1] = 2;
+    ctx0->x[2] = 1;
+    ctx0->x[3] = 5000000ULL;
+    kernel.DispatchSvc(ctx0, 0x34);
+    CHECK(t0->State() == ThreadState::Waiting);
+    CHECK(kernel.PollWaitingThreads(true) == 1u);
+    CHECK(t0->State() == ThreadState::Running && ctx0->x[0] == svc_result::kTimedOut.raw);
+
+    // 3. Retail Application SAC services newly exposed (npns:u, lp2p:app, caps:u, grc:c, nfc:mf:u, pcm, jit:u)
+    t1->SetState(ThreadState::Running);
+    Handle sm_h = ConnectSm(kernel, ctx0);
+    CHECK(sm_h != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "npns:u") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "lp2p:app") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "caps:u") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "grc:c") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "nfc:mf:u") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "pcm") != kInvalidHandle);
+    CHECK(GetService(kernel, ctx0, sm_h, "jit:u") != kInvalidHandle);
+    std::printf("  PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4347,6 +4491,7 @@ int main() {
     TestCaptureBuffersObserverThumbnailsAndRomFsIndex();
     TestHidNpadConditionAndRoDynamicLoader();
     TestViSharedSurfacesAndSystemBufferSharing();
+    TestAddressArbiterAndProcessMemoryAccounting();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

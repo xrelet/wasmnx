@@ -87,6 +87,10 @@ public:
     // Pseudo-handle aware object lookup
     std::shared_ptr<KAutoObject> ResolveHandle(const abi::CpuContext* ctx, Handle handle) const;
 
+    // SystemResourceSize from main.npdm META[+0x14] (exposed via SvcGetInfo(16))
+    void SetSystemResourceSize(u64 size) { system_resource_size_ = size; }
+    u64 SystemResourceSize() const { return system_resource_size_; }
+
 private:
     Result HandleControlCommand(KClientSession& session, const ParsedIpcRequest& req, BuiltIpcResponse& resp);
 
@@ -146,9 +150,11 @@ private:
     std::unordered_map<std::string, std::shared_ptr<KClientPort>> named_ports_;
     std::unordered_map<std::string, ServiceFactory> services_;
 
-    // Mutex & CondVar wait queues (keyed by guest VA)
+    // Mutex, CondVar & AddressArbiter wait queues (keyed by guest VA)
     std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> mutex_waiters_;
     std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> cv_waiters_;
+    std::unordered_map<VAddr, std::vector<std::shared_ptr<KThread>>> addr_waiters_;
+    u64 system_resource_size_ = 0;
 
     // Deterministic-yet-varied entropy for InfoType::RandomEntropy
     std::array<u64, 4> random_entropy_{

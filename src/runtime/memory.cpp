@@ -277,6 +277,31 @@ u64 GuestMemory::UsedPhysicalBytes() const {
     return used_phys_pages_ << abi::kPageShift;
 }
 
+u64 GuestMemory::UsedProcessMemoryBytes() const {
+    std::lock_guard lock(mutex_);
+    u64 total = 0;
+    for (const auto& [base, reg] : regions_) {
+        (void)base;
+        if (reg.is_alias) continue;
+        switch (reg.state) {
+            case MemoryState::Code:
+            case MemoryState::CodeData:
+            case MemoryState::Normal:
+            case MemoryState::Stack:
+            case MemoryState::ThreadLocal:
+            case MemoryState::Transfered:
+            case MemoryState::SharedTransfered:
+            case MemoryState::GeneratedCode:
+            case MemoryState::CodeOut:
+                total += reg.size;
+                break;
+            default:
+                break;
+        }
+    }
+    return total;
+}
+
 bool GuestMemory::IsRangeFreeLocked(VAddr va, u64 size) const {
     VAddr end = va + size;
     auto it = regions_.lower_bound(va);
@@ -317,7 +342,8 @@ void GuestMemory::CoalesceAroundLocked(VAddr va) {
             a.permission == b.permission &&
             a.attribute == b.attribute &&
             a.ipc_count == b.ipc_count &&
-            a.device_count == b.device_count) {
+            a.device_count == b.device_count &&
+            a.is_alias == b.is_alias) {
             it->second.size += b.size;
             regions_.erase(next);
             continue;
@@ -436,7 +462,8 @@ Result GuestMemory::MapPages(VAddr va, u64 size, MemoryState state, MemoryPermis
 }
 
 Result GuestMemory::MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pages,
-                                     MemoryState state, MemoryPermission perm, MemoryAttribute attr) {
+                                     MemoryState state, MemoryPermission perm, MemoryAttribute attr,
+                                     bool is_alias) {
     std::lock_guard lock(mutex_);
     u64 size = static_cast<u64>(phys_pages.size()) << abi::kPageShift;
     if (!IsPageAligned(va)) return svc_result::kInvalidAddress;
@@ -450,7 +477,7 @@ Result GuestMemory::MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pa
         SetPte(va + (static_cast<u64>(i) << abi::kPageShift), phys_pages[i], perm, valid);
     }
 
-    InsertRegionLocked(MappedRegion{va, size, state, perm, attr, 0, 0});
+    InsertRegionLocked(MappedRegion{va, size, state, perm, attr, 0, 0, is_alias});
     return svc_result::kSuccess;
 }
 
@@ -652,7 +679,8 @@ Result GuestMemory::MapMemory(VAddr dst, VAddr src, u64 size) {
     // Map identical physical pages into dst (true physical aliasing!)
     const bool is_stack_map = in_stack || in_aslr;
     MemoryState dst_state = is_stack_map ? MemoryState::Stack : MemoryState::Alias;
-    Result r = MapPhysicalPages(dst, src_pages, dst_state, MemoryPermission::ReadWrite, MemoryAttribute::None);
+    Result r = MapPhysicalPages(dst, src_pages, dst_state, MemoryPermission::ReadWrite,
+                                MemoryAttribute::None, /*is_alias*/ true);
     if (r.IsFailure()) return r;
 
     // Update source metadata:
@@ -770,7 +798,8 @@ Result GuestMemory::MapCodeMemory(VAddr dst, VAddr src, u64 size) {
 
     // Map temporarily RW as AliasCode so RO can decompress/zero .bss before setting final segment perms.
     Result r = MapPhysicalPages(dst, src_pages, MemoryState::AliasCode,
-                                MemoryPermission::ReadWrite, MemoryAttribute::None);
+                                MemoryPermission::ReadWrite, MemoryAttribute::None,
+                                /*is_alias*/ true);
     if (r.IsFailure()) return r;
 
     for (u64 i = 0; i < num_pages; ++i) {

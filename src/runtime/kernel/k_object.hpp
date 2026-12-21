@@ -370,6 +370,9 @@ public:
     VAddr WaitingCondVarAddr() const { return wait_cv_addr_; }
     void SetWaitingCondVarAddr(VAddr a) { wait_cv_addr_ = a; }
 
+    VAddr WaitingAddress() const { return wait_addr_; }
+    void SetWaitingAddress(VAddr a) { wait_addr_ = a; }
+
     std::vector<std::shared_ptr<KSynchronizationObject>>& WaitingSyncObjects() { return wait_sync_objs_; }
     const std::vector<std::shared_ptr<KSynchronizationObject>>& WaitingSyncObjects() const { return wait_sync_objs_; }
     u64 WaitDeadlineTick() const { return wait_deadline_tick_; }
@@ -397,6 +400,7 @@ private:
     bool sync_cancelled_ = false;
     VAddr wait_mutex_addr_ = 0;
     VAddr wait_cv_addr_ = 0;
+    VAddr wait_addr_ = 0;
     std::vector<std::shared_ptr<KSynchronizationObject>> wait_sync_objs_;
     u64 wait_deadline_tick_ = 0;
     bool has_wait_deadline_ = false;

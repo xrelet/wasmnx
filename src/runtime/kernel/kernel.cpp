@@ -1150,6 +1150,25 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
                 effective_now >= t->WaitDeadlineTick()) {
                 wake_cv_timeout(t);
                 if (t->State() == ThreadState::Running) ++running;
+                continue;
+            }
+
+            // Check AddressArbiter (svcWaitForAddress) finite timeout waiters
+            if (t->WaitingAddress() != 0 && t->HasWaitDeadline() &&
+                effective_now >= t->WaitDeadlineTick()) {
+                const VAddr addr = t->WaitingAddress();
+                if (auto it = addr_waiters_.find(addr); it != addr_waiters_.end()) {
+                    auto& q = it->second;
+                    q.erase(std::remove(q.begin(), q.end(), t), q.end());
+                    if (q.empty()) addr_waiters_.erase(it);
+                }
+                t->SetWaitingAddress(0);
+                t->SetHasWaitDeadline(false);
+                if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                    tctx->x[0] = svc_result::kTimedOut.raw;
+                }
+                t->SetState(ThreadState::Running);
+                ++running;
             }
         }
         return running;
@@ -1603,7 +1622,7 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
             out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
             break;
         case 7:  // UsedMemorySize
-            out = memory_.UsedPhysicalBytes();
+            out = memory_.UsedProcessMemoryBytes();
             break;
         case 8:  // DebuggerAttached
             out = 0;
@@ -1634,7 +1653,7 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
             out = abi::kStackRegionSize;
             break;
         case 16:  // SystemResourceSizeTotal
-            out = 0;
+            out = system_resource_size_;
             break;
         case 17:  // SystemResourceSizeUsed
             out = 0;
@@ -1657,7 +1676,7 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
             out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
             break;
         case 22:  // UsedNonSystemMemorySize
-            out = memory_.UsedPhysicalBytes();
+            out = memory_.UsedProcessMemoryBytes();
             break;
         case 23: {  // IsApplication
             const u64 pid = process_->ProgramId();
@@ -1722,13 +1741,118 @@ void HorizonKernel::SvcUnmapPhysicalMemory(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcWaitForAddress(abi::CpuContext* ctx) {
-    VAddr addr = ctx->x[0];
-    u32 arb_type = static_cast<u32>(ctx->x[1]);
-    i64 val = static_cast<i64>(ctx->x[2]);
-    i64 timeout_ns = static_cast<i64>(ctx->x[3]);
+    const VAddr addr = ctx->x[0];
+    const u32 arb_type = static_cast<u32>(ctx->x[1]);
+    const i32 val = static_cast<i32>(ctx->x[2]);
+    const i64 timeout_ns = static_cast<i64>(ctx->x[3]);
 
     if ((addr & 3ULL) != 0) {
         ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    if (arb_type > 2u) {
+        ctx->x[0] = svc_result::kInvalidEnumValue.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    auto self = CurrentThread(ctx);
+    std::lock_guard lock(mutex_);
+
+    i32 cur = 0;
+    if (!memory_.Read<i32>(addr, cur)) {
+        ctx->x[0] = svc_result::kInvalidPointer.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    bool should_wait = false;
+    if (arb_type == 0u) {  // WaitIfLessThan
+        should_wait = (cur < val);
+    } else if (arb_type == 1u) {  // DecrementAndWaitIfLessThan
+        should_wait = (cur < val);
+    } else if (arb_type == 2u) {  // WaitIfEqual
+        should_wait = (cur == val);
+    }
+
+    if (!should_wait) {
+        ctx->x[0] = svc_result::kInvalidState.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    if (timeout_ns == 0) {
+        ctx->x[0] = svc_result::kTimedOut.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    if (arb_type == 1u) {
+        memory_.Write<i32>(addr, cur - 1);
+    }
+
+    if (self) {
+        self->SetWaitingAddress(addr);
+        if (timeout_ns > 0) {
+            self->SetWaitDeadlineTick(GetCntpct() + NsToTicks(static_cast<u64>(timeout_ns)));
+            self->SetHasWaitDeadline(true);
+        } else {
+            self->SetHasWaitDeadline(false);
+        }
+        self->SetState(ThreadState::Waiting);
+        auto& q = addr_waiters_[addr];
+        if (std::find(q.begin(), q.end(), self) == q.end()) {
+            q.push_back(self);
+        }
+    }
+    ctx->x[0] = svc_result::kSuccess.raw;
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::SvcSignalToAddress(abi::CpuContext* ctx) {
+    const VAddr addr = ctx->x[0];
+    const u32 sig_type = static_cast<u32>(ctx->x[1]);
+    const i32 val = static_cast<i32>(ctx->x[2]);
+    const i32 count = static_cast<i32>(ctx->x[3]);
+
+    if ((addr & 3ULL) != 0) {
+        ctx->x[0] = svc_result::kInvalidAddress.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+    if (sig_type > 2u) {
+        ctx->x[0] = svc_result::kInvalidEnumValue.raw;
+        ClearCallerRegs(ctx, 1);
+        return;
+    }
+
+    std::lock_guard lock(mutex_);
+
+    auto wake_waiters = [&](i32 wake_count) {
+        auto it = addr_waiters_.find(addr);
+        if (it == addr_waiters_.end()) return;
+        auto& q = it->second;
+        i32 woken = 0;
+        while (!q.empty() && (wake_count <= 0 || woken < wake_count)) {
+            auto t = q.front();
+            q.erase(q.begin());
+            if (!t) continue;
+            t->SetWaitingAddress(0);
+            t->SetHasWaitDeadline(false);
+            if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
+                tctx->x[0] = svc_result::kSuccess.raw;
+            }
+            t->SetState(ThreadState::Running);
+            ++woken;
+        }
+        if (q.empty()) {
+            addr_waiters_.erase(it);
+        }
+    };
+
+    if (sig_type == 0u) {  // Signal
+        wake_waiters(count);
+        ctx->x[0] = svc_result::kSuccess.raw;
         ClearCallerRegs(ctx, 1);
         return;
     }
@@ -1739,44 +1863,30 @@ void HorizonKernel::SvcWaitForAddress(abi::CpuContext* ctx) {
         ClearCallerRegs(ctx, 1);
         return;
     }
-
-    bool should_wait = false;
-    if (arb_type == 0) {  // WaitIfLessThan
-        should_wait = (cur < static_cast<i32>(val));
-    } else if (arb_type == 1) {  // DecrementAndWaitIfLessThan
-        if (cur < static_cast<i32>(val)) {
-            memory_.Write<i32>(addr, cur - 1);
-            should_wait = true;
-        }
-    } else if (arb_type == 2) {  // WaitIfEqual
-        should_wait = (cur == static_cast<i32>(val));
-    }
-
-    if (!should_wait) {
+    if (cur != val) {
         ctx->x[0] = svc_result::kInvalidState.raw;
-    } else if (timeout_ns == 0) {
-        ctx->x[0] = svc_result::kTimedOut.raw;
-    } else {
-        ctx->x[0] = svc_result::kTimedOut.raw;
-        ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
-    }
-    ClearCallerRegs(ctx, 1);
-}
-
-void HorizonKernel::SvcSignalToAddress(abi::CpuContext* ctx) {
-    VAddr addr = ctx->x[0];
-    u32 sig_type = static_cast<u32>(ctx->x[1]);
-    i32 val = static_cast<i32>(ctx->x[2]);
-    if ((addr & 3ULL) != 0) {
-        ctx->x[0] = svc_result::kInvalidAddress.raw;
         ClearCallerRegs(ctx, 1);
         return;
     }
-    if (sig_type == 1) {  // SignalAndIncrementIfEqual
-        i32 cur = 0;
-        if (memory_.Read<i32>(addr, cur) && cur == val) {
-            memory_.Write<i32>(addr, cur + 1);
+
+    if (sig_type == 1u) {  // SignalAndIncrementIfEqual
+        memory_.Write<i32>(addr, cur + 1);
+        wake_waiters(count);
+    } else {  // SignalAndModifyByWaitingCountIfEqual (2)
+        auto it = addr_waiters_.find(addr);
+        const std::size_t num_waiters = (it != addr_waiters_.end()) ? it->second.size() : 0u;
+        i32 new_val = val;
+        if (num_waiters == 0u) {
+            new_val = val + 1;
+        } else if (count <= 0) {
+            new_val = val - 2;
+        } else if (num_waiters <= static_cast<std::size_t>(count)) {
+            new_val = val - 1;
+        } else {
+            new_val = val;
         }
+        memory_.Write<i32>(addr, new_val);
+        wake_waiters(count);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
     ClearCallerRegs(ctx, 1);

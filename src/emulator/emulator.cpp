@@ -584,6 +584,29 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
         return false;
     }
 
+    // FW 20+/23.6.0 replaced legacy web/shop/loginShare/wifiWebAuth (100A/100B/1010/1011)
+    // with 35 KiB no-op shims and moved the real WebKit browser to openWeb (1043) / systemWeb (1042).
+    const bool is_legacy_web_shim =
+        (program_id == 0x010000000000100AULL || program_id == 0x010000000000100BULL ||
+         program_id == 0x0100000000001010ULL || program_id == 0x0100000000001011ULL) &&
+        applet.raw_nsos.size() == 1 && applet.raw_nsos[0].second.size() < 65536u;
+    if (is_legacy_web_shim) {
+        const u64 redirect_pid = (program_id == 0x010000000000100AULL)
+            ? 0x0100000000001043ULL   // openWeb
+            : 0x0100000000001042ULL;  // systemWeb
+        firmware::FirmwareAppletPackage real_applet;
+        if (firmware_->LoadApplet(redirect_pid, keys_, real_applet)) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "[firmware] Redirected legacy stub applet 0x%016llx -> 0x%016llx",
+                          static_cast<unsigned long long>(program_id),
+                          static_cast<unsigned long long>(redirect_pid));
+            kernel_.AppendLog(msg);
+            applet = std::move(real_applet);
+            program_id = redirect_pid;
+        }
+    }
+
     // Map well-known Switch System / Library Applet Program IDs to Horizon AppletId
     u32 applet_id = 0x03;  // Default: qlaunch
     switch (program_id) {
@@ -643,11 +666,18 @@ bool WasmNxEmulator::LoadFirmwareApplet(u64 program_id,
     }
 
     u64 stack_sz = 0x200000ULL;
+    u64 sys_res_sz = 0;
     if (applet.npdm_bytes.size() >= 0x20 && std::memcmp(applet.npdm_bytes.data(), "META", 4) == 0) {
+        u32 npdm_sysres = 0;
         u32 npdm_stack = 0;
+        std::memcpy(&npdm_sysres, applet.npdm_bytes.data() + 0x14, 4);
         std::memcpy(&npdm_stack, applet.npdm_bytes.data() + 0x1C, 4);
-        if (npdm_stack > stack_sz) stack_sz = npdm_stack;
+        sys_res_sz = npdm_sysres;
+        if (npdm_stack >= abi::kPageSize) {
+            stack_sz = npdm_stack;
+        }
     }
+    kernel_.SetSystemResourceSize(sys_res_sz);
 
     if (!LoadLoadedNsosAndLink(applet.nsos, raws, program_id, stack_sz)) {
         return false;

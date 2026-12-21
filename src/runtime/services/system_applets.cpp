@@ -2880,8 +2880,15 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
     kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
     kernel.RegisterService("ldn:u",    []() { return std::make_shared<LdnCreatorService>("ldn:u"); });
+    kernel.RegisterService("lp2p:app", []() { return std::make_shared<LdnCreatorService>("lp2p:app"); });
     kernel.RegisterService("nfc:user", []() { return std::make_shared<NfcNfpManagerService>("nfc:user"); });
+    kernel.RegisterService("nfc:mf:u", []() { return std::make_shared<NfcNfpManagerService>("nfc:mf:u"); });
     kernel.RegisterService("nfp:user", []() { return std::make_shared<NfcNfpManagerService>("nfp:user"); });
+    kernel.RegisterService("npns:u",   []() { return std::make_shared<NpnsSystemService>(); });
+    kernel.RegisterService("caps:u",   []() { return std::make_shared<StubSubService>("caps:u"); });
+    kernel.RegisterService("grc:c",    []() { return std::make_shared<StubSubService>("grc:c"); });
+    kernel.RegisterService("pcm",      []() { return std::make_shared<StubSubService>("pcm"); });
+    kernel.RegisterService("jit:u",    []() { return std::make_shared<StubSubService>("jit:u"); });
 
     // CRITICAL: Only unlock privileged System Applet services under ServiceProfile::SystemApplet!
     if (!services.AllowSystemAppletServices()) {
@@ -2913,7 +2920,6 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     kernel.RegisterService("ovln:snd", [&services]() { return std::make_shared<OvlnSenderService>(services); });
     kernel.RegisterService("ovln:rcv", [&services]() { return std::make_shared<OvlnReceiverService>(services); });
     kernel.RegisterService("npns:s",   []() { return std::make_shared<NpnsSystemService>(); });
-    kernel.RegisterService("npns:u",   []() { return std::make_shared<NpnsSystemService>(); });
     kernel.RegisterService("btm:sys",  []() { return std::make_shared<BtmSystemService>(); });
     kernel.RegisterService("erpt:r",   []() { return std::make_shared<ErptReportSessionService>(); });
     kernel.RegisterService("ngct:s",   []() { return std::make_shared<NgctService>("ngct:s"); });
