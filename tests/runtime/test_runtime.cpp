@@ -32,6 +32,9 @@
 #include "runtime/services/icon_resize.hpp"
 #include "runtime/services/services.hpp"
 
+#include <opus.h>
+#include <opus_multistream.h>
+
 using namespace wasmnx;
 using namespace wasmnx::runtime;
 
@@ -3349,7 +3352,7 @@ void TestBleHwopusAndPalmaServices() {
     u32 le_evt = 99;
     CHECK(resp.result.IsSuccess() && resp.ReadOut(0, le_evt) && le_evt == 0);
 
-    // hwopus -> GetWorkBufferSize + OpenHardwareOpusDecoder + DecodeInterleavedWithPerfOld
+    // hwopus -> GetWorkBufferSize + OpenHardwareOpusDecoder + DecodeInterleavedWithPerfOld (real libopus PCM)
     Handle opus_h = GetService(kernel, ctx, sm_h, "hwopus");
     CHECK(SendIpc(kernel, ctx, opus_h, IpcRequestBuilder().SetCommand(1).Push<u32>(48000).Push<u32>(2), resp));
     u32 opus_work_sz = 0;
@@ -3359,15 +3362,118 @@ void TestBleHwopusAndPalmaServices() {
     Handle dec_h = resp.move_handles[0];
     VAddr in_va = abi::kHeapRegionBase + 0x1000;
     VAddr out_va = abi::kHeapRegionBase + 0x2000;
-    const u8 pkt[12] = {0, 0, 0, 4, 0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD};
-    CHECK(mem.WriteBytes(in_va, pkt, sizeof(pkt)));
-    CHECK(SendIpc(kernel, ctx, dec_h,
-                  IpcRequestBuilder().SetCommand(4).AddSendBuffer(in_va, sizeof(pkt)).AddRecvBuffer(out_va, 4096),
-                  resp));
-    CHECK(resp.result.IsSuccess());
-    u32 consumed = 0, samples = 0;
-    CHECK(resp.ReadOut(0, consumed) && consumed == 12u);
-    CHECK(resp.ReadOut(4, samples) && samples == 960u);
+    {
+        int enc_err = OPUS_OK;
+        OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &enc_err);
+        CHECK(enc != nullptr && enc_err == OPUS_OK);
+        std::vector<i16> sine_in(960 * 2, 0);
+        for (int i = 0; i < 960; ++i) {
+            const double s = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 48000.0);
+            const i16 v = static_cast<i16>(s * 20000.0);
+            sine_in[static_cast<std::size_t>(i) * 2 + 0] = v;
+            sine_in[static_cast<std::size_t>(i) * 2 + 1] = v;
+        }
+        u8 opus_raw[1024]{};
+        // Prime encoder across two 20 ms frames so the second packet has full steady-state energy.
+        (void)opus_encode(enc, sine_in.data(), 960, opus_raw, sizeof(opus_raw));
+        const int enc_len = opus_encode(enc, sine_in.data(), 960, opus_raw, sizeof(opus_raw));
+        opus_encoder_destroy(enc);
+        CHECK(enc_len > 0);
+
+        std::vector<u8> nx_pkt(8 + static_cast<std::size_t>(enc_len), 0);
+        nx_pkt[0] = static_cast<u8>((enc_len >> 24) & 0xFF);
+        nx_pkt[1] = static_cast<u8>((enc_len >> 16) & 0xFF);
+        nx_pkt[2] = static_cast<u8>((enc_len >> 8) & 0xFF);
+        nx_pkt[3] = static_cast<u8>(enc_len & 0xFF);
+        std::memcpy(nx_pkt.data() + 8, opus_raw, static_cast<std::size_t>(enc_len));
+
+        CHECK(mem.WriteBytes(in_va, nx_pkt.data(), nx_pkt.size()));
+        CHECK(SendIpc(kernel, ctx, dec_h,
+                      IpcRequestBuilder().SetCommand(4).AddSendBuffer(in_va, nx_pkt.size()).AddRecvBuffer(out_va, 960 * 4),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        u32 consumed = 0, samples = 0;
+        CHECK(resp.ReadOut(0, consumed) && consumed == static_cast<u32>(nx_pkt.size()));
+        CHECK(resp.ReadOut(4, samples) && samples == 960u);
+
+        std::vector<i16> pcm_out(960 * 2, 0);
+        CHECK(mem.ReadBytes(out_va, pcm_out.data(), pcm_out.size() * sizeof(i16)));
+        int peak = 0;
+        for (i16 s : pcm_out) {
+            peak = std::max(peak, std::abs(static_cast<int>(s)));
+        }
+        CHECK(peak > 8000);
+
+        // Also verify DecodeInterleaved (cmd 8) with reset_requested = 1 succeeds cleanly.
+        CHECK(SendIpc(kernel, ctx, dec_h,
+                      IpcRequestBuilder().SetCommand(8).Push<u8>(1).AddSendBuffer(in_va, nx_pkt.size()).AddRecvBuffer(out_va, 960 * 4),
+                      resp));
+        CHECK(resp.result.IsSuccess());
+        CHECK(resp.ReadOut(4, samples) && samples == 960u);
+    }
+
+    // Multi-stream hwopus roundtrip (cmd 2 OpenHardwareOpusDecoderForMultiStream + cmd 9 DecodeInterleavedForMultiStream)
+    {
+        std::vector<u8> ms_params(0x110, 0);
+        const u32 sr = 48000, ch = 4, streams = 2, coupled = 2;
+        std::memcpy(ms_params.data() + 0x00, &sr, 4);
+        std::memcpy(ms_params.data() + 0x04, &ch, 4);
+        std::memcpy(ms_params.data() + 0x08, &streams, 4);
+        std::memcpy(ms_params.data() + 0x0C, &coupled, 4);
+        ms_params[0x10] = 0; ms_params[0x11] = 1; ms_params[0x12] = 2; ms_params[0x13] = 3;
+        VAddr ms_param_va = abi::kHeapRegionBase + 0x8000;
+        CHECK(mem.WriteBytes(ms_param_va, ms_params.data(), ms_params.size()));
+        CHECK(SendIpc(kernel, ctx, opus_h,
+                      IpcRequestBuilder().SetCommand(2).AddSendBuffer(ms_param_va, ms_params.size()),
+                      resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle ms_dec_h = resp.move_handles[0];
+
+        int ms_err = OPUS_OK;
+        const unsigned char map4[4] = {0, 1, 2, 3};
+        OpusMSEncoder* ms_enc = opus_multistream_encoder_create(48000, 4, 2, 2, map4, OPUS_APPLICATION_AUDIO, &ms_err);
+        CHECK(ms_enc != nullptr && ms_err == OPUS_OK);
+        std::vector<i16> quad_in(960 * 4, 0);
+        for (int i = 0; i < 960; ++i) {
+            const i16 v = static_cast<i16>(std::sin(2.0 * 3.14159265358979323846 * 660.0 * i / 48000.0) * 18000.0);
+            quad_in[static_cast<std::size_t>(i) * 4 + 0] = v;
+            quad_in[static_cast<std::size_t>(i) * 4 + 1] = v;
+            quad_in[static_cast<std::size_t>(i) * 4 + 2] = static_cast<i16>(v / 2);
+            quad_in[static_cast<std::size_t>(i) * 4 + 3] = static_cast<i16>(v / 2);
+        }
+        u8 ms_raw1[2048]{}, ms_raw2[2048]{};
+        const int ms_len1 = opus_multistream_encode(ms_enc, quad_in.data(), 960, ms_raw1, sizeof(ms_raw1));
+        const int ms_len2 = opus_multistream_encode(ms_enc, quad_in.data(), 960, ms_raw2, sizeof(ms_raw2));
+        opus_multistream_encoder_destroy(ms_enc);
+        CHECK(ms_len1 > 0 && ms_len2 > 0);
+
+        auto send_ms = [&](const u8* raw, int len) -> u32 {
+            std::vector<u8> nx_ms(8 + static_cast<std::size_t>(len), 0);
+            nx_ms[0] = static_cast<u8>((len >> 24) & 0xFF);
+            nx_ms[1] = static_cast<u8>((len >> 16) & 0xFF);
+            nx_ms[2] = static_cast<u8>((len >> 8) & 0xFF);
+            nx_ms[3] = static_cast<u8>(len & 0xFF);
+            std::memcpy(nx_ms.data() + 8, raw, static_cast<std::size_t>(len));
+            CHECK(mem.WriteBytes(in_va, nx_ms.data(), nx_ms.size()));
+            CHECK(SendIpc(kernel, ctx, ms_dec_h,
+                          IpcRequestBuilder().SetCommand(9).Push<u8>(0).AddSendBuffer(in_va, nx_ms.size()).AddRecvBuffer(out_va, 960 * 8),
+                          resp));
+            CHECK(resp.result.IsSuccess());
+            u32 ms_consumed = 0, ms_samples = 0;
+            CHECK(resp.ReadOut(0, ms_consumed) && ms_consumed == static_cast<u32>(nx_ms.size()));
+            CHECK(resp.ReadOut(4, ms_samples) && ms_samples == 960u);
+            return ms_samples;
+        };
+        CHECK(send_ms(ms_raw1, ms_len1) == 960u);
+        CHECK(send_ms(ms_raw2, ms_len2) == 960u);
+        std::vector<i16> quad_out(960 * 4, 0);
+        CHECK(mem.ReadBytes(out_va, quad_out.data(), quad_out.size() * sizeof(i16)));
+        int quad_peak = 0;
+        for (i16 s : quad_out) {
+            quad_peak = std::max(quad_peak, std::abs(static_cast<int>(s)));
+        }
+        CHECK(quad_peak > 10000);
+    }
 
     // hid -> Palma cmds 500 + 502
     Handle hid_h = GetService(kernel, ctx, sm_h, "hid");

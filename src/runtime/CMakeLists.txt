@@ -27,7 +27,8 @@ target_include_directories(wasmnx_runtime PUBLIC
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/third_party
 )
-target_link_libraries(wasmnx_runtime PUBLIC dynarmic_a64_ir)
+target_link_libraries(wasmnx_runtime PUBLIC dynarmic_a64_ir opus)
+target_compile_definitions(wasmnx_runtime PRIVATE WASMNX_HAS_LIBOPUS=1)
 if(TARGET wasmnx_audio)
     target_link_libraries(wasmnx_runtime PUBLIC wasmnx_audio)
     target_compile_definitions(wasmnx_runtime PRIVATE WASMNX_HAS_AUDIO_DSP=1)

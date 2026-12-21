@@ -12,6 +12,7 @@ if(EMSCRIPTEN)
 endif()
 
 add_subdirectory(third_party/dynarmic)
+add_subdirectory(third_party/opus)
 add_subdirectory(src/audio)
 add_subdirectory(src/video)
 add_subdirectory(src/shader_wgsl)

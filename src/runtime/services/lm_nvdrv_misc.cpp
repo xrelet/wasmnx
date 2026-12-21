@@ -1,10 +1,17 @@
 #include "runtime/services/services.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <string>
 #include <unordered_map>
+
+#ifdef WASMNX_HAS_LIBOPUS
+#include <opus.h>
+#include <opus_multistream.h>
+#endif
 
 namespace wasmnx::runtime {
 
@@ -1574,8 +1581,65 @@ public:
 class HardwareOpusDecoderService final : public IService {
 public:
     HardwareOpusDecoderService(u32 sample_rate, u32 channel_count)
-        : sample_rate_(sample_rate > 0 ? sample_rate : 48000u),
-          channel_count_(channel_count > 0 ? channel_count : 2u) {}
+        : sample_rate_(ValidateSampleRate(sample_rate)),
+          channel_count_(std::clamp<u32>(channel_count > 0 ? channel_count : 2u, 1u, 2u)),
+          is_multistream_(false) {
+#ifdef WASMNX_HAS_LIBOPUS
+        int err = OPUS_OK;
+        decoder_ = opus_decoder_create(static_cast<opus_int32>(sample_rate_),
+                                       static_cast<int>(channel_count_), &err);
+        if (err != OPUS_OK) {
+            decoder_ = nullptr;
+        }
+#endif
+    }
+
+    HardwareOpusDecoderService(u32 sample_rate,
+                               u32 channel_count,
+                               u32 total_streams,
+                               u32 stereo_streams,
+                               const u8* channel_mapping)
+        : sample_rate_(ValidateSampleRate(sample_rate)),
+          channel_count_(std::clamp<u32>(channel_count > 0 ? channel_count : 2u, 1u, 255u)),
+          is_multistream_(true) {
+#ifdef WASMNX_HAS_LIBOPUS
+        const u32 streams = std::clamp<u32>(total_streams > 0 ? total_streams : 1u, 1u, 255u);
+        const u32 coupled = std::min<u32>(stereo_streams, streams);
+        u8 default_map[256]{};
+        for (u32 i = 0; i < 256; ++i) {
+            default_map[i] = static_cast<u8>(i);
+        }
+        const unsigned char* mapping = channel_mapping ? channel_mapping : default_map;
+        int err = OPUS_OK;
+        ms_decoder_ = opus_multistream_decoder_create(
+            static_cast<opus_int32>(sample_rate_),
+            static_cast<int>(channel_count_),
+            static_cast<int>(streams),
+            static_cast<int>(coupled),
+            mapping,
+            &err);
+        if (err != OPUS_OK) {
+            ms_decoder_ = nullptr;
+        }
+#else
+        (void)total_streams;
+        (void)stereo_streams;
+        (void)channel_mapping;
+#endif
+    }
+
+    ~HardwareOpusDecoderService() override {
+#ifdef WASMNX_HAS_LIBOPUS
+        if (decoder_) {
+            opus_decoder_destroy(decoder_);
+            decoder_ = nullptr;
+        }
+        if (ms_decoder_) {
+            opus_multistream_decoder_destroy(ms_decoder_);
+            ms_decoder_ = nullptr;
+        }
+#endif
+    }
 
     const char* Name() const override { return "hwopus::IHardwareOpusDecoder"; }
 
@@ -1589,52 +1653,148 @@ public:
             case 7:  // DecodeInterleavedForMultiStreamWithPerfAndResetOld
             case 8:  // DecodeInterleaved
             case 9: {  // DecodeInterleavedForMultiStream
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool has_reset_flag = (ctx.req.command_id >= 6);
+                const bool reset_requested = has_reset_flag && (ctx.req.ReadArgOr<u8>(0, 0) != 0);
+                if (reset_requested) {
+                    ResetDecoder();
+                }
+
                 auto in_data = ctx.ReadInAutoBuffer(0);
                 u32 consumed = static_cast<u32>(in_data.size());
+                u32 payload_len = 0;
+                bool has_nx_header = false;
                 if (in_data.size() >= 8) {
-                    const u32 payload_len =
+                    payload_len =
                         (static_cast<u32>(in_data[0]) << 24) |
                         (static_cast<u32>(in_data[1]) << 16) |
                         (static_cast<u32>(in_data[2]) << 8) |
                         static_cast<u32>(in_data[3]);
-                    consumed = std::min<u32>(static_cast<u32>(in_data.size()), 8u + payload_len);
+                    if (8ULL + static_cast<u64>(payload_len) <= in_data.size()) {
+                        has_nx_header = true;
+                        consumed = 8u + payload_len;
+                    }
                 }
 
-                u32 max_samples = sample_rate_ / 50u;  // 20 ms default frame (960 @ 48 kHz)
+                u32 decoded_samples = 0;
                 const u64 out_sz = ctx.OutAutoBufferSize(0);
-                if (out_sz > 0) {
-                    const u32 frame_stride = channel_count_ * sizeof(i16);
-                    const u32 cap_samples =
-                        frame_stride > 0 ? static_cast<u32>(out_sz / frame_stride) : 0u;
-                    max_samples = std::min(max_samples, cap_samples);
-                    const std::size_t zero_bytes =
-                        std::min<std::size_t>(static_cast<std::size_t>(out_sz),
-                                              static_cast<std::size_t>(max_samples) * frame_stride);
-                    if (zero_bytes > 0) {
-                        std::vector<u8> silence(zero_bytes, 0);
-                        ctx.WriteOutAutoBuffer(silence.data(), silence.size(), 0);
+                const u32 frame_stride = channel_count_ * sizeof(i16);
+                const u32 cap_samples =
+                    (out_sz > 0 && frame_stride > 0)
+                        ? static_cast<u32>(out_sz / frame_stride)
+                        : 0u;
+                // Maximum single Opus packet is 120 ms (5760 samples at 48 kHz).
+                const u32 max_frame_samples = std::min<u32>(cap_samples, (sample_rate_ * 120u) / 1000u);
+
+                if (max_frame_samples > 0) {
+                    std::vector<i16> pcm_out(static_cast<std::size_t>(max_frame_samples) * channel_count_, 0);
+#ifdef WASMNX_HAS_LIBOPUS
+                    const unsigned char* pkt_ptr = nullptr;
+                    opus_int32 pkt_len = 0;
+                    if (has_nx_header) {
+                        pkt_ptr = payload_len > 0 ? (in_data.data() + 8) : nullptr;
+                        pkt_len = static_cast<opus_int32>(payload_len);
+                    } else if (!in_data.empty()) {
+                        pkt_ptr = in_data.data();
+                        pkt_len = static_cast<opus_int32>(in_data.size());
                     }
-                } else {
-                    max_samples = 0;
+
+                    int n = -1;
+                    if (pkt_ptr && pkt_len > 0) {
+                        if (is_multistream_ && ms_decoder_) {
+                            n = opus_multistream_decode(
+                                ms_decoder_, pkt_ptr, pkt_len,
+                                pcm_out.data(), static_cast<int>(max_frame_samples), 0);
+                        } else if (!is_multistream_ && decoder_) {
+                            n = opus_decode(
+                                decoder_, pkt_ptr, pkt_len,
+                                pcm_out.data(), static_cast<int>(max_frame_samples), 0);
+                        }
+                    }
+
+                    if (n > 0) {
+                        decoded_samples = static_cast<u32>(n);
+                        ctx.WriteOutAutoBuffer(
+                            pcm_out.data(),
+                            static_cast<std::size_t>(decoded_samples) * frame_stride,
+                            0);
+                    } else {
+                        if (n < 0 && ctx.kernel.TraceIpcEnabled() && trace_err_count_ < 4) {
+                            ++trace_err_count_;
+                            char buf[128];
+                            std::snprintf(buf, sizeof(buf),
+                                          "[hwopus] decode err=%d pkt_len=%d in_sz=%zu ch=%u sr=%u",
+                                          n, static_cast<int>(pkt_len), in_data.size(),
+                                          channel_count_, sample_rate_);
+                            ctx.kernel.AppendLog(buf);
+                        }
+                        decoded_samples = std::min<u32>(sample_rate_ / 50u, max_frame_samples);
+                        ctx.WriteOutAutoBuffer(
+                            pcm_out.data(),
+                            static_cast<std::size_t>(decoded_samples) * frame_stride,
+                            0);
+                    }
+#else
+                    decoded_samples = std::min<u32>(sample_rate_ / 50u, max_frame_samples);
+                    ctx.WriteOutAutoBuffer(
+                        pcm_out.data(),
+                        static_cast<std::size_t>(decoded_samples) * frame_stride,
+                        0);
+#endif
                 }
 
                 ctx.resp.Push<u32>(consumed);
-                ctx.resp.Push<u32>(max_samples);
+                ctx.resp.Push<u32>(decoded_samples);
                 if (ctx.req.command_id >= 4) {
-                    ctx.resp.Push<u64>(100);  // out_time_taken (us)
+                    const auto dt_us = static_cast<u64>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t0).count());
+                    ctx.resp.Push<u64>(std::max<u64>(dt_us, 10u));
                 }
                 return svc_result::kSuccess;
             }
             case 1:  // SetContext
             case 3:  // SetContextForMultiStream
+                ResetDecoder();
+                return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
     }
 
 private:
+    static u32 ValidateSampleRate(u32 sr) {
+        switch (sr) {
+            case 8000:
+            case 12000:
+            case 16000:
+            case 24000:
+            case 48000:
+                return sr;
+            default:
+                return 48000u;
+        }
+    }
+
+    void ResetDecoder() {
+#ifdef WASMNX_HAS_LIBOPUS
+        if (decoder_) {
+            opus_decoder_ctl(decoder_, OPUS_RESET_STATE);
+        }
+        if (ms_decoder_) {
+            opus_multistream_decoder_ctl(ms_decoder_, OPUS_RESET_STATE);
+        }
+#endif
+    }
+
     u32 sample_rate_;
     u32 channel_count_;
+    bool is_multistream_ = false;
+    u32 trace_err_count_ = 0;
+#ifdef WASMNX_HAS_LIBOPUS
+    OpusDecoder* decoder_ = nullptr;
+    OpusMSDecoder* ms_decoder_ = nullptr;
+#endif
 };
 
 class HardwareOpusDecoderManagerService final : public IService {
@@ -1651,9 +1811,28 @@ public:
             }
             case 2:  // OpenHardwareOpusDecoderForMultiStream
             case 6: { // OpenHardwareOpusDecoderForMultiStreamEx
-                const u32 sample_rate = ctx.req.ReadArgOr<u32>(0, 48000);
-                const u32 channels = ctx.req.ReadArgOr<u32>(4, 2);
-                return ctx.PushInterface(std::make_shared<HardwareOpusDecoderService>(sample_rate, channels));
+                const bool is_ex = (ctx.req.command_id == 6);
+                auto param_buf = ctx.ReadInAutoBuffer(0);
+                u32 sample_rate = 48000;
+                u32 channels = 2;
+                u32 total_streams = 1;
+                u32 stereo_streams = 1;
+                const u8* mapping = nullptr;
+                const std::size_t map_off = is_ex ? 0x18u : 0x10u;
+                if (param_buf.size() >= map_off) {
+                    std::memcpy(&sample_rate, param_buf.data() + 0x00, 4);
+                    std::memcpy(&channels, param_buf.data() + 0x04, 4);
+                    std::memcpy(&total_streams, param_buf.data() + 0x08, 4);
+                    std::memcpy(&stereo_streams, param_buf.data() + 0x0C, 4);
+                    if (param_buf.size() >= map_off + std::min<u32>(channels, 255u)) {
+                        mapping = param_buf.data() + map_off;
+                    }
+                } else {
+                    sample_rate = ctx.req.ReadArgOr<u32>(0, 48000);
+                    channels = ctx.req.ReadArgOr<u32>(4, 2);
+                }
+                return ctx.PushInterface(std::make_shared<HardwareOpusDecoderService>(
+                    sample_rate, channels, total_streams, stereo_streams, mapping));
             }
             case 1:  // GetWorkBufferSize
             case 5:  // GetWorkBufferSizeEx
