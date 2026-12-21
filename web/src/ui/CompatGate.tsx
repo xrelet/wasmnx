@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import type {
   GpuBackendKind,
   PlatformCapabilities,
@@ -77,7 +78,7 @@ function buildCapabilityRows(cap: PlatformCapabilities): CapabilityRow[] {
       statusLabel: cap.jspi ? 'Supported' : 'Optional',
       tone: cap.jspi ? 'ok' : 'warn',
       detail: cap.jspi
-        ? 'Cooperative async guest fibers enabled for multi-threaded Switch titles (runs on main thread; AOT compile and audio run on workers).'
+        ? 'Async guest fibers enabled for multi-threaded Switch titles.'
         : 'Unavailable. Single-thread synchronous fallback will be used.',
     },
     {
@@ -198,8 +199,9 @@ export function CompatGate({
         {!isFirstLoad && gpuReady && (
           <div class="compat-current-bar">
             <span class="compat-current-label">Active backend</span>
-            <span class="compat-current-value">
-              {activeBackend === 'webgl2' ? 'WebGL2 (Limited 2D)' : 'WebGPU'} · {gpuAdapter}
+            <span class="compat-current-value" title={gpuAdapter}>
+              {activeBackend === 'webgl2' ? 'WebGL2 (Limited 2D)' : 'WebGPU'}
+              {formatGpuAdapterLabel(gpuAdapter) ? ` · ${formatGpuAdapterLabel(gpuAdapter)}` : ''}
             </span>
           </div>
         )}

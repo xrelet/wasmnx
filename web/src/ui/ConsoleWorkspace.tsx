@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import { lookupTitleCompat, type CompatStatus } from '../runtime/compat_db';
@@ -1608,10 +1609,10 @@ export function ConsoleWorkspace({
                   <div class="sys-field-row">
                     <div class="sys-toggle-copy">
                       <span class="sys-field-label">Graphics Backend</span>
-                      <span class="sys-field-desc">
+                      <span class="sys-field-desc" title={gpu.adapterDescription || undefined}>
                         {gpuBackend === 'webgl2'
-                          ? 'WebGL2 (Limited 2D)'
-                          : `WebGPU · ${gpu.adapterDescription || 'Ready'}`}
+                          ? `WebGL2 (Limited 2D)${formatGpuAdapterLabel(gpu.adapterDescription) ? ` · ${formatGpuAdapterLabel(gpu.adapterDescription)}` : ''}`
+                          : `WebGPU · ${formatGpuAdapterLabel(gpu.adapterDescription) || 'Ready'}`}
                       </span>
                     </div>
                     <button
@@ -1877,7 +1878,7 @@ export function ConsoleWorkspace({
                 <div class="about-brand-head">
                   <img class="about-brand-logo" src="/icons/icon.svg" alt="WasmNX logo" width={48} height={48} />
                   <div>
-                    <h1 class="sys-page-heading">About WasmNX</h1>
+                    <h1 class="sys-page-heading">WasmNX</h1>
                     <p class="sys-meta">
                       An experimental, high-performance Nintendo Switch emulator for the web platform.
                     </p>
@@ -1909,7 +1910,7 @@ export function ConsoleWorkspace({
                     id="link-about-github"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">GitHub Repository</span>
+                      <span class="about-link-title">GitHub</span>
                       <span class="about-link-url mono-val">https://github.com/xrelet/wasmnx</span>
                     </div>
                     <IconExternalLink size={16} />
@@ -1919,10 +1920,7 @@ export function ConsoleWorkspace({
 
               <div class="sys-card">
                 <div class="sys-row-head">
-                  <div>
-                    <h3 class="sys-heading">Runtime Environment</h3>
-                    <p class="sys-meta">Active graphics backend, firmware, and local storage status</p>
-                  </div>
+                  <h2 class="sys-heading">Runtime</h2>
                   <div class="sys-actions">
                     {pwaCanInstall && !pwaInstalled && (
                       <button
@@ -1931,7 +1929,7 @@ export function ConsoleWorkspace({
                         id="btn-install-pwa-about"
                         onClick={onInstallPwa}
                       >
-                        Install App (PWA)
+                        Install App
                       </button>
                     )}
                     <button
@@ -1939,27 +1937,40 @@ export function ConsoleWorkspace({
                       class="btn"
                       onClick={onOpenCompatGate}
                     >
-                      Check Compatibility
+                      Compatibility
                     </button>
                     <button
                       type="button"
                       class="btn"
                       onClick={onOpenSetupWizard}
                     >
-                      Setup Wizard
+                      Setup
                     </button>
                   </div>
                 </div>
 
                 <div class="sys-form">
                   <div class="sys-field-row">
-                    <span class="sys-field-label">Graphics Backend</span>
-                    <span class="mono-val">
+                    <span class="sys-field-label">Version</span>
+                    <span class="mono-val" title={BUILD_VERSION_TITLE}>
+                      {BUILD_VERSION_LABEL}
+                    </span>
+                  </div>
+                  <div class="sys-field-row">
+                    <span class="sys-field-label">Graphics</span>
+                    <span
+                      class="mono-val"
+                      title={
+                        gpu.initialized &&
+                        gpu.adapterDescription &&
+                        gpu.adapterDescription !== 'uninitialized'
+                          ? gpu.adapterDescription
+                          : undefined
+                      }
+                    >
                       {gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU'}
-                      {gpu.initialized &&
-                      gpu.adapterDescription &&
-                      gpu.adapterDescription !== 'uninitialized'
-                        ? ` · ${gpu.adapterDescription}`
+                      {gpu.initialized && formatGpuAdapterLabel(gpu.adapterDescription)
+                        ? ` · ${formatGpuAdapterLabel(gpu.adapterDescription)}`
                         : ''}
                     </span>
                   </div>
@@ -1970,41 +1981,33 @@ export function ConsoleWorkspace({
                         ? vault.firmwareDisplayTitle ||
                           vault.firmwareDisplayVersion ||
                           'Installed'
-                        : 'Not installed (23.6.0 recommended)'}
+                        : 'Not installed'}
                     </span>
                   </div>
                   <div class="sys-field-row">
-                    <span class="sys-field-label">Cached AOT Modules</span>
-                    <span class="mono-val">{aotCachedCount}</span>
+                    <span class="sys-field-label">AOT Cache</span>
+                    <span class="mono-val">
+                      {aotCachedCount} {aotCachedCount === 1 ? 'module' : 'modules'}
+                    </span>
                   </div>
                   <div class="sys-field-row">
-                    <span class="sys-field-label">Browser Storage</span>
+                    <span class="sys-field-label">Storage</span>
                     <span class="mono-val">
-                      {storagePersistence.persisted ? 'Persistent' : 'Best-effort'}
+                      {storagePersistence.persisted ? 'Persistent' : 'Temporary'}
                       {storagePersistence.usageBytes !== null
                         ? ` · ${formatByteSize(storagePersistence.usageBytes)} used`
                         : ''}
                     </span>
                   </div>
                   <div class="sys-field-row">
-                    <span class="sys-field-label">App Mode</span>
-                    <span class="mono-val">
-                      {pwaInstalled ? 'Installed PWA (standalone)' : 'Browser tab (PWA ready)'}
-                    </span>
-                  </div>
-                  <div class="sys-field-row">
-                    <span class="sys-field-label">Save Format</span>
-                    <span class="mono-val">JKSV ZIP (.nx_save_meta.bin) & plain folders</span>
-                  </div>
-                  <div class="sys-field-row">
                     <span class="sys-field-label">License</span>
-                    <span class="mono-val">GNU GPL v3 (GPL-3.0-or-later)</span>
+                    <span class="mono-val">GPL-3.0-or-later</span>
                   </div>
                 </div>
               </div>
 
               <div class="sys-card">
-                <h2 class="sys-heading">Credits &amp; Open-Source Projects</h2>
+                <h2 class="sys-heading">Credits</h2>
                 <div class="about-link-list">
                   <a
                     href="https://git.eden-emu.dev/eden-emu/eden"
@@ -2029,7 +2032,7 @@ export function ConsoleWorkspace({
                     id="link-about-ryujinx-alula"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">Ryujinx (alula fork)</span>
+                      <span class="about-link-title">Ryujinx (alula)</span>
                       <span class="about-link-url mono-val">
                         https://github.com/alula/Ryujinx
                       </span>
@@ -2044,9 +2047,9 @@ export function ConsoleWorkspace({
                     id="link-about-ryujinx-ryubing"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">Ryujinx (Ryubing Archive)</span>
+                      <span class="about-link-title">Ryujinx (Ryubing mirror)</span>
                       <span class="about-link-url mono-val">
-                        Archived mirror of https://git.ryujinx.app/projects/Ryubing
+                        https://git.ryujinx.app/projects/Ryubing
                       </span>
                     </div>
                     <IconExternalLink size={16} />
@@ -2059,7 +2062,7 @@ export function ConsoleWorkspace({
                     id="link-about-ryujinx-nextendo"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">Ryujinx (Nextendo Archive)</span>
+                      <span class="about-link-title">Ryujinx (Nextendo archive)</span>
                       <span class="about-link-url mono-val">
                         https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z
                       </span>
@@ -2068,7 +2071,15 @@ export function ConsoleWorkspace({
                   </a>
                 </div>
                 <p class="sys-note">
-                  Includes yuzu shader_recompiler (GPL-2.0-or-later), dynarmic (0BSD), and stb. Also credits Atmosphere, SwitchBrew, and JKSV. See THIRD_PARTY_NOTICES.md for details.
+                  Vendors yuzu shader_recompiler (GPL-2.0-or-later), dynarmic (0BSD), and stb. References Atmosphere, SwitchBrew, and JKSV. See{' '}
+                  <a
+                    href="https://github.com/xrelet/wasmnx/blob/main/THIRD_PARTY_NOTICES.md"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    THIRD_PARTY_NOTICES.md
+                  </a>
+                  .
                 </p>
               </div>
             </div>

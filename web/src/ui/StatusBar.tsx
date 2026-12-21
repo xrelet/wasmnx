@@ -1,40 +1,7 @@
-import type { GpuBackendKind, TelemetrySnapshot } from '../runtime/emulator_host';
+import type { TelemetrySnapshot } from '../runtime/emulator_host';
+import { formatGpuStatusSummary } from '../gpu/adapter_label';
 import type { WorkspaceSection } from './ConsoleWorkspace';
 import { IconDocked, IconHandheld } from './Icons';
-
-function formatGpuVendorSummary(
-  backend: GpuBackendKind,
-  adapter: string,
-  initialized: boolean,
-): string {
-  const prefix = backend === 'webgl2' ? 'WebGL2' : 'WebGPU';
-  if (!initialized) {
-    return `${prefix} (not ready)`;
-  }
-  const clean = adapter.trim();
-  if (!clean || clean === 'uninitialized' || clean === 'Not initialized') {
-    return prefix;
-  }
-  const parts = clean
-    .split('/')
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .map((part) => {
-      const upper = part.toUpperCase();
-      if (
-        upper === 'AMD' ||
-        upper === 'NVIDIA' ||
-        upper === 'INTEL' ||
-        upper === 'APPLE' ||
-        upper === 'ARM'
-      ) {
-        return upper;
-      }
-      if (/^rdna/i.test(part)) return part.toUpperCase();
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    });
-  return `${prefix} · ${parts.join(' ')}`;
-}
 
 export interface StatusBarProps {
   telemetry: TelemetrySnapshot;
@@ -60,11 +27,18 @@ export function StatusBar({
 
   const gpuStatusText = diagnosticsOnly
     ? 'Diagnostics Only'
-    : formatGpuVendorSummary(
+    : formatGpuStatusSummary(
         telemetry.gpuBackend,
         telemetry.gpu.adapterDescription,
         telemetry.gpu.initialized,
       );
+  const gpuStatusTitle =
+    !diagnosticsOnly &&
+    telemetry.gpu.initialized &&
+    telemetry.gpu.adapterDescription &&
+    telemetry.gpu.adapterDescription !== 'uninitialized'
+      ? `${telemetry.gpu.adapterDescription} (click to switch graphics backend)`
+      : 'Click to switch graphics backend or run compatibility check';
   const fwStatusText = telemetry.vault.firmwareDisplayVersion
     ? `FW ${telemetry.vault.firmwareDisplayVersion}`
     : telemetry.vault.firmwarePersisted
@@ -83,7 +57,7 @@ export function StatusBar({
           type="button"
           class={`status-seg ${telemetry.gpuBackend === 'webgl2' ? 'is-warn' : ''}`.trim()}
           id="status-backend"
-          title="Click to switch graphics backend or run compatibility check"
+          title={gpuStatusTitle}
           onClick={onOpenCompatGate}
         >
           {gpuStatusText}
@@ -107,7 +81,7 @@ export function StatusBar({
           title={
             telemetry.vault.firmwareDisplayTitle
               ? `${telemetry.vault.firmwareDisplayTitle} (click to manage)`
-              : 'Firmware 23.6.0 recommended (click to add)'
+              : 'No firmware installed (click to add)'
           }
           onClick={() => onOpenSection('keys')}
         >
