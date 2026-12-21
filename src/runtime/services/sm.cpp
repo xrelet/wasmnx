@@ -546,9 +546,9 @@ std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
                 ++tlv_count;
             };
             if (shim_kind == 3u) {
-                const u32 doc_kind = 3u;  // SystemData (Help / EULA)
+                const u32 doc_kind = 3u;  // SystemData (Help / Legal)
                 const u64 sysdata_id = 0x0100000000000804ULL;  // SystemDataId::Help
-                constexpr char kDocPath[] = "";
+                constexpr char kDocPath[] = "legallines.htdocs/index.html";
                 append_tlv(0x0007u, &doc_kind, sizeof(doc_kind));
                 append_tlv(0x0008u, &sysdata_id, sizeof(sysdata_id));
                 append_tlv(0x0006u, kDocPath, static_cast<u16>(sizeof(kDocPath)));

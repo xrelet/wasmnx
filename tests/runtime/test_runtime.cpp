@@ -4519,6 +4519,13 @@ void TestAddressArbiterAndProcessMemoryAccounting() {
     };
     expect_sm_denied("vi:m");
     expect_sm_denied("pctl:s");
+
+    // 5. OfflineWeb standalone InData contains .htdocs/ document path for Cruiser SplitPath
+    auto off_in = HorizonServices::BuildStandaloneAppletInData(
+        0x010000000000100FULL, 0u, services.DefaultUserId());
+    CHECK(off_in.size() >= 2);
+    const std::string_view off_tlv(reinterpret_cast<const char*>(off_in[1].data()), off_in[1].size());
+    CHECK(off_tlv.find("legallines.htdocs/index.html") != std::string_view::npos);
     std::printf("  PASS\n");
 }
 

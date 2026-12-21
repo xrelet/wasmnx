@@ -1481,6 +1481,29 @@ bool WasmNxEmulator::LoadLoadedNsosAndLink(const std::vector<runtime::fs::Loaded
     }
     proc_info_.program_id = program_id;
 
+    // Back synthetic interpose stub addresses [kInterposeRegionBase - 4 KiB .. +256 KiB) with
+    // a single read-only 4 KiB physical page filled with the CFI indirect-call sentinel 0xE7FFDEFE
+    // so CFI-enabled binaries (e.g. FW 20+/23.6.0 openWeb/systemWeb) pass [stub_pc - 4] checks.
+    {
+        constexpr VAddr kStubGuardBase = abi::kInterposeRegionBase - abi::kPageSize;
+        constexpr u64 kStubGuardPages = 65u;  // 4 KiB guard below + 256 KiB stubs
+        PAddr existing_pa = 0;
+        if (!memory_.Translate(abi::kInterposeRegionBase, existing_pa)) {
+            std::vector<PAddr> cfi_page;
+            if (memory_.AllocatePhysicalPages(1u, cfi_page).IsSuccess() && !cfi_page.empty()) {
+                u32* words = reinterpret_cast<u32*>(memory_.RamData() + cfi_page[0]);
+                for (u32 i = 0; i < abi::kPageSize / 4u; ++i) {
+                    words[i] = 0xE7FFDEFEu;
+                }
+                std::vector<PAddr> repeated(kStubGuardPages, cfi_page[0]);
+                memory_.MapPhysicalPages(kStubGuardBase, repeated,
+                                         runtime::MemoryState::Kernel,
+                                         runtime::MemoryPermission::Read);
+                memory_.ReleasePhysicalPages(cfi_page);
+            }
+        }
+    }
+
     modules_.clear();
     modules_.reserve(loaded_nsos.size());
     for (size_t i = 0; i < loaded_nsos.size(); ++i) {

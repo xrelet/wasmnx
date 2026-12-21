@@ -688,9 +688,32 @@ bool ValidateNvnBootstrapTarget(std::span<const u8> image,
         return false;
     }
     u32 first = 0;
-    if (!ReadLe<u32>(image, target, first) || !IsValidA64FunctionPrologue(first)) {
+    if (!ReadLe<u32>(image, target, first)) {
         return false;
     }
+    bool valid_prologue = IsValidA64FunctionPrologue(first);
+    if (!valid_prologue && first == 0xD3409FD1u && target + 8ULL * 4ULL <= text_end) {
+        // Software-PAC prologue (ubfx x17, x30, #0, #40; ...; stp at +0x1C)
+        u32 post_pac = 0;
+        if (ReadLe<u32>(image, target + 7ULL * 4ULL, post_pac)) {
+            valid_prologue = IsValidA64FunctionPrologue(post_pac);
+        }
+    }
+    if (!valid_prologue) {
+        return false;
+    }
+
+    auto is_cfi_br_trampoline = [&](u64 stub_pc) -> bool {
+        if (stub_pc < text_start || stub_pc + 4 > text_end || (stub_pc & 3u) != 0) return false;
+        const u64 stub_end = std::min<u64>(text_end, stub_pc + 8ULL * 4ULL);
+        for (u64 spc = stub_pc; spc + 4 <= stub_end; spc += 4) {
+            u32 si = 0;
+            if (!ReadLe<u32>(image, spc, si)) break;
+            if ((si & 0xFFFFFC1Fu) == 0xD61F0000u) return true;  // BR Xn
+            if ((si & 0xFFFFFC1Fu) == 0xD65F0000u) break;        // RET
+        }
+        return false;
+    };
 
     bool has_dispatch = false;
     const u64 scan_end = std::min<u64>(text_end, target + 40ULL * 4ULL);
@@ -702,6 +725,14 @@ bool ValidateNvnBootstrapTarget(std::span<const u8> image,
             has_dispatch = true;
         } else if ((insn & 0xFFFFFC1Fu) == 0xD63F0000u) {  // BLR Xn
             has_dispatch = true;
+        } else if ((insn & 0xFC000000u) == 0x14000000u ||
+                   (insn & 0xFC000000u) == 0x94000000u) {  // B / BL to CFI BR trampoline
+            const i64 disp = SignExtendBits(insn & 0x03FFFFFFu, 26) * 4;
+            const i64 branch_s = static_cast<i64>(pc) + disp;
+            if (branch_s >= 0 && is_cfi_br_trampoline(static_cast<u64>(branch_s))) {
+                out_has_br = true;
+                has_dispatch = true;
+            }
         }
     }
     return has_dispatch;
