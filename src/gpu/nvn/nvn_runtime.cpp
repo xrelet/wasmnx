@@ -3348,8 +3348,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
                     tit->second.last_uncached_check_seq != submit_seq_) {
                     if (auto pit = pools_.find(tit->second.pool_id);
-                        pit != pools_.end() && pit->second.cpu_mapped &&
-                        (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        pit != pools_.end() &&
+                        (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                        (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                        pit->second.cpu_va != 0 &&
+                        (pit->second.cpu_mapped || tit->second.is_pitch ||
+                         tit->second.storage_size <= (4ULL << 20))) {
                         tit->second.last_uncached_check_seq = submit_seq_;
                         if (!tit->second.dirty_upload) {
                             tit->second.dirty_from_uncached_bind = true;
@@ -3372,8 +3376,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     tit != textures_.end() && !tit->second.host_video_owned && !tit->second.gpu_rendered &&
                     tit->second.last_uncached_check_seq != submit_seq_) {
                     if (auto pit = pools_.find(tit->second.pool_id);
-                        pit != pools_.end() && pit->second.cpu_mapped &&
-                        (pit->second.flags & kNvnPoolCpuUncached) != 0 && pit->second.cpu_va != 0) {
+                        pit != pools_.end() &&
+                        (pit->second.flags & kNvnPoolCpuUncached) != 0 &&
+                        (pit->second.flags & kNvnPoolCpuNoAccess) == 0 &&
+                        pit->second.cpu_va != 0 &&
+                        (pit->second.cpu_mapped || tit->second.is_pitch ||
+                         tit->second.storage_size <= (4ULL << 20))) {
                         tit->second.last_uncached_check_seq = submit_seq_;
                         if (!tit->second.dirty_upload) {
                             tit->second.dirty_from_uncached_bind = true;

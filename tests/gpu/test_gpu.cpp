@@ -1768,6 +1768,74 @@ void TestNvnCommandListReclamation() {
         }
         EXPECT_EQ(tex_uploads, 0u);
     }
+
+    // Verify CPU_UNCACHED linear textures written via raw storage pointer WITHOUT calling
+    // nvnMemoryPoolMap (e.g. Cave Story+ KAGE procedural minimap) re-upload on content change
+    // and deduplicate when bound unchanged.
+    const VAddr lin_pool_b = kRamBase + 0xF000;
+    const VAddr lin_pool = kRamBase + 0xF100;
+    const VAddr lin_storage = kRamBase + 0x380000;
+    rt.MemoryPoolBuilderSetDefaults(mem, lin_pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, lin_pool_b, dev);
+    rt.MemoryPoolBuilderSetFlags(mem, lin_pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    rt.MemoryPoolBuilderSetStorage(mem, lin_pool_b, lin_storage, 0x20000);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, lin_pool, lin_pool_b), 1);
+    // Intentionally do NOT call rt.MemoryPoolMap(mem, lin_pool)
+
+    const VAddr lin_tex_b = kRamBase + 0xF200;
+    const VAddr lin_tex = kRamBase + 0xF300;
+    rt.TextureBuilderSetDefaults(mem, lin_tex_b);
+    rt.TextureBuilderSetDevice(mem, lin_tex_b, dev);
+    rt.TextureBuilderSetFlags(mem, lin_tex_b, 0x10 /* kNvnTexFlagLinear */);
+    rt.TextureBuilderSetTarget(mem, lin_tex_b, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, lin_tex_b, 32, 32);
+    rt.TextureBuilderSetFormat(mem, lin_tex_b, 53 /* RGBA8 */);
+    rt.TextureBuilderSetStride(mem, lin_tex_b, 32 * 4);
+    rt.TextureBuilderSetStorage(mem, lin_tex_b, lin_pool, 0);
+    EXPECT_EQ(rt.TextureInitialize(mem, lin_tex, lin_tex_b), 1);
+
+    const VAddr lin_tpool = kRamBase + 0xF400;
+    const VAddr lin_spool = kRamBase + 0xF500;
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, lin_tpool, lin_pool, 0x10000, 16), 1);
+    EXPECT_EQ(rt.SamplerPoolInitialize(mem, lin_spool, lin_pool, 0x12000, 16), 1);
+    rt.TexturePoolRegisterTexture(mem, lin_tpool, 1, lin_tex, 0);
+    const u64 lin_handle = rt.DeviceGetTextureHandle(1, 0);
+
+    auto submit_bind_lin_tex = [&]() -> u32 {
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, frame_ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferSetTexturePool(mem, cb, lin_tpool);
+        rt.CommandBufferSetSamplerPool(mem, cb, lin_spool);
+        rt.CommandBufferBindTexture(mem, cb, kNvnStageFragment, 0, lin_handle);
+        const u64 h = rt.CommandBufferEndRecording(mem, cb);
+        mem.Write<u64>(sub_arr, h);
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        rt.DeviceFinalizeCommandHandle(h);
+        const auto stream = rt.DrainCommands();
+        u32 n = 0;
+        size_t off = sizeof(GpuCmdStreamHeader);
+        while (off + sizeof(GpuCmdHeader) <= stream.size()) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::UploadTexture) ++n;
+            off += hdr.byte_size;
+        }
+        return n;
+    };
+
+    // Initial bind with all-zero texels skips initial upload
+    EXPECT_EQ(submit_bind_lin_tex(), 0u);
+    // CPU writes green minimap pixels directly into unmapped CPU_UNCACHED storage -> MUST upload
+    mem.Write<u32>(lin_storage + 64, 0xFF00FF00u);
+    EXPECT_EQ(submit_bind_lin_tex(), 1u);
+    // Next frame unchanged -> deduped (0 uploads)
+    EXPECT_EQ(submit_bind_lin_tex(), 0u);
+    // CPU updates another minimap pixel -> MUST upload again
+    mem.Write<u32>(lin_storage + 68, 0xFF00CC00u);
+    EXPECT_EQ(submit_bind_lin_tex(), 1u);
 }
 
 }  // namespace
