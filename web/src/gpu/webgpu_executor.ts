@@ -333,27 +333,36 @@ export function parseWgslVertexInputs(wgsl: string): WgslVertexInputInfo[] {
   }));
 }
 
-function parseWgslVertexOutputs(wgsl: string): {
+function parseWgslStageOutputs(
+  wgsl: string,
+  stageAttr: '@vertex' | '@fragment',
+): {
   returnStructName: string | null;
   outputs: WgslStageLocationInfo[];
+  authoritative: boolean;
 } {
   const stripped = stripWgslComments(wgsl);
-  const entryRe =
-    /@vertex(?:\s+@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\s+fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/;
+  const escapedAttr = stageAttr.replace('@', '\\@');
+  const entryRe = new RegExp(
+    `${escapedAttr}(?:\\s+@[A-Za-z_][A-Za-z0-9_]*(?:\\([^)]*\\))?)*\\s+fn\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\(`,
+  );
   const entryMatch = entryRe.exec(stripped);
   if (!entryMatch) {
-    return { returnStructName: null, outputs: [] };
+    return { returnStructName: null, outputs: [], authoritative: false };
   }
   const openParenIdx = entryMatch.index + entryMatch[0].length - 1;
   const parens = extractBalancedParens(stripped, openParenIdx);
   if (!parens) {
-    return { returnStructName: null, outputs: [] };
+    return { returnStructName: null, outputs: [], authoritative: false };
   }
 
   const afterParams = stripped.slice(parens.closeIdx + 1);
+  if (/^\s*\{/.test(afterParams)) {
+    return { returnStructName: null, outputs: [], authoritative: true };
+  }
   const retMatch = afterParams.match(/^\s*->\s*([^\{]+)/);
   if (!retMatch) {
-    return { returnStructName: null, outputs: [] };
+    return { returnStructName: null, outputs: [], authoritative: false };
   }
   const retClause = retMatch[1]!.trim();
   const locMatch = retClause.match(/@location\(\s*(\d+)\s*\)/);
@@ -371,18 +380,21 @@ function parseWgslVertexOutputs(wgsl: string): {
             },
           ]
         : [],
+      authoritative: Boolean(cleanedType),
     };
   }
   if (/@builtin\s*\(/.test(retClause)) {
-    return { returnStructName: null, outputs: [] };
+    return { returnStructName: null, outputs: [], authoritative: true };
   }
   if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(retClause)) {
+    const structDefined = new RegExp(`\\bstruct\\s+${retClause}\\s*\\{`).test(stripped);
     return {
       returnStructName: retClause,
       outputs: parseWgslStructLocations(stripped, retClause),
+      authoritative: structDefined,
     };
   }
-  return { returnStructName: null, outputs: [] };
+  return { returnStructName: null, outputs: [], authoritative: false };
 }
 
 function normalizeWgslInterpolateAttr(attr: string): string {
@@ -741,6 +753,7 @@ interface ShaderEntry {
   bindings: WgslBindingInfo[];
   vertexInputs: WgslVertexInputInfo[];
   stageOutputs: WgslStageLocationInfo[];
+  stageOutputsAuthoritative: boolean;
   returnStructName: string | null;
   stageInputs: WgslStageLocationInfo[];
   failed: boolean;
@@ -2939,10 +2952,12 @@ export class WebGpuExecutor implements GpuExecutor {
         const bindings = parseWgslBindings(wgsl);
         const vertexInputs =
           stage === GpuShaderStage.Vertex ? parseWgslVertexInputs(wgsl) : [];
-        const vsOut =
+        const stageOut =
           stage === GpuShaderStage.Vertex
-            ? parseWgslVertexOutputs(wgsl)
-            : { returnStructName: null, outputs: [] };
+            ? parseWgslStageOutputs(wgsl, '@vertex')
+            : stage === GpuShaderStage.Fragment
+              ? parseWgslStageOutputs(wgsl, '@fragment')
+              : { returnStructName: null, outputs: [], authoritative: false };
         const stageInputs =
           stage === GpuShaderStage.Fragment ? parseWgslEntryInputs(wgsl, '@fragment') : [];
 
@@ -2953,8 +2968,9 @@ export class WebGpuExecutor implements GpuExecutor {
           wgsl,
           bindings,
           vertexInputs,
-          stageOutputs: vsOut.outputs,
-          returnStructName: vsOut.returnStructName,
+          stageOutputs: stageOut.outputs,
+          stageOutputsAuthoritative: stageOut.authoritative,
+          returnStructName: stageOut.returnStructName,
           stageInputs,
           failed: false,
           reportedCompileError: false,
@@ -3671,10 +3687,16 @@ export class WebGpuExecutor implements GpuExecutor {
     let hasAny = false;
     let bytesPerSampleUsed = 0;
     const maxColors = Math.min(this.#rtState.colorCount, this.#maxColorAttachments);
+    const usedColorTexIds = new Set<number>();
 
     for (let i = 0; i < maxColors; i += 1) {
       const tex = this.#textures.get(this.#rtState.colorTexIds[i] ?? 0);
       if (!tex || !tex.attachmentView || tex.isDepth) {
+        colorTextures.push(null);
+        continue;
+      }
+      // WebGPU forbids binding the same texture subresource in multiple color attachment slots.
+      if (usedColorTexIds.has(tex.id)) {
         colorTextures.push(null);
         continue;
       }
@@ -3695,6 +3717,7 @@ export class WebGpuExecutor implements GpuExecutor {
         continue;
       }
       bytesPerSampleUsed = aligned + cost.bytes;
+      usedColorTexIds.add(tex.id);
       colorTextures.push(tex);
       hasAny = true;
     }
@@ -4312,19 +4335,29 @@ export class WebGpuExecutor implements GpuExecutor {
       }
     }
 
+    const fsOutputLocs =
+      fs && fs.stageOutputsAuthoritative
+        ? new Set(fs.stageOutputs.map((o) => o.location))
+        : null;
     const targets: Array<GPUColorTargetState | null> = colorFormats.map((format, idx) => {
       if (!format) {
         return null;
       }
+      const hasFsOutput = fsOutputLocs === null || fsOutputLocs.has(idx);
       const target: GPUColorTargetState = {
         format,
-        writeMask: ps.colorWriteMask & 0xf,
+        writeMask: hasFsOutput ? ps.colorWriteMask & 0xf : 0,
       };
       const isIntFormat = format.endsWith('uint') || format.endsWith('sint');
       const isUnblendableFloat32 =
         !this.#supportsFloat32Blendable &&
         (format === 'r32float' || format === 'rg32float' || format === 'rgba32float');
-      if (!isIntFormat && !isUnblendableFloat32 && (ps.blendEnable & (1 << idx)) !== 0) {
+      if (
+        hasFsOutput &&
+        !isIntFormat &&
+        !isUnblendableFloat32 &&
+        (ps.blendEnable & (1 << idx)) !== 0
+      ) {
         target.blend = {
           color: {
             srcFactor: blendSrcRgb,
