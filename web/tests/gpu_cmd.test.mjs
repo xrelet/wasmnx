@@ -1104,10 +1104,14 @@ test('WebGpuExecutor hardens vertex compaction, dummy VS slots, attachmentView, 
   assert.equal(scissors[0].w, 64);
   assert.equal(scissors[0].h, 64);
 
-  // 2. UploadTexture skipped out-of-range mip and unsupported-compressed fallback (only dummy tex2d write ran)
+  // 2. UploadTexture skipped out-of-range mip on tex-100, and software-decoded ASTC on tex-103
   assert.equal(
-    writeTextureCalls.filter((c) => c.dst.texture.label === 'tex-100' || c.dst.texture.label === 'tex-103').length,
+    writeTextureCalls.filter((c) => c.dst.texture.label === 'tex-100').length,
     0,
+  );
+  assert.equal(
+    writeTextureCalls.filter((c) => c.dst.texture.label === 'tex-103').length,
+    1,
   );
 
   // 3. Sampler anisotropy check: nearest mip forces 1, linear mip keeps 8

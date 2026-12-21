@@ -21,6 +21,7 @@ import {
   type GpuSyncCallback,
   type VideoCropRect,
 } from './gpu_executor.ts';
+import { decodeAstcToRgba8 } from './astc_decode.ts';
 import {
   convert16BitToRgba8,
   decodeBc4ToRgba8,
@@ -165,6 +166,7 @@ interface GlTextureEntry {
   spec: GlFormatSpec;
   swizzle: NvnSwizzleQuad | null;
   swizzleToRgba8: boolean;
+  decodeAstcToRgba8: boolean;
   depthClearGen: number;
   stencilClearGen: number;
   syncedDepthClearGen: number;
@@ -343,10 +345,33 @@ interface BptcExt {
 
 interface AstcExt {
   COMPRESSED_RGBA_ASTC_4x4_KHR: number;
-  COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR: number;
+  COMPRESSED_RGBA_ASTC_5x4_KHR: number;
   COMPRESSED_RGBA_ASTC_5x5_KHR: number;
+  COMPRESSED_RGBA_ASTC_6x5_KHR: number;
   COMPRESSED_RGBA_ASTC_6x6_KHR: number;
+  COMPRESSED_RGBA_ASTC_8x5_KHR: number;
+  COMPRESSED_RGBA_ASTC_8x6_KHR: number;
   COMPRESSED_RGBA_ASTC_8x8_KHR: number;
+  COMPRESSED_RGBA_ASTC_10x5_KHR: number;
+  COMPRESSED_RGBA_ASTC_10x6_KHR: number;
+  COMPRESSED_RGBA_ASTC_10x8_KHR: number;
+  COMPRESSED_RGBA_ASTC_10x10_KHR: number;
+  COMPRESSED_RGBA_ASTC_12x10_KHR: number;
+  COMPRESSED_RGBA_ASTC_12x12_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR: number;
+  COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR: number;
 }
 
 interface AnisoExt {
@@ -1915,23 +1940,115 @@ export class WebGl2Executor implements GpuExecutor {
       case GpuFormat.ASTC4x4Unorm:
         return this.#extAstc
           ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_4x4_KHR)
-          : fallbackRgba8(true);
+          : fallbackRgba8(false);
       case GpuFormat.ASTC4x4Srgb:
         return this.#extAstc
           ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR)
-          : fallbackRgba8(true);
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC5x4Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_5x4_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC5x4Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR)
+          : fallbackRgba8(false);
       case GpuFormat.ASTC5x5Unorm:
         return this.#extAstc
           ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_5x5_KHR)
-          : fallbackRgba8(true);
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC5x5Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC6x5Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_6x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC6x5Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR)
+          : fallbackRgba8(false);
       case GpuFormat.ASTC6x6Unorm:
         return this.#extAstc
           ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_6x6_KHR)
-          : fallbackRgba8(true);
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC6x6Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC8x5Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_8x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC8x5Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC8x6Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_8x6_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC8x6Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR)
+          : fallbackRgba8(false);
       case GpuFormat.ASTC8x8Unorm:
         return this.#extAstc
           ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_8x8_KHR)
-          : fallbackRgba8(true);
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC8x8Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x5Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_10x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x5Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x6Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_10x6_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x6Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x8Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_10x8_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x8Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x10Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_10x10_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC10x10Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC12x10Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_12x10_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC12x10Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC12x12Unorm:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_RGBA_ASTC_12x12_KHR)
+          : fallbackRgba8(false);
+      case GpuFormat.ASTC12x12Srgb:
+        return this.#extAstc
+          ? this.#compressedSpec(this.#extAstc.COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR)
+          : fallbackRgba8(false);
       default:
         return fallbackRgba8(false);
     }
@@ -2158,6 +2275,7 @@ export class WebGl2Executor implements GpuExecutor {
               guestFormat === GpuFormat.BGRA8UnormSrgb)) ||
           (!this.#extRgtc &&
             (guestFormat === GpuFormat.BC4RUnorm || guestFormat === GpuFormat.BC5RGUnorm));
+        const decodeAstc = fmtInfo.astc !== undefined && (!this.#extAstc || swizzle !== null);
         const isSwizzledSrgb =
           guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb;
         const spec = swizzleToRgba8
@@ -2174,7 +2292,21 @@ export class WebGl2Executor implements GpuExecutor {
               isSrgb: isSwizzledSrgb,
               renderable: true,
             }
-          : this.#resolveGlFormat(gl, guestFormat);
+          : decodeAstc && fmtInfo.astc
+            ? {
+                internalFormat: fmtInfo.astc.srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8,
+                format: gl.RGBA,
+                type: gl.UNSIGNED_BYTE,
+                isCompressed: false,
+                isFallbackCompressed: false,
+                isDepth: false,
+                isStencil: false,
+                isInteger: false,
+                isBgraSwizzle: false,
+                isSrgb: fmtInfo.astc.srgb,
+                renderable: true,
+              }
+            : this.#resolveGlFormat(gl, guestFormat);
         const glTarget =
           target === GpuTextureTarget.TexCube
             ? gl.TEXTURE_CUBE_MAP
@@ -2274,6 +2406,7 @@ export class WebGl2Executor implements GpuExecutor {
           spec,
           swizzle,
           swizzleToRgba8,
+          decodeAstcToRgba8: decodeAstc,
           depthClearGen: 0,
           stencilClearGen: 0,
           syncedDepthClearGen: 0,
@@ -2375,6 +2508,21 @@ export class WebGl2Executor implements GpuExecutor {
               tex.guestFormat === GpuFormat.BGRA8UnormSrgb;
             data = expandUnormToSwizzledRgba8(data, mipW, mipH, bytesPerRow, ch, isBgra, tex.swizzle);
           }
+          bytesPerRow = mipW * 4;
+          outBpb = 4;
+          outBlocksX = mipW;
+          outBlocksY = mipH;
+        } else if (tex.decodeAstcToRgba8 && fmtInfo.astc) {
+          data = decodeAstcToRgba8(
+            data,
+            mipW,
+            mipH,
+            fmtInfo.astc.blockWidth,
+            fmtInfo.astc.blockHeight,
+            fmtInfo.astc.srgb,
+            tex.swizzle,
+            bytesPerRow,
+          );
           bytesPerRow = mipW * 4;
           outBpb = 4;
           outBlocksX = mipW;
@@ -2986,7 +3134,10 @@ export class WebGl2Executor implements GpuExecutor {
         if (w === 0 || h === 0 || srcOff >= srcPool.allocatedSize || mip >= dstTex.levels) return;
         const fmtInfo = getGpuFormatInfo(dstTex.guestFormat);
         if (
-          (dstTex.swizzleToRgba8 || fmtInfo.softwareConvert || dstTex.spec.isBgraSwizzle) &&
+          (dstTex.swizzleToRgba8 ||
+            dstTex.decodeAstcToRgba8 ||
+            fmtInfo.softwareConvert ||
+            dstTex.spec.isBgraSwizzle) &&
           dstTex.glTarget === gl.TEXTURE_2D
         ) {
           const blocksX = Math.ceil(w / fmtInfo.blockWidth);
@@ -3021,6 +3172,17 @@ export class WebGl2Executor implements GpuExecutor {
                   dstTex.guestFormat === GpuFormat.BGRA8UnormSrgb;
                 expanded = expandUnormToSwizzledRgba8(raw, w, h, srcRowBytes, ch, isBgra, dstTex.swizzle);
               }
+            } else if (dstTex.decodeAstcToRgba8 && fmtInfo.astc) {
+              expanded = decodeAstcToRgba8(
+                raw,
+                w,
+                h,
+                fmtInfo.astc.blockWidth,
+                fmtInfo.astc.blockHeight,
+                fmtInfo.astc.srgb,
+                dstTex.swizzle,
+                srcRowBytes,
+              );
             } else if (fmtInfo.softwareConvert) {
               expanded = convert16BitToRgba8(raw, w * h, fmtInfo.softwareConvert);
               if (dstTex.swizzle) {

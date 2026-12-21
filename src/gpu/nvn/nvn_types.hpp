@@ -186,33 +186,33 @@ inline constexpr std::array<NvnFormatInfo, 161> kNvnFormatTable = {{
     {0x13, 16, 1, 1, kNvnFormatFlagsInteger | kNvnFormatFlagsNoAlpha, GpuFormat::RGBA32Uint}, // 119 RGBX32UI
     {0x13, 16, 1, 1, kNvnFormatFlagsInteger | kNvnFormatFlagsNoAlpha, GpuFormat::RGBA32Uint}, // 120 RGBX32I
     {0x11, 16, 4, 4, 0, GpuFormat::ASTC4x4Unorm},                                           // 121 RGBA_ASTC_4x4
-    {0x11, 16, 5, 4, 0, GpuFormat::ASTC5x5Unorm},                                           // 122 RGBA_ASTC_5x4
+    {0x11, 16, 5, 4, 0, GpuFormat::ASTC5x4Unorm},                                           // 122 RGBA_ASTC_5x4
     {0x11, 16, 5, 5, 0, GpuFormat::ASTC5x5Unorm},                                           // 123 RGBA_ASTC_5x5
-    {0x11, 16, 6, 5, 0, GpuFormat::ASTC6x6Unorm},                                           // 124 RGBA_ASTC_6x5
+    {0x11, 16, 6, 5, 0, GpuFormat::ASTC6x5Unorm},                                           // 124 RGBA_ASTC_6x5
     {0x11, 16, 6, 6, 0, GpuFormat::ASTC6x6Unorm},                                           // 125 RGBA_ASTC_6x6
-    {0x11, 16, 8, 5, 0, GpuFormat::ASTC8x8Unorm},                                           // 126 RGBA_ASTC_8x5
-    {0x11, 16, 8, 6, 0, GpuFormat::ASTC8x8Unorm},                                           // 127 RGBA_ASTC_8x6
+    {0x11, 16, 8, 5, 0, GpuFormat::ASTC8x5Unorm},                                           // 126 RGBA_ASTC_8x5
+    {0x11, 16, 8, 6, 0, GpuFormat::ASTC8x6Unorm},                                           // 127 RGBA_ASTC_8x6
     {0x11, 16, 8, 8, 0, GpuFormat::ASTC8x8Unorm},                                           // 128 RGBA_ASTC_8x8
-    {0x11, 16, 10, 5, 0, GpuFormat::ASTC8x8Unorm},                                          // 129 RGBA_ASTC_10x5
-    {0x11, 16, 10, 6, 0, GpuFormat::ASTC8x8Unorm},                                          // 130 RGBA_ASTC_10x6
-    {0x11, 16, 10, 8, 0, GpuFormat::ASTC8x8Unorm},                                          // 131 RGBA_ASTC_10x8
-    {0x11, 16, 10, 10, 0, GpuFormat::ASTC8x8Unorm},                                         // 132 RGBA_ASTC_10x10
-    {0x11, 16, 12, 10, 0, GpuFormat::ASTC8x8Unorm},                                         // 133 RGBA_ASTC_12x10
-    {0x11, 16, 12, 12, 0, GpuFormat::ASTC8x8Unorm},                                         // 134 RGBA_ASTC_12x12
+    {0x11, 16, 10, 5, 0, GpuFormat::ASTC10x5Unorm},                                         // 129 RGBA_ASTC_10x5
+    {0x11, 16, 10, 6, 0, GpuFormat::ASTC10x6Unorm},                                         // 130 RGBA_ASTC_10x6
+    {0x11, 16, 10, 8, 0, GpuFormat::ASTC10x8Unorm},                                         // 131 RGBA_ASTC_10x8
+    {0x11, 16, 10, 10, 0, GpuFormat::ASTC10x10Unorm},                                       // 132 RGBA_ASTC_10x10
+    {0x11, 16, 12, 10, 0, GpuFormat::ASTC12x10Unorm},                                       // 133 RGBA_ASTC_12x10
+    {0x11, 16, 12, 12, 0, GpuFormat::ASTC12x12Unorm},                                       // 134 RGBA_ASTC_12x12
     {0x11, 16, 4, 4, kNvnFormatFlagsSrgb, GpuFormat::ASTC4x4Srgb},                          // 135 RGBA_ASTC_4x4_SRGB
-    {0x11, 16, 5, 4, kNvnFormatFlagsSrgb, GpuFormat::ASTC5x5Unorm},                         // 136 RGBA_ASTC_5x4_SRGB
-    {0x11, 16, 5, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC5x5Unorm},                         // 137 RGBA_ASTC_5x5_SRGB
-    {0x11, 16, 6, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC6x6Unorm},                         // 138 RGBA_ASTC_6x5_SRGB
-    {0x11, 16, 6, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC6x6Unorm},                         // 139 RGBA_ASTC_6x6_SRGB
-    {0x11, 16, 8, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                         // 140 RGBA_ASTC_8x5_SRGB
-    {0x11, 16, 8, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                         // 141 RGBA_ASTC_8x6_SRGB
-    {0x11, 16, 8, 8, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                         // 142 RGBA_ASTC_8x8_SRGB
-    {0x11, 16, 10, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                        // 143 RGBA_ASTC_10x5_SRGB
-    {0x11, 16, 10, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                        // 144 RGBA_ASTC_10x6_SRGB
-    {0x11, 16, 10, 8, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                        // 145 RGBA_ASTC_10x8_SRGB
-    {0x11, 16, 10, 10, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                       // 146 RGBA_ASTC_10x10_SRGB
-    {0x11, 16, 12, 10, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                       // 147 RGBA_ASTC_12x10_SRGB
-    {0x11, 16, 12, 12, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Unorm},                       // 148 RGBA_ASTC_12x12_SRGB
+    {0x11, 16, 5, 4, kNvnFormatFlagsSrgb, GpuFormat::ASTC5x4Srgb},                          // 136 RGBA_ASTC_5x4_SRGB
+    {0x11, 16, 5, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC5x5Srgb},                          // 137 RGBA_ASTC_5x5_SRGB
+    {0x11, 16, 6, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC6x5Srgb},                          // 138 RGBA_ASTC_6x5_SRGB
+    {0x11, 16, 6, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC6x6Srgb},                          // 139 RGBA_ASTC_6x6_SRGB
+    {0x11, 16, 8, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x5Srgb},                          // 140 RGBA_ASTC_8x5_SRGB
+    {0x11, 16, 8, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x6Srgb},                          // 141 RGBA_ASTC_8x6_SRGB
+    {0x11, 16, 8, 8, kNvnFormatFlagsSrgb, GpuFormat::ASTC8x8Srgb},                          // 142 RGBA_ASTC_8x8_SRGB
+    {0x11, 16, 10, 5, kNvnFormatFlagsSrgb, GpuFormat::ASTC10x5Srgb},                        // 143 RGBA_ASTC_10x5_SRGB
+    {0x11, 16, 10, 6, kNvnFormatFlagsSrgb, GpuFormat::ASTC10x6Srgb},                        // 144 RGBA_ASTC_10x6_SRGB
+    {0x11, 16, 10, 8, kNvnFormatFlagsSrgb, GpuFormat::ASTC10x8Srgb},                        // 145 RGBA_ASTC_10x8_SRGB
+    {0x11, 16, 10, 10, kNvnFormatFlagsSrgb, GpuFormat::ASTC10x10Srgb},                      // 146 RGBA_ASTC_10x10_SRGB
+    {0x11, 16, 12, 10, kNvnFormatFlagsSrgb, GpuFormat::ASTC12x10Srgb},                      // 147 RGBA_ASTC_12x10_SRGB
+    {0x11, 16, 12, 12, kNvnFormatFlagsSrgb, GpuFormat::ASTC12x12Srgb},                      // 148 RGBA_ASTC_12x12_SRGB
     {0x33, 2, 1, 1, 0, GpuFormat::RGB565Unorm},                                             // 149 BGR565
     {0x33, 2, 1, 1, kNvnFormatFlagsNoAlpha, GpuFormat::RGB5A1Unorm},                        // 150 BGR5
     {0x33, 2, 1, 1, 0, GpuFormat::RGB5A1Unorm},                                             // 151 BGR5A1

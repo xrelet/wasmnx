@@ -23,6 +23,7 @@ import {
   type GpuSyncCallback,
   type VideoCropRect,
 } from './gpu_executor.ts';
+import { decodeAstcToRgba8 } from './astc_decode.ts';
 import {
   convert16BitToRgba8,
   convertRg11b10FloatToRgba16Float,
@@ -711,6 +712,7 @@ interface TextureEntry {
   swizzle: NvnSwizzleQuad | null;
   swizzleToRgba8: boolean;
   swizzleToRgba16f: FloatSwizzleSourceKind | null;
+  decodeAstcToRgba8: boolean;
   promoteRg11b10ToRgba16f: boolean;
   depthClearGen: number;
   stencilClearGen: number;
@@ -2208,20 +2210,27 @@ export class WebGpuExecutor implements GpuExecutor {
                           ? 'rg32f'
                           : null
             : null;
+        const decodeAstc =
+          fmtInfo.astc !== undefined && (!this.#supportsAstc || swizzle !== null);
         const unsupportedCompressed =
           !swizzleToRgba8 &&
           !swizzleToRgba16f &&
+          !decodeAstc &&
           ((fmtInfo.requiresFeature === 'texture-compression-bc' && !this.#supportsBc) ||
             (fmtInfo.requiresFeature === 'texture-compression-astc' && !this.#supportsAstc));
         let webgpuFormat: GPUTextureFormat = swizzleToRgba8
           ? guestFormat === GpuFormat.RGBA8UnormSrgb || guestFormat === GpuFormat.BGRA8UnormSrgb
             ? 'rgba8unorm-srgb'
             : 'rgba8unorm'
-          : swizzleToRgba16f
-            ? 'rgba16float'
-            : unsupportedCompressed
-              ? 'rgba8unorm'
-              : fmtInfo.webgpuFormat;
+          : decodeAstc && fmtInfo.astc
+            ? fmtInfo.astc.srgb
+              ? 'rgba8unorm-srgb'
+              : 'rgba8unorm'
+            : swizzleToRgba16f
+              ? 'rgba16float'
+              : unsupportedCompressed
+                ? 'rgba8unorm'
+                : fmtInfo.webgpuFormat;
         if (webgpuFormat === 'depth32float-stencil8' && !this.#supportsDepth32FloatStencil8) {
           webgpuFormat = 'depth24plus-stencil8';
         }
@@ -2256,7 +2265,8 @@ export class WebGpuExecutor implements GpuExecutor {
                     )
                   : Math.min(layers, this.#maxTextureArrayLayers);
 
-        const isCompressed = !swizzleToRgba8 && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
+        const isCompressed =
+          !swizzleToRgba8 && !decodeAstc && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined;
         const maxDimX =
           dimension === '1d'
             ? this.#maxTextureDim1D
@@ -2402,6 +2412,7 @@ export class WebGpuExecutor implements GpuExecutor {
           swizzle,
           swizzleToRgba8,
           swizzleToRgba16f,
+          decodeAstcToRgba8: decodeAstc,
           promoteRg11b10ToRgba16f,
           depthClearGen: 0,
           stencilClearGen: 0,
@@ -2471,7 +2482,10 @@ export class WebGpuExecutor implements GpuExecutor {
         const mipH = tex.target === GpuTextureTarget.Tex1D ? 1 : Math.max(1, tex.height >> mipLevel);
         const fmtInfo = getGpuFormatInfo(tex.guestFormat);
         const isCompressed =
-          !tex.swizzleToRgba8 && !tex.isFallbackCompressed && fmtInfo.requiresFeature !== undefined;
+          !tex.swizzleToRgba8 &&
+          !tex.decodeAstcToRgba8 &&
+          !tex.isFallbackCompressed &&
+          fmtInfo.requiresFeature !== undefined;
         const blocksX = Math.ceil(mipW / fmtInfo.blockWidth);
         const blocksY = Math.ceil(mipH / fmtInfo.blockHeight);
 
@@ -2509,6 +2523,21 @@ export class WebGpuExecutor implements GpuExecutor {
               tex.guestFormat === GpuFormat.BGRA8UnormSrgb;
             data = expandUnormToSwizzledRgba8(data, mipW, mipH, bytesPerRow, ch, isBgra, tex.swizzle);
           }
+          bytesPerRow = mipW * 4;
+          outBpb = 4;
+          outBlocksX = mipW;
+          outBlocksY = mipH;
+        } else if (tex.decodeAstcToRgba8 && fmtInfo.astc) {
+          data = decodeAstcToRgba8(
+            data,
+            mipW,
+            mipH,
+            fmtInfo.astc.blockWidth,
+            fmtInfo.astc.blockHeight,
+            fmtInfo.astc.srgb,
+            tex.swizzle,
+            bytesPerRow,
+          );
           bytesPerRow = mipW * 4;
           outBpb = 4;
           outBlocksX = mipW;
@@ -3080,6 +3109,7 @@ export class WebGpuExecutor implements GpuExecutor {
 
         if (
           dstTex.swizzleToRgba8 ||
+          dstTex.decodeAstcToRgba8 ||
           dstTex.swizzleToRgba16f !== null ||
           fmtInfo.softwareConvert ||
           dstTex.promoteRg11b10ToRgba16f ||
@@ -3100,6 +3130,7 @@ export class WebGpuExecutor implements GpuExecutor {
             this.#flushEncoderBeforeQueueWrite(device);
             const isCompressed =
               !dstTex.swizzleToRgba8 &&
+              !dstTex.decodeAstcToRgba8 &&
               !dstTex.isFallbackCompressed &&
               fmtInfo.requiresFeature !== undefined;
             const copyW = isCompressed ? blocksX * fmtInfo.blockWidth : w;
@@ -3149,6 +3180,19 @@ export class WebGpuExecutor implements GpuExecutor {
                 }
                 data = convertRg11b10FloatToRgba16Float(data, w * h);
                 outBpr = w * 8;
+                outRows = h;
+              } else if (dstTex.decodeAstcToRgba8 && fmtInfo.astc) {
+                data = decodeAstcToRgba8(
+                  data,
+                  w,
+                  h,
+                  fmtInfo.astc.blockWidth,
+                  fmtInfo.astc.blockHeight,
+                  fmtInfo.astc.srgb,
+                  dstTex.swizzle,
+                  srcRowBytes,
+                );
+                outBpr = w * 4;
                 outRows = h;
               } else if (dstTex.swizzleToRgba16f && dstTex.swizzle) {
                 data = expandFloatToSwizzledRgba16f(
@@ -3217,6 +3261,7 @@ export class WebGpuExecutor implements GpuExecutor {
           }
           if (
             dstTex.swizzleToRgba8 ||
+            dstTex.decodeAstcToRgba8 ||
             dstTex.swizzleToRgba16f !== null ||
             fmtInfo.softwareConvert ||
             dstTex.promoteRg11b10ToRgba16f
