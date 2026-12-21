@@ -912,6 +912,14 @@ public:
                     // kNoDataInChannel on any subsequent PopOutData call.
                     if (wait_->completed && !wait_->out_data_ever_pushed && !wait_->fallback_popped) {
                         wait_->fallback_popped = true;
+                        if (applet_id_ == 0x10u) {
+                            // Player Select UiReturnArg (0x18 bytes): ResultCancelledByUser = Result{124, 1} = 0x27C
+                            std::vector<u8> cancel(0x18, 0);
+                            const u32 cancelled_res = Result{result_module::kAccount, 1}.raw;
+                            std::memcpy(cancel.data(), &cancelled_res, 4);
+                            return ctx.PushInterface(
+                                std::make_shared<AppletStorageService>(std::move(cancel)));
+                        }
                         return ctx.PushInterface(
                             std::make_shared<AppletStorageService>(std::vector<u8>(0x100, 0)));
                     }
@@ -1249,6 +1257,7 @@ public:
                     // through ChangeIntoBackground -> DetectShortPressingHomeButton so its internal
                     // state machine treats the floating app as paused in the background.
                     initial_floating_fg_handled_ = true;
+                    services_.SetFloatingAttachPending(false);
                     services_.PushAppletMessage(0x02u);  // ChangeIntoBackground
                     services_.PushAppletMessage(20u);    // DetectShortPressingHomeButton
                     return svc_result::kSuccess;
@@ -1300,12 +1309,16 @@ public:
                 return svc_result::kSuccess;
             }
             case 122: {  // GetApplicationControlProperty -> OutAutoBuffer(0x4000)
+                std::vector<u8> nacp;
                 if (const auto* title = services_.FindTitle(title_id_); title && title->nacp_raw.size() == 0x4000) {
-                    ctx.WriteOutAutoBuffer(title->nacp_raw.data(), title->nacp_raw.size(), 0);
+                    nacp = title->nacp_raw;
                 } else {
-                    auto nacp = HorizonServices::BuildDefaultNacp("WasmNX Title", "WasmNX", "1.0.0", title_id_);
-                    ctx.WriteOutAutoBuffer(nacp.data(), nacp.size(), 0);
+                    nacp = HorizonServices::BuildDefaultNacp("WasmNX Title", "WasmNX", "1.0.0", title_id_);
                 }
+                if (from_floating_ && services_.ListCommittedUserIds().empty() && nacp.size() > 0x3025u) {
+                    nacp[0x3025] = 0;  // Avoid PlayerSelect on floating attach when no profiles exist
+                }
+                ctx.WriteOutAutoBuffer(nacp.data(), nacp.size(), 0);
                 return svc_result::kSuccess;
             }
             case 123:  // GetApplicationLaunchProperty -> 0x10 bytes
@@ -1375,6 +1388,7 @@ public:
                     return am_result::kNoDataInChannel;
                 }
                 services_.MarkApplicationAttached(tid);
+                services_.SetFloatingAttachPending(true);
                 return ctx.PushInterface(std::make_shared<ApplicationAccessorService>(services_, tid, true));
             }
             default:

@@ -801,9 +801,10 @@ void HorizonServices::SetRunningApplication(u64 title_id, bool running) {
         }
         return;
     }
-    attached_application_id_.store(0ULL, std::memory_order_release);
+    const u64 prev_attached = attached_application_id_.exchange(0ULL, std::memory_order_acq_rel);
     floating_application_id_.store(0ULL, std::memory_order_release);
-    if (was_running && !running) {
+    floating_attach_pending_.store(false, std::memory_order_release);
+    if (!running && (was_running || prev_attached != 0ULL)) {
         std::vector<std::function<bool()>> sinks;
         {
             std::lock_guard lock(applet_mutex_);

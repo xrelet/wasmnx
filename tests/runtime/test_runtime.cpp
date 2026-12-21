@@ -3762,6 +3762,61 @@ void TestCaptureBuffersObserverThumbnailsAndRomFsIndex() {
     CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(113).Push(uid).Push<u64>(app_a), resp));
     CHECK(resp.result.IsSuccess() && resp.ReadOut(0, exists) && exists == 0);
 
+    // 4b. Floating application attach bypasses PlayerSelect in acc:su cmd 52 even with 2 users & skip=false
+    {
+        // Add a second profile and disable skipAccountSelection
+        services.MutateSystemSettings([](SystemSettingsState& st) {
+            st.account_settings_flags = 0u;
+        });
+        std::array<u8, 16> p2_uid{};
+        CHECK(services.BeginUserRegistration(p2_uid).IsSuccess());
+        CHECK(services.CompleteUserRegistration(p2_uid, true).IsSuccess());
+
+        // Normal launch with 2 users + skip=false returns zero UID
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(52).Push<u8>(0), resp));
+        std::array<u8, 16> got_uid{};
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_uid) && HorizonServices::IsZeroUid(got_uid));
+
+        // Floating attach via PopFloatingApplicationForDevelopment -> cmd 52 returns active UID!
+        services.SetRunningApplication(0, false);
+        services.SetRunningApplication(app_a, true);
+        CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(101).SetSendPid(true).Push<u64>(0), resp));
+        Handle sys_proxy = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, sys_proxy, IpcRequestBuilder().SetCommand(22), resp));  // GetApplicationCreator
+        Handle app_creator = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, app_creator, IpcRequestBuilder().SetCommand(100), resp));  // PopFloatingApplicationForDevelopment
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle float_acc = resp.move_handles[0];
+        CHECK(services.IsFloatingAttachPending());
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(52).Push<u8>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_uid) && got_uid == uid);
+
+        // RequestForApplicationToGetForeground (101) clears pending flag -> normal launches ask PlayerSelect again
+        CHECK(SendIpc(kernel, ctx, float_acc, IpcRequestBuilder().SetCommand(101), resp) && resp.result.IsSuccess());
+        CHECK(!services.IsFloatingAttachPending());
+        CHECK(SendIpc(kernel, ctx, acc_h, IpcRequestBuilder().SetCommand(52).Push<u8>(0), resp));
+        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_uid) && HorizonServices::IsZeroUid(got_uid));
+    }
+
+    // 4c. Player Select (0x10) HOME-cancel fallback returns ResultCancelledByUser (0x27C)
+    {
+        CHECK(SendIpc(kernel, ctx, creator_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0x10).Push<u32>(0), resp));
+        Handle psel_la = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, psel_la, IpcRequestBuilder().SetCommand(10), resp) && resp.result.IsSuccess());
+        services.CompleteActiveLibraryApplet(0, {});
+        CHECK(SendIpc(kernel, ctx, psel_la, IpcRequestBuilder().SetCommand(101), resp));
+        CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
+        Handle out_st = resp.move_handles[0];
+        CHECK(SendIpc(kernel, ctx, out_st, IpcRequestBuilder().SetCommand(0), resp));
+        Handle out_st_acc = resp.move_handles[0];
+        VAddr psel_ret_va = abi::kHeapRegionBase + 0x420000;
+        CHECK(SendIpc(kernel, ctx, out_st_acc,
+                      IpcRequestBuilder().SetCommand(11).Push<i64>(0).AddRecvBuffer(psel_ret_va, 0x18), resp));
+        CHECK(resp.result.IsSuccess());
+        const u32 expected_cancel = Result{result_module::kAccount, 1}.raw;
+        CHECK(mem.ReadOr<u32>(psel_ret_va) == expected_cancel);
+    }
+
     // 5. RomFs O(1) hash index on synthetic RomFS image
     {
         auto push_le32 = [](std::vector<u8>& v, u32 x) {

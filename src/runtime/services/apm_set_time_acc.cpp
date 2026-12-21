@@ -2577,6 +2577,16 @@ public:
             case 51:    // TrySelectUserWithoutInteractionDeprecated -> Uid (16 bytes)
             case 52: {  // TrySelectUserWithoutInteraction (19.0.0+) -> Uid (16 bytes)
                 const auto uids = services_.ListCommittedUserIds();
+                if (services_.IsFloatingAttachPending() && !uids.empty()) {
+                    // Attaching an already-running external game via PopFloatingApplicationForDevelopment:
+                    // supply the active profile immediately so qlaunch never prompts Player Select.
+                    auto active = services_.ActiveUserId();
+                    if (HorizonServices::IsZeroUid(active)) {
+                        active = uids[0];
+                    }
+                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), active.begin(), active.end());
+                    return svc_result::kSuccess;
+                }
                 const bool skip = (services_.SnapshotSystemSettings().account_settings_flags & 1u) != 0u;
                 if (uids.size() == 1 && skip) {
                     ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uids[0].begin(), uids[0].end());

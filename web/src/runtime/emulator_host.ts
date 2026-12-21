@@ -970,6 +970,14 @@ export class EmulatorHost {
   addUserAccount(nickname: string, bgColorId?: number): UserAccountProfile | null {
     const created = this.#settingsStore.addAccount(nickname, bgColorId);
     if (created) {
+      // If Initial Setup flag was cleared when 0 accounts existed and starter is not running,
+      // restore it once a profile exists so Home Menu boots normally instead of into starter.
+      const resolved = this.#settingsStore.getSnapshot().resolved;
+      const activeSlot = this.#getForegroundSlot();
+      const starterActive = activeSlot?.programId === STARTER_PROGRAM_ID;
+      if (!starterActive && (resolved.initialLaunchFlags & 1) === 0) {
+        this.#settingsStore.update({ initialLaunchFlags: INITIAL_LAUNCH_COMPLETED_FLAGS });
+      }
       this.#pushSettingsToAllSlots();
       this.#appendLog('SYS', 'info', `Added user profile "${created.nickname}" (${created.uid}).`);
       this.#emitTelemetry();
@@ -2825,6 +2833,7 @@ export class EmulatorHost {
       this.#settingsStore.getSnapshot().resolved.lowEndMode &&
       (programId === HOME_MENU_PROGRAM_ID || programId === OVERLAY_DISP_PROGRAM_ID)
     ) {
+      this.#errorMessage = `${label} is disabled while Low-End Device Mode is enabled in Settings.`;
       this.#appendLog(
         'SYS',
         'info',
@@ -3213,6 +3222,19 @@ export class EmulatorHost {
     }
   }
 
+  #recoverQlaunchAfterAbortedLaunch(): void {
+    const ql = this.#slots.get('qlaunch');
+    if (!ql || ql.stopRequested || ql.exited) return;
+    ql.emu._wasmnx_emu_set_application_running?.(0n, 0);
+    ql.emu._wasmnx_emu_set_focus_state?.(1);
+    this.#foregroundSlotId = 'qlaunch';
+    this.#partialAppletSlotId = null;
+    this.#gpu?.setPartialSlot(null, false);
+    this.#gpu?.setForegroundSlot('qlaunch');
+    this.#gpu?.compositeNow();
+    this.#resumeSlot(ql, [1, 51]);
+  }
+
   async #handleAppletRequestedLaunch(
     titleIdHex: string,
     preselectedAccountUid: string | null = null,
@@ -3240,12 +3262,37 @@ export class EmulatorHost {
         preselectedAccountUid,
         fromQlaunchPreselected: preselectedAccountUid !== null,
       });
+      if (!this.#slots.has('game')) {
+        this.#recoverQlaunchAfterAbortedLaunch();
+      }
       return;
+    }
+    if (this.#stagedNspPair) {
+      const stagedInfo = await this.#titleLibrary.inspectSingleNspFile(
+        this.#stagedNspPair.baseFile,
+      );
+      if (stagedInfo.baseTitleId?.toUpperCase() === normHex) {
+        await this.#loadNspFiles(
+          this.#stagedNspPair.updateFile
+            ? [this.#stagedNspPair.baseFile, this.#stagedNspPair.updateFile]
+            : [this.#stagedNspPair.baseFile],
+          {
+            keepHomeMenuAlive: true,
+            preselectedAccountUid,
+            fromQlaunchPreselected: preselectedAccountUid !== null,
+          },
+        );
+        if (!this.#slots.has('game')) {
+          this.#recoverQlaunchAfterAbortedLaunch();
+        }
+        return;
+      }
     }
     this.#errorMessage = `${
       record ? `${record.name} (${normHex})` : normHex
     } is not inserted. Select or remount your Game Folder to launch it.`;
     this.#appendLog('SYS', 'warn', this.#errorMessage);
+    this.#recoverQlaunchAfterAbortedLaunch();
     this.#emitTelemetry();
   }
 

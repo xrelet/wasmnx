@@ -451,6 +451,12 @@ public:
     }
     u64 FloatingApplicationId() const { return floating_application_id_.load(std::memory_order_acquire); }
     u64 ConsumeFloatingApplicationId() { return floating_application_id_.exchange(0ULL, std::memory_order_acq_rel); }
+    void SetFloatingAttachPending(bool pending) {
+        floating_attach_pending_.store(pending, std::memory_order_release);
+    }
+    bool IsFloatingAttachPending() const {
+        return floating_attach_pending_.load(std::memory_order_acquire);
+    }
 
     void PushHostWindowEvent(HostWindowEvent ev);
     HostWindowEvent PopHostWindowEvent();
@@ -824,6 +830,7 @@ private:
     std::atomic<bool> running_application_active_{false};
     std::atomic<u64> attached_application_id_{0};
     std::atomic<u64> floating_application_id_{0};
+    std::atomic<bool> floating_attach_pending_{false};
     std::atomic<bool> overlay_window_visible_{false};
     std::atomic<bool> overlay_watching_short_home_{false};
     std::atomic<bool> overlay_handling_touch_{false};
