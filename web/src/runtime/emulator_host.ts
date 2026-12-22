@@ -19,6 +19,7 @@ import {
   isLikelyTitleKeysText,
   type VaultSummary,
 } from './key_vault';
+import { FrameClock } from './frame_clock';
 import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
 import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
 import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
@@ -764,6 +765,8 @@ interface GuestProcessSlot {
   emuDisposed: boolean;
   disposeFallbackTimer: number;
   frameWaiters: Array<() => void>;
+  /** The guest was still busy at the last display frame, so its next one may start at once. */
+  missedFrame: boolean;
   yieldWaiters: Array<() => void>;
   sliceStartMs: number;
   lastPaintYieldMs: number;
@@ -1005,6 +1008,7 @@ export class EmulatorHost {
   #devLastNsoUpload: string | null = null;
   #rafId = 0;
   #idleTickTimer = 0;
+  readonly #frameClock = new FrameClock();
   #vsyncTick: ((now: number) => void) | null = null;
   #selfTestPhase = 0;
   #fps = 0;
@@ -5142,6 +5146,24 @@ export class EmulatorHost {
     }
   }
 
+  /** Drops the picture of an application that is gone, so no later transition fades from it. */
+  #forgetApplicationCapture(): void {
+    const image = this.#captureLastApplication;
+    if (!image) return;
+    this.#captureLastApplication = null;
+    if (this.#captureCallerApplet === image) this.#captureCallerApplet = null;
+    const push = (): void => {
+      for (const slot of this.#slots.values()) this.#pushCaptureImagesToSlot(slot);
+    };
+    const foreground = this.#getForegroundSlot();
+    if (this.#captureLastForeground !== image || !foreground || foreground.isApplication) {
+      push();
+      return;
+    }
+    this.#captureLastForeground = null;
+    void this.#captureOutgoingSlot(foreground, false).then(push);
+  }
+
   #pushCaptureImagesToSlot(slot: GuestProcessSlot): void {
     const fn = slot.emu._wasmnx_emu_set_capture_image;
     if (typeof fn !== 'function' || slot.stopRequested) {
@@ -5153,7 +5175,10 @@ export class EmulatorHost {
       [2, this.#captureCallerApplet],
     ];
     for (const [kind, data] of pairs) {
-      if (!data || data.byteLength === 0) continue;
+      if (!data || data.byteLength === 0) {
+        fn(kind, 0n, 0);
+        continue;
+      }
       const ptr = this.#allocBytes(slot.emu, data);
       if (ptr === 0) continue;
       try {
@@ -5447,6 +5472,7 @@ export class EmulatorHost {
     if (this.#foregroundSlotId === slotId) {
       this.#foregroundSlotId = null;
     }
+    if (slot.isApplication) this.#forgetApplicationCapture();
     const mc = slot.multicore;
     slot.multicore = null;
     if (mc) {
@@ -5480,7 +5506,15 @@ export class EmulatorHost {
 
   #completeLibraryAppletExit(appletSlot: GuestProcessSlot, result = 0): void {
     if (appletSlot.exited) return;
+    // The caller fades from the applet's last frame.
+    const captured = this.#captureOutgoingSlot(appletSlot, false);
     appletSlot.exited = true;
+    void captured.then(() => {
+      if (this.#slots.get(appletSlot.id) === appletSlot) this.#finishLibraryApplet(appletSlot, result);
+    });
+  }
+
+  #finishLibraryApplet(appletSlot: GuestProcessSlot, result: number): void {
 
     const outBuffers: Uint8Array[] = [];
     if (
@@ -5582,6 +5616,7 @@ export class EmulatorHost {
           }, 1500);
           return;
         }
+        this.#pushCaptureImagesToSlot(caller);
         caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
         for (const buf of outBuffers) {
           if (buf.byteLength === 0) continue;
@@ -6151,6 +6186,7 @@ export class EmulatorHost {
       emuDisposed: false,
       disposeFallbackTimer: 0,
       frameWaiters: [],
+      missedFrame: false,
       yieldWaiters: [],
       sliceStartMs: performance.now(),
       lastPaintYieldMs: performance.now(),
@@ -7060,7 +7096,7 @@ export class EmulatorHost {
                     })
                     .finally(() => {
                       if (rpc.isPresent && !slot.stopRequested && this.#slots.get(slot.id) === slot) {
-                        slot.frameWaiters.push(reply);
+                        this.#waitForFrame(slot, reply);
                       } else {
                         reply();
                       }
@@ -7071,7 +7107,7 @@ export class EmulatorHost {
                 if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
                   reply();
                 } else {
-                  slot.frameWaiters.push(reply);
+                  this.#waitForFrame(slot, reply);
                 }
               },
               onMainExited: (ev) => {
@@ -7574,7 +7610,7 @@ export class EmulatorHost {
             if (presentHookIds.has(hookId)) {
               this.#drainSlotOutputs(slot);
               return new Promise<void>((resolve) => {
-                slot.frameWaiters.push(resolve);
+                this.#waitForFrame(slot, resolve);
                 this.#scheduleSlotPump(slot);
               }).then(markStopOnResume);
             }
@@ -7587,7 +7623,7 @@ export class EmulatorHost {
         if (presentHookIds.has(hookId)) {
           this.#drainSlotOutputs(slot);
           return new Promise<void>((resolve) => {
-            slot.frameWaiters.push(resolve);
+            this.#waitForFrame(slot, resolve);
             this.#scheduleSlotPump(slot);
           }).then(markStopOnResume);
         }
@@ -8453,10 +8489,21 @@ export class EmulatorHost {
 
     const waiters = slot.frameWaiters;
     slot.frameWaiters = [];
+    slot.missedFrame = waiters.length === 0;
     for (const w of waiters) {
       w();
     }
     this.#scheduleSlotPump(slot);
+  }
+
+  /** Holds a guest that presented until the next display frame, unless it is already behind. */
+  #waitForFrame(slot: GuestProcessSlot, resume: () => void): void {
+    if (slot.missedFrame) {
+      slot.missedFrame = false;
+      resume();
+      return;
+    }
+    slot.frameWaiters.push(resume);
   }
 
   runGpuSelfTest(animated = false): void {
@@ -8757,11 +8804,22 @@ export class EmulatorHost {
         this.#appendLog('SYS', 'error', `VSync tick fault: ${this.#formatError(err)}`);
       }
 
-      this.#rafId = 0;
       this.#scheduleVsyncTick();
     };
 
     this.#vsyncTick = tick;
+    this.#scheduleVsyncTick();
+  }
+
+  #onFrameSignal(now: number, isDisplayFrame: boolean): void {
+    if (isDisplayFrame) {
+      this.#rafId = 0;
+      this.#frameClock.noteDisplayFrame(now);
+    }
+    if (this.#frameClock.take(now, isDisplayFrame)) {
+      this.#vsyncTick?.(now);
+      return;
+    }
     this.#scheduleVsyncTick();
   }
 
@@ -8772,8 +8830,15 @@ export class EmulatorHost {
     const perFrame =
       (this.#runMode === 'guest' || this.#runMode === 'self-test-loop') &&
       (!this.#paused || this.#hid.getLastSnapshot().gamepadConnected);
+    window.clearTimeout(this.#idleTickTimer);
+    this.#idleTickTimer = 0;
     if (perFrame) {
-      this.#rafId = requestAnimationFrame(tick);
+      this.#rafId ||= requestAnimationFrame((now) => this.#onFrameSignal(now, true));
+      if (this.#frameClock.locked || document.hidden) return;
+      this.#idleTickTimer = window.setTimeout(() => {
+        this.#idleTickTimer = 0;
+        this.#onFrameSignal(performance.now(), false);
+      }, this.#frameClock.delay(performance.now()));
     } else {
       this.#idleTickTimer = window.setTimeout(() => {
         this.#idleTickTimer = 0;
@@ -8786,7 +8851,8 @@ export class EmulatorHost {
   #wakeVsyncTick(): void {
     if (this.#idleTickTimer === 0 || !this.#vsyncTick) return;
     this.#cancelVsyncTick();
-    this.#rafId = requestAnimationFrame(this.#vsyncTick);
+    this.#idleTickTimer = 0;
+    this.#rafId ||= requestAnimationFrame((now) => this.#onFrameSignal(now, true));
   }
 
   #cancelVsyncTick(): void {

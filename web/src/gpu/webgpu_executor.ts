@@ -1141,6 +1141,9 @@ interface PendingClearDepth {
   mask: number;
 }
 
+/** Longest time to wait for pipelines before showing a frame without some of its draws. */
+const MAX_FRAME_HOLD_MS = 300;
+
 interface ProcessGpuSlot {
   id: string;
   pools: Map<number, PoolEntry>;
@@ -1689,6 +1692,10 @@ export class WebGpuExecutor implements GpuExecutor {
   #failedPipelineKeys = new Set<string>();
   // Present count, and per render target the last two Present counts it was drawn in.
   #presentFrame = 0;
+  // Slots whose current frame lacks draws that still wait for a pipeline, and since when each has
+  // been showing its last complete frame instead.
+  #incompleteSlots = new Set<string>();
+  #heldSince = new Map<string, number>();
   #passHistory = new WeakMap<TextureEntry, [number, number]>();
   // Uncompressed per-mip stand-ins for block-compressed textures that the guest renders into
   // through a block-sized view (e.g. BC3 viewed as RGBA32UI for real-time compression), and the
@@ -5564,7 +5571,11 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (cached) {
       return cached;
     }
-    if (this.#pendingPipelines.has(key) || this.#failedPipelineKeys.has(key)) {
+    if (this.#pendingPipelines.has(key)) {
+      this.#incompleteSlots.add(this.#activeSlotId);
+      return null;
+    }
+    if (this.#failedPipelineKeys.has(key)) {
       return null;
     }
 
@@ -6070,6 +6081,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (asyncCompile) {
       const token = ++this.#pipelineToken;
       this.#pendingPipelines.set(key, token);
+      this.#incompleteSlots.add(this.#activeSlotId);
       device.createRenderPipelineAsync(desc).then(
         (pipeline) => {
           if (this.#pendingPipelines.get(key) !== token) return;
@@ -6132,6 +6144,22 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       h[1] = h[0];
       h[0] = this.#presentFrame;
     }
+  }
+
+  /**
+   * Whether to keep showing the slot's previous frame because this one has draws missing. Frames
+   * with holes flicker, a slightly longer look at a complete one does not.
+   */
+  #holdsIncompleteFrame(slot: ProcessGpuSlot): boolean {
+    if (!this.#incompleteSlots.delete(slot.id)) {
+      this.#heldSince.delete(slot.id);
+      return false;
+    }
+    if (slot.lastPresentedTexId === 0) return false;
+    const now = performance.now();
+    const since = this.#heldSince.get(slot.id) ?? now;
+    this.#heldSince.set(slot.id, since);
+    return now - since < MAX_FRAME_HOLD_MS;
   }
 
   /** True when the texture was a render target in one of the last two frames before this one. */
@@ -8371,6 +8399,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     const activeSlot = this.#ensureActiveSlotRegistered();
+    if (this.#holdsIncompleteFrame(activeSlot)) return;
     activeSlot.lastPresentedTexId = texId;
     activeSlot.lastPresentedFlipY = flipY;
     activeSlot.lastPresentedCropX = cropX;
