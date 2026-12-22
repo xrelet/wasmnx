@@ -960,6 +960,8 @@ interface TextureEntry {
 }
 
 interface SamplerEntry {
+  /** Shared by every guest sampler with the same state. */
+  uid: number;
   sampler: GPUSampler;
   isComparison: boolean;
 }
@@ -1490,6 +1492,8 @@ export class WebGpuExecutor implements GpuExecutor {
   #pools = new Map<number, PoolEntry>();
   #textures = new Map<number, TextureEntry>();
   #samplers = new Map<number, SamplerEntry>();
+  #samplerCache = new Map<string, SamplerEntry>();
+  #nextSamplerUid = 1;
   #shaders = new Map<number, ShaderEntry>();
   #renderPipelines = new Map<string, RenderPipelineEntry>();
   // Pipelines compiling off-thread (key -> request token) and keys whose compile failed.
@@ -1803,6 +1807,7 @@ export class WebGpuExecutor implements GpuExecutor {
       device.addEventListener('uncapturederror', handler);
     }
 
+    this.#samplerCache.clear();
     this.#device = device;
     this.#deviceLost = false;
     this.#context = context;
@@ -3292,7 +3297,6 @@ export class WebGpuExecutor implements GpuExecutor {
             : 'linear';
 
         const desc: GPUSamplerDescriptor = {
-          label: this.#slotLabel(`sampler-${samplerId}`),
           minFilter,
           magFilter,
           mipmapFilter: mipFilter,
@@ -3310,18 +3314,26 @@ export class WebGpuExecutor implements GpuExecutor {
           desc.compare = mapCompareFunc(compareFunc);
         }
 
-        this.#samplers.set(samplerId, {
-          sampler: device.createSampler(desc),
-          isComparison: compareMode !== 0,
-        });
-        this.#bindGroupCache.clear();
+        // Titles rebuild their samplers every frame. Sharing by state keeps bind groups that
+        // reference them valid.
+        const key = `${minFilter}|${magFilter}|${mipFilter}|${wrapS}|${wrapT}|${wrapR}|${lodMin}|${lodMax}|${desc.maxAnisotropy}|${desc.compare ?? ''}`;
+        let entry = this.#samplerCache.get(key);
+        if (!entry) {
+          if (this.#samplerCache.size >= 1024) this.#samplerCache.clear();
+          entry = {
+            uid: this.#nextSamplerUid++,
+            sampler: device.createSampler(desc),
+            isComparison: compareMode !== 0,
+          };
+          this.#samplerCache.set(key, entry);
+        }
+        this.#samplers.set(samplerId, entry);
         return;
       }
 
       case GpuCmdOp.DestroySampler: {
         const samplerId = view.getUint32(base + GPU_CMD_OFFSETS.DestroySampler.samplerId, true);
         this.#samplers.delete(samplerId);
-        this.#bindGroupCache.clear();
         return;
       }
 
@@ -6771,7 +6783,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         const sampEntry = binding ? this.#samplers.get(binding.samplerId) : undefined;
         if (sampEntry && sampEntry.isComparison) {
           group1Entries.push({ binding: req.binding, resource: sampEntry.sampler });
-          group1KeyParts.push(`sc${req.binding}:${binding!.samplerId}`);
+          group1KeyParts.push(`sc${req.binding}:${sampEntry.uid}`);
         } else if (this.#dummyComparisonSampler) {
           group1Entries.push({ binding: req.binding, resource: this.#dummyComparisonSampler });
           group1KeyParts.push(`dsc${req.binding}`);
@@ -6780,7 +6792,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         const sampEntry = binding ? this.#samplers.get(binding.samplerId) : undefined;
         if (sampEntry && !sampEntry.isComparison) {
           group1Entries.push({ binding: req.binding, resource: sampEntry.sampler });
-          group1KeyParts.push(`sm${req.binding}:${binding!.samplerId}`);
+          group1KeyParts.push(`sm${req.binding}:${sampEntry.uid}`);
         } else if (this.#defaultSampler) {
           group1Entries.push({ binding: req.binding, resource: this.#defaultSampler });
           group1KeyParts.push(`dsm${req.binding}`);
