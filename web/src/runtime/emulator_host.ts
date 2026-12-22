@@ -4,6 +4,7 @@ import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { HidDriver, type HidInputSnapshot } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
+import type { LdnNetExports } from '../net/ldn_bridge';
 import {
   AotCache,
   RECOMPILER_CACHE_VERSION,
@@ -1206,6 +1207,16 @@ export class EmulatorHost {
 
   getGpuBackend(): GpuBackendKind {
     return this.#gpuBackend;
+  }
+
+  // Frame exports of the running application, for the local wireless room bridge.
+  getLdnNetExports(): LdnNetExports | null {
+    for (const slot of this.#slots.values()) {
+      if (!slot.isApplication || slot.exited || slot.stopRequested) continue;
+      const emu = slot.emu as Partial<LdnNetExports> & WasmNxEmulatorModule;
+      if (typeof emu._wasmnx_emu_net_pop_outbound === 'function') return emu as LdnNetExports;
+    }
+    return null;
   }
 
   #createEmptyGpuStats(lastError: string | null = null): GpuExecutorStats {

@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { resolveBuildInfo } from './build_info.mjs';
 import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
+import { createDevLdnSignalPlugin } from './dev_ldn_signal.mjs';
 import { createDevNsoCapturePlugin } from './dev_nso_capture.mjs';
 
 function crossOriginIsolationPlugin(): Plugin {
@@ -54,7 +55,7 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       siteUrlMetaPlugin(siteUrl),
       crossOriginIsolationPlugin(),
-      ...(isServe ? [createDevNsoCapturePlugin()] : []),
+      ...(isServe ? [createDevNsoCapturePlugin(), createDevLdnSignalPlugin()] : []),
     ],
     esbuild: {
       jsx: 'automatic',

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { LdnRoomPanel } from '../net/LdnRoomPanel';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
 import { CompatGate } from './CompatGate';
 import { ConsoleWorkspace, type WorkspaceSection } from './ConsoleWorkspace';
@@ -348,6 +349,8 @@ export function App() {
         onRetry={retryTabLock}
         onTakeover={takeoverTabLock}
       />
+
+      <LdnRoomPanel host={host} />
     </div>
   );
 }

@@ -8,6 +8,7 @@ build-*/
 !web/public/sw.js
 !web/src/runtime/compat_list.js
 !src/emulator/core_worker_post.js
+!functions/**/*.js
 web/public/wasm/
 *.mjs.map
 node_modules/
