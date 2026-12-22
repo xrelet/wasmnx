@@ -99,6 +99,8 @@ function InputPreview({ driver }: { driver: HidDriver }) {
     let raf = 0;
     const draw = (): void => {
       raf = requestAnimationFrame(draw);
+      // The host reads gamepads only a few times a second while no guest runs.
+      driver.poll();
       let changed = false;
       for (let i = 0; i < shown.length; i += 1) {
         if (shown[i] !== merged[i]) {
