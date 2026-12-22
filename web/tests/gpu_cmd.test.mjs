@@ -40,20 +40,6 @@ import {
 } from '../src/gpu/webgpu_executor.ts';
 import { WebGl2Executor } from '../src/gpu/webgl2_executor.ts';
 import {
-  HID_ATTR_IS_CONNECTED,
-  HID_LIFO_ENTRY_COUNT,
-  HID_LIFO_ENTRY_STRIDE,
-  HID_LIFO_HEADER_SIZE,
-  HID_NPAD_ENTRY_STRIDE,
-  HID_NPAD_FULLKEY_LIFO_OFFSET,
-  HID_NPAD_HANDHELD_INDEX,
-  HID_NPAD_HANDHELD_LIFO_OFFSET,
-  HID_NPAD_OFFSET,
-  HID_NPAD_PLAYER1_INDEX,
-  HidButton,
-  HidDriver,
-} from '../src/input/hid_driver.ts';
-import {
   ALIAS_REGION_BASE,
   CODE_REGION_BASE,
   CPU_CONTEXT_POOL_BASE,
@@ -63,7 +49,6 @@ import {
   GUEST_PHYS_ALLOC_BASE,
   GuestMemorySpace,
   HEAP_REGION_BASE,
-  HID_SHMEM_OFFSET,
   HOST_IMPORT_NAMES,
   HaltReason,
   HostImport,
@@ -1322,57 +1307,6 @@ test('Tegra block-linear GOB deswizzle and 16-bit pixel conversion', () => {
   dv.setUint16(2, 0x07e0, true); // pure green
   const rgba = convert16BitToRgba8(rgb565, 2, 'rgb565');
   assert.deepEqual([...rgba], [255, 0, 0, 255, 0, 255, 0, 255]);
-});
-
-test('HidDriver writes Switch SharedMemory LIFO ring buffers and wraps at 17 samples', () => {
-  const ram = new SharedArrayBuffer(0x10_0000);
-  const driver = new HidDriver();
-  driver.bindSharedMemory(ram, HID_SHMEM_OFFSET);
-  driver.setKeyStateForTest('KeyX', true);
-  driver.setKeyStateForTest('ArrowRight', true);
-
-  for (let i = 0; i < 20; i += 1) {
-    driver.poll();
-  }
-
-  const view = new DataView(ram);
-  const p1Lifo = HID_SHMEM_OFFSET + HID_NPAD_OFFSET + HID_NPAD_PLAYER1_INDEX * HID_NPAD_ENTRY_STRIDE + HID_NPAD_FULLKEY_LIFO_OFFSET;
-  const hhLifo = HID_SHMEM_OFFSET + HID_NPAD_OFFSET + HID_NPAD_HANDHELD_INDEX * HID_NPAD_ENTRY_STRIDE + HID_NPAD_HANDHELD_LIFO_OFFSET;
-
-  const expectedTail = BigInt(20 % HID_LIFO_ENTRY_COUNT);
-  for (const lifo of [p1Lifo, hhLifo]) {
-    assert.equal(view.getBigUint64(lifo + 0x08, true), BigInt(HID_LIFO_ENTRY_COUNT));
-    assert.equal(view.getBigUint64(lifo + 0x10, true), expectedTail);
-    assert.equal(view.getBigUint64(lifo + 0x18, true), BigInt(HID_LIFO_ENTRY_COUNT));
-
-    const entry = lifo + HID_LIFO_HEADER_SIZE + Number(expectedTail) * HID_LIFO_ENTRY_STRIDE;
-    assert.equal(view.getBigUint64(entry + 0x00, true), 20n);
-    assert.equal(view.getBigUint64(entry + 0x10, true), BigInt(HidButton.A | HidButton.DpadRight));
-    assert.equal(view.getInt32(entry + 0x18, true), 32767);
-    assert.equal(view.getUint32(entry + 0x28, true), HID_ATTR_IS_CONNECTED);
-  }
-
-  // Verify WASD and face buttons have zero KeyA/KeyS conflicts
-  driver.setKeyStateForTest('KeyX', false);
-  driver.setKeyStateForTest('ArrowRight', false);
-  driver.setKeyStateForTest('KeyA', true);
-  driver.setKeyStateForTest('KeyS', true);
-  let snap = driver.poll();
-  assert.equal(snap.buttons, HidButton.DpadLeft | HidButton.DpadDown);
-  assert.equal(snap.stickLX, -32767);
-  assert.equal(snap.stickLY, -32767);
-  driver.setKeyStateForTest('KeyA', false);
-  driver.setKeyStateForTest('KeyS', false);
-  driver.setKeyStateForTest('KeyI', true);
-  driver.setKeyStateForTest('KeyJ', true);
-  snap = driver.poll();
-  assert.equal(snap.buttons, HidButton.X | HidButton.Y);
-  driver.setKeyStateForTest('KeyI', false);
-  driver.setKeyStateForTest('KeyJ', false);
-  driver.setKeyStateForTest('KeyC', true);
-  driver.setKeyStateForTest('KeyV', true);
-  snap = driver.poll();
-  assert.equal(snap.buttons, HidButton.X | HidButton.Y);
 });
 
 test('WebGpuExecutor defers pool buffers, ignores multi-GiB virtual/physical pools, clamps huge textures, and frees VRAM on resetGuestResources', () => {

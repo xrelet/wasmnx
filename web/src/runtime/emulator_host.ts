@@ -2,7 +2,9 @@ import { AudrenSink, type AudrenStats } from '../audio/audren_sink';
 import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
+import { controllerSettings } from '../input/controller_settings';
 import { HidDriver, type HidInputSnapshot, type VirtualPadState } from '../input/hid_driver';
+import type { PadTarget } from '../input/pad_state';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import type { LdnNetExports } from '../net/ldn_bridge';
 import { featureFlags } from './feature_flags';
@@ -637,7 +639,8 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_poll_scheduler(expireIfStalled: number): number;
   _wasmnx_emu_signal_vsync(): void;
   _wasmnx_emu_set_audio_buffered?(frames: number): void;
-  _wasmnx_emu_set_pad_input(buttons: bigint, lx: number, ly: number, rx: number, ry: number): void;
+  _wasmnx_emu_pad_states_ptr(): bigint;
+  _wasmnx_emu_publish_pads(): void;
   _wasmnx_emu_set_touch_input?(active: number, x: number, y: number): void;
 
   _wasmnx_host_svc: WebAssembly.ImportValue;
@@ -701,6 +704,7 @@ interface GuestProcessSlot {
   bcnOutPtr: number;
   bcnOutCap: number;
   emu: WasmNxEmulatorModule;
+  padTarget: PadTarget;
   ptMem: WebAssembly.Memory;
   dispatchTable: WebAssembly.Table | null;
   envImports: WebAssembly.ModuleImports | null;
@@ -899,7 +903,7 @@ export class EmulatorHost {
   #saveStore = new SaveDataStore();
   #saveSummaries: SavedTitleSummary[] = [];
   #settingsStore = new SystemSettingsStore();
-  #hid = new HidDriver();
+  #hid = new HidDriver(controllerSettings);
   #audio = new AudrenSink();
 
   #libraryScanning = false;
@@ -6080,6 +6084,11 @@ export class EmulatorHost {
       bcnOutPtr: 0,
       bcnOutCap: 0,
       emu,
+      padTarget: {
+        memory: emu.wasmMemory,
+        ptr: Number(emu._wasmnx_emu_pad_states_ptr()),
+        publish: emu._wasmnx_emu_publish_pads,
+      },
       ptMem,
       dispatchTable: null,
       envImports: null,
@@ -8163,24 +8172,16 @@ export class EmulatorHost {
 
   #tickActiveSlot(
     slot: GuestProcessSlot,
-    pad: HidInputSnapshot,
     receivesInput: boolean,
   ): void {
     const emu = slot.emu;
+    // Only the slot bound to the HID driver holds live pad state; the others publish neutral samples.
+    emu._wasmnx_emu_publish_pads();
     if (receivesInput) {
-      emu._wasmnx_emu_set_pad_input(
-        BigInt(pad.buttons >>> 0),
-        pad.stickLX,
-        pad.stickLY,
-        pad.stickRX,
-        pad.stickRY,
-      );
       if (this.#touchActive || this.#touchDirty) {
         emu._wasmnx_emu_set_touch_input?.(this.#touchActive ? 1 : 0, this.#touchX, this.#touchY);
         this.#touchDirty = false;
       }
-    } else {
-      emu._wasmnx_emu_set_pad_input(0n, 0, 0, 0, 0);
     }
 
     if (slot.id === this.#foregroundSlotId || slot.isOverlay) {
@@ -8404,6 +8405,10 @@ export class EmulatorHost {
     this.#emitTelemetry();
   }
 
+  get hidDriver(): HidDriver {
+    return this.#hid;
+  }
+
   setVirtualPadInput(state: Readonly<VirtualPadState>): void {
     this.#hid.setVirtualInput(state);
   }
@@ -8580,8 +8585,10 @@ export class EmulatorHost {
         const dtSec = Math.min(0.1, Math.max(0, (now - this.#lastFrameTime) / 1000));
         this.#lastFrameTime = now;
 
-        const pad = this.#hid.poll();
-        if (pad.homePressed) {
+        const guestActive = this.#runMode === 'guest' && !this.#paused;
+        this.#hid.bindTarget(guestActive ? (this.#getInputTargetSlot()?.padTarget ?? null) : null);
+        this.#hid.poll();
+        if (this.#hid.homePressed) {
           if (this.#gamepadHomeDownAtMs === null) {
             this.#gamepadHomeDownAtMs = now;
             this.#gamepadHomeLongFired = false;
@@ -8605,27 +8612,27 @@ export class EmulatorHost {
           let activeCaller: GuestProcessSlot | null = null;
 
           if (fg && !fg.stopRequested && !fg.suspended && !fg.exited) {
-            this.#tickActiveSlot(fg, pad, !this.#overlayOpen);
+            this.#tickActiveSlot(fg, !this.#overlayOpen);
           }
           // Step caller underneath a library applet while active in OutOfFocus (or interactive-awake)
           if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId) {
             const caller = this.#slots.get(fg.callerSlotId) ?? null;
             if (caller && caller !== fg && caller !== ql && this.#isSlotRunnable(caller)) {
               activeCaller = caller;
-              this.#tickActiveSlot(caller, pad, false);
+              this.#tickActiveSlot(caller, false);
               this.#bridgeInteractiveAppletChannels(fg);
             }
           }
           // Allow background qlaunch to process AM messages (e.g. DetectShortPressingHomeButton
           // or FloatingApplicationDetected) while woken temporarily.
           if (ql && ql !== fg && this.#isSlotRunnable(ql)) {
-            this.#tickActiveSlot(ql, pad, false);
+            this.#tickActiveSlot(ql, false);
             if (fg && (fg.id === 'applet' || fg.id === 'subapplet') && fg.callerSlotId === 'qlaunch') {
               this.#bridgeInteractiveAppletChannels(fg);
             }
           }
           if (ov && !ov.stopRequested && !ov.suspended && !ov.exited) {
-            this.#tickActiveSlot(ov, pad, this.#overlayOpen);
+            this.#tickActiveSlot(ov, this.#overlayOpen);
           }
           this.#mixAndFlushAudio(fg, ov, activeCaller);
         } else if (this.#runMode === 'self-test-loop' && !this.#paused && this.#gpu?.isReady) {
