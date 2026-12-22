@@ -272,11 +272,12 @@ static_assert(offsetof(TimeZoneRule, defaulttype) == 0x2D38);
 static_assert(sizeof(TimeZoneRule) == 0x4000);
 
 struct HomeMenuSchemeStruct {
-    u32 main_color = 0xFF2D2D2Du;
-    u32 back_color = 0xFF1E1E1Eu;
-    u32 sub_color = 0xFF3A3A3Au;
-    u32 bezel_color = 0xFF101010u;
-    u32 extra_color = 0xFF00C3E3u;
+    // Console housing colors, bytes in R, G, B, A order
+    u32 main_color = 0xFF323232u;
+    u32 back_color = 0xFF323232u;
+    u32 sub_color = 0xFFFFFFFFu;
+    u32 bezel_color = 0xFFFFFFFFu;
+    u32 extra_color = 0xFF000000u;
 };
 static_assert(sizeof(HomeMenuSchemeStruct) == 0x14);
 

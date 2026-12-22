@@ -77,10 +77,11 @@ struct HidNpadColorHeader {
     u32 fullkey_body_color = 0xFF2D2D2Du;
     u32 fullkey_button_color = 0xFFE6E6E6u;
     u32 joy_color_attr = 0;
-    u32 joy_left_body = 0xFFFF3C28u;
-    u32 joy_left_btn = 0xFF1E0A0Au;
-    u32 joy_right_body = 0xFF0AB9E6u;
-    u32 joy_right_btn = 0xFF001E1Eu;
+    // Neon blue left and neon red right Joy-Con, bytes in R, G, B, A order
+    u32 joy_left_body = 0xFFE6B90Au;
+    u32 joy_left_btn = 0xFF1E1E00u;
+    u32 joy_right_body = 0xFF283CFFu;
+    u32 joy_right_btn = 0xFF0A0A1Eu;
 };
 static_assert(sizeof(HidNpadColorHeader) == 0x28);
 
