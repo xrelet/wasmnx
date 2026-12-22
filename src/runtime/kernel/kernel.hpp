@@ -90,7 +90,8 @@ public:
 
     // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
     Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
-                             const abi::CpuContext* caller_ctx = nullptr);
+                             const abi::CpuContext* caller_ctx = nullptr,
+                             IpcDeferral* deferral = nullptr);
 
     // On-demand streaming blob read coordinator (owned by WasmNxEmulator)
     void SetBlobCoordinator(fs::BlobReadCoordinator* coord) { blob_coord_ = coord; }
@@ -220,6 +221,23 @@ private:
     };
     fs::BlobReadCoordinator* blob_coord_ = nullptr;
     std::unordered_map<u32, PendingBlobSvc> pending_svc_by_slot_;
+
+    // Guest threads parked by a service via IpcContext::Defer, keyed by thread slot.
+    struct ParkedIpcRequest {
+        u64 thread_id = 0;
+        Handle session_handle = kInvalidHandle;
+        VAddr msg_buf_va = 0;
+        u64 msg_buf_size = 0;
+        std::shared_ptr<KSynchronizationObject> wait_object;
+        bool has_deadline = false;
+        u64 deadline_tick = 0;
+    };
+    std::unordered_map<u32, ParkedIpcRequest> parked_ipc_;
+    bool ParkIpcRequest(abi::CpuContext* ctx, Handle session_handle, VAddr msg_buf_va,
+                        u64 msg_buf_size, const IpcDeferral& deferral);
+    // Re-runs a parked request whose wait object signaled or deadline passed. Returns true when
+    // the thread was woken with a final IPC result.
+    bool RetryParkedIpcLocked(const std::shared_ptr<KThread>& t, u64 now);
 
     mutable std::recursive_mutex mutex_;
 };

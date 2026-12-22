@@ -10,6 +10,8 @@ add_library(wasmnx_runtime STATIC
     fs/nsp.cpp
     ipc/ipc_message.cpp
     kernel/kernel.cpp
+    ldn/ldn_service.cpp
+    ldn/virtual_network.cpp
     services/sm.cpp
     services/fsp_srv.cpp
     services/hid.cpp

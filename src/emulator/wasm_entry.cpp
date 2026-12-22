@@ -16,6 +16,7 @@
 #include "common/abi.hpp"
 #include "emulator/emulator.hpp"
 #include "gpu/texture/bcn_encoder.hpp"
+#include "runtime/ldn/virtual_network.hpp"
 
 namespace {
 
@@ -183,6 +184,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_extracted_meta_json = {};
     g_last_settings_json = {};
     g_last_exception = {};
+    wasmnx::runtime::ldn::DefaultNetwork().Reset();
     g_emu.reset();
 }
 
@@ -1607,6 +1609,53 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_fp_helper(wasmnx::abi::CpuContext* ctx
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_host_vec_helper(wasmnx::abi::CpuContext* ctx, uint32_t op, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t imm) {
     if (g_emu) g_emu->VecHelper(ctx, op, rd, rn, rm, imm);
+}
+
+// ---------------------------------------------------------------------------
+// Local wireless bridge: the page moves LDN frames between this instance and its room.
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr std::size_t kNetFrameBufferSize =
+    wasmnx::runtime::ldn::kFrameHeaderSize + wasmnx::runtime::ldn::kMaxFramePayload;
+alignas(16) std::array<wasmnx::u8, kNetFrameBufferSize> g_net_out{};
+alignas(16) std::array<wasmnx::u8, kNetFrameBufferSize> g_net_in{};
+}  // namespace
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_configure(uint32_t local_ip, uint32_t netmask, int online) {
+    wasmnx::runtime::ldn::DefaultNetwork().Configure(local_ip, netmask, online != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_net_pending() {
+    return static_cast<uint32_t>(wasmnx::runtime::ldn::DefaultNetwork().OutboundCount());
+}
+
+// Moves the oldest outbound frame into the out buffer; returns its size or 0.
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_net_pop_outbound() {
+    return static_cast<uint32_t>(
+        wasmnx::runtime::ldn::DefaultNetwork().PopOutbound(g_net_out.data(), g_net_out.size()));
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_net_out_ptr() {
+    return g_net_out.data();
+}
+
+EMSCRIPTEN_KEEPALIVE uint8_t* wasmnx_emu_net_in_ptr() {
+    return g_net_in.data();
+}
+
+// Delivers the frame the page wrote into the in buffer.
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_push_inbound(uint32_t size) {
+    if (size > g_net_in.size()) return;
+    wasmnx::runtime::ldn::DefaultNetwork().PushInbound(g_net_in.data(), size);
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_peer_lost(uint32_t ip) {
+    wasmnx::runtime::ldn::DefaultNetwork().OnPeerLost(ip);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_net_ldn_state() {
+    return static_cast<uint32_t>(wasmnx::runtime::ldn::DefaultNetwork().LdnState());
 }
 
 }  // extern "C"

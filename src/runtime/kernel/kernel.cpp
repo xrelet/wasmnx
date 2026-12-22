@@ -1143,6 +1143,17 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
             }
             if (t->State() != ThreadState::Waiting) continue;
 
+            if (!parked_ipc_.empty()) {
+                auto pit = parked_ipc_.find(t->Slot());
+                if (pit != parked_ipc_.end()) {
+                    if (pit->second.thread_id == t->ThreadId()) {
+                        if (RetryParkedIpcLocked(t, effective_now)) ++running;
+                        continue;
+                    }
+                    parked_ipc_.erase(pit);
+                }
+            }
+
             // Check timed svcSleepThread sleepers
             if (t->IsSleeping() && t->HasWaitDeadline()) {
                 if (effective_now >= t->WaitDeadlineTick()) {
@@ -1351,7 +1362,7 @@ bool HorizonKernel::HasPendingBlobRead() const {
 }
 
 Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
-                                        const abi::CpuContext* caller_ctx) {
+                                        const abi::CpuContext* caller_ctx, IpcDeferral* deferral) {
     fs::BlobReadCoordinator::ScopedRequestThread blob_scope(
         caller_ctx ? caller_ctx->thread_id : fs::BlobReadCoordinator::kGlobalThreadOwner);
     if (blob_coord_) {
@@ -1443,8 +1454,12 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             AppendLog(b);
         }
     } else {
-        IpcContext ipc_ctx{*this, memory_, *session, req, resp, caller_ctx};
+        IpcContext ipc_ctx{*this, memory_, *session, req, resp, caller_ctx, deferral};
         resp.result = target->HandleCommand(ipc_ctx);
+        if (deferral && deferral->requested) {
+            // Leave the request in the guest buffer; it is re-run when the parked thread wakes.
+            return svc_result::kSuccess;
+        }
         if (HasPendingBlobRead()) {
             // Abort without writing IPC response so guest TLS/user buffer remains
             // intact for RetryPendingSvc after the host feeds the missing chunk.
@@ -1484,11 +1499,16 @@ void HorizonKernel::SvcSendSyncRequest(abi::CpuContext* ctx) {
     Handle session_handle = static_cast<Handle>(ctx->x[0]);
     VAddr tls_va = ctx->tpidrro_el0;
     SetCurrentPendingReadProgress(0);
-    Result r = HandleSyncRequest(session_handle, tls_va, 0x100, ctx);
+    IpcDeferral deferral{};
+    const bool can_park = CurrentThread(ctx) != nullptr;
+    Result r = HandleSyncRequest(session_handle, tls_va, 0x100, ctx, can_park ? &deferral : nullptr);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
             session_handle, tls_va, 0x100, false, CurrentPendingReadProgress()};
+        return;
+    }
+    if (deferral.requested && ParkIpcRequest(ctx, session_handle, tls_va, 0x100, deferral)) {
         return;
     }
     ctx->x[0] = r.raw;
@@ -1501,15 +1521,76 @@ void HorizonKernel::SvcSendSyncRequestWithUserBuffer(abi::CpuContext* ctx) {
     u64 buf_size = ctx->x[1];
     Handle session_handle = static_cast<Handle>(ctx->x[2]);
     SetCurrentPendingReadProgress(0);
-    Result r = HandleSyncRequest(session_handle, buf_addr, buf_size, ctx);
+    IpcDeferral deferral{};
+    const bool can_park = CurrentThread(ctx) != nullptr;
+    Result r = HandleSyncRequest(session_handle, buf_addr, buf_size, ctx, can_park ? &deferral : nullptr);
     if (HasPendingBlobRead()) {
         std::lock_guard lock(mutex_);
         pending_svc_by_slot_[ctx->thread_id] = PendingBlobSvc{
             session_handle, buf_addr, buf_size, true, CurrentPendingReadProgress()};
         return;
     }
+    if (deferral.requested && ParkIpcRequest(ctx, session_handle, buf_addr, buf_size, deferral)) {
+        return;
+    }
     ctx->x[0] = r.raw;
     ClearCallerRegs(ctx, 1);
+}
+
+bool HorizonKernel::ParkIpcRequest(abi::CpuContext* ctx, Handle session_handle, VAddr msg_buf_va,
+                                   u64 msg_buf_size, const IpcDeferral& deferral) {
+    auto cur = CurrentThread(ctx);
+    if (!cur || !deferral.wait_object) return false;
+    std::lock_guard lock(mutex_);
+    ParkedIpcRequest parked{};
+    parked.thread_id = cur->ThreadId();
+    parked.session_handle = session_handle;
+    parked.msg_buf_va = msg_buf_va;
+    parked.msg_buf_size = msg_buf_size;
+    parked.wait_object = deferral.wait_object;
+    if (deferral.timeout_ns >= 0) {
+        parked.has_deadline = true;
+        parked.deadline_tick = GetCntpct() + NsToTicks(deferral.timeout_ns);
+    }
+    parked_ipc_[cur->Slot()] = std::move(parked);
+    cur->SetState(ThreadState::Waiting);
+    ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
+    return true;
+}
+
+bool HorizonKernel::RetryParkedIpcLocked(const std::shared_ptr<KThread>& t, u64 now) {
+    auto it = parked_ipc_.find(t->Slot());
+    if (it == parked_ipc_.end()) return false;
+    const ParkedIpcRequest parked = it->second;
+    const bool signaled = parked.wait_object && parked.wait_object->IsSignaled();
+    const bool expired = parked.has_deadline && now >= parked.deadline_tick;
+    if (!signaled && !expired) return false;
+
+    abi::CpuContext* tctx = memory_.GetCpuContext(t->Slot());
+    if (!tctx) {
+        parked_ipc_.erase(t->Slot());
+        t->SetState(ThreadState::Running);
+        return true;
+    }
+    IpcDeferral deferral{};
+    deferral.is_retry = true;
+    deferral.timed_out = expired && !signaled;
+    Result r = HandleSyncRequest(parked.session_handle, parked.msg_buf_va, parked.msg_buf_size, tctx, &deferral);
+    if (deferral.requested && deferral.wait_object) {
+        // Still not ready (e.g. the signal belonged to another socket): keep the original deadline.
+        auto& again = parked_ipc_[t->Slot()];
+        again.wait_object = deferral.wait_object;
+        if (!parked.has_deadline && deferral.timeout_ns >= 0) {
+            again.has_deadline = true;
+            again.deadline_tick = now + NsToTicks(deferral.timeout_ns);
+        }
+        return false;
+    }
+    parked_ipc_.erase(t->Slot());
+    tctx->x[0] = r.raw;
+    ClearCallerRegs(tctx, 1);
+    t->SetState(ThreadState::Running);
+    return true;
 }
 
 bool HorizonKernel::RetryPendingSvc(abi::CpuContext* ctx) {

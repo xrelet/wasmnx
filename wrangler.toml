@@ -1,3 +1,10 @@
 name = "wasmnx"
 pages_build_output_dir = "web/dist"
 compatibility_date = "2026-01-01"
+
+# Local wireless rooms (functions/ldn/signal.js) keep their state in R2. Create a bucket with
+# `wrangler r2 bucket create wasmnx-ldn-rooms`, add a lifecycle rule that deletes objects under
+# ldn-rooms/ after one day, then uncomment:
+# [[r2_buckets]]
+# binding = "LDN_ROOMS"
+# bucket_name = "wasmnx-ldn-rooms"
