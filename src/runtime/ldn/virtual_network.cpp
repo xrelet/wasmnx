@@ -109,6 +109,16 @@ bool VirtualNetwork::Online() const {
     return online_;
 }
 
+void VirtualNetwork::SetEnabled(bool enabled) {
+    std::lock_guard lock(mutex_);
+    enabled_ = enabled;
+}
+
+bool VirtualNetwork::Enabled() const {
+    std::lock_guard lock(mutex_);
+    return enabled_;
+}
+
 u32 VirtualNetwork::LocalIp() const {
     std::lock_guard lock(mutex_);
     return local_ip_;

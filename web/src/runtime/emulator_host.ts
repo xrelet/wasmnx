@@ -5,6 +5,7 @@ import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { HidDriver, type HidInputSnapshot, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import type { LdnNetExports } from '../net/ldn_bridge';
+import { featureFlags } from './feature_flags';
 import {
   AotCache,
   RECOMPILER_CACHE_VERSION,
@@ -630,6 +631,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_thread_state(idx: number): number;
   _wasmnx_emu_thread_ideal_core?(idx: number): number;
   _wasmnx_emu_set_worker_core_id?(coreId: number): void;
+  _wasmnx_emu_net_set_enabled?(enabled: number): void;
   _wasmnx_emu_spawn_core_worker?(coreId: number): bigint;
   _wasmnx_emu_is_core_worker_ready?(coreId: number): number;
   _wasmnx_emu_poll_scheduler(expireIfStalled: number): number;
@@ -6037,6 +6039,7 @@ export class EmulatorHost {
       emu._wasmnx_emu_set_trace(1);
     }
     this.#pushSettingsToEmulator(emu);
+    emu._wasmnx_emu_net_set_enabled?.(featureFlags.isEnabled('localPlay') ? 1 : 0);
 
     const hasFirmwareForLle = Boolean(this.#firmwareZipBytes && this.#prodKeysText);
     if (slotId === 'qlaunch' || slotId === 'game' || slotId === 'applet') {

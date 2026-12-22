@@ -3,6 +3,7 @@ import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import { lookupTitleCompat, type CompatStatus } from '../runtime/compat_db';
+import { featureFlags } from '../runtime/feature_flags';
 import {
   SYSTEM_APPLETS,
   type SystemSettingsPatch,
@@ -31,6 +32,7 @@ import {
   IconClose,
   IconExport,
   IconExternalLink,
+  IconFlask,
   IconFolder,
   IconGamepad,
   IconImport,
@@ -41,6 +43,7 @@ import {
   IconSettings,
   IconUser,
 } from './Icons';
+import { useFeatureFlags } from './useFeatureFlags';
 
 export function isTestedFirmwareVersion(
   displayVersion: string | null | undefined,
@@ -60,7 +63,8 @@ export type WorkspaceSection =
   | 'saves'
   | 'settings'
   | 'controls'
-  | 'about';
+  | 'about'
+  | 'experimental';
 
 const SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
   { id: 'library', label: 'Library' },
@@ -70,7 +74,12 @@ const SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
   { id: 'settings', label: 'Console Settings' },
   { id: 'controls', label: 'Controls' },
   { id: 'about', label: 'About' },
+  { id: 'experimental', label: 'Experimental' },
 ];
+
+// Quick presses on the version in About that reveal the Experimental section.
+const UNLOCK_PRESSES = 5;
+const UNLOCK_PRESS_GAP_MS = 1500;
 
 export function getTitleMonogram(name: string, titleId: string): string {
   const words = name
@@ -400,6 +409,19 @@ export function ConsoleWorkspace({
     return parts.join(' · ');
   })();
 
+  const flags = useFeatureFlags();
+  const versionPresses = useRef({ count: 0, lastMs: 0 });
+  const handleVersionPress = (): void => {
+    const now = performance.now();
+    const presses = versionPresses.current;
+    presses.count = now - presses.lastMs <= UNLOCK_PRESS_GAP_MS ? presses.count + 1 : 1;
+    presses.lastMs = now;
+    if (presses.count < UNLOCK_PRESSES) return;
+    presses.count = 0;
+    featureFlags.unlock();
+    onSelectSection('experimental');
+  };
+
   const sectionIcon = (id: WorkspaceSection) => {
     switch (id) {
       case 'library':
@@ -416,6 +438,8 @@ export function ConsoleWorkspace({
         return <IconGamepad size={18} />;
       case 'about':
         return <IconInfo size={18} />;
+      case 'experimental':
+        return <IconFlask size={18} />;
     }
   };
 
@@ -453,7 +477,7 @@ export function ConsoleWorkspace({
       <div class="sysmodal-body">
         <aside class="sysmodal-sidebar">
           <nav class="sysmodal-nav" aria-label="Emulator sections">
-            {SECTIONS.map((item) => {
+            {SECTIONS.filter((item) => item.id !== 'experimental' || flags.unlocked).map((item) => {
               const active = section === item.id;
               const badge =
                 item.id === 'library' && library.titles.length > 0
@@ -1872,6 +1896,54 @@ export function ConsoleWorkspace({
             </div>
           )}
 
+          {section === 'experimental' && (
+            <div class="sys-stack" id="experimental-section">
+              <div class="sys-card">
+                <div class="sys-row-head">
+                  <div>
+                    <h3 class="sys-heading">Experimental</h3>
+                    <p class="sys-meta">Early features you can turn on now</p>
+                  </div>
+                  <div class="sys-actions">
+                    <button
+                      type="button"
+                      class="btn"
+                      id="btn-experimental-reset"
+                      onClick={() => {
+                        featureFlags.reset();
+                        onSelectSection('about');
+                      }}
+                    >
+                      Turn Off and Hide
+                    </button>
+                  </div>
+                </div>
+
+                <div class="sys-field-list">
+                  <label class="sys-toggle-row" htmlFor="chk-flag-local-play">
+                    <div class="sys-toggle-copy">
+                      <span class="sys-field-label">Local Wireless Play</span>
+                      <span class="sys-field-desc">
+                        Adds a Local play button for sharing a room with friends in other browsers. Applies the next time a game starts.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      id="chk-flag-local-play"
+                      checked={flags.enabled.localPlay}
+                      onChange={(event) =>
+                        featureFlags.setEnabled(
+                          'localPlay',
+                          (event.currentTarget as HTMLInputElement).checked,
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
           {section === 'about' && (
             <div class="sys-stack" id="about-section">
               <div class="sys-row-head">
@@ -1952,9 +2024,15 @@ export function ConsoleWorkspace({
                 <div class="sys-form">
                   <div class="sys-field-row">
                     <span class="sys-field-label">Version</span>
-                    <span class="mono-val" title={BUILD_VERSION_TITLE}>
+                    <button
+                      type="button"
+                      class="about-version mono-val"
+                      id="btn-about-version"
+                      title={BUILD_VERSION_TITLE}
+                      onClick={handleVersionPress}
+                    >
                       {BUILD_VERSION_LABEL}
-                    </span>
+                    </button>
                   </div>
                   <div class="sys-field-row">
                     <span class="sys-field-label">Graphics</span>

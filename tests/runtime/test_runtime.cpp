@@ -4703,7 +4703,8 @@ struct GuestClient {
     Handle bsd = kInvalidHandle;
     VAddr scratch = 0;
 
-    explicit GuestClient(VirtualNetwork& net) {
+    explicit GuestClient(VirtualNetwork& net, bool enabled = true) {
+        net.SetEnabled(enabled);
         mem = std::make_unique<GuestMemory>(64ULL * 1024 * 1024);
         kernel = std::make_unique<HorizonKernel>(*mem, kLcid);
         services = std::make_unique<HorizonServices>(*kernel);
@@ -4906,6 +4907,25 @@ void TestLdnVirtualNetwork() {
         sta.Configure(kStaIp, kDefaultNetmask, false);
         sta.LdnSendScanRequest();
         CHECK(sta.OutboundCount() == 0);
+    }
+
+    // ---- disabled: ldn:u answers right away and leaves the network and sockets alone ----
+    {
+        VirtualNetwork net;
+        CHECK(!net.Enabled());
+        GuestClient guest(net, false);
+        CHECK(guest.Simple(400).IsSuccess());
+        CHECK(guest.GetState() == 1 && net.LdnState() == State::None);
+        CHECK(guest.Simple(300).IsSuccess());
+        ParsedIpcResponse r{};
+        CHECK(guest.Send(IpcRequestBuilder().SetCommand(102), r));
+        i16 found = -1;
+        CHECK(r.result.IsSuccess() && r.ReadOut(0, found) && found == 0);
+        CHECK(guest.Simple(301).IsSuccess() && guest.Simple(200).IsSuccess() && guest.Simple(202).IsSuccess());
+        CHECK(net.LdnState() == State::None);
+        CHECK(guest.SendOn(guest.bsd, IpcRequestBuilder().SetCommand(2).Push<u32>(2).Push<u32>(2).Push<u32>(17), r));
+        i32 fd = 0;
+        CHECK(r.ReadOut(0, fd) && fd == -1);
     }
 
     // ---- ldn:u over IPC: a host and a station kernel, Scan and Connect park the caller ----

@@ -1622,6 +1622,10 @@ alignas(16) std::array<wasmnx::u8, kNetFrameBufferSize> g_net_out{};
 alignas(16) std::array<wasmnx::u8, kNetFrameBufferSize> g_net_in{};
 }  // namespace
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_set_enabled(int enabled) {
+    wasmnx::runtime::ldn::DefaultNetwork().SetEnabled(enabled != 0);
+}
+
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_configure(uint32_t local_ip, uint32_t netmask, int online) {
     wasmnx::runtime::ldn::DefaultNetwork().Configure(local_ip, netmask, online != 0);
 }

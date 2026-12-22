@@ -45,6 +45,14 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
   const [session, setSession] = useState<LdnSession | null>(null);
   const [snap, setSnap] = useState<LdnBridgeSnapshot | null>(null);
   const kind = initial.current.kind;
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const join = useCallback(
     async (raw: string) => {
@@ -57,6 +65,10 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
       setError(null);
       try {
         const next = await LdnSession.join({ room, kind, source: host });
+        if (!mounted.current) {
+          next.leave();
+          return;
+        }
         setSession(next);
         setCode(room);
       } catch (err) {
@@ -83,6 +95,7 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
     return () => {
       unsubscribe();
       window.removeEventListener('pagehide', onUnload);
+      session.leave();
     };
   }, [session]);
 

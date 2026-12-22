@@ -105,6 +105,10 @@ public:
     // online: the page is in a room and forwards frames. While offline, outbound frames are dropped.
     void Configure(u32 local_ip, u32 netmask, bool online);
     bool Online() const;
+    // Feature switch, set by the page before a title starts. While disabled, ldn:* sessions get
+    // the inert services and never touch this network.
+    void SetEnabled(bool enabled);
+    bool Enabled() const;
     u32 LocalIp() const;
     u32 Netmask() const;
     std::size_t OutboundCount() const;
@@ -208,6 +212,7 @@ private:
     u32 local_ip_ = kDefaultLocalIp;
     u32 netmask_ = kDefaultNetmask;
     bool online_ = false;
+    bool enabled_ = false;
     std::deque<std::vector<u8>> outbound_;
     std::size_t outbound_bytes_ = 0;
 

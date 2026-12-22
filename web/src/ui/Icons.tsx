@@ -348,6 +348,20 @@ export function IconImport(props: IconProps) {
   );
 }
 
+export function IconFlask(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path
+        d="M9.5 4v5.5L4.8 18a1.7 1.7 0 0 0 1.5 2.5h11.4a1.7 1.7 0 0 0 1.5-2.5L14.5 9.5V4"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linejoin="round"
+      />
+      <path d="M8 4h8M7.5 15h9" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
 export function IconInfo(props: IconProps) {
   return (
     <Svg {...props}>

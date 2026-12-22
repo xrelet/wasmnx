@@ -3783,6 +3783,16 @@ html.is-playing .error-toast {
   cursor: pointer;
 }
 
+.about-version {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: text;
+  touch-action: manipulation;
+}
+
 .sys-toggle-row input[type="checkbox"] {
   width: 18px;
   height: 18px;

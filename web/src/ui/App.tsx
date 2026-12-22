@@ -18,6 +18,7 @@ import { ViewportStage } from './ViewportStage';
 import { WebAppletModal } from './WebAppletModal';
 import { useEmulatorFiles } from './useEmulatorFiles';
 import { useEmulatorHost } from './useEmulatorHost';
+import { useFeatureFlags } from './useFeatureFlags';
 import { useGpuBackend } from './useGpuBackend';
 import { useStorageAndPwa } from './useStorageAndPwa';
 import { useViewportControls } from './useViewportControls';
@@ -56,6 +57,7 @@ export function App() {
     takeoverTabLock,
   } = useEmulatorHost(drawerOpen);
 
+  const flags = useFeatureFlags();
   const gpu = useGpuBackend(host, canvasRef);
   const files = useEmulatorFiles(host);
   const storagePwa = useStorageAndPwa(
@@ -435,7 +437,7 @@ export function App() {
         onTakeover={takeoverTabLock}
       />
 
-      <LdnRoomPanel host={host} />
+      {flags.enabled.localPlay && <LdnRoomPanel host={host} />}
     </div>
   );
 }

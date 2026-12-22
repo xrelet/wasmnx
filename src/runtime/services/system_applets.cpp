@@ -1,6 +1,7 @@
 #include "runtime/services/services.hpp"
 #include "runtime/services/icon_resize.hpp"
 #include "runtime/ldn/ldn_service.hpp"
+#include "runtime/ldn/virtual_network.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2256,6 +2257,134 @@ private:
     const char* name_;
 };
 
+// Inert ldn services, used while local play is disabled (see VirtualNetwork::Enabled).
+class LdnMonitorService final : public IService {
+public:
+    LdnMonitorService() : state_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return "IMonitorService"; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetState -> u32 (0 = None)
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 1: {  // GetNetworkInfo -> OutPointer(0x480)
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x480)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                return svc_result::kSuccess;
+            }
+            case 2:  // GetIpv4Address -> (u32 ip, u32 mask)
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 3:  // GetDisconnectReason -> u32
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 4:  // GetSecurityParameter -> 0x20B
+            case 5:  // GetNetworkConfig -> 0x20B
+                ctx.resp.PushZero(0x20);
+                return svc_result::kSuccess;
+            case 100:  // InitializeMonitor
+            case 101:  // FinalizeMonitor
+                return svc_result::kSuccess;
+            case 102:  // AttachStateChangeEvent
+                return ctx.PushCopyHandle(state_event_.readable);
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    KEventPair state_event_;
+};
+
+class LdnLocalCommunicationService final : public IService {
+public:
+    explicit LdnLocalCommunicationService(const char* name)
+        : name_(name), state_event_(KEventPair::Create(false)) {}
+    const char* Name() const override { return name_; }
+
+    Result HandleCommand(IpcContext& ctx) override {
+        switch (ctx.req.command_id) {
+            case 0:  // GetState -> u32
+                ctx.resp.Push<u32>(state_);
+                return svc_result::kSuccess;
+            case 1:    // GetNetworkInfo -> OutPointer(0x480)
+            case 101: {  // GetNetworkInfoLatestUpdate
+                if (u64 cap = ctx.OutAutoBufferSize(0); cap > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap, 0x480)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 0);
+                }
+                if (u64 cap1 = ctx.OutAutoBufferSize(1); cap1 > 0) {
+                    std::vector<u8> zeros(static_cast<std::size_t>(std::min<u64>(cap1, 0x100)), 0);
+                    ctx.WriteOutAutoBuffer(zeros.data(), zeros.size(), 1);
+                }
+                return svc_result::kSuccess;
+            }
+            case 2:  // GetIpv4Address -> (u32 ip, u32 mask)
+                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 3:  // GetDisconnectReason -> u32
+                ctx.resp.Push<u32>(0);
+                return svc_result::kSuccess;
+            case 4:  // GetSecurityParameter -> 0x20B
+            case 5:  // GetNetworkConfig -> 0x20B
+                ctx.resp.PushZero(0x20);
+                return svc_result::kSuccess;
+            case 100:  // AttachStateChangeEvent -> CopyHandle
+                return ctx.PushCopyHandle(state_event_.readable);
+            case 102:  // Scan -> i16 count = 0 (0 networks)
+            case 103:  // ScanPrivate -> i16 count = 0
+                ctx.resp.Push<i16>(0);
+                ctx.resp.PushZero(2);
+                return svc_result::kSuccess;
+            case 200:  // OpenAccessPoint
+                state_ = 2u;
+                return svc_result::kSuccess;
+            case 201:  // CloseAccessPoint
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 202:  // CreateNetwork
+            case 203:  // CreateNetworkPrivate
+                state_ = 3u;
+                return svc_result::kSuccess;
+            case 204:  // DestroyNetwork
+                state_ = 2u;
+                return svc_result::kSuccess;
+            case 300:  // OpenStation
+                state_ = 4u;
+                return svc_result::kSuccess;
+            case 301:  // CloseStation
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 304:  // Disconnect
+                state_ = 4u;
+                return svc_result::kSuccess;
+            case 400:  // Initialize
+            case 402:  // InitializeSystem2
+                state_ = 1u;
+                return svc_result::kSuccess;
+            case 401:  // Finalize
+                state_ = 0u;
+                return svc_result::kSuccess;
+            case 403:  // SetProtocol (FW 18+/20+ splay)
+                protocol_ = ctx.req.ReadArgOr<u32>(0, 0);
+                return svc_result::kSuccess;
+            default:
+                return svc_result::kSuccess;
+        }
+    }
+
+private:
+    const char* name_;
+    KEventPair state_event_;
+    u32 state_ = 0;
+    u32 protocol_ = 0;
+};
+
 class LdnCreatorService final : public IService {
 public:
     explicit LdnCreatorService(const char* name) : name_(name) {}
@@ -2265,13 +2394,15 @@ public:
         switch (ctx.req.command_id) {
             case 0: {  // CreateMonitorService / CreateUserLocalCommunicationService / CreateSystemLocalCommunicationService
                 const std::string_view sv(name_);
-                if (sv == "ldn:u") {
-                    return ctx.PushInterface(ldn::CreateLocalCommunicationService("IUserLocalCommunicationService"));
+                const bool enabled = ldn::NetworkFor(ctx.kernel).Enabled();
+                if (sv == "ldn:u" || sv == "ldn:s") {
+                    const char* iface = sv == "ldn:u" ? "IUserLocalCommunicationService"
+                                                      : "ISystemLocalCommunicationService";
+                    return ctx.PushInterface(enabled ? ldn::CreateLocalCommunicationService(iface)
+                                                     : std::make_shared<LdnLocalCommunicationService>(iface));
                 }
-                if (sv == "ldn:s") {
-                    return ctx.PushInterface(ldn::CreateLocalCommunicationService("ISystemLocalCommunicationService"));
-                }
-                return ctx.PushInterface(ldn::CreateMonitorService());
+                return ctx.PushInterface(enabled ? ldn::CreateMonitorService()
+                                                 : std::make_shared<LdnMonitorService>());
             }
             case 1:  // CreateClientProcessMonitor (18.0.0+)
                 return ctx.PushInterface(std::make_shared<StubSubService>("IClientProcessMonitor"));

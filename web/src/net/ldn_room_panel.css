@@ -166,3 +166,15 @@
   background: var(--status-err-bg);
   color: var(--status-err);
 }
+
+/* The status bar wraps to two lines on phones. */
+@media (max-width: 640px) {
+  .ldn-room {
+    bottom: 80px;
+  }
+}
+
+/* The room stays joined in play mode; only its controls step aside. */
+html.is-playing .ldn-room {
+  display: none;
+}
