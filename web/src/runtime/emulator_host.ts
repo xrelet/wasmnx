@@ -1468,10 +1468,11 @@ export class EmulatorHost {
         this.#saveSummaries = await this.#saveStore.listSummaries();
 
         if (typeof window !== 'undefined' && !this.#pageHideHandler) {
-          this.#pageHideHandler = () => {
-            this.#flushAllSavesNow();
-          };
+          this.#pageHideHandler = () => this.#releasePage();
           window.addEventListener('pagehide', this.#pageHideHandler);
+          window.addEventListener('pageshow', (event) => {
+            if (event.persisted) window.location.reload();
+          });
         }
         if (typeof document !== 'undefined' && !this.#visibilityHandler) {
           this.#visibilityHandler = () => {
@@ -8173,7 +8174,7 @@ export class EmulatorHost {
       this.#appendLog(
         'SYS',
         'error',
-        `System Fatal Error ${codeText} (${rawHex}) in ${slot.name} [Program ${programId}]${this.#fatalError.pc ? ` at PC=${this.#fatalError.pc}` : ''}.`,
+        `System Fatal Error ${codeText} (${rawHex}) in ${slot.name} [Program ${programId}]${this.#fatalError.pc ? ` at PC=${this.#fatalError.pc}` : ''}. Backtrace: ${this.#fatalError.backtrace.join(' ') || 'none'}`,
       );
       this.#cleanupAfterCrash({ preserveError: false, preserveFatal: true });
       this.#emitTelemetry();
@@ -8962,6 +8963,17 @@ export class EmulatorHost {
     for (const listener of this.#telemetryListeners) {
       listener(snapshot, periodic);
     }
+  }
+
+  /**
+   * Frees guest memory, workers and GPU resources when the page goes away. The browser can keep an
+   * unloaded document for long, and after a few reloads the leftovers made it collect garbage nonstop.
+   */
+  #releasePage(): void {
+    this.#flushAllSavesNow();
+    const slots = [...this.#slots.values()];
+    this.destroy();
+    for (const slot of slots) this.#finalizeSlotDisposal(slot);
   }
 
   destroy(): void {
