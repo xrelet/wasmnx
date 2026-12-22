@@ -251,7 +251,6 @@ export function App() {
             onOpenCompatGate={gpu.openCompatGate}
             onToggleOperationMode={handleToggleOperationMode}
             onOpenSection={openSection}
-            onCancelBoot={() => host.abortBoot()}
           />
         </main>
 
