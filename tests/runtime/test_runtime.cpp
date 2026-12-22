@@ -4700,6 +4700,7 @@ struct GuestClient {
     std::shared_ptr<KThread> thread;
     abi::CpuContext* ctx = nullptr;
     Handle iface = kInvalidHandle;
+    Handle bsd = kInvalidHandle;
     VAddr scratch = 0;
 
     explicit GuestClient(VirtualNetwork& net) {
@@ -4718,6 +4719,7 @@ struct GuestClient {
         CHECK(ctx->x[0] == 0);
         scratch = abi::kHeapRegionBase + 0x10000;
         Handle sm = ConnectSm(*kernel, ctx);
+        bsd = GetService(*kernel, ctx, sm, "bsd:u");
         Handle creator = GetService(*kernel, ctx, sm, "ldn:u");
         ParsedIpcResponse resp{};
         CHECK(SendIpc(*kernel, ctx, creator, IpcRequestBuilder().SetCommand(0), resp));
@@ -4727,11 +4729,12 @@ struct GuestClient {
     ~GuestClient() { AttachNetwork(*kernel, nullptr); }
 
     // Returns false when the request parked the thread.
-    bool Send(const IpcRequestBuilder& b, ParsedIpcResponse& out) {
+    bool Send(const IpcRequestBuilder& b, ParsedIpcResponse& out) { return SendOn(iface, b, out); }
+    bool SendOn(Handle session, const IpcRequestBuilder& b, ParsedIpcResponse& out) {
         u8 msg[0x100]{};
         CHECK(b.Build(msg, sizeof(msg)));
         CHECK(mem->WriteBytes(ctx->tpidrro_el0, msg, sizeof(msg)));
-        ctx->x[0] = iface;
+        ctx->x[0] = session;
         ctx->halt_reason = 0;
         kernel->DispatchSvc(ctx, 0x21);
         if (thread->State() == ThreadState::Waiting) return false;
@@ -5017,6 +5020,149 @@ void TestLdnVirtualNetwork() {
         CHECK(sta.Resume(r));
         CHECK(r.result == ldn_result::kConnectNotFound);
         CHECK(sta.GetState() == 4);
+    }
+    // ---- bsd:u virtual UDP sockets, blocking recv and poll through the deferral ----
+    {
+        VirtualNetwork net_a, net_b;
+        GuestClient a(net_a);
+        GuestClient b(net_b);
+        const std::vector<VirtualNetwork*> both{&net_a, &net_b};
+        auto pair = [](const ParsedIpcResponse& r) {
+            i32 ret = 0, err = 0;
+            CHECK(r.ReadOut(0, ret) && r.ReadOut(4, err));
+            return std::pair<i32, i32>{ret, err};
+        };
+        auto sockaddr = [](u32 ip, u16 port) {
+            std::array<u8, 16> s{};
+            s[0] = 16;
+            s[1] = 2;
+            s[2] = static_cast<u8>(port >> 8);
+            s[3] = static_cast<u8>(port);
+            s[4] = static_cast<u8>(ip >> 24);
+            s[5] = static_cast<u8>(ip >> 16);
+            s[6] = static_cast<u8>(ip >> 8);
+            s[7] = static_cast<u8>(ip);
+            return s;
+        };
+        ParsedIpcResponse r{};
+        // offline and no ldn network: sockets stay unreachable
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(2).Push<u32>(2).Push<u32>(2).Push<u32>(17), r));
+        CHECK(pair(r).first == -1 && pair(r).second == 51);
+
+        net_a.Configure(kHostIp, kDefaultNetmask, true);
+        net_b.Configure(kStaIp, kDefaultNetmask, true);
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(2).Push<u32>(2).Push<u32>(2).Push<u32>(17), r));
+        const i32 fa = pair(r).first;
+        CHECK(fa >= 3 && pair(r).second == 0);
+        CHECK(b.SendOn(b.bsd, IpcRequestBuilder().SetCommand(2).Push<u32>(2).Push<u32>(2).Push<u32>(17), r));
+        const i32 fb = pair(r).first;
+        CHECK(fb >= 3);
+
+        auto bind_any = sockaddr(0, 7000);
+        CHECK(a.mem->WriteBytes(a.scratch, bind_any.data(), 16));
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(13).Push<i32>(fa).AddSendBuffer(a.scratch, 16), r));
+        CHECK(pair(r).first == 0);
+        CHECK(b.mem->WriteBytes(b.scratch, bind_any.data(), 16));
+        CHECK(b.SendOn(b.bsd, IpcRequestBuilder().SetCommand(13).Push<i32>(fb).AddSendBuffer(b.scratch, 16), r));
+        CHECK(pair(r).first == 0);
+
+        // GetSockName reports the virtual address
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(16).Push<i32>(fa).AddRecvBuffer(a.scratch + 0x100, 16), r));
+        u8 name[16]{};
+        CHECK(a.mem->ReadBytes(a.scratch + 0x100, name, 16));
+        CHECK(name[1] == 2 && name[2] == 0x1B && name[3] == 0x58 && name[4] == 10 && name[5] == 114 && name[7] == 1);
+
+        // blocking RecvFrom on b parks until a's datagram arrives
+        auto recv_from = IpcRequestBuilder()
+                             .SetCommand(9)
+                             .Push<i32>(fb)
+                             .Push<u32>(0)
+                             .AddRecvBuffer(b.scratch + 0x200, 0x100)
+                             .AddRecvBuffer(b.scratch + 0x400, 16);
+        CHECK(!b.SendOn(b.bsd, recv_from, r));
+        CHECK(!b.Resume(r));
+        const char msg[] = "lap 1";
+        auto to_b = sockaddr(kStaIp, 7000);
+        CHECK(a.mem->WriteBytes(a.scratch + 0x20, msg, sizeof(msg)));
+        CHECK(a.mem->WriteBytes(a.scratch + 0x40, to_b.data(), 16));
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder()
+                                  .SetCommand(11)
+                                  .Push<i32>(fa)
+                                  .Push<u32>(0)
+                                  .AddSendBuffer(a.scratch + 0x20, sizeof(msg))
+                                  .AddSendBuffer(a.scratch + 0x40, 16),
+                              r));
+        CHECK(pair(r).first == static_cast<i32>(sizeof(msg)));
+        Pump(both);
+        CHECK(b.Resume(r));
+        CHECK(pair(r).first == static_cast<i32>(sizeof(msg)) && pair(r).second == 0);
+        char got[sizeof(msg)]{};
+        CHECK(b.mem->ReadBytes(b.scratch + 0x200, got, sizeof(got)));
+        CHECK(std::memcmp(got, msg, sizeof(msg)) == 0);
+        u8 from[16]{};
+        CHECK(b.mem->ReadBytes(b.scratch + 0x400, from, 16));
+        CHECK(from[4] == 10 && from[5] == 114 && from[7] == 1 && from[2] == 0x1B && from[3] == 0x58);
+
+        // non-blocking recv reports EAGAIN (Linux errno numbering)
+        CHECK(b.SendOn(b.bsd, IpcRequestBuilder().SetCommand(20).Push<i32>(fb).Push<i32>(4).Push<i32>(0x800), r));
+        CHECK(pair(r).first == 0);
+        CHECK(b.SendOn(b.bsd, IpcRequestBuilder().SetCommand(20).Push<i32>(fb).Push<i32>(3).Push<i32>(0), r));
+        CHECK(pair(r).first == 0x800);
+        CHECK(b.SendOn(b.bsd, recv_from, r));
+        CHECK(pair(r).first == -1 && pair(r).second == bsd_errno::kAgain);
+
+        // Poll with a timeout parks, then wakes when data lands; an empty poll times out
+        const i32 pfd[2] = {fb, 0x0001};
+        CHECK(b.mem->WriteBytes(b.scratch + 0x600, pfd, 8));
+        auto poll = IpcRequestBuilder()
+                        .SetCommand(6)
+                        .Push<u32>(1)
+                        .Push<i32>(1000)
+                        .AddSendBuffer(b.scratch + 0x600, 8)
+                        .AddRecvBuffer(b.scratch + 0x700, 8);
+        CHECK(!b.SendOn(b.bsd, poll, r));
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder()
+                                  .SetCommand(11)
+                                  .Push<i32>(fa)
+                                  .Push<u32>(0)
+                                  .AddSendBuffer(a.scratch + 0x20, sizeof(msg))
+                                  .AddSendBuffer(a.scratch + 0x40, 16),
+                              r));
+        Pump(both);
+        CHECK(b.Resume(r));
+        CHECK(pair(r).first == 1);
+        i32 pout[2]{};
+        CHECK(b.mem->ReadBytes(b.scratch + 0x700, pout, 8));
+        CHECK(((pout[1] >> 16) & 0x1) == 1);
+        CHECK(b.SendOn(b.bsd, recv_from, r));  // drain
+        CHECK(pair(r).first == static_cast<i32>(sizeof(msg)));
+        auto short_poll = IpcRequestBuilder()
+                              .SetCommand(6)
+                              .Push<u32>(1)
+                              .Push<i32>(20)
+                              .AddSendBuffer(b.scratch + 0x600, 8)
+                              .AddRecvBuffer(b.scratch + 0x700, 8);
+        CHECK(!b.SendOn(b.bsd, short_poll, r));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        CHECK(b.Resume(r));
+        CHECK(pair(r).first == 0);
+
+        // sends outside the LDN subnet stay unreachable
+        auto outside = sockaddr(0x08080808u, 53);
+        CHECK(a.mem->WriteBytes(a.scratch + 0x40, outside.data(), 16));
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder()
+                                  .SetCommand(11)
+                                  .Push<i32>(fa)
+                                  .Push<u32>(0)
+                                  .AddSendBuffer(a.scratch + 0x20, sizeof(msg))
+                                  .AddSendBuffer(a.scratch + 0x40, 16),
+                              r));
+        CHECK(pair(r).first == -1 && pair(r).second == bsd_errno::kNetUnreach);
+
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(26).Push<i32>(fa), r));
+        CHECK(pair(r).first == 0);
+        CHECK(a.SendOn(a.bsd, IpcRequestBuilder().SetCommand(16).Push<i32>(fa).AddRecvBuffer(a.scratch + 0x100, 16), r));
+        CHECK(pair(r).first == -1 && pair(r).second == bsd_errno::kBadf);
     }
     std::printf("  PASS\n");
 }
