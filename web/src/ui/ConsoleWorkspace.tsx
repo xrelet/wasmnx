@@ -51,6 +51,8 @@ import {
 } from './Icons';
 import { useFeatureFlags } from './useFeatureFlags';
 
+const COMMUNITY_URL = 'https://fluxer.gg/SXQp5Yzz';
+
 export function isTestedFirmwareVersion(
   displayVersion: string | null | undefined,
   displayTitle: string | null | undefined,
@@ -569,6 +571,15 @@ export function ConsoleWorkspace({
               >
                 GitHub
               </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href={COMMUNITY_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="sidebar-link"
+              >
+                Community
+              </a>
             </div>
             <div
               class="sidebar-build mono-val"
@@ -884,6 +895,15 @@ export function ConsoleWorkspace({
                   class="sidebar-link"
                 >
                   GitHub
+                </a>
+                <span aria-hidden="true">·</span>
+                <a
+                  href={COMMUNITY_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="sidebar-link"
+                >
+                  Community
                 </a>
                 <span class="mobile-build mono-val" title={BUILD_VERSION_TITLE}>
                   {BUILD_VERSION_LABEL}
@@ -1962,6 +1982,20 @@ export function ConsoleWorkspace({
                     <div class="about-link-copy">
                       <span class="about-link-title">GitHub</span>
                       <span class="about-link-url mono-val">https://github.com/xrelet/wasmnx</span>
+                    </div>
+                    <IconExternalLink size={16} />
+                  </a>
+
+                  <a
+                    href={COMMUNITY_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="about-link-row"
+                    id="link-about-community"
+                  >
+                    <div class="about-link-copy">
+                      <span class="about-link-title">Community on Fluxer</span>
+                      <span class="about-link-url mono-val">{COMMUNITY_URL}</span>
                     </div>
                     <IconExternalLink size={16} />
                   </a>

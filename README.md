@@ -6,7 +6,7 @@
 
 An experimental, high-performance Nintendo Switch emulator for the web platform.
 
-[wasmnx.pages.dev](https://wasmnx.pages.dev)
+[wasmnx.pages.dev](https://wasmnx.pages.dev) · [Community on Fluxer](https://fluxer.gg/SXQp5Yzz)
 
 ## Requirements
 
