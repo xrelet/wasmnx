@@ -21,6 +21,7 @@
 namespace {
 
 std::unique_ptr<wasmnx::emulator::WasmNxEmulator> g_emu;
+wasmnx::runtime::HostPadStates g_pad_states{};
 wasmnx::emulator::TrampolineModule g_trampolines;
 std::string g_trampolines_json;
 std::array<std::vector<wasmnx::u8>, 2> g_last_gpu_streams;
@@ -1476,6 +1477,15 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_pad_input(uint64_t buttons, int32_t lx,
     pad.rstick_y = ry;
     g_emu->Services().SetPadInput(0, pad);  // Player 1 Pro Controller
     g_emu->Services().SetPadInput(8, pad);  // Handheld
+}
+
+// The page writes controller state here in place. The address is fixed for the module's lifetime.
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_pad_states_ptr() {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_pad_states.data()));
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_publish_pads() {
+    if (g_emu) g_emu->Services().PublishPadStates(g_pad_states);
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_touch_input(uint32_t active, uint32_t x, uint32_t y) {

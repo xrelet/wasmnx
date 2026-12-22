@@ -66,6 +66,22 @@ struct HidPadInput {
     i32 rstick_y = 0;
 };
 
+// Input state of one player, written by the page and read by PublishPadStates.
+// web/src/input/pad_state.ts mirrors this layout.
+struct HostPadState {
+    u32 buttons = 0;   // HidNpadButton bits 0-15 and 24-27
+    i32 lstick_x = 0;  // [-32767..32767]
+    i32 lstick_y = 0;
+    i32 rstick_x = 0;
+    i32 rstick_y = 0;
+    u32 flags = 0;     // bit 0 = connected, bit 1 = HOME held
+    u32 reserved[2]{};
+};
+static_assert(sizeof(HostPadState) == 0x20);
+
+inline constexpr std::size_t kHostPadPlayers = 8;
+using HostPadStates = std::array<HostPadState, kHostPadPlayers>;
+
 // In-memory virtual filesystem (used for SaveData and SD card)
 struct VirtualFileSystem {
     std::mutex mutex;
@@ -723,6 +739,7 @@ public:
     // HID SharedMemory & live input updates
     std::shared_ptr<KSharedMemory> HidSharedMemory() const { return hid_shmem_; }
     void SetPadInput(u32 controller_index, const HidPadInput& input);
+    void PublishPadStates(const HostPadStates& states);
     void SetTouchInput(bool active, u32 x, u32 y);
     void SyncHidConnectionForOperationMode();
     bool IsNpadConnected(u32 npad_index) const;

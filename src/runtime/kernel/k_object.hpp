@@ -131,6 +131,14 @@ public:
         return true;
     }
 
+    // One aligned 64-bit store, for fields guest threads read while the host updates them.
+    bool StoreHost64(u64 offset, u64 value, std::memory_order order) {
+        if (!mem_ || (offset & 7) != 0 || offset + sizeof(u64) > Size()) return false;
+        u8* page = mem_->RamData() + phys_pages_[static_cast<std::size_t>(offset >> abi::kPageShift)];
+        std::atomic_ref<u64>(*reinterpret_cast<u64*>(page + (offset & abi::kPageMask))).store(value, order);
+        return true;
+    }
+
     bool ReadHost(u64 offset, void* dst, u64 size) const {
         if (!mem_ || offset + size > Size()) return false;
         u8* out = static_cast<u8*>(dst);
