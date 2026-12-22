@@ -1,6 +1,6 @@
 # Third-Party Notices and Credits
 
-WasmNX as a combined distribution is licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`; see `LICENSE`). Individual vendored components retain their original upstream licenses as noted below.
+WasmNX as a combined distribution is licensed under the GNU General Public License v2.0 or later (`GPL-2.0-or-later`; see `LICENSE`). Individual vendored components retain their original upstream licenses as noted below.
 
 ## Vendored Components
 

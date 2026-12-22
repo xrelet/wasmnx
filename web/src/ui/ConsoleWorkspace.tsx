@@ -2079,7 +2079,7 @@ export function ConsoleWorkspace({
                   </div>
                   <div class="sys-field-row">
                     <span class="sys-field-label">License</span>
-                    <span class="mono-val">GPL-3.0-or-later</span>
+                    <span class="mono-val">GPL-2.0-or-later</span>
                   </div>
                 </div>
               </div>

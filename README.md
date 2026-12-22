@@ -40,4 +40,4 @@ docker compose up -d --build
 
 ## License
 
-Licensed under `GPL-3.0-or-later`. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for vendored component licenses and credits.
+Licensed under `GPL-2.0-or-later`. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for vendored component licenses and credits.
