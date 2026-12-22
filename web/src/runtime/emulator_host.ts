@@ -602,6 +602,8 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_dynamic_module_raw_size?(): number;
   _wasmnx_emu_pop_unloaded_dynamic_module?(): bigint;
   _wasmnx_emu_drain_gpu_cmds(): number;
+  /** 0 while a guest core holds the lock that draining needs. */
+  _wasmnx_emu_gpu_drain_ready?(): number;
   _wasmnx_emu_last_gpu_bank?(): number;
   _wasmnx_emu_gpu_cmds_ptr(): bigint;
   _wasmnx_emu_gpu_cmds_ptr_bank?(bank: number): bigint;
@@ -738,6 +740,10 @@ interface GuestProcessSlot {
   saveInFlight: boolean;
   overlayVisible: boolean;
   overlayWatchingHome: boolean;
+  /** Until then a hidden overlay is stepped as eagerly as a visible one. */
+  eagerUntilMs: number;
+  /** Frame ticks in a row that left the GPU commands undrained. */
+  deferredGpuDrains: number;
   videoBridge: NvdecWebCodecsBridge;
 }
 
@@ -1674,7 +1680,7 @@ export class EmulatorHost {
         this.#gpu?.setOverlaySlot('overlay', true);
       }
       ov.emu._wasmnx_emu_push_ovln_message?.(isLongPress ? 2001 : 2000);
-      this.#scheduleSlotPump(ov);
+      this.#pumpOverlay(ov);
     }
   }
 
@@ -1819,7 +1825,7 @@ export class EmulatorHost {
     }
     ov.emu._wasmnx_emu_set_application_running?.(appId, 1);
     ov.emu._wasmnx_emu_push_applet_message?.(55); // AppletMessage::ShowApplicationLogo
-    this.#scheduleSlotPump(ov);
+    this.#pumpOverlay(ov);
     this.#appendLog(
       'SYS',
       'info',
@@ -1844,7 +1850,7 @@ export class EmulatorHost {
         ov.emu._wasmnx_emu_set_application_running?.(0n, 0);
       }
       ov.emu._wasmnx_emu_push_applet_message?.(force ? 57 : 56); // ForceHideApplicationLogo / HideApplicationLogo
-      this.#scheduleSlotPump(ov);
+      this.#pumpOverlay(ov);
     }
     if (force) {
       this.#clearOverlayLogoState();
@@ -5557,7 +5563,7 @@ export class EmulatorHost {
       const ov = this.#slots.get('overlay');
       if (ov && !ov.stopRequested) {
         ov.emu._wasmnx_emu_push_applet_message?.(20);  // DetectShortPressingHomeButton
-        this.#scheduleSlotPump(ov);
+        this.#pumpOverlay(ov);
         return;
       }
     }
@@ -5678,7 +5684,7 @@ export class EmulatorHost {
       } else {
         ov.emu._wasmnx_emu_push_applet_message?.(21);  // DetectLongPressingHomeButton
       }
-      this.#scheduleSlotPump(ov);
+      this.#pumpOverlay(ov);
       return;
     }
     if (this.#firmwareZipBytes && this.#prodKeysText && !this.#overlayBooting) {
@@ -5884,7 +5890,7 @@ export class EmulatorHost {
           this.#scheduleTimeout(() => {
             if (this.#slots.get('overlay') === ov && !ov.stopRequested) {
               ov.emu._wasmnx_emu_push_applet_message?.(21);  // DetectLongPressingHomeButton
-              this.#scheduleSlotPump(ov);
+              this.#pumpOverlay(ov);
             }
           }, 250);
         }
@@ -6117,6 +6123,8 @@ export class EmulatorHost {
       saveInFlight: false,
       overlayVisible: slotId !== 'overlay',
       overlayWatchingHome: false,
+      eagerUntilMs: performance.now() + 5000,
+      deferredGpuDrains: 0,
       videoBridge: new NvdecWebCodecsBridge((level, msg) => {
         this.#appendLog('GPU', level, `[nvdec] ${msg}`);
       }),
@@ -7761,6 +7769,12 @@ export class EmulatorHost {
     }
   }
 
+  /** Use after handing the overlay something to react to. */
+  #pumpOverlay(ov: GuestProcessSlot): void {
+    ov.eagerUntilMs = performance.now() + 1000;
+    this.#scheduleSlotPump(ov);
+  }
+
   #pumpSlotScheduler(slot: GuestProcessSlot): void {
     slot.pumpScheduled = false;
     if (this.#slots.get(slot.id) !== slot || !this.#isSlotRunnable(slot) || this.#paused) {
@@ -7783,7 +7797,7 @@ export class EmulatorHost {
     emu._wasmnx_emu_poll_scheduler(0);
     const dv = new DataView(emu.wasmMemory.buffer);
     let wokeAny = false;
-    for (const [tIdx, resolve] of Array.from(slot.parkedResolvers.entries())) {
+    for (const [tIdx, resolve] of slot.parkedResolvers) {
       if (emu._wasmnx_emu_thread_state(tIdx) === 1) {
         slot.parkedResolvers.delete(tIdx);
         const tCtx = emu._wasmnx_emu_thread_ctx_ptr(tIdx);
@@ -7802,6 +7816,12 @@ export class EmulatorHost {
         }
       }
       if (!anyActive) {
+        // The overlay stays resident while a game runs and its threads only sleep and poll.
+        // Expiring those waits back to back kept the main thread spinning, and the vsync tick
+        // steps the overlay once per frame anyway.
+        if (slot.isOverlay && !this.#overlayComposited && performance.now() >= slot.eagerUntilMs) {
+          return;
+        }
         this.#scheduleTimeout(() => {
           if (
             this.#slots.get(slot.id) !== slot ||
@@ -8060,7 +8080,8 @@ export class EmulatorHost {
     }
   }
 
-  #drainSlotOutputs(slot: GuestProcessSlot): void {
+  /** `mayDefer` lets a frame tick leave the GPU commands for later while a guest core writes them. */
+  #drainSlotOutputs(slot: GuestProcessSlot, mayDefer = false): void {
     const emu = slot.emu;
     if (this.#checkSlotFatalError(slot)) {
       return;
@@ -8098,6 +8119,18 @@ export class EmulatorHost {
       this.#emitTelemetry();
     }
 
+    this.#drainSlotGpu(slot, mayDefer);
+    this.#drainSlotLogs(slot);
+  }
+
+  #drainSlotGpu(slot: GuestProcessSlot, mayDefer: boolean): void {
+    const emu = slot.emu;
+    // The main thread can only wait for a lock by spinning, so a tick skips a few turns first.
+    if (mayDefer && slot.deferredGpuDrains < 3 && emu._wasmnx_emu_gpu_drain_ready?.() === 0) {
+      slot.deferredGpuDrains += 1;
+      return;
+    }
+    slot.deferredGpuDrains = 0;
     const gpuBytes = emu._wasmnx_emu_drain_gpu_cmds();
     const gpuBank = emu._wasmnx_emu_last_gpu_bank?.() ?? 0;
     try {
@@ -8132,7 +8165,10 @@ export class EmulatorHost {
     } finally {
       emu._wasmnx_emu_gpu_drain_complete?.(gpuBank);
     }
+  }
 
+  #drainSlotLogs(slot: GuestProcessSlot): void {
+    const emu = slot.emu;
     const logCount = emu._wasmnx_emu_log_count();
     while (slot.lastLogCursor < logCount) {
       const line = emu.UTF8ToString(Number(emu._wasmnx_emu_get_log(slot.lastLogCursor))).trim();
@@ -8192,7 +8228,7 @@ export class EmulatorHost {
       slot.activeThreadCount = emu._wasmnx_emu_thread_count();
       slot.multicore.wakeAllCores();
     }
-    this.#drainSlotOutputs(slot);
+    this.#drainSlotOutputs(slot, slot.multicore !== null);
 
     // Sync guest-mutated System Settings back to browser store & other live slots
     if (
@@ -8440,7 +8476,7 @@ export class EmulatorHost {
       const fg = this.#getForegroundSlot();
       if (fg) this.#scheduleSlotPump(fg);
       const ov = this.#slots.get('overlay');
-      if (ov) this.#scheduleSlotPump(ov);
+      if (ov) this.#pumpOverlay(ov);
     }
     this.#appendLog('SYS', 'info', this.#paused ? 'Execution paused.' : 'Execution resumed.');
     this.#emitTelemetry();
