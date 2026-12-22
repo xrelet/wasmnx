@@ -841,6 +841,21 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
         .vector_multiply_widen = true,
     };
 
+    // A call to a noreturn function can be the last instruction of its caller. Following the return
+    // address there would run through the alignment padding and lift the next functions as well.
+    auto only_padding_before_next_function = [&](VAddr va) {
+        constexpr VAddr kMaxAlignment = 64;
+        for (VAddr pc = va; pc < va + kMaxAlignment; pc += 4) {
+            if (pc != fn.vaddr && module_meta.vaddr_to_func.contains(pc)) return true;
+            const auto insn = read_code(pc);
+            const bool is_padding = insn && (*insn == 0xD503201Fu ||               // NOP
+                                             *insn == 0 ||                         // UDF #0
+                                             (*insn & 0xFFE0001Fu) == 0xD4200000u); // BRK
+            if (!is_padding) return false;
+        }
+        return false;
+    };
+
     const VAddr func_limit_va = options.base_vaddr + fn.limit_offset;
     std::deque<VAddr> worklist;
     std::unordered_map<VAddr, std::optional<u32>> pred_cmp_bound;
@@ -904,7 +919,9 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
             enqueue_intra(lb.end_pc, std::nullopt);
         } else if (lb.has_push_rsb) {
             // BL or BLR: continuation is the return address right after the call instruction
-            enqueue_intra(lb.rsb_return_pc, std::nullopt);
+            if (!only_padding_before_next_function(lb.rsb_return_pc)) {
+                enqueue_intra(lb.rsb_return_pc, std::nullopt);
+            }
         } else {
             // Direct branches (B, B.cond, CBZ, CBNZ, TBZ, TBNZ)
             std::vector<VAddr> targets;

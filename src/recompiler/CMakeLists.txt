@@ -52,4 +52,10 @@ else()
     set_target_properties(wasmnx_recomp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
+
+    if(BUILD_TESTING)
+        add_executable(test_cfg ${PROJECT_SOURCE_DIR}/tests/recompiler/test_cfg.cpp)
+        target_link_libraries(test_cfg PRIVATE wasmnx_recompiler)
+        add_test(NAME test_cfg COMMAND test_cfg)
+    endif()
 endif()

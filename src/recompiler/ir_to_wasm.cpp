@@ -781,6 +781,7 @@ private:
         fb_.LocalGet(loc_tmp32_a_);
         fb_.I32Eqz();
         PushIf();
+            EmitSpillHotRegs();  // svcGetThreadContext3 reads the registers of a thread paused here
             fb_.LocalGet(kParamCtx);
             fb_.I32ConstU(interpose::kCooperativeYieldHookId);
             fb_.Call(HostFn(HostImport::Interpose));
@@ -5013,6 +5014,14 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
         fb.LocalGet(loc_fuel);
         fb.I32Eqz();
         fb.If(BlockType::Empty);
+            for (u32 r = 0; r < 4; ++r) {
+                fb.LocalGet(kParamCtx);
+                fb.LocalGet(kParamX0 + r);
+                fb.I64Store(3, abi::kOffX + r * 8, kMemRam);
+            }
+            fb.LocalGet(kParamCtx);
+            fb.LocalGet(kParamSp);
+            fb.I64Store(3, abi::kOffSp, kMemRam);
             fb.LocalGet(kParamCtx);
             fb.I32ConstU(interpose::kCooperativeYieldHookId);
             fb.Call(static_cast<u32>(HostImport::Interpose));

@@ -50,6 +50,7 @@ void PrintUsage(const char* argv0) {
               << "  --mode pagetable|direct   Memory addressing mode (default: pagetable)\n"
               << "  --base <hex>              Guest base virtual address (default: 0x8000000)\n"
               << "  --entry <hex>             Additional module-relative entry offset (repeatable)\n"
+              << "  --shard <i>/<n>           Emit only part i of n, like the web build does for large modules\n"
               << "  --dispatch-base <int>     Emit active elem segment at table slot (-1 = off)\n"
               << "  --interpose-libc          Enable memcpy/memset/memmove/strlen interposition\n"
               << "  --no-interpose-nvn        Disable nvnBootstrapLoader interposition\n"
@@ -118,6 +119,15 @@ int main(int argc, char** argv) {
             opts.base_vaddr = std::strtoull(need_val("--base"), nullptr, 0);
         } else if (arg == "--entry") {
             opts.extra_entry_offsets.push_back(std::strtoull(need_val("--entry"), nullptr, 0));
+        } else if (arg == "--shard") {
+            const std::string spec = need_val("--shard");
+            unsigned index = 0, count = 0;
+            if (std::sscanf(spec.c_str(), "%u/%u", &index, &count) != 2 || index == 0 || index > count) {
+                std::cerr << "Invalid --shard syntax, expected index/count starting at 1/count\n";
+                return 1;
+            }
+            opts.shard_index = index - 1;
+            opts.shard_count = count;
         } else if (arg == "--dispatch-base") {
             opts.dispatch_base_slot = static_cast<i32>(std::strtol(need_val("--dispatch-base"), nullptr, 0));
         } else if (arg == "--interpose-libc") {
