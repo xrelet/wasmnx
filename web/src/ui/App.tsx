@@ -216,6 +216,7 @@ export function App() {
   const workspaceSharedProps = {
     ...sharedHostActions,
     telemetry,
+    hidDriver: host.hidDriver,
     saveNotice: files.saveNotice,
     onOpenFiles: files.openFiles,
     onLaunchHomeMenu: () => void host.bootFirmwareApplet(0x0100000000001000n, 'Home Menu'),
@@ -299,6 +300,7 @@ export function App() {
                     fullscreenSupported={viewport.elementFullscreen}
                     touchCapable={touchCapable && !telemetry.hid.gamepadConnected}
                     touchControlsOn={touchControlsOn}
+                    onOpenControls={() => openSection('controls')}
                     onExit={() => void viewport.exitPlayMode()}
                     onRequestFullscreen={() => void viewport.requestElementFullscreen()}
                     onToggleTouchControls={toggleTouchControls}

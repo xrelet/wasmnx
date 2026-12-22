@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { formatGpuAdapterLabel } from '../gpu/adapter_label';
-import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
+import type { HidDriver } from '../input/hid_driver';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
   COMPAT_META,
@@ -31,6 +31,7 @@ import { isSystemSaveTitleId } from '../runtime/save_store';
 import { getSystemTitleInfo } from '../runtime/system_titles';
 import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
 import { formatByteSize } from './BootOverlay';
+import { ControllerSettings } from './ControllerSettings';
 import {
   HomeMenuCoverArt,
   IconAlertCircle,
@@ -154,6 +155,7 @@ export interface ConsoleWorkspaceProps {
   mode: 'page' | 'modal';
   section: WorkspaceSection;
   telemetry: TelemetrySnapshot;
+  hidDriver: HidDriver;
   saveNotice?: SaveFeedbackNotice | null;
   onSelectSection: (section: WorkspaceSection) => void;
   onClose?: () => void;
@@ -277,6 +279,7 @@ export function ConsoleWorkspace({
   mode,
   section,
   telemetry,
+  hidDriver,
   saveNotice,
   onSelectSection,
   onClose,
@@ -314,7 +317,7 @@ export function ConsoleWorkspace({
   onUpdateSettings,
   onResetSettings,
 }: ConsoleWorkspaceProps) {
-  const { vault, library, saves, settings, gpu, gpuBackend, hid, bootProgress, aotCachedCount } =
+  const { vault, library, saves, settings, gpu, gpuBackend, bootProgress, aotCachedCount } =
     telemetry;
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -359,15 +362,6 @@ export function ConsoleWorkspace({
     return Array.from(set);
   }, [settings.browserDetected.timezone, settings.stored.timezoneMode]);
 
-  const uniqueBindings = useMemo(() => {
-    const seen = new Set<string>();
-    return DEFAULT_KEY_BINDINGS.filter((binding) => {
-      if (seen.has(binding.action)) return false;
-      seen.add(binding.action);
-      return true;
-    });
-  }, []);
-
   const filteredTitles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return library.titles;
@@ -400,7 +394,6 @@ export function ConsoleWorkspace({
   const canLaunchApplets = !lowEndMode && vault.keysPersisted && vault.firmwarePersisted;
   const canRemount = library.hasSavedFolderHandle && !library.mountedFolderName;
   const isMounted = Boolean(library.mountedFolderName);
-  const pressedButtons = formatPressedButtons(hid.buttons);
   const needsSetup = !vault.keysPersisted || !vault.firmwarePersisted;
 
   const { visibleSaves, systemSaveCount } = useMemo(() => {
@@ -1903,50 +1896,7 @@ export function ConsoleWorkspace({
           )}
 
           {section === 'controls' && (
-            <div class="sys-stack">
-              <div class="sys-card">
-                <div class="sys-row-head">
-                  <div>
-                    <h3 class="sys-heading">Controller & Keyboard Input</h3>
-                    <p class="sys-meta">
-                      {hid.gamepadConnected
-                        ? `Connected: ${hid.gamepadName}`
-                        : 'No gamepad detected (keyboard & touch active)'}
-                    </p>
-                  </div>
-                  <span class="mono-val">{pressedButtons || 'No input'}</span>
-                </div>
-
-                <table class="controls-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Switch Input</th>
-                      <th scope="col">Keyboard</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {uniqueBindings.map((b) => (
-                      <tr key={b.action}>
-                        <td>{b.action}</td>
-                        <td class="mono-val">{b.label}</td>
-                      </tr>
-                    ))}
-                    {!lowEndMode && (
-                      <>
-                        <tr>
-                          <td>Home Menu</td>
-                          <td class="mono-val">Home / Gamepad Guide (btn 16)</td>
-                        </tr>
-                        <tr>
-                          <td>Quick Settings</td>
-                          <td class="mono-val">F9 / Shift+Home / Hold btn 16</td>
-                        </tr>
-                      </>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <ControllerSettings driver={hidDriver} lowEndMode={lowEndMode} />
           )}
 
           {section === 'experimental' && (
