@@ -1,6 +1,21 @@
 import type { JSX, RefObject } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { EmulatorHost } from '../runtime/emulator_host';
+import {
+  clientToGuestPoint,
+  currentFullscreenElement,
+  elementFullscreenAvailable,
+  exitElementFullscreen,
+  FULLSCREEN_CHANGE_EVENTS,
+  lockLandscape,
+  prefersTouchControls,
+  requestElementFullscreen,
+  setPageZoomBlocked,
+  unlockOrientation,
+} from './immersive';
+
+/** off: workspace layout. fullscreen: element fullscreen. window: fills the browser window. */
+export type PlayMode = 'off' | 'fullscreen' | 'window';
 
 export interface ViewportControlsOptions {
   host: EmulatorHost;
@@ -12,9 +27,16 @@ export interface ViewportControlsOptions {
 
 export interface ViewportControls {
   viewportFrameRef: RefObject<HTMLElement>;
+  playMode: PlayMode;
+  /** True while play mode is on, in either fullscreen or window form. */
   isFullscreen: boolean;
+  /** Play mode is always available; it falls back to filling the window. */
   fullscreenSupported: boolean;
+  /** The Fullscreen API (standard or WebKit) can take the frame fullscreen. */
+  elementFullscreen: boolean;
   toggleFullscreen: () => Promise<void>;
+  exitPlayMode: () => Promise<void>;
+  requestElementFullscreen: () => Promise<void>;
   handleCanvasPointer: (
     event: JSX.TargetedPointerEvent<HTMLCanvasElement>,
     active: boolean,
@@ -29,17 +51,83 @@ export function useViewportControls({
   onCloseDrawer,
 }: ViewportControlsOptions): ViewportControls {
   const viewportFrameRef = useRef<HTMLElement | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [playMode, setPlayMode] = useState<PlayMode>('off');
+  const playModeRef = useRef<PlayMode>('off');
+  playModeRef.current = playMode;
+  const touchActiveRef = useRef(false);
 
   useEffect(() => {
     const onFullscreenChange = (): void => {
-      setIsFullscreen(
-        Boolean(viewportFrameRef.current && document.fullscreenElement === viewportFrameRef.current),
-      );
+      if (currentFullscreenElement() === document.documentElement) {
+        setPlayMode('fullscreen');
+      } else if (playModeRef.current === 'fullscreen') {
+        // Esc or the back gesture left fullscreen: leave play mode with it.
+        setPlayMode('off');
+      }
     };
-    document.addEventListener('fullscreenchange', onFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+    for (const name of FULLSCREEN_CHANGE_EVENTS) {
+      document.addEventListener(name, onFullscreenChange);
+    }
+    return () => {
+      for (const name of FULLSCREEN_CHANGE_EVENTS) {
+        document.removeEventListener(name, onFullscreenChange);
+      }
+    };
   }, []);
+
+  useEffect(() => {
+    const playing = playMode !== 'off';
+    document.documentElement.classList.toggle('is-playing', playing);
+    setPageZoomBlocked(playing);
+    if (!playing) {
+      unlockOrientation();
+    }
+  }, [playMode]);
+
+  useEffect(
+    () => () => {
+      document.documentElement.classList.remove('is-playing');
+      setPageZoomBlocked(false);
+    },
+    [],
+  );
+
+  // The whole page goes fullscreen (not just the frame) so system dialogs such as
+  // the software keyboard stay visible above the game.
+  const enterElementFullscreen = useCallback(async (): Promise<boolean> => {
+    if (!elementFullscreenAvailable()) {
+      return false;
+    }
+    const ok = await requestElementFullscreen(document.documentElement);
+    if (ok) {
+      setPlayMode('fullscreen');
+      if (prefersTouchControls()) {
+        void lockLandscape();
+      }
+    }
+    return ok;
+  }, []);
+
+  const exitPlayMode = useCallback(async (): Promise<void> => {
+    setPlayMode('off');
+    if (currentFullscreenElement()) {
+      await exitElementFullscreen();
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(async (): Promise<void> => {
+    if (playModeRef.current !== 'off') {
+      await exitPlayMode();
+      return;
+    }
+    // Fill the window first so the layout switches at once, then try for real fullscreen.
+    setPlayMode('window');
+    await enterElementFullscreen();
+  }, [enterElementFullscreen, exitPlayMode]);
+
+  const requestFullscreenFromWindow = useCallback(async (): Promise<void> => {
+    await enterElementFullscreen();
+  }, [enterElementFullscreen]);
 
   useEffect(() => {
     if (shortcutsDisabled) {
@@ -53,6 +141,11 @@ export function useViewportControls({
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
+      if (event.key === 'Escape' && playModeRef.current === 'window') {
+        event.preventDefault();
+        void exitPlayMode();
+        return;
+      }
       if (event.key === 'Escape' && drawerOpen && window.innerWidth < 1120) {
         onCloseDrawer();
         return;
@@ -74,7 +167,7 @@ export function useViewportControls({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [host, drawerOpen, shortcutsDisabled, onCloseDrawer]);
+  }, [host, drawerOpen, shortcutsDisabled, onCloseDrawer, exitPlayMode]);
 
   const handleCanvasPointer = useCallback(
     (event: JSX.TargetedPointerEvent<HTMLCanvasElement>, active: boolean): void => {
@@ -82,36 +175,29 @@ export function useViewportControls({
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const x = ((event.clientX - rect.left) / rect.width) * 1280;
-      const y = ((event.clientY - rect.top) / rect.height) * 720;
-      host.setTouchInput(active, x, y);
+      const point = clientToGuestPoint(rect, event.clientX, event.clientY);
+      if (active && !touchActiveRef.current && !point.inside) {
+        // A touch that starts on the letterbox bars is not a guest touch.
+        return;
+      }
+      if (!active && !touchActiveRef.current) {
+        return;
+      }
+      touchActiveRef.current = active;
+      host.setTouchInput(active, point.x, point.y);
     },
     [host, canvasRef],
   );
 
-  const toggleFullscreen = useCallback(async () => {
-    if (!document.fullscreenEnabled || !viewportFrameRef.current) {
-      return;
-    }
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        await viewportFrameRef.current.requestFullscreen();
-      }
-    } catch {
-      // Ignore fullscreen request rejections.
-    }
-  }, []);
-
-  const fullscreenSupported =
-    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
-
   return {
     viewportFrameRef,
-    isFullscreen,
-    fullscreenSupported,
+    playMode,
+    isFullscreen: playMode !== 'off',
+    fullscreenSupported: true,
+    elementFullscreen: elementFullscreenAvailable(),
     toggleFullscreen,
+    exitPlayMode,
+    requestElementFullscreen: requestFullscreenFromWindow,
     handleCanvasPointer,
   };
 }

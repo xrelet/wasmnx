@@ -13,7 +13,7 @@ import {
   probeWasm64SharedMemory,
   probeWasmJspi,
   probeWasmSimd,
-} from '../src/runtime/memory_layout.ts';
+} from '../src/runtime/wasm_feature_probes.ts';
 import { extractZipSubset, readZipEntries, writeZipArchive } from '../src/runtime/zip_archive.ts';
 
 test('WebGpuExecutor detaches uncapturederror listener, unconfigures context, and cleans scratch on reset/destroy', () => {

@@ -89,9 +89,8 @@ import {
   VA_SIZE,
   parseNsoHeader,
   parsePfs0Header,
-  probeWasm64SharedMemory,
-  probeWasmSimd,
 } from '../src/runtime/memory_layout.ts';
+import { probeWasm64SharedMemory, probeWasmSimd } from '../src/runtime/wasm_feature_probes.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..');

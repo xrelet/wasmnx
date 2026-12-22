@@ -1,6 +1,7 @@
 import type { ComponentChildren, JSX, RefObject } from 'preact';
 import type { BootProgressState, FatalErrorState } from '../runtime/emulator_host';
 import { BootOverlay } from './BootOverlay';
+import type { PlayMode } from './useViewportControls';
 
 export interface ViewportStageProps {
   dropZoneRef: RefObject<HTMLDivElement>;
@@ -26,6 +27,10 @@ export interface ViewportStageProps {
   onDismissFatal: () => void;
   onViewErrorLogs: () => void;
   onDismissError: () => void;
+  playMode: PlayMode;
+  touchControls: boolean;
+  /** Rendered inside the viewport frame so it stays visible in fullscreen. */
+  frameOverlay?: ComponentChildren;
   children?: ComponentChildren;
 }
 
@@ -50,10 +55,22 @@ export function ViewportStage({
   onDismissFatal,
   onViewErrorLogs,
   onDismissError,
+  playMode,
+  touchControls,
+  frameOverlay,
   children,
 }: ViewportStageProps) {
   const showBlockingBootOverlay = bootProgress.active && !bootProgress.immersive;
   const hasOverlay = showBlockingBootOverlay || showInit || Boolean(fatalError);
+  const playing = playMode !== 'off';
+  const frameClass = [
+    'viewport-frame',
+    hasOverlay ? 'has-overlay' : '',
+    playing ? 'is-playing' : '',
+    playing && touchControls ? 'has-touch-controls' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <div
@@ -65,10 +82,10 @@ export function ViewportStage({
       onDrop={onDrop}
     >
       <div class="viewport-stage">
-        <div class="viewport-measure">
+        <div class={`viewport-measure ${playing ? 'is-playing' : ''}`.trim()}>
           <section
             ref={viewportFrameRef}
-            class={`viewport-frame ${hasOverlay ? 'has-overlay' : ''}`.trim()}
+            class={frameClass}
             aria-label={`Nintendo Switch ${gpuCapLabel} viewport`}
           >
             <canvas
@@ -97,6 +114,8 @@ export function ViewportStage({
                 onCanvasPointer(event, false);
               }}
             />
+
+            {frameOverlay}
 
             {showInit && (
               <div class="viewport-overlay" id="init-overlay" role="status" aria-live="polite">

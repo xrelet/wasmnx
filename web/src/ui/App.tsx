@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import type { VirtualPadState } from '../input/hid_driver';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
 import { CompatGate } from './CompatGate';
 import { ConsoleWorkspace, type WorkspaceSection } from './ConsoleWorkspace';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
+import { IconGamepad } from './Icons';
+import { prefersTouchControls, ScreenWakeLock } from './immersive';
+import { PlayToolbar } from './PlayToolbar';
 import { SaveImportModal } from './SaveImportModal';
 import { SetupWizard } from './SetupWizard';
 import { StatusBar } from './StatusBar';
 import { TabLockModal } from './TabLockModal';
 import { TopBar } from './TopBar';
+import { TouchController } from './TouchController';
 import { ViewportStage } from './ViewportStage';
 import { WebAppletModal } from './WebAppletModal';
 import { useEmulatorFiles } from './useEmulatorFiles';
@@ -16,8 +21,21 @@ import { useGpuBackend } from './useGpuBackend';
 import { useStorageAndPwa } from './useStorageAndPwa';
 import { useViewportControls } from './useViewportControls';
 
+const TOUCH_CONTROLS_KEY = 'wasmnx.touchControls';
+
+function readTouchControlsPreference(): boolean {
+  try {
+    return localStorage.getItem(TOUCH_CONTROLS_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [touchCapable] = useState<boolean>(prefersTouchControls);
+  const [touchControlsOn, setTouchControlsOn] = useState<boolean>(readTouchControlsPreference);
+  const wakeLockRef = useRef<ScreenWakeLock | null>(null);
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('console');
@@ -118,6 +136,40 @@ export function App() {
   const showHomePage =
     !isInitializing && !telemetry.bootProgress.active && !isRunning && !telemetry.fatalError;
   const errorText = gpu.compatGateOpen ? null : telemetry.errorMessage?.trim() || null;
+  const playing = viewport.playMode !== 'off';
+  const showTouchControls =
+    playing && isRunning && touchCapable && touchControlsOn && !telemetry.hid.gamepadConnected;
+
+  // Leave play mode when the game ends so the library is reachable again.
+  useEffect(() => {
+    if (playing && showHomePage) {
+      void viewport.exitPlayMode();
+    }
+  }, [playing, showHomePage, viewport.exitPlayMode]);
+
+  // Keep the display awake while a game runs.
+  useEffect(() => {
+    wakeLockRef.current ??= new ScreenWakeLock();
+    wakeLockRef.current.setActive(isRunning && !telemetry.paused);
+  }, [isRunning, telemetry.paused]);
+  useEffect(() => () => wakeLockRef.current?.setActive(false), []);
+
+  const handleVirtualPad = useCallback(
+    (state: VirtualPadState) => host.setVirtualPadInput(state),
+    [host],
+  );
+
+  const toggleTouchControls = useCallback(() => {
+    setTouchControlsOn((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TOUCH_CONTROLS_KEY, next ? 'on' : 'off');
+      } catch {
+        // Storage is optional.
+      }
+      return next;
+    });
+  }, []);
 
   const openSection = useCallback(
     (sec: WorkspaceSection) => {
@@ -234,7 +286,40 @@ export function App() {
             onDismissFatal={() => host.dismissFatalError()}
             onViewErrorLogs={handleViewErrorLogs}
             onDismissError={() => host.clearError()}
+            playMode={viewport.playMode}
+            touchControls={showTouchControls}
+            frameOverlay={
+              playing && (
+                <>
+                  <PlayToolbar
+                    isFullscreen={viewport.playMode === 'fullscreen'}
+                    fullscreenSupported={viewport.elementFullscreen}
+                    touchCapable={touchCapable && !telemetry.hid.gamepadConnected}
+                    touchControlsOn={touchControlsOn}
+                    onExit={() => void viewport.exitPlayMode()}
+                    onRequestFullscreen={() => void viewport.requestElementFullscreen()}
+                    onToggleTouchControls={toggleTouchControls}
+                  />
+                  {showTouchControls && (
+                    <TouchController haptics onInput={handleVirtualPad} />
+                  )}
+                </>
+              )
+            }
           >
+            {isRunning && touchCapable && !playing && (
+              <div class="play-cta">
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  id="btn-enter-play"
+                  onClick={() => void viewport.toggleFullscreen()}
+                >
+                  <IconGamepad size={20} />
+                  {telemetry.hid.gamepadConnected ? 'Play fullscreen' : 'Play with touch controls'}
+                </button>
+              </div>
+            )}
             {showHomePage && (
               <ConsoleWorkspace
                 mode="page"
@@ -251,7 +336,7 @@ export function App() {
             onOpenCompatGate={gpu.openCompatGate}
             onToggleOperationMode={handleToggleOperationMode}
             onOpenSection={openSection}
-            onCancelBoot={() => host.abortBoot()}
+            touchCapable={touchCapable}
           />
         </main>
 

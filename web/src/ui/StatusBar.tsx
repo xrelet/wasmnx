@@ -9,7 +9,7 @@ export interface StatusBarProps {
   onOpenCompatGate: () => void;
   onToggleOperationMode: () => void;
   onOpenSection: (section: WorkspaceSection) => void;
-  onCancelBoot: () => void;
+  touchCapable: boolean;
 }
 
 export function StatusBar({
@@ -18,7 +18,7 @@ export function StatusBar({
   onOpenCompatGate,
   onToggleOperationMode,
   onOpenSection,
-  onCancelBoot,
+  touchCapable,
 }: StatusBarProps) {
   const isDocked = telemetry.settings.resolved.operationMode === 'docked';
   const lowEndMode = telemetry.settings.resolved.lowEndMode;
@@ -111,20 +111,10 @@ export function StatusBar({
               aria-live="polite"
               title={telemetry.bootProgress.detail}
             >
-              <span class="status-compile-dot" aria-hidden="true" />
+              <span class="status-compile-spinner" aria-hidden="true" />
               <span class="status-compile-text">
                 {`${telemetry.bootProgress.title || 'Launching'} ${Math.max(0, Math.min(100, Math.round(telemetry.bootProgress.percent)))}%`}
               </span>
-              <button
-                type="button"
-                class="status-compile-cancel"
-                id="btn-status-cancel-boot"
-                aria-label="Cancel launch"
-                title="Cancel launch"
-                onClick={onCancelBoot}
-              >
-                ×
-              </button>
             </div>
           </>
         )}
@@ -150,7 +140,7 @@ export function StatusBar({
         <div class="metric">
           <dt>Input</dt>
           <dd id="metric-gamepad">
-            {telemetry.hid.gamepadConnected ? 'Gamepad' : 'Keyboard'}
+            {telemetry.hid.gamepadConnected ? 'Gamepad' : touchCapable ? 'Touch' : 'Keyboard'}
           </dd>
         </div>
       </dl>

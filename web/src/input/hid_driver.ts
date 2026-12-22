@@ -93,6 +93,25 @@ const KEY_TO_BUTTON = new Map<string, HidButton>([
   ['ShiftRight', HidButton.Minus],
 ]);
 
+/** Input from the on-screen touch controller, merged into every poll. */
+export interface VirtualPadState {
+  buttons: number;
+  stickLX: number;
+  stickLY: number;
+  stickRX: number;
+  stickRY: number;
+  home: boolean;
+}
+
+export const EMPTY_VIRTUAL_PAD: Readonly<VirtualPadState> = Object.freeze({
+  buttons: 0,
+  stickLX: 0,
+  stickLY: 0,
+  stickRX: 0,
+  stickRY: 0,
+  home: false,
+});
+
 export interface HidInputSnapshot {
   buttons: number;
   stickLX: number;
@@ -122,6 +141,7 @@ export class HidDriver {
   #pressedKeys = new Set<string>();
   #samplingNumber = 0n;
   #attached = false;
+  #virtual: VirtualPadState = { ...EMPTY_VIRTUAL_PAD };
   #lastSnapshot: HidInputSnapshot = {
     buttons: 0,
     stickLX: 0,
@@ -208,6 +228,10 @@ export class HidDriver {
     }
   }
 
+  setVirtualInput(state: Readonly<VirtualPadState>): void {
+    this.#virtual = { ...state };
+  }
+
   poll(): HidInputSnapshot {
     let buttons = 0;
     let stickLX = 0;
@@ -235,9 +259,19 @@ export class HidDriver {
       stickLY -= STICK_MAX;
     }
 
+    // Touch D-pad presses stay on the D-pad; only keyboard arrows double as the left stick.
+    const touch = this.#virtual;
+    buttons |= touch.buttons;
+    if (touch.stickLX !== 0 || touch.stickLY !== 0) {
+      stickLX = touch.stickLX;
+      stickLY = touch.stickLY;
+    }
+    stickRX = touch.stickRX;
+    stickRY = touch.stickRY;
+
     let gamepadConnected = false;
     let gamepadName = 'None';
-    let homePressed = false;
+    let homePressed = touch.home;
     if (typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function') {
       const pads = navigator.getGamepads();
       for (const pad of pads) {
@@ -274,8 +308,10 @@ export class HidDriver {
           stickLX = lx;
           stickLY = ly;
         }
-        stickRX = rx;
-        stickRY = ry;
+        if (rx !== 0 || ry !== 0) {
+          stickRX = rx;
+          stickRY = ry;
+        }
         break;
       }
     }
