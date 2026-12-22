@@ -48,6 +48,7 @@ namespace {
 using Uid = std::array<u8, 16>;
 
 constexpr std::size_t kNicknameSize = 0x21;
+constexpr u16 kDetailedInfoSize = 0x800;
 constexpr u32 kPresenceOnline = 1;
 constexpr u32 kPresenceOnlinePlay = 2;
 constexpr u32 kNotificationFriendListUpdate = 1;
@@ -126,13 +127,14 @@ class FriendSessionService final : public IService {
 public:
     FriendSessionService() : event_(KEventPair::Create(false)) {}
     const char* Name() const override { return "IFriendService"; }
+    u16 PointerBufferSize() const override { return kDetailedInfoSize; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetCompletionEvent
                 if (event_.writable) event_.writable->Signal();
                 return ctx.PushCopyHandle(event_.readable);
-            case 10100: {  // GetFriendListIds(Uid, i32 offset, FriendFilter) -> i32 count, C ids
+            case 10100: {  // GetFriendListIds(i32 offset, Uid, FriendFilter) -> i32 count, C ids
                 std::vector<u64> ids;
                 for (const auto& f : Page(ctx)) ids.push_back(f.id);
                 const std::size_t count = std::min<std::size_t>(ids.size(), ctx.OutPointerSize(0) / sizeof(u64));
@@ -140,7 +142,7 @@ public:
                 ctx.resp.Push<i32>(static_cast<i32>(count));
                 return svc_result::kSuccess;
             }
-            case 10101:  // GetFriendList(Uid, i32 offset, FriendFilter) -> i32 count, B FriendImpl[]
+            case 10101:  // GetFriendList(i32 offset, Uid, FriendFilter) -> i32 count, B FriendImpl[]
                 return WriteList(ctx, MakeRecord);
             case 20108:  // GetFriendList of system version 20 and later
                 return WriteList(ctx, MakeRecordV2);
@@ -158,6 +160,23 @@ public:
                 }
                 const u64 size = std::min<u64>(out.size(), ctx.OutAutoBufferSize(0));
                 if (size > 0) ctx.WriteOutAutoBuffer(out.data(), static_cast<std::size_t>(size), 0);
+                return svc_result::kSuccess;
+            }
+            case 20102:    // GetFriendDetailedInfo(Uid, id) -> C 0x800
+            case 20107: {  // The same, system version 20 and later
+                Uid user{};
+                u64 id = 0;
+                ctx.req.ReadArg(0, user);
+                ctx.req.ReadArg(0x10, id);
+                std::array<u8, kDetailedInfoSize> info{};
+                if (const auto f = FindFriend(id)) {
+                    PutIdentity(info, user, *f);
+                    info[0x520] = 1;  // valid
+                    const i64 now = static_cast<i64>(std::time(nullptr));
+                    Put(info, 0x5D0, &now, sizeof(now));  // friends since
+                }
+                const u64 size = std::min<u64>(ctx.OutPointerSize(0), info.size());
+                if (size > 0) ctx.WriteOutPointer(info.data(), static_cast<std::size_t>(size), 0);
                 return svc_result::kSuccess;
             }
             case 20110:    // LoadFriendSetting(Uid, id) -> C 0x40
@@ -180,9 +199,14 @@ public:
             case 10420:  // CheckBlockedUserListAvailability -> bool
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
+            case 10110:  // GetFriendProfileImage -> i32 size, B jpeg
             case 10400:  // GetBlockedUserListIds -> i32
             case 20101:  // GetNewlyFriendCount -> i32
+            case 22010:  // GetReceivedFriendInvitationCount -> i32
                 ctx.resp.Push<i32>(0);
+                return svc_result::kSuccess;
+            case 20200:  // GetReceivedFriendRequestCount -> i32 unread, i32 read
+                ctx.resp.PushZero(2 * sizeof(i32));
                 return svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
@@ -194,7 +218,7 @@ private:
         FriendFilter filter{};
         ctx.req.ReadArg(0x18, filter);
         auto friends = FilteredFriends(filter);
-        const i32 offset = std::max(0, ctx.req.ReadArgOr<i32>(0x10, 0));
+        const i32 offset = std::max(0, ctx.req.ReadArgOr<i32>(0, 0));
         friends.erase(friends.begin(), friends.begin() + std::min<std::size_t>(friends.size(), offset));
         return friends;
     }
@@ -202,7 +226,7 @@ private:
     template <typename Make>
     static Result WriteList(IpcContext& ctx, Make make) {
         Uid user{};
-        ctx.req.ReadArg(0, user);
+        ctx.req.ReadArg(8, user);
         const auto friends = Page(ctx);
         constexpr std::size_t kSize = sizeof(make(user, FriendEntry{}));
         const std::size_t count = std::min<std::size_t>(friends.size(), ctx.OutAutoBufferSize(0) / kSize);
@@ -253,6 +277,7 @@ class FriendFactoryService final : public IService {
 public:
     explicit FriendFactoryService(const char* name) : name_(name) {}
     const char* Name() const override { return name_; }
+    u16 PointerBufferSize() const override { return kDetailedInfoSize; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {

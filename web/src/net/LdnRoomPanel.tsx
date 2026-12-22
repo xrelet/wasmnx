@@ -144,7 +144,7 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
     host.setRoomFriends(
       (peers ?? []).flatMap(({ id, ip }) => {
         const profile = chat.profiles.get(id);
-        return ip && profile?.name ? [{ id: ip, name: profile.name, titleId: profile.titleId }] : [];
+        return ip ? [{ id: ip, name: profile?.name || 'Player', titleId: profile?.titleId ?? null }] : [];
       }),
     );
   }, [host, peers, chat.profiles]);

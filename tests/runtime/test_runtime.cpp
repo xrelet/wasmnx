@@ -5222,7 +5222,7 @@ void TestFriendList() {
     auto list = [&](u32 command, i32 offset, Filter filter, u64 size) {
         ParsedIpcResponse r{};
         CHECK(guest.SendOn(friends,
-                           IpcRequestBuilder().SetCommand(command).Push(uid).Push<i32>(offset).Push<u32>(0)
+                           IpcRequestBuilder().SetCommand(command).Push<i32>(offset).Push<u32>(0).Push(uid)
                                .Push(filter).AddRecvBuffer(guest.scratch, size),
                            r));
         CHECK(r.result.IsSuccess());

@@ -82,6 +82,8 @@ public:
     virtual ~IService() = default;
     virtual const char* Name() const = 0;
     virtual Result HandleCommand(IpcContext& ctx) = 0;
+    // Largest out pointer payload a client may request; bigger ones fail on the client side.
+    virtual u16 PointerBufferSize() const { return 0x500; }
 };
 
 }  // namespace wasmnx::runtime

@@ -98,7 +98,8 @@ export class RoomChat {
 
   peerUp(peer: LdnPeer): void {
     this.#peers.add(peer.id);
-    this.#sendProfile(peer.id);
+    // The peer may have sent its profile before this side knew about it, so ask for it again.
+    this.#sendProfile(peer.id, true);
   }
 
   peerDown(peerId: string): void {
@@ -109,13 +110,14 @@ export class RoomChat {
 
   receive(peerId: string, payload: string): void {
     if (!this.#peers.has(peerId) || payload.length > CHAT_MAX_TEXT * 8 || !this.#allow(peerId)) return;
-    let message: { t?: unknown; name?: unknown; game?: unknown; titleId?: unknown; text?: unknown } | null;
+    let message: { t?: unknown; name?: unknown; game?: unknown; titleId?: unknown; ask?: unknown; text?: unknown } | null;
     try {
       message = JSON.parse(payload) as typeof message;
     } catch {
       return;
     }
     if (message?.t === 'profile') {
+      if (message.ask === true) this.#sendProfile(peerId);
       this.#profiles.set(peerId, cleanProfile(message));
       this.#emit();
     } else if (message?.t === 'msg') {
@@ -135,8 +137,8 @@ export class RoomChat {
     return true;
   }
 
-  #sendProfile(peerId: string): void {
-    this.#send(peerId, JSON.stringify({ t: 'profile', ...this.#self }));
+  #sendProfile(peerId: string, ask = false): void {
+    this.#send(peerId, JSON.stringify({ t: 'profile', ...this.#self, ...(ask && { ask }) }));
   }
 
   #append(peerId: string | null, name: string, text: string): void {

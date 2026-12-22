@@ -633,7 +633,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_thread_host_core?(idx: number): number;
   _wasmnx_emu_set_worker_core_id?(coreId: number): void;
   _wasmnx_emu_net_set_enabled?(enabled: number): void;
-  _wasmnx_emu_set_friends?(records: number, count: number): void;
+  _wasmnx_emu_set_friends?(records: bigint, count: number): void;
   _wasmnx_emu_spawn_core_worker?(coreId: number): bigint;
   _wasmnx_emu_is_core_worker_ready?(coreId: number): number;
   _wasmnx_emu_poll_scheduler(expireIfStalled: number): number;
@@ -1238,7 +1238,7 @@ export class EmulatorHost {
       emu.stringToUTF8(name, at + 0x10, 0x21);
       view.setUint8(at + 0x31, titleId ? 1 : 0);
     });
-    emu._wasmnx_emu_set_friends(records, this.#roomFriends.length);
+    emu._wasmnx_emu_set_friends(BigInt(records), this.#roomFriends.length);
     emu._free(records);
   }
 

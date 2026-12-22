@@ -75,6 +75,22 @@ test('players see names, games and messages', () => {
   assert.equal(b.snapshot().profiles.size, 0);
 });
 
+test('a profile sent before the other side is ready is asked for again', () => {
+  const chats = {};
+  const make = (self, other) =>
+    new RoomChat((to, text) => {
+      chats[other].receive(self, text);
+      return to === other;
+    });
+  chats.a = make('a', 'b');
+  chats.b = make('b', 'a');
+  chats.a.setProfile({ name: 'Ann', game: null, titleId: null });
+  chats.a.peerUp({ id: 'b', ip: 2 });
+  assert.equal(chats.b.snapshot().profiles.size, 0);
+  chats.b.peerUp({ id: 'a', ip: 1 });
+  assert.equal(chats.b.snapshot().profiles.get('a').name, 'Ann');
+});
+
 test('chat input from peers is bounded', () => {
   const { a, b, advance } = pair();
   b.receive('stranger', '{"t":"msg","text":"hi"}');

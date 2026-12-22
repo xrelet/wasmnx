@@ -1349,7 +1349,8 @@ Result HorizonKernel::HandleControlCommand(KClientSession& session, const Parsed
             return svc_result::kSuccess;
         }
         case 3: {  // QueryPointerBufferSize
-            resp.Push<u16>(0x500);  // Standard Horizon pointer buffer size
+            const auto service = session.RootService();
+            resp.Push<u16>(service ? service->PointerBufferSize() : 0x500);
             resp.Push<u16>(0);
             return svc_result::kSuccess;
         }
