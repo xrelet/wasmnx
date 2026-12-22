@@ -2,7 +2,7 @@ import { AudrenSink, type AudrenStats } from '../audio/audren_sink';
 import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
-import { HidDriver, type HidInputSnapshot } from '../input/hid_driver';
+import { HidDriver, type HidInputSnapshot, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import {
   AotCache,
@@ -8388,6 +8388,10 @@ export class EmulatorHost {
       this.#runMode = 'idle';
     }
     this.#emitTelemetry();
+  }
+
+  setVirtualPadInput(state: Readonly<VirtualPadState>): void {
+    this.#hid.setVirtualInput(state);
   }
 
   setTouchInput(active: boolean, x: number, y: number): void {

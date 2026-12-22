@@ -105,6 +105,8 @@ body {
 
 .shell {
   height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -419,6 +421,404 @@ body {
   height: 100%;
   object-fit: contain;
   background: var(--bg-ground);
+}
+
+/* Play mode: the viewport frame covers the window (or the screen in
+   fullscreen). The page itself goes fullscreen so system dialogs stay on top. */
+html.is-playing,
+html.is-playing body {
+  overscroll-behavior: none;
+}
+
+html.is-playing body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.viewport-measure.is-playing {
+  container-type: normal;
+}
+
+.viewport-frame.is-playing {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.viewport-frame.is-playing #gpu-canvas {
+  background: #000;
+}
+
+html.is-playing .error-toast {
+  position: fixed;
+  z-index: 46;
+}
+
+/* Touch devices get a direct way into play mode under the picture. */
+.play-cta {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 16px;
+}
+
+.play-cta .btn {
+  gap: 10px;
+  width: min(100%, 420px);
+  min-height: 48px;
+  font-size: 15px;
+}
+
+.play-toolbar {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(18, 18, 18, 0.62);
+  transform: translateX(-50%);
+}
+
+/* Mouse users get an unobstructed picture until they reach for the toolbar. */
+@media (hover: hover) and (pointer: fine) {
+  .play-toolbar {
+    opacity: 0.3;
+    transition: opacity 150ms ease;
+  }
+
+  .play-toolbar:hover,
+  .play-toolbar:focus-within {
+    opacity: 1;
+  }
+}
+
+.play-toolbar-btn {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #f5f5f5;
+  cursor: pointer;
+}
+
+.play-toolbar-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.play-toolbar-btn:focus-visible {
+  outline: 2px solid #44e5d2;
+  outline-offset: 0;
+}
+
+.play-toolbar-btn.is-active {
+  color: #44e5d2;
+}
+
+/* On-screen controller. Landscape: the controls sit over the sides of the
+   picture. Portrait: the picture is on top and the controls fill the space
+   below. Only the controls take pointer input; the rest of the overlay lets
+   touches through to the guest touchscreen. */
+.touch-controller {
+  --tc-stick: clamp(96px, 27vmin, 148px);
+  --tc-dpad: clamp(108px, 29vmin, 156px);
+  --tc-btn: clamp(44px, 10.5vmin, 56px);
+  --tc-gap: clamp(8px, 2.2vmin, 16px);
+  --tc-fill: rgba(28, 28, 28, 0.45);
+  --tc-line: rgba(255, 255, 255, 0.4);
+  --tc-glyph: rgba(255, 255, 255, 0.92);
+  --tc-accent: #44e5d2;
+  --tc-pressed: rgba(68, 229, 210, 0.42);
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-rows: auto 1fr auto;
+  grid-template-areas:
+    "lsh . rsh"
+    "lstick . face"
+    "dpad sys rstick";
+  gap: var(--tc-gap);
+  padding: max(10px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+    max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  pointer-events: none;
+  color: var(--tc-glyph);
+  font-family: var(--font-sans);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.touch-controller [data-control] {
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-shoulders {
+  display: flex;
+  gap: var(--tc-gap);
+}
+
+.touch-shoulders.is-left {
+  grid-area: lsh;
+}
+
+.touch-shoulders.is-right {
+  grid-area: rsh;
+  justify-content: flex-end;
+}
+
+.touch-btn {
+  display: grid;
+  place-items: center;
+  background: var(--tc-fill);
+  border: 1.5px solid var(--tc-line);
+  color: var(--tc-glyph);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.touch-btn[data-pressed],
+.touch-dpad-arm[data-pressed] {
+  background: var(--tc-pressed);
+  border-color: var(--tc-accent);
+}
+
+.touch-shoulder {
+  min-width: 68px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  font-size: 15px;
+}
+
+.touch-stick {
+  display: grid;
+  place-items: center;
+  width: var(--tc-stick);
+  height: var(--tc-stick);
+  border: 1.5px solid var(--tc-line);
+  border-radius: 50%;
+  background: var(--tc-fill);
+}
+
+.touch-stick.is-left {
+  grid-area: lstick;
+  align-self: center;
+  justify-self: center;
+}
+
+.touch-stick.is-right {
+  grid-area: rstick;
+  align-self: end;
+  justify-self: center;
+}
+
+.touch-stick-knob {
+  width: 44%;
+  height: 44%;
+  border: 1.5px solid rgba(255, 255, 255, 0.75);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.5);
+  pointer-events: none;
+}
+
+.touch-stick:not([data-pressed]) .touch-stick-knob {
+  transition: transform 90ms ease-out;
+}
+
+.touch-stick[data-pressed] .touch-stick-knob {
+  background: var(--tc-accent);
+  border-color: var(--tc-accent);
+}
+
+.touch-dpad {
+  position: relative;
+  grid-area: dpad;
+  align-self: end;
+  width: var(--tc-dpad);
+  height: var(--tc-dpad);
+}
+
+.touch-dpad-arm {
+  position: absolute;
+  width: 34%;
+  height: 34%;
+  border: 1.5px solid var(--tc-line);
+  border-radius: var(--radius-md);
+  background: var(--tc-fill);
+  pointer-events: none;
+}
+
+.touch-dpad-arm::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 0;
+  height: 0;
+  margin: auto;
+  border: 7px solid transparent;
+}
+
+.touch-dpad-arm.is-up {
+  top: 0;
+  left: 33%;
+}
+
+.touch-dpad-arm.is-up::after {
+  border-top-width: 0;
+  border-bottom: 9px solid var(--tc-glyph);
+}
+
+.touch-dpad-arm.is-down {
+  bottom: 0;
+  left: 33%;
+}
+
+.touch-dpad-arm.is-down::after {
+  border-bottom-width: 0;
+  border-top: 9px solid var(--tc-glyph);
+}
+
+.touch-dpad-arm.is-left {
+  top: 33%;
+  left: 0;
+}
+
+.touch-dpad-arm.is-left::after {
+  border-left-width: 0;
+  border-right: 9px solid var(--tc-glyph);
+}
+
+.touch-dpad-arm.is-right {
+  top: 33%;
+  right: 0;
+}
+
+.touch-dpad-arm.is-right::after {
+  border-right-width: 0;
+  border-left: 9px solid var(--tc-glyph);
+}
+
+.touch-face {
+  position: relative;
+  grid-area: face;
+  align-self: center;
+  justify-self: center;
+  width: calc(var(--tc-btn) * 3);
+  height: calc(var(--tc-btn) * 3);
+}
+
+.touch-face .touch-btn {
+  position: absolute;
+  width: var(--tc-btn);
+  height: var(--tc-btn);
+  border-radius: 50%;
+}
+
+.touch-face .is-x {
+  top: 0;
+  left: var(--tc-btn);
+}
+
+.touch-face .is-b {
+  bottom: 0;
+  left: var(--tc-btn);
+}
+
+.touch-face .is-y {
+  top: var(--tc-btn);
+  left: 0;
+}
+
+.touch-face .is-a {
+  top: var(--tc-btn);
+  right: 0;
+}
+
+.touch-system {
+  grid-area: sys;
+  align-self: end;
+  justify-self: center;
+  display: flex;
+  gap: clamp(12px, 4vmin, 28px);
+}
+
+.touch-small {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  font-size: 22px;
+  font-weight: 500;
+}
+
+@media (orientation: portrait) {
+  .viewport-frame.is-playing.has-touch-controls {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .play-toolbar {
+    position: static;
+    order: 0;
+    align-self: flex-end;
+    margin: max(6px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 6px 0;
+    transform: none;
+  }
+
+  .viewport-frame.is-playing.has-touch-controls #gpu-canvas {
+    order: 1;
+    flex: none;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .touch-controller {
+    position: relative;
+    inset: auto;
+    order: 2;
+    flex: 1;
+    min-height: 0;
+    grid-template-columns: 1fr 1fr;
+    /* Controls gather at the bottom, in thumb reach; spare height stays under the picture. */
+    grid-template-rows: minmax(0, 1fr) auto auto auto auto;
+    grid-template-areas:
+      ". ."
+      "lsh rsh"
+      "lstick face"
+      "dpad rstick"
+      "sys sys";
+    row-gap: clamp(10px, 3vmin, 24px);
+    padding-top: var(--tc-gap);
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .touch-dpad {
+    align-self: center;
+    justify-self: center;
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .touch-stick.is-right {
+    align-self: center;
+  }
 }
 
 /* Zero-layout-jump Error Toast inside stage */
@@ -4275,15 +4675,41 @@ body {
     gap: 8px;
   }
 
-  .toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
+  .brand {
     width: 100%;
+    flex-wrap: nowrap;
     justify-content: flex-start;
   }
 
+  .topbar-title {
+    flex: 1 1 auto;
+  }
+
+  .brand .state-readout {
+    margin-left: auto;
+  }
+
+  /* One swipeable row of actions instead of two or three wrapped rows. The row
+     bleeds to the screen edges so a clipped button signals there is more. */
+  .toolbar {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 6px;
+    width: calc(100% + 20px);
+    margin: 0 -10px;
+    padding: 0 10px;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
   .icon-btn {
+    flex: none;
     width: 44px;
     height: 44px;
   }

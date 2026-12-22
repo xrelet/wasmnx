@@ -9,6 +9,7 @@ export interface StatusBarProps {
   onOpenCompatGate: () => void;
   onToggleOperationMode: () => void;
   onOpenSection: (section: WorkspaceSection) => void;
+  touchCapable: boolean;
 }
 
 export function StatusBar({
@@ -17,6 +18,7 @@ export function StatusBar({
   onOpenCompatGate,
   onToggleOperationMode,
   onOpenSection,
+  touchCapable,
 }: StatusBarProps) {
   const isDocked = telemetry.settings.resolved.operationMode === 'docked';
   const lowEndMode = telemetry.settings.resolved.lowEndMode;
@@ -138,7 +140,7 @@ export function StatusBar({
         <div class="metric">
           <dt>Input</dt>
           <dd id="metric-gamepad">
-            {telemetry.hid.gamepadConnected ? 'Gamepad' : 'Keyboard'}
+            {telemetry.hid.gamepadConnected ? 'Gamepad' : touchCapable ? 'Touch' : 'Keyboard'}
           </dd>
         </div>
       </dl>
