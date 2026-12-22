@@ -1,0 +1,398 @@
+// Joy-Con and Pro Controller over WebHID.
+
+import {
+  PAD_FLAG_CONNECTED,
+  PAD_FLAG_HOME,
+  PAD_PLAYERS,
+  PadLane,
+  PadState,
+  PadWord,
+} from './pad_state.ts';
+import {
+  COMMAND_DEVICE_INFO,
+  COMMAND_PLAYER_LIGHTS,
+  COMMAND_READ_FLASH,
+  COMMAND_SET_REPORT_MODE,
+  chooseCalibration,
+  commandReport,
+  DEFAULT_CALIBRATION,
+  FLASH_FACTORY_STICKS,
+  FLASH_REPLY_DATA,
+  FLASH_USER_STICKS,
+  flashReadArgs,
+  INPUT_BYTES,
+  isAcknowledged,
+  isReplyTo,
+  kindFromInfo,
+  kindFromProduct,
+  LEFT_BUTTONS,
+  NINTENDO_VENDOR_ID,
+  playerLights,
+  PRODUCT_CHARGING_GRIP,
+  PRODUCT_JOYCON_L,
+  PRODUCT_JOYCON_R,
+  PRODUCT_PRO_CONTROLLER,
+  REPLY_DATA,
+  REPORT_COMMAND,
+  REPORT_FULL,
+  REPORT_REPLY,
+  REPORT_USB_COMMAND,
+  REPORT_USB_REPLY,
+  type ControllerKind,
+  type StickCalibration,
+  writeInputReport,
+} from './switch_hid_protocol.ts';
+
+interface HidInputReportEvent extends Event {
+  readonly device: HidDevice;
+  readonly reportId: number;
+  readonly data: DataView;
+}
+
+interface HidConnectionEvent extends Event {
+  readonly device: HidDevice;
+}
+
+/** The part of the WebHID API used here. TypeScript's DOM library does not include it. */
+export interface HidDevice extends EventTarget {
+  readonly opened: boolean;
+  readonly vendorId: number;
+  readonly productId: number;
+  readonly collections: ReadonlyArray<{
+    readonly outputReports?: ReadonlyArray<{ readonly reportId?: number }>;
+  }>;
+  open(): Promise<void>;
+  close(): Promise<void>;
+  sendReport(reportId: number, data: BufferSource): Promise<void>;
+}
+
+export interface HidApi extends EventTarget {
+  getDevices(): Promise<HidDevice[]>;
+  requestDevice(options: {
+    filters: ReadonlyArray<{ vendorId: number; productId: number }>;
+  }): Promise<HidDevice[]>;
+}
+
+export function browserHid(): HidApi | null {
+  if (typeof navigator === 'undefined') return null;
+  return (navigator as Navigator & { hid?: HidApi }).hid ?? null;
+}
+
+const PRODUCTS = [
+  PRODUCT_JOYCON_L,
+  PRODUCT_JOYCON_R,
+  PRODUCT_PRO_CONTROLLER,
+  PRODUCT_CHARGING_GRIP,
+];
+const FILTERS = PRODUCTS.map((productId) => ({ vendorId: NINTENDO_VENDOR_ID, productId }));
+
+const REPLY_TIMEOUT_MS = 400;
+const ATTEMPTS = 3;
+
+export type ControllerStatus = 'connecting' | 'ready' | 'failed';
+
+export interface ControllerInfo {
+  readonly kind: ControllerKind | null;
+  readonly status: ControllerStatus;
+  /** Player index, or -1 while the controller is being set up. */
+  readonly player: number;
+}
+
+interface PendingReply {
+  readonly reportId: number;
+  readonly command: number;
+  readonly address: number;
+  resolve(data: DataView | null): void;
+}
+
+class SwitchController {
+  readonly device: HidDevice;
+  status: ControllerStatus = 'connecting';
+  kind: ControllerKind | null;
+  player = -1;
+  #owner: SwitchHidManager;
+  #left: StickCalibration = Int32Array.from(DEFAULT_CALIBRATION);
+  #right: StickCalibration = Int32Array.from(DEFAULT_CALIBRATION);
+  #base = 0;
+  #counter = 0;
+  #pending: PendingReply | null = null;
+  #closed = false;
+
+  constructor(device: HidDevice, owner: SwitchHidManager) {
+    this.device = device;
+    this.#owner = owner;
+    this.kind = kindFromProduct(device.productId);
+  }
+
+  async start(): Promise<void> {
+    try {
+      if (!this.device.opened) await this.device.open();
+      if (this.#closed) {
+        await this.device.close();
+        return;
+      }
+      this.device.addEventListener('inputreport', this.#onReport as EventListener);
+      await this.#setUp();
+      if (this.#closed) return;
+      this.#base = PadState.laneOffset(this.player, PadLane.Pad);
+      this.status = 'ready';
+    } catch {
+      if (this.#closed) return;
+      this.status = 'failed';
+      this.player = -1;
+      this.device.removeEventListener('inputreport', this.#onReport as EventListener);
+      void this.device.close().catch(() => {});
+    }
+    this.#owner.notify();
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.device.removeEventListener('inputreport', this.#onReport as EventListener);
+    this.#pending?.resolve(null);
+    void this.device.close().catch(() => {});
+  }
+
+  async #setUp(): Promise<void> {
+    const wired = this.device.collections.some((collection) =>
+      collection.outputReports?.some((report) => report.reportId === REPORT_USB_COMMAND),
+    );
+    if (wired) {
+      // Handshake, faster link, handshake again, then stay in HID mode without the USB timeout.
+      for (const command of [0x02, 0x03, 0x02]) await this.#usbCommand(command);
+      await this.device.sendReport(REPORT_USB_COMMAND, Uint8Array.of(0x04));
+    }
+    const info = await this.#command(COMMAND_DEVICE_INFO, []);
+    this.kind = (info && kindFromInfo(info.getUint8(REPLY_DATA + 2))) ?? this.kind;
+    if (!this.kind) throw new Error('unknown controller type');
+
+    const factory = await this.#readFlash(FLASH_FACTORY_STICKS.address, FLASH_FACTORY_STICKS.size);
+    const user = await this.#readFlash(FLASH_USER_STICKS.address, FLASH_USER_STICKS.size);
+    this.#left = chooseCalibration('left', user, factory);
+    this.#right = chooseCalibration('right', user, factory);
+
+    if (this.#closed) return;
+    this.player = this.#owner.assignPlayer(this);
+    await this.#command(COMMAND_PLAYER_LIGHTS, [playerLights(this.player)]);
+    if (!(await this.#command(COMMAND_SET_REPORT_MODE, [REPORT_FULL]))) {
+      throw new Error('controller did not switch to full reports');
+    }
+  }
+
+  async #readFlash(address: number, size: number): Promise<Uint8Array | null> {
+    const reply = await this.#command(COMMAND_READ_FLASH, flashReadArgs(address, size), address);
+    if (!reply || reply.byteLength < FLASH_REPLY_DATA + size) return null;
+    return new Uint8Array(reply.buffer, reply.byteOffset + FLASH_REPLY_DATA, size);
+  }
+
+  async #command(command: number, args: readonly number[], address = 0): Promise<DataView | null> {
+    for (let attempt = 0; attempt < ATTEMPTS && !this.#closed; attempt += 1) {
+      const reply = this.#waitFor(REPORT_REPLY, command, address);
+      this.#counter = (this.#counter + 1) & 0x0f;
+      await this.device.sendReport(REPORT_COMMAND, commandReport(this.#counter, command, args));
+      const data = await reply;
+      if (data) return isAcknowledged(data) ? data : null;
+    }
+    return null;
+  }
+
+  async #usbCommand(command: number): Promise<void> {
+    const reply = this.#waitFor(REPORT_USB_REPLY, command, 0);
+    await this.device.sendReport(REPORT_USB_COMMAND, Uint8Array.of(command));
+    await reply;
+  }
+
+  #waitFor(reportId: number, command: number, address: number): Promise<DataView | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => pending.resolve(null), REPLY_TIMEOUT_MS);
+      const pending: PendingReply = {
+        reportId,
+        command,
+        address,
+        resolve: (data) => {
+          clearTimeout(timer);
+          if (this.#pending === pending) this.#pending = null;
+          resolve(data);
+        },
+      };
+      this.#pending = pending;
+    });
+  }
+
+  #onReport = (event: HidInputReportEvent): void => {
+    const { reportId, data } = event;
+    if (this.#pending) this.#checkReply(this.#pending, reportId, data);
+    if (
+      this.status !== 'ready' ||
+      (reportId !== REPORT_FULL && reportId !== REPORT_REPLY) ||
+      data.byteLength < INPUT_BYTES
+    ) {
+      return;
+    }
+    const owner = this.#owner;
+    const lanes = owner.pads.lanes;
+    const home = writeInputReport(
+      data,
+      this.kind!,
+      this.#left,
+      this.#right,
+      owner.deadzone,
+      lanes,
+      this.#base,
+    );
+    if (this.kind !== 'left') {
+      lanes[this.#base + PadWord.Flags] = home
+        ? PAD_FLAG_CONNECTED | PAD_FLAG_HOME
+        : PAD_FLAG_CONNECTED;
+    }
+    owner.pads.commit(this.player, true);
+  };
+
+  #checkReply(pending: PendingReply, reportId: number, data: DataView): void {
+    if (reportId !== pending.reportId) return;
+    const matches =
+      reportId === REPORT_USB_REPLY
+        ? data.byteLength > 0 && data.getUint8(0) === pending.command
+        : isReplyTo(data, pending.command, pending.address);
+    if (matches) pending.resolve(data);
+  }
+}
+
+export class SwitchHidManager {
+  readonly pads: PadState;
+  deadzone = 0;
+  #hid: HidApi | null;
+  #controllers: SwitchController[] = [];
+  #active = false;
+  #listeners = new Set<() => void>();
+
+  constructor(pads: PadState, hid: HidApi | null) {
+    this.pads = pads;
+    this.#hid = hid;
+  }
+
+  get supported(): boolean {
+    return this.#hid !== null;
+  }
+
+  get connected(): boolean {
+    return this.#controllers.some((controller) => controller.status === 'ready');
+  }
+
+  list(): ControllerInfo[] {
+    return this.#controllers.map(({ kind, status, player }) => ({ kind, status, player }));
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Opens the controllers the user already allowed, or releases them all. */
+  setActive(active: boolean): void {
+    const hid = this.#hid;
+    if (!hid || active === this.#active) return;
+    this.#active = active;
+    if (active) {
+      hid.addEventListener('connect', this.#onConnect as EventListener);
+      hid.addEventListener('disconnect', this.#onDisconnect as EventListener);
+      void hid
+        .getDevices()
+        .then((devices) => devices.forEach((device) => this.#open(device)))
+        .catch(() => {});
+      return;
+    }
+    hid.removeEventListener('connect', this.#onConnect as EventListener);
+    hid.removeEventListener('disconnect', this.#onDisconnect as EventListener);
+    for (const controller of [...this.#controllers]) this.#remove(controller);
+  }
+
+  /** Shows the browser's device picker. Must run from a click. */
+  async request(): Promise<void> {
+    if (!this.#hid) return;
+    const devices = await this.#hid.requestDevice({ filters: FILTERS });
+    for (const device of devices) {
+      const failed = this.#controllers.find((c) => c.device === device && c.status === 'failed');
+      if (failed) this.#remove(failed);
+      this.#open(device);
+    }
+  }
+
+  /** The first player with room: a left and a right Joy-Con share one, a Pro Controller does not. */
+  assignPlayer(controller: SwitchController): number {
+    for (let player = 0; player < PAD_PLAYERS - 1; player += 1) {
+      const taken = this.#controllers.some(
+        (other) =>
+          other !== controller &&
+          other.player === player &&
+          (other.kind === 'pro' || controller.kind === 'pro' || other.kind === controller.kind),
+      );
+      if (!taken) return player;
+    }
+    return PAD_PLAYERS - 1;
+  }
+
+  notify(): void {
+    for (const controller of this.#controllers) {
+      if (controller.status !== 'ready') continue;
+      const base = PadState.laneOffset(controller.player, PadLane.Pad);
+      this.pads.lanes[base + PadWord.Flags]! |= PAD_FLAG_CONNECTED;
+      this.pads.commit(controller.player, true);
+    }
+    for (const listener of this.#listeners) listener();
+  }
+
+  #open(device: HidDevice): void {
+    if (
+      !this.#active ||
+      device.vendorId !== NINTENDO_VENDOR_ID ||
+      !PRODUCTS.includes(device.productId) ||
+      this.#controllers.some((controller) => controller.device === device)
+    ) {
+      return;
+    }
+    const controller = new SwitchController(device, this);
+    this.#controllers.push(controller);
+    this.notify();
+    void controller.start();
+  }
+
+  #remove(controller: SwitchController): void {
+    controller.close();
+    this.#controllers = this.#controllers.filter((other) => other !== controller);
+    if (controller.player >= 0) {
+      this.#releaseLane(controller);
+      this.pads.commit(controller.player, true);
+    }
+    this.notify();
+  }
+
+  // Lets go of everything the controller held, so a lost connection cannot leave a button stuck.
+  #releaseLane(controller: SwitchController): void {
+    const { lanes } = this.pads;
+    const base = PadState.laneOffset(controller.player, PadLane.Pad);
+    const shared = this.#controllers.some((other) => other.player === controller.player);
+    if (!shared) {
+      this.pads.clearLane(controller.player, PadLane.Pad);
+    } else if (controller.kind === 'left') {
+      lanes[base + PadWord.Buttons]! &= ~LEFT_BUTTONS;
+      lanes[base + PadWord.LX] = 0;
+      lanes[base + PadWord.LY] = 0;
+    } else {
+      lanes[base + PadWord.Buttons]! &= LEFT_BUTTONS;
+      lanes[base + PadWord.RX] = 0;
+      lanes[base + PadWord.RY] = 0;
+      lanes[base + PadWord.Flags]! &= ~PAD_FLAG_HOME;
+    }
+  }
+
+  #onConnect = (event: HidConnectionEvent): void => {
+    this.#open(event.device);
+  };
+
+  #onDisconnect = (event: HidConnectionEvent): void => {
+    const controller = this.#controllers.find((other) => other.device === event.device);
+    if (controller) this.#remove(controller);
+  };
+}
