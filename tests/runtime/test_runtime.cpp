@@ -1998,6 +1998,24 @@ void TestVgcAndQlaunchRuntime() {
         CHECK(main_t->State() == ThreadState::Running);
         CHECK(mem.ReadOr<u32>(cv_va) == 0u);
 
+        // A wait that times out returns without the mutex: userspace locks it again itself.
+        for (i64 timeout_ns : {0LL, 1'000'000LL}) {
+            CHECK(mem.Write<u32>(mtx_va, main_h));
+            ctx->halt_reason = 0;
+            ctx->x[0] = mtx_va;
+            ctx->x[1] = cv_va;
+            ctx->x[2] = main_h;
+            ctx->x[3] = static_cast<u64>(timeout_ns);
+            t2->SetState(ThreadState::Waiting);
+            kernel.DispatchSvc(ctx, 0x1C);
+            if (timeout_ns != 0) CHECK(kernel.PollWaitingThreads(true) >= 1);
+            t2->SetState(ThreadState::Running);
+            CHECK(main_t->State() == ThreadState::Running);
+            CHECK(Result{static_cast<u32>(ctx->x[0])} == svc_result::kTimedOut);
+            CHECK(mem.ReadOr<u32>(mtx_va) == 0u);
+            CHECK(mem.ReadOr<u32>(cv_va) == 0u);
+        }
+
         // SvcGetInfo(20) UserExceptionContextAddress maps a readable/writable page
         ctx->x[1] = 20;
         ctx->x[2] = 0;

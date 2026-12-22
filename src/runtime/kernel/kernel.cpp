@@ -1054,7 +1054,6 @@ void HorizonKernel::SvcArbitrateUnlock(abi::CpuContext* ctx) {
 void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
     VAddr mutex_addr = ctx->x[0];
     VAddr cv_key = ctx->x[1];
-    u32 tag = static_cast<u32>(ctx->x[2]);
     i64 timeout_ns = static_cast<i64>(ctx->x[3]);
 
     if ((mutex_addr & 3ULL) != 0 || (cv_key & 3ULL) != 0) {
@@ -1082,18 +1081,8 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         memory_.AtomicStoreU32(mutex_addr, 0u);
     }
 
-    // Step 2: If timeout == 0, re-acquire mutex (blocking if contended) and return TimedOut
+    // Step 2: a timed out wait returns without the mutex; userspace locks it again itself.
     if (timeout_ns == 0) {
-        auto self = CurrentThread(ctx);
-        if (self) {
-            AcquireOrQueueMutexLocked(mutex_addr, self, tag);
-            ctx->x[0] = svc_result::kTimedOut.raw;
-            if (self->State() == ThreadState::Waiting) {
-                ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
-            }
-            ClearCallerRegs(ctx, 1);
-            return;
-        }
         ctx->x[0] = svc_result::kTimedOut.raw;
         ClearCallerRegs(ctx, 1);
         return;
@@ -1126,7 +1115,6 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
 
     auto wake_cv_timeout = [&](const std::shared_ptr<KThread>& t) {
         const VAddr cv_key = t->WaitingCondVarAddr();
-        const VAddr maddr = t->WaitingMutexAddr();
         if (auto it = cv_waiters_.find(cv_key); it != cv_waiters_.end()) {
             auto& q = it->second;
             q.erase(std::remove(q.begin(), q.end(), t), q.end());
@@ -1139,7 +1127,10 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
         if (auto* tctx = memory_.GetCpuContext(t->Slot())) {
             tctx->x[0] = svc_result::kTimedOut.raw;
         }
-        AcquireOrQueueMutexLocked(maddr, t, t->SelfHandle());
+        // Only a signal hands over the mutex. After a timeout userspace locks it itself and aborts if
+        // it already owns it.
+        t->SetWaitingMutexAddr(0);
+        t->SetState(ThreadState::Running);
     };
 
     auto pass = [&](u64 effective_now) {
