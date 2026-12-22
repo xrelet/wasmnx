@@ -411,6 +411,89 @@ function normalizeWgslInterpolateAttr(attr: string): string {
   return trimmed;
 }
 
+/**
+ * Maxwell colour outputs are untyped registers, so translated fragment shaders always declare
+ * vec4<f32> outputs. Integer render targets need integer outputs: give the entry point an
+ * integer-typed copy of its output struct and bitcast the raw register bits into it.
+ */
+export function patchFragmentShaderForIntegerTargets(
+  wgsl: string,
+  returnStructName: string,
+  intLocations: ReadonlyMap<number, 'u32' | 'i32'>,
+): string | null {
+  if (intLocations.size === 0) return null;
+  const structRe = new RegExp(`\\bstruct\\s+${returnStructName}\\s*\\{`);
+  const match = structRe.exec(wgsl);
+  if (!match) return null;
+  const openBrace = match.index + match[0].length - 1;
+  const closeBrace = wgsl.indexOf('}', openBrace);
+  if (closeBrace < 0) return null;
+  const members = wgsl
+    .slice(openBrace + 1, closeBrace)
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+  const plainMembers: string[] = [];
+  const intMembers: string[] = [];
+  const converts: string[] = [];
+  let changed = false;
+  for (const member of members) {
+    const m = /^((?:@\w+(?:\([^)]*\))?\s*)*)([A-Za-z_]\w*)\s*:\s*(.+)$/.exec(member);
+    if (!m) return null;
+    const attrs = m[1].trim();
+    const name = m[2];
+    const type = m[3].trim();
+    plainMembers.push(`  ${name}: ${type},`);
+    const loc = /@location\(\s*(\d+)\s*\)/.exec(attrs);
+    const scalar = loc ? intLocations.get(Number(loc[1])) : undefined;
+    if (scalar && /^(?:vec[234]<f32>|f32)$/.test(type)) {
+      const intType = type.replace('f32', scalar);
+      intMembers.push(`  ${attrs} ${name}: ${intType},`);
+      converts.push(`  o.${name} = bitcast<${intType}>(r.${name});`);
+      changed = true;
+    } else {
+      intMembers.push(`  ${attrs} ${name}: ${type},`);
+      converts.push(`  o.${name} = r.${name};`);
+    }
+  }
+  if (!changed) return null;
+  const intName = `${returnStructName}WasmnxInt`;
+  const sigRe = new RegExp(`(fn\\s+main\\s*\\([\\s\\S]*?\\)\\s*->\\s*)${returnStructName}\\b(\\s*\\{)`);
+  const sig = sigRe.exec(wgsl);
+  if (!sig) return null;
+  const bodyStart = sig.index + sig[0].length - 1;
+  let depth = 0;
+  let bodyEnd = -1;
+  for (let i = bodyStart; i < wgsl.length; i += 1) {
+    if (wgsl[i] === '{') depth += 1;
+    else if (wgsl[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        bodyEnd = i;
+        break;
+      }
+    }
+  }
+  if (bodyEnd < 0) return null;
+  const body = wgsl
+    .slice(bodyStart, bodyEnd + 1)
+    .replace(/\breturn\s+([A-Za-z_]\w*)\s*;/g, 'return wasmnx_int_outputs($1);');
+  const header =
+    `struct ${returnStructName} {\n${plainMembers.join('\n')}\n}\n` +
+    `struct ${intName} {\n${intMembers.join('\n')}\n}\n` +
+    `fn wasmnx_int_outputs(r: ${returnStructName}) -> ${intName} {\n  var o: ${intName};\n${converts.join('\n')}\n  return o;\n}\n`;
+  return (
+    wgsl.slice(0, match.index) +
+    header +
+    wgsl.slice(closeBrace + 1, sig.index) +
+    sig[1] +
+    intName +
+    ' ' +
+    body +
+    wgsl.slice(bodyEnd + 1)
+  );
+}
+
 export function patchVertexShaderForFragmentInputs(
   wgsl: string,
   returnStructName: string,
@@ -1416,6 +1499,12 @@ export class WebGpuExecutor implements GpuExecutor {
   // Present count, and per render target the last two Present counts it was drawn in.
   #presentFrame = 0;
   #passHistory = new WeakMap<TextureEntry, [number, number]>();
+  // Uncompressed per-mip stand-ins for block-compressed textures that the guest renders into
+  // through a block-sized view (e.g. BC3 viewed as RGBA32UI for real-time compression), and the
+  // subresources rendered in the active pass that still have to be copied back.
+  #blockShadows = new WeakMap<TextureEntry, Map<number, GPUTexture>>();
+  #activePassBlockWrites: Array<{ tex: TextureEntry; mip: number; layer: number }> = [];
+  #blockCopyBuffer: GPUBuffer | null = null;
   #computePipelines = new Map<string, GPUComputePipeline>();
   #bindGroupCache = new Map<string, GPUBindGroup>();
 
@@ -2225,6 +2314,9 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#clearColorPipelines.clear();
     this.#uniformStagingBuffer?.destroy();
     this.#uniformStagingBuffer = null;
+    this.#blockCopyBuffer?.destroy();
+    this.#blockCopyBuffer = null;
+    this.#activePassBlockWrites = [];
     this.#uniformStagingCapacity = 0;
     this.#uniformStagingCursor = 0;
     this.#bufferUploadStaging?.destroy();
@@ -2943,6 +3035,11 @@ export class WebGpuExecutor implements GpuExecutor {
         const entry = this.#textures.get(texId);
         if (entry) {
           this.#deferredDestroyTextures.push(entry.texture);
+          const shadows = this.#blockShadows.get(entry);
+          if (shadows) {
+            for (const shadow of shadows.values()) this.#deferredDestroyTextures.push(shadow);
+            this.#blockShadows.delete(entry);
+          }
           if (entry.feedbackCopy) {
             this.#deferredDestroyTextures.push(entry.feedbackCopy);
           }
@@ -4133,7 +4230,7 @@ export class WebGpuExecutor implements GpuExecutor {
     layer = 0,
   ): { view: GPUTextureView; format: GPUTextureFormat; depthSlice?: number } | null {
     if (!tex.attachmentView) {
-      return null;
+      return this.#resolveBlockShadowAttachment(tex, viewFormatOverride, mip, layer);
     }
     const clampedMip = Math.max(0, Math.min(mip, tex.levels - 1));
     const is3d = tex.target === GpuTextureTarget.Tex3D;
@@ -4180,6 +4277,131 @@ export class WebGpuExecutor implements GpuExecutor {
       tex.subAttachmentViews.set(viewKey, view);
     }
     return is3d ? { view, format, depthSlice: clampedLayer } : { view, format };
+  }
+
+  /**
+   * A block-compressed texture viewed through an uncompressed format whose texel is one block
+   * wide (BC1/BC4 as 8-byte, BC2/BC3/BC5/BC6H/BC7 as 16-byte texels) renders whole blocks.
+   */
+  #blockViewInfo(
+    tex: TextureEntry,
+    viewFormatOverride: number,
+  ): { format: GPUTextureFormat; blockWidth: number; blockHeight: number; bytesPerBlock: number } | null {
+    if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.decodeAstcToRgba8) {
+      return null;
+    }
+    const texInfo = getGpuFormatInfo(tex.guestFormat);
+    if (texInfo.blockWidth <= 1 || texInfo.requiresFeature !== 'texture-compression-bc') {
+      return null;
+    }
+    const viewInfo = getGpuFormatInfo(viewFormatOverride as GpuFormat);
+    if (viewInfo.blockWidth !== 1 || viewInfo.isDepth || viewInfo.bytesPerBlock !== texInfo.bytesPerBlock) {
+      return null;
+    }
+    return {
+      format: viewInfo.webgpuFormat,
+      blockWidth: texInfo.blockWidth,
+      blockHeight: texInfo.blockHeight,
+      bytesPerBlock: texInfo.bytesPerBlock,
+    };
+  }
+
+  #resolveBlockShadowAttachment(
+    tex: TextureEntry,
+    viewFormatOverride: number,
+    mip: number,
+    layer: number,
+  ): { view: GPUTextureView; format: GPUTextureFormat } | null {
+    const info = this.#blockViewInfo(tex, viewFormatOverride);
+    const device = this.#device;
+    if (!info || !device || tex.target === GpuTextureTarget.Tex3D) {
+      return null;
+    }
+    const clampedMip = Math.max(0, Math.min(mip, tex.levels - 1));
+    const clampedLayer = Math.max(0, Math.min(layer, Math.max(0, tex.layers - 1)));
+    let perMip = this.#blockShadows.get(tex);
+    if (!perMip) {
+      perMip = new Map();
+      this.#blockShadows.set(tex, perMip);
+    }
+    let shadow = perMip.get(clampedMip);
+    if (shadow && shadow.format !== info.format) {
+      shadow.destroy();
+      shadow = undefined;
+    }
+    if (!shadow) {
+      shadow = device.createTexture({
+        label: this.#slotLabel(`tex-${tex.id}-blocks-m${clampedMip}`),
+        size: {
+          width: Math.ceil(Math.max(1, tex.width >> clampedMip) / info.blockWidth),
+          height: Math.ceil(Math.max(1, tex.height >> clampedMip) / info.blockHeight),
+          depthOrArrayLayers: Math.max(1, tex.layers),
+        },
+        format: info.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      perMip.set(clampedMip, shadow);
+    }
+    if (!tex.subAttachmentViews) {
+      tex.subAttachmentViews = new Map();
+    }
+    const viewKey = `blocks:${clampedMip}:${clampedLayer}:${info.format}`;
+    let view = tex.subAttachmentViews.get(viewKey);
+    if (!view) {
+      view = shadow.createView({
+        dimension: '2d',
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+        baseArrayLayer: clampedLayer,
+        arrayLayerCount: 1,
+      });
+      tex.subAttachmentViews.set(viewKey, view);
+    }
+    return { view, format: info.format };
+  }
+
+  /** Copies blocks rendered in the pass that just ended into their compressed textures. */
+  #flushBlockShadowWrites(): void {
+    const writes = this.#activePassBlockWrites;
+    const encoder = this.#activeEncoder;
+    const device = this.#device;
+    if (writes.length === 0) return;
+    this.#activePassBlockWrites = [];
+    if (!encoder || !device) return;
+    for (const { tex, mip, layer } of writes) {
+      const shadow = this.#blockShadows.get(tex)?.get(mip);
+      if (!shadow) continue;
+      const info = getGpuFormatInfo(tex.guestFormat);
+      const blocksX = shadow.width;
+      const blocksY = shadow.height;
+      const bytesPerRow = alignUp256(blocksX * info.bytesPerBlock);
+      const size = bytesPerRow * blocksY;
+      if (!this.#blockCopyBuffer || this.#blockCopyBuffer.size < size) {
+        if (this.#blockCopyBuffer) this.#deferredDestroyBuffers.push(this.#blockCopyBuffer);
+        this.#blockCopyBuffer = device.createBuffer({
+          label: 'wasmnx-block-copy',
+          size: Math.max(size, 64 * 1024),
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+      }
+      const buffer = this.#blockCopyBuffer;
+      encoder.copyTextureToBuffer(
+        { texture: shadow, mipLevel: 0, origin: { x: 0, y: 0, z: layer } },
+        { buffer, offset: 0, bytesPerRow, rowsPerImage: blocksY },
+        { width: blocksX, height: blocksY, depthOrArrayLayers: 1 },
+      );
+      encoder.copyBufferToTexture(
+        { buffer, offset: 0, bytesPerRow, rowsPerImage: blocksY },
+        { texture: tex.texture, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
+        {
+          width: blocksX * info.blockWidth,
+          height: blocksY * info.blockHeight,
+          depthOrArrayLayers: 1,
+        },
+      );
+      this.#encoderHasCommands = true;
+      this.#recordMipPopulated(tex, mip);
+    }
   }
 
   #resolveDepthAttachment(tex: TextureEntry, mip = 0, layer = 0): GPUTextureView | null {
@@ -4252,7 +4474,11 @@ export class WebGpuExecutor implements GpuExecutor {
 
     for (let i = 0; i < maxColors; i += 1) {
       const tex = this.#textures.get(this.#rtState.colorTexIds[i] ?? 0);
-      if (!tex || !tex.attachmentView || tex.isDepth) {
+      const blockView =
+        tex && !tex.attachmentView
+          ? this.#blockViewInfo(tex, this.#rtState.colorViewFormats[i] ?? 0)
+          : null;
+      if (!tex || (!tex.attachmentView && !blockView) || tex.isDepth) {
         colorTextures.push(null);
         colorMips.push(0);
         colorLayers.push(0);
@@ -4272,8 +4498,12 @@ export class WebGpuExecutor implements GpuExecutor {
         colorLayers.push(0);
         continue;
       }
-      const attW = Math.max(1, tex.width >> mip);
-      const attH = Math.max(1, tex.height >> mip);
+      let attW = Math.max(1, tex.width >> mip);
+      let attH = Math.max(1, tex.height >> mip);
+      if (blockView) {
+        attW = Math.ceil(attW / blockView.blockWidth);
+        attH = Math.ceil(attH / blockView.blockHeight);
+      }
       if (passW === 0) {
         passW = attW;
         passH = attH;
@@ -4408,9 +4638,17 @@ export class WebGpuExecutor implements GpuExecutor {
     if (!resolved.hasAny) {
       return null;
     }
-    for (const tex of resolved.colorTextures) {
-      if (tex) this.#markRenderedThisFrame(tex);
-    }
+    resolved.colorTextures.forEach((tex, i) => {
+      if (!tex) return;
+      this.#markRenderedThisFrame(tex);
+      if (!tex.attachmentView) {
+        this.#activePassBlockWrites.push({
+          tex,
+          mip: Math.max(0, Math.min(resolved.colorMips[i] ?? 0, tex.levels - 1)),
+          layer: Math.max(0, Math.min(resolved.colorLayers[i] ?? 0, tex.layers - 1)),
+        });
+      }
+    });
     if (resolved.depthTexture) this.#markRenderedThisFrame(resolved.depthTexture);
 
     const colorAttachments: Array<GPURenderPassColorAttachment | null> =
@@ -4734,6 +4972,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       this.#activePass = null;
       this.#activePassTargetKey = '';
       this.#boundPipelineKey = '';
+      this.#flushBlockShadowWrites();
     }
   }
 
@@ -5472,7 +5711,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       fs,
       vertexFormatMismatches,
     );
-    const fsModule = fs ? this.#resolveCompatibleFragmentModule(device, vs, fs) : undefined;
+    const fsModule = fs
+      ? this.#resolveCompatibleFragmentModule(device, vs, fs, colorFormats)
+      : undefined;
 
     const primitive: GPUPrimitiveState = {
       topology: webgpuTopo,
@@ -5638,25 +5879,43 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     device: GPUDevice,
     vs: ShaderEntry,
     fs: ShaderEntry,
+    colorFormats: ReadonlyArray<GPUTextureFormat | null>,
   ): GPUShaderModule {
     const collisions = computeStageBindingCollisions(vs, fs);
-    if (collisions.group0.size === 0 && collisions.group1.size === 0) {
+    const hasCollisions = collisions.group0.size > 0 || collisions.group1.size > 0;
+    const intLocations = new Map<number, 'u32' | 'i32'>();
+    for (const out of fs.stageOutputs) {
+      const format = colorFormats[out.location];
+      if (!format || !/\bf32\b/.test(out.wgslType)) continue;
+      if (format.endsWith('uint')) intLocations.set(out.location, 'u32');
+      else if (format.endsWith('sint')) intLocations.set(out.location, 'i32');
+    }
+    if (!hasCollisions && intLocations.size === 0) {
       return fs.module;
     }
     const g0Key = Array.from(collisions.group0).sort((a, b) => a - b).join(',');
     const g1Key = Array.from(collisions.group1).sort((a, b) => a - b).join(',');
-    const patchKey = `fs-col:${g0Key}|${g1Key}`;
+    const intKey = Array.from(intLocations, ([loc, t]) => `${loc}${t}`).join(',');
+    const patchKey = `fs-col:${g0Key}|${g1Key}|int:${intKey}`;
     const cached = fs.patchedVariants.get(patchKey);
     if (cached) {
       return cached;
     }
-    const patchedWgsl = remapFragmentShaderCollisions(
-      fs.wgsl,
-      collisions.group0,
-      collisions.group1,
-    );
+    let patchedWgsl = hasCollisions
+      ? remapFragmentShaderCollisions(fs.wgsl, collisions.group0, collisions.group1)
+      : fs.wgsl;
+    if (intLocations.size > 0) {
+      patchedWgsl =
+        patchFragmentShaderForIntegerTargets(
+          patchedWgsl,
+          fs.returnStructName ?? 'ShaderOutput',
+          intLocations,
+        ) ?? patchedWgsl;
+    }
     const patchedMod = device.createShaderModule({
-      label: this.#slotLabel(`shader-${fs.id}-s1-remap-${g0Key}-${g1Key}`),
+      label: this.#slotLabel(
+        `shader-${fs.id}-s1${hasCollisions ? `-remap-${g0Key}-${g1Key}` : ''}${intKey ? `-int-${intKey}` : ''}`,
+      ),
       code: patchedWgsl,
     });
     fs.patchedVariants.set(patchKey, patchedMod);

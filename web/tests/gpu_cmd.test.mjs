@@ -35,6 +35,7 @@ import {
   parseWgslBindings,
   parseWgslVertexInputs,
   patchVertexShaderForFragmentInputs,
+  patchFragmentShaderForIntegerTargets,
   patchVertexShaderForVertexFormats,
 } from '../src/gpu/webgpu_executor.ts';
 import { WebGl2Executor } from '../src/gpu/webgl2_executor.ts';
@@ -2059,6 +2060,36 @@ test('WebGpuExecutor and WebGl2Executor isolate multi-process slots and composit
   assert.equal(glBlitDraws[3].texId, qGlTexId);
   assert.equal(glBlitDraws[3].blend, false);
   glExec.destroy();
+});
+
+test('patchFragmentShaderForIntegerTargets bitcasts untyped colour outputs for integer targets', () => {
+  const wgsl = [
+    'struct ShaderOutput {',
+    '  @location(0) color0: vec4<f32>,',
+    '  @location(1) color1: vec4<f32>,',
+    '  @builtin(frag_depth) depth: f32,',
+    '}',
+    'fn helper(result: f32) -> f32 { return result; }',
+    '@fragment',
+    'fn main(@builtin(position) frag_pos: vec4<f32>, @location(0) @interpolate(flat) attr0: vec4<f32>) -> ShaderOutput {',
+    '  var result: ShaderOutput;',
+    '  if (attr0.x > 0.0f) { result.color0 = vec4<f32>(1.0f); return result; }',
+    '  result.color1 = frag_pos;',
+    '  return result;',
+    '}',
+  ].join('\n');
+  const patched = patchFragmentShaderForIntegerTargets(wgsl, 'ShaderOutput', new Map([[0, 'u32']]));
+  assert.ok(patched);
+  assert.match(patched, /struct ShaderOutput \{\n {2}color0: vec4<f32>,\n {2}color1: vec4<f32>,\n {2}depth: f32,\n\}/);
+  assert.match(patched, /struct ShaderOutputWasmnxInt \{\n {2}@location\(0\) color0: vec4<u32>,\n {2}@location\(1\) color1: vec4<f32>,\n {2}@builtin\(frag_depth\) depth: f32,/);
+  assert.match(patched, /o\.color0 = bitcast<vec4<u32>>\(r\.color0\);/);
+  assert.match(patched, /o\.color1 = r\.color1;/);
+  assert.match(patched, /\) -> ShaderOutputWasmnxInt \{/);
+  assert.equal(patched.match(/return wasmnx_int_outputs\(result\);/g)?.length, 2);
+  // Functions other than the entry point keep their own returns.
+  assert.match(patched, /fn helper\(result: f32\) -> f32 \{ return result; \}/);
+  assert.equal(patchFragmentShaderForIntegerTargets(wgsl, 'ShaderOutput', new Map()), null);
+  assert.equal(patchFragmentShaderForIntegerTargets(wgsl, 'ShaderOutput', new Map([[3, 'i32']])), null);
 });
 
 test('patchVertexShaderForFragmentInputs reconciles @interpolate attributes and missing outputs', () => {
