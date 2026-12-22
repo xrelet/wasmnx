@@ -1043,9 +1043,6 @@ class WgslToGlslTranslator {
     if (varType.kind === 'texture') {
       const tk = varType.texKind;
       if (
-        tk === 'texture_3d' ||
-        tk === 'texture_cube_array' ||
-        tk === 'texture_depth_cube_array' ||
         tk.startsWith('texture_storage_') ||
         tk.startsWith('texture_multisampled_') ||
         tk === 'texture_external'
@@ -1059,24 +1056,45 @@ class WgslToGlslTranslator {
       if (tk === 'texture_depth_2d') {
         samplerType = 'sampler2DShadow';
         isDepth = true;
-      } else if (tk === 'texture_depth_cube') {
+      } else if (tk === 'texture_depth_cube' || tk === 'texture_depth_cube_array') {
         samplerType = 'samplerCubeShadow';
         isDepth = true;
+        if (tk === 'texture_depth_cube_array') {
+          this.#warnings.push(`Downgraded ${tk} '${varName}' to samplerCubeShadow in WebGL2`);
+        }
       } else if (tk === 'texture_depth_2d_array') {
         samplerType = 'sampler2DArrayShadow';
         isDepth = true;
-      } else if (tk === 'texture_cube') {
+      } else if (tk === 'texture_cube' || tk === 'texture_cube_array') {
         samplerType = 'samplerCube';
+        if (tk === 'texture_cube_array') {
+          this.#warnings.push(`Downgraded ${tk} '${varName}' to samplerCube in WebGL2`);
+        }
+      } else if (tk === 'texture_3d') {
+        if (varType.sampledType === 'i32') samplerType = 'isampler3D';
+        else if (varType.sampledType === 'u32') samplerType = 'usampler3D';
+        else samplerType = 'sampler3D';
       } else if (tk === 'texture_2d_array') {
-        samplerType = 'sampler2DArray';
+        if (varType.sampledType === 'i32') samplerType = 'isampler2DArray';
+        else if (varType.sampledType === 'u32') samplerType = 'usampler2DArray';
+        else samplerType = 'sampler2DArray';
       } else if (tk === 'texture_2d' || tk === 'texture_1d') {
         if (varType.sampledType === 'i32') samplerType = 'isampler2D';
         else if (varType.sampledType === 'u32') samplerType = 'usampler2D';
         else samplerType = 'sampler2D';
       }
 
-      const glslName = sanitizeIdent(varName);
+      const baseGlslName = sanitizeIdent(varName);
+      // Separate vertex and fragment sampler uniform names so both stages can bind distinct
+      // textures to the same NVN texture slot (e.g. slot 0) without colliding in GLSL's
+      // program-global uniform namespace.
+      const glslName =
+        this.#stage === GpuShaderStage.Vertex ? `_vs_${baseGlslName}` : baseGlslName;
       this.#textureTypes.set(varName, { texKind: tk, sampledType: varType.sampledType });
+      this.#textureTypes.set(glslName, { texKind: tk, sampledType: varType.sampledType });
+      if (glslName !== varName) {
+        this.#globalVarRewrites.set(varName, glslName);
+      }
       this.#globalVarTypes.set(varName, varType);
       this.#textureBindings.push({
         binding,
@@ -2437,6 +2455,10 @@ class WgslToGlslTranslator {
     const sampledElem: ScalarKind = texMeta.sampledType ?? 'f32';
     const vec4Type: WgslType = { kind: 'vec', len: 4, elem: sampledElem };
     const is1D = texMeta.texKind === 'texture_1d';
+    const is3D = texMeta.texKind === 'texture_3d';
+    const isCube = texMeta.texKind === 'texture_cube' || texMeta.texKind === 'texture_depth_cube';
+    const isCubeArray =
+      texMeta.texKind === 'texture_cube_array' || texMeta.texKind === 'texture_depth_cube_array';
     const is2DArray =
       texMeta.texKind === 'texture_2d_array' || texMeta.texKind === 'texture_depth_2d_array';
 
@@ -2444,6 +2466,9 @@ class WgslToGlslTranslator {
       const uv = args[2]!.code;
       if (is1D) {
         return { code: `texture(${texName}, vec2(${uv}, 0.5))`, type: vec4Type };
+      }
+      if (isCubeArray) {
+        return { code: `texture(${texName}, ${uv})`, type: vec4Type };
       }
       if (is2DArray && args.length >= 4) {
         const layer = args[3]!.code;
@@ -2466,6 +2491,12 @@ class WgslToGlslTranslator {
       if (is1D) {
         return {
           code: `textureLod(${texName}, vec2(${uv}, 0.5), float(${args[3]!.code}))`,
+          type: vec4Type,
+        };
+      }
+      if (isCubeArray && args.length >= 5) {
+        return {
+          code: `textureLod(${texName}, ${uv}, float(${args[4]!.code}))`,
           type: vec4Type,
         };
       }
@@ -2495,6 +2526,12 @@ class WgslToGlslTranslator {
 
     if (name === 'textureSampleBias' && args.length >= 4) {
       const uv = args[2]!.code;
+      if (isCubeArray && args.length >= 5) {
+        return {
+          code: `texture(${texName}, ${uv}, float(${args[4]!.code}))`,
+          type: vec4Type,
+        };
+      }
       if (is2DArray && args.length >= 5) {
         const layer = args[3]!.code;
         const bias = args[4]!.code;
@@ -2521,6 +2558,12 @@ class WgslToGlslTranslator {
 
     if (name === 'textureSampleGrad' && args.length >= 5) {
       const uv = args[2]!.code;
+      if (isCubeArray && args.length >= 6) {
+        return {
+          code: `textureGrad(${texName}, ${uv}, ${args[4]!.code}, ${args[5]!.code})`,
+          type: vec4Type,
+        };
+      }
       if (is2DArray && args.length >= 6) {
         const layer = args[3]!.code;
         const ddx = args[4]!.code;
@@ -2552,6 +2595,18 @@ class WgslToGlslTranslator {
       args.length >= 4
     ) {
       const uv = args[2]!.code;
+      if (isCubeArray && args.length >= 5) {
+        return {
+          code: `texture(${texName}, vec4(${uv}, float(${args[4]!.code})))`,
+          type: { kind: 'scalar', name: 'f32' },
+        };
+      }
+      if (isCube) {
+        return {
+          code: `texture(${texName}, vec4(${uv}, float(${args[3]!.code})))`,
+          type: { kind: 'scalar', name: 'f32' },
+        };
+      }
       if (is2DArray && args.length >= 5) {
         const layer = args[3]!.code;
         const ref = args[4]!.code;
@@ -2571,6 +2626,12 @@ class WgslToGlslTranslator {
       if (is1D) {
         return {
           code: `texelFetch(${texName}, ivec2(int(${args[1]!.code}), 0), int(${args[2]!.code}))`,
+          type: vec4Type,
+        };
+      }
+      if (is3D) {
+        return {
+          code: `texelFetch(${texName}, ivec3(${args[1]!.code}), int(${args[2]!.code}))`,
           type: vec4Type,
         };
       }
@@ -2594,6 +2655,12 @@ class WgslToGlslTranslator {
           type: { kind: 'scalar', name: 'u32' },
         };
       }
+      if (is3D) {
+        return {
+          code: `uvec3(textureSize(${texName}, ${lod}))`,
+          type: { kind: 'vec', len: 3, elem: 'u32' },
+        };
+      }
       if (is2DArray) {
         return {
           code: `uvec2(textureSize(${texName}, ${lod}).xy)`,
@@ -2611,27 +2678,87 @@ class WgslToGlslTranslator {
     }
 
     if (name === 'textureNumLayers' && args.length >= 1) {
+      if (isCubeArray) {
+        return { code: '1u', type: { kind: 'scalar', name: 'u32' } };
+      }
       return {
         code: `uint(textureSize(${texName}, 0).z)`,
         type: { kind: 'scalar', name: 'u32' },
       };
     }
 
-    if (name === 'textureGather' && args.length >= 4) {
-      // GLSL ES 3.00 lacks textureGather; approximate using center sample component
+    if (name === 'textureGather' && args.length >= 3) {
+      // GLSL ES 3.00 lacks textureGather; approximate using center sample component.
+      // WGSL has two overloads:
+      //   1. Depth: textureGather(tex, samp, coords [, array_index] [, offset])
+      //   2. Color: textureGather(component, tex, samp, coords [, array_index] [, offset])
       this.#warnings.push('Approximated textureGather using texture() in WebGL2');
-      const comp = args[0]!.code;
-      const gTex = args[1]!.code;
-      const uv = args[3]!.code;
-      return {
-        code: `vec4(texture(${gTex}, ${uv})[int(${comp})])`,
-        type: { kind: 'vec', len: 4, elem: 'f32' },
-      };
+      if (args[0]!.type.kind === 'texture') {
+        const gTex = args[0]!.code;
+        const gKind = args[0]!.type.texKind;
+        const uv = args[2]!.code;
+        if (gKind === 'texture_depth_2d_array' && args.length >= 4) {
+          return {
+            code: `vec4(texture(${gTex}, vec4(${uv}, float(${args[3]!.code}), 0.5)))`,
+            type: { kind: 'vec', len: 4, elem: 'f32' },
+          };
+        }
+        if (gKind === 'texture_depth_cube' || gKind === 'texture_depth_cube_array') {
+          return {
+            code: `vec4(texture(${gTex}, vec4(${uv}, 0.5)))`,
+            type: { kind: 'vec', len: 4, elem: 'f32' },
+          };
+        }
+        return {
+          code: `vec4(texture(${gTex}, vec3(${uv}, 0.5)))`,
+          type: { kind: 'vec', len: 4, elem: 'f32' },
+        };
+      }
+      if (args.length >= 4) {
+        const comp = args[0]!.code;
+        const gTexArg = args[1]!;
+        const gTex = gTexArg.code;
+        const gMeta =
+          gTexArg.type.kind === 'texture'
+            ? { texKind: gTexArg.type.texKind, sampledType: gTexArg.type.sampledType }
+            : this.#textureTypes.get(gTex) ?? { texKind: 'texture_2d', sampledType: 'f32' as ScalarKind };
+        const gElem: ScalarKind = gMeta.sampledType ?? 'f32';
+        const gVec4 = vecToGlsl(4, gElem);
+        const uv = args[3]!.code;
+        if (gMeta.texKind === 'texture_2d_array' && args.length >= 5) {
+          return {
+            code: `${gVec4}(texture(${gTex}, vec3(${uv}, float(${args[4]!.code})))[int(${comp})])`,
+            type: { kind: 'vec', len: 4, elem: gElem },
+          };
+        }
+        return {
+          code: `${gVec4}(texture(${gTex}, ${uv})[int(${comp})])`,
+          type: { kind: 'vec', len: 4, elem: gElem },
+        };
+      }
     }
 
     if (name === 'textureGatherCompare' && args.length >= 4) {
       this.#warnings.push('Approximated textureGatherCompare using texture() in WebGL2');
       const uv = args[2]!.code;
+      if (isCubeArray && args.length >= 5) {
+        return {
+          code: `vec4(texture(${texName}, vec4(${uv}, float(${args[4]!.code}))))`,
+          type: { kind: 'vec', len: 4, elem: 'f32' },
+        };
+      }
+      if (isCube) {
+        return {
+          code: `vec4(texture(${texName}, vec4(${uv}, float(${args[3]!.code}))))`,
+          type: { kind: 'vec', len: 4, elem: 'f32' },
+        };
+      }
+      if (is2DArray && args.length >= 5) {
+        return {
+          code: `vec4(texture(${texName}, vec4(${uv}, float(${args[3]!.code}), float(${args[4]!.code}))))`,
+          type: { kind: 'vec', len: 4, elem: 'f32' },
+        };
+      }
       const ref = args[3]!.code;
       return {
         code: `vec4(texture(${texName}, vec3(${uv}, float(${ref}))))`,

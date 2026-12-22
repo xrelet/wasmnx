@@ -1,6 +1,7 @@
 import {
   GPU_CMD_OFFSETS,
   GPU_CMD_SIZES,
+  GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
   GPU_PRESENT_FLAG_FLIP_Y,
   GpuCmdOp,
   GpuCmdStreamBuilder,
@@ -246,6 +247,7 @@ interface GlProgramEntry {
   program: WebGLProgram | null;
   failed: boolean;
   vsInputs: GlslStageVarInfo[];
+  fsOutputMask: number;
   uniformBindings: MergedUniformBinding[];
   textureBindings: MergedTextureBinding[];
   readStorageBindings: MergedReadStorageBinding[];
@@ -258,6 +260,8 @@ interface GlFramebufferEntry {
   depthTexId: number;
   depthProxy: GlDepthProxyEntry | null;
   colorCount: number;
+  attachedColorMask: number;
+  activeDrawBuffersMask: number;
   hasDepth: boolean;
   hasStencil: boolean;
   width: number;
@@ -304,13 +308,18 @@ interface PipelineStateSnapshot {
   blendDstA: number;
   blendOpA: number;
   colorWriteMask: number;
+  perRtWriteMask: boolean;
 }
 
 interface RenderTargetState {
   colorCount: number;
   colorTexIds: number[];
   colorViewFormats: number[];
+  colorViewMips: number[];
+  colorViewLayers: number[];
   depthTexId: number;
+  depthViewMip: number;
+  depthViewLayer: number;
   width: number;
   height: number;
 }
@@ -550,6 +559,14 @@ function mapVertexAttribFormat(
       return { size: 2, type: gl.UNSIGNED_BYTE, normalized: false, integer: true };
     case GpuFormat.RG8Sint:
       return { size: 2, type: gl.BYTE, normalized: false, integer: true };
+    case GpuFormat.RGB8Unorm:
+      return { size: 3, type: gl.UNSIGNED_BYTE, normalized: true, integer: false };
+    case GpuFormat.RGB8Snorm:
+      return { size: 3, type: gl.BYTE, normalized: true, integer: false };
+    case GpuFormat.RGB8Uint:
+      return { size: 3, type: gl.UNSIGNED_BYTE, normalized: false, integer: true };
+    case GpuFormat.RGB8Sint:
+      return { size: 3, type: gl.BYTE, normalized: false, integer: true };
     case GpuFormat.RGBA8Unorm:
     case GpuFormat.RGBA8UnormSrgb:
     case GpuFormat.BGRA8Unorm:
@@ -581,6 +598,16 @@ function mapVertexAttribFormat(
       return { size: 2, type: gl.SHORT, normalized: false, integer: true };
     case GpuFormat.RG16Float:
       return { size: 2, type: gl.HALF_FLOAT, normalized: false, integer: false };
+    case GpuFormat.RGB16Unorm:
+      return { size: 3, type: gl.UNSIGNED_SHORT, normalized: true, integer: false };
+    case GpuFormat.RGB16Snorm:
+      return { size: 3, type: gl.SHORT, normalized: true, integer: false };
+    case GpuFormat.RGB16Uint:
+      return { size: 3, type: gl.UNSIGNED_SHORT, normalized: false, integer: true };
+    case GpuFormat.RGB16Sint:
+      return { size: 3, type: gl.SHORT, normalized: false, integer: true };
+    case GpuFormat.RGB16Float:
+      return { size: 3, type: gl.HALF_FLOAT, normalized: false, integer: false };
     case GpuFormat.RGBA16Unorm:
       return { size: 4, type: gl.UNSIGNED_SHORT, normalized: true, integer: false };
     case GpuFormat.RGBA16Snorm:
@@ -595,6 +622,62 @@ function mapVertexAttribFormat(
       return { size: 4, type: gl.UNSIGNED_INT_2_10_10_10_REV, normalized: true, integer: false };
     case GpuFormat.RGB10A2Snorm:
       return { size: 4, type: gl.INT_2_10_10_10_REV, normalized: true, integer: false };
+    case GpuFormat.RGB10A2Uscaled:
+      return { size: 4, type: gl.UNSIGNED_INT_2_10_10_10_REV, normalized: false, integer: false };
+    case GpuFormat.RGB10A2Sscaled:
+      return { size: 4, type: gl.INT_2_10_10_10_REV, normalized: false, integer: false };
+    case GpuFormat.RGB10A2Uint:
+    case GpuFormat.RGB10A2Sint:
+      // WebGL2 vertexAttribIPointer does not accept *_2_10_10_10_REV; bind raw u32 and unpack in VS.
+      return { size: 1, type: gl.UNSIGNED_INT, normalized: false, integer: true };
+    case GpuFormat.R8Uscaled:
+      return { size: 1, type: gl.UNSIGNED_BYTE, normalized: false, integer: false };
+    case GpuFormat.R8Sscaled:
+      return { size: 1, type: gl.BYTE, normalized: false, integer: false };
+    case GpuFormat.RG8Uscaled:
+      return { size: 2, type: gl.UNSIGNED_BYTE, normalized: false, integer: false };
+    case GpuFormat.RG8Sscaled:
+      return { size: 2, type: gl.BYTE, normalized: false, integer: false };
+    case GpuFormat.RGB8Uscaled:
+      return { size: 3, type: gl.UNSIGNED_BYTE, normalized: false, integer: false };
+    case GpuFormat.RGB8Sscaled:
+      return { size: 3, type: gl.BYTE, normalized: false, integer: false };
+    case GpuFormat.RGBA8Uscaled:
+      return { size: 4, type: gl.UNSIGNED_BYTE, normalized: false, integer: false };
+    case GpuFormat.RGBA8Sscaled:
+      return { size: 4, type: gl.BYTE, normalized: false, integer: false };
+    case GpuFormat.R16Uscaled:
+      return { size: 1, type: gl.UNSIGNED_SHORT, normalized: false, integer: false };
+    case GpuFormat.R16Sscaled:
+      return { size: 1, type: gl.SHORT, normalized: false, integer: false };
+    case GpuFormat.RG16Uscaled:
+      return { size: 2, type: gl.UNSIGNED_SHORT, normalized: false, integer: false };
+    case GpuFormat.RG16Sscaled:
+      return { size: 2, type: gl.SHORT, normalized: false, integer: false };
+    case GpuFormat.RGB16Uscaled:
+      return { size: 3, type: gl.UNSIGNED_SHORT, normalized: false, integer: false };
+    case GpuFormat.RGB16Sscaled:
+      return { size: 3, type: gl.SHORT, normalized: false, integer: false };
+    case GpuFormat.RGBA16Uscaled:
+      return { size: 4, type: gl.UNSIGNED_SHORT, normalized: false, integer: false };
+    case GpuFormat.RGBA16Sscaled:
+      return { size: 4, type: gl.SHORT, normalized: false, integer: false };
+    case GpuFormat.R32Uscaled:
+      return { size: 1, type: gl.UNSIGNED_INT, normalized: false, integer: false };
+    case GpuFormat.R32Sscaled:
+      return { size: 1, type: gl.INT, normalized: false, integer: false };
+    case GpuFormat.RG32Uscaled:
+      return { size: 2, type: gl.UNSIGNED_INT, normalized: false, integer: false };
+    case GpuFormat.RG32Sscaled:
+      return { size: 2, type: gl.INT, normalized: false, integer: false };
+    case GpuFormat.RGB32Uscaled:
+      return { size: 3, type: gl.UNSIGNED_INT, normalized: false, integer: false };
+    case GpuFormat.RGB32Sscaled:
+      return { size: 3, type: gl.INT, normalized: false, integer: false };
+    case GpuFormat.RGBA32Uscaled:
+      return { size: 4, type: gl.UNSIGNED_INT, normalized: false, integer: false };
+    case GpuFormat.RGBA32Sscaled:
+      return { size: 4, type: gl.INT, normalized: false, integer: false };
     case GpuFormat.R32Float:
       return { size: 1, type: gl.FLOAT, normalized: false, integer: false };
     case GpuFormat.R32Uint:
@@ -656,6 +739,100 @@ function glslZeroValue(glslType: string): string {
     default:
       return `${glslType}(0)`;
   }
+}
+
+interface GlIntVertexInputPatch {
+  location: number;
+  signed: boolean;
+  unpack?: 'uint10x3a2' | 'sint10x3a2';
+}
+
+function isSignedIntGpuFormat(format: GpuFormat): boolean {
+  switch (format) {
+    case GpuFormat.R8Sint:
+    case GpuFormat.RG8Sint:
+    case GpuFormat.RGB8Sint:
+    case GpuFormat.RGBA8Sint:
+    case GpuFormat.R16Sint:
+    case GpuFormat.RG16Sint:
+    case GpuFormat.RGB16Sint:
+    case GpuFormat.RGBA16Sint:
+    case GpuFormat.R32Sint:
+    case GpuFormat.RG32Sint:
+    case GpuFormat.RGB32Sint:
+    case GpuFormat.RGBA32Sint:
+    case GpuFormat.RGB10A2Sint:
+      return true;
+    default:
+      return false;
+  }
+}
+
+function glslIntInputType(floatType: string, signed: boolean): string {
+  const prefix = signed ? 'i' : 'u';
+  switch (floatType) {
+    case 'float':
+      return signed ? 'int' : 'uint';
+    case 'vec2':
+      return `${prefix}vec2`;
+    case 'vec3':
+      return `${prefix}vec3`;
+    case 'vec4':
+      return `${prefix}vec4`;
+    default:
+      return floatType;
+  }
+}
+
+export function patchVertexGlslForIntInputs(
+  vsGlsl: string,
+  patches: readonly GlIntVertexInputPatch[],
+): string {
+  if (patches.length === 0) return vsGlsl;
+  let out = vsGlsl;
+  const inits: string[] = [];
+
+  for (const p of patches) {
+    const declRe = new RegExp(
+      `layout\\s*\\(\\s*location\\s*=\\s*${p.location}\\s*\\)\\s*in\\s+(float|vec2|vec3|vec4)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;`,
+    );
+    const m = declRe.exec(out);
+    if (!m) continue;
+    const origType = m[1]!;
+    const varName = m[2]!;
+    const synName = `_wasmnx_vi_${p.location}`;
+    if (p.unpack === 'uint10x3a2' || p.unpack === 'sint10x3a2') {
+      const swiz =
+        origType === 'vec4' ? '' : origType === 'vec3' ? '.xyz' : origType === 'vec2' ? '.xy' : '.x';
+      out = out.replace(
+        declRe,
+        `layout(location = ${p.location}) in uint ${synName};\n${origType} ${varName};`,
+      );
+      if (p.unpack === 'uint10x3a2') {
+        inits.push(
+          `  { uvec4 _u10 = uvec4(${synName} & 0x3FFu, (${synName} >> 10u) & 0x3FFu, (${synName} >> 20u) & 0x3FFu, (${synName} >> 30u) & 0x3u); ${varName} = uintBitsToFloat(_u10${swiz}); }`,
+        );
+      } else {
+        inits.push(
+          `  { int _s = int(${synName}); ivec4 _i10 = ivec4((_s << 22) >> 22, (_s << 12) >> 22, (_s << 2) >> 22, _s >> 30); ${varName} = intBitsToFloat(_i10${swiz}); }`,
+        );
+      }
+    } else {
+      const intType = glslIntInputType(origType, p.signed);
+      const castFn = p.signed ? 'intBitsToFloat' : 'uintBitsToFloat';
+      out = out.replace(
+        declRe,
+        `layout(location = ${p.location}) in ${intType} ${synName};\n${origType} ${varName};`,
+      );
+      inits.push(`  ${varName} = ${castFn}(${synName});`);
+    }
+  }
+
+  if (inits.length === 0) return vsGlsl;
+  const mainIdx = out.indexOf('void main() {');
+  if (mainIdx < 0) return vsGlsl;
+  const braceIdx = mainIdx + 'void main() {'.length;
+  return `${out.slice(0, braceIdx)}\n${inits.join('\n')}${out.slice(braceIdx)}`;
 }
 
 function patchVertexGlslForMissingOutputs(
@@ -732,6 +909,7 @@ export class WebGl2Executor implements GpuExecutor {
   #dummyDepthTexture2D: WebGLTexture | null = null;
   #dummyTextureCube: WebGLTexture | null = null;
   #dummyTexture2DArray: WebGLTexture | null = null;
+  #dummyTexture3D: WebGLTexture | null = null;
   #dummySsboTexture: WebGLTexture | null = null;
   #ssboBackingTextures = new Map<string, GlSsboBackingTexture>();
   #ssboUploadScratch = new Uint32Array(0);
@@ -763,7 +941,11 @@ export class WebGl2Executor implements GpuExecutor {
     colorCount: 0,
     colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
     colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
+    colorViewMips: [0, 0, 0, 0, 0, 0, 0, 0],
+    colorViewLayers: [0, 0, 0, 0, 0, 0, 0, 0],
     depthTexId: 0,
+    depthViewMip: 0,
+    depthViewLayer: 0,
     width: 1280,
     height: 720,
   };
@@ -788,6 +970,7 @@ export class WebGl2Executor implements GpuExecutor {
     blendDstA: 0,
     blendOpA: 0,
     colorWriteMask: 0xf,
+    perRtWriteMask: false,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -1019,6 +1202,16 @@ export class WebGl2Executor implements GpuExecutor {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     }
 
+    // Dummy 1x1x1 3D texture
+    this.#dummyTexture3D = gl.createTexture();
+    if (this.#dummyTexture3D) {
+      gl.bindTexture(gl.TEXTURE_3D, this.#dummyTexture3D);
+      gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 1, 1, 1);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.bindTexture(gl.TEXTURE_3D, null);
+    }
+
     // Dummy 1x1 R32UI texture for unbound read-only storage buffers
     this.#dummySsboTexture = gl.createTexture();
     if (this.#dummySsboTexture) {
@@ -1134,7 +1327,11 @@ export class WebGl2Executor implements GpuExecutor {
         colorCount: 0,
         colorTexIds: [0, 0, 0, 0, 0, 0, 0, 0],
         colorViewFormats: [0, 0, 0, 0, 0, 0, 0, 0],
+        colorViewMips: [0, 0, 0, 0, 0, 0, 0, 0],
+        colorViewLayers: [0, 0, 0, 0, 0, 0, 0, 0],
         depthTexId: 0,
+        depthViewMip: 0,
+        depthViewLayer: 0,
         width: 1280,
         height: 720,
       },
@@ -1157,6 +1354,7 @@ export class WebGl2Executor implements GpuExecutor {
         blendDstA: 0,
         blendOpA: 0,
         colorWriteMask: 0xf,
+        perRtWriteMask: false,
       },
       lastPresentedTexId: 0,
       lastPresentedFlipY: false,
@@ -1744,7 +1942,11 @@ export class WebGl2Executor implements GpuExecutor {
       case GpuFormat.RGBA8Unorm:
       case GpuFormat.RGB565Unorm:
       case GpuFormat.RGBA4Unorm:
+      case GpuFormat.ABGR4Unorm:
       case GpuFormat.RGB5A1Unorm:
+      case GpuFormat.BGR565Unorm:
+      case GpuFormat.BGR5A1Unorm:
+      case GpuFormat.A1BGR5Unorm:
         return fallbackRgba8(false);
       case GpuFormat.BGRA8Unorm:
         return { ...fallbackRgba8(false), isBgraSwizzle: true };
@@ -1840,6 +2042,19 @@ export class WebGl2Executor implements GpuExecutor {
           isInteger: false,
           isBgraSwizzle: false,
           renderable: this.#extColorBufferFloat,
+        };
+      case GpuFormat.RGB9E5Ufloat:
+        return {
+          internalFormat: gl.RGB9_E5,
+          format: gl.RGB,
+          type: gl.UNSIGNED_INT_5_9_9_9_REV,
+          isCompressed: false,
+          isFallbackCompressed: false,
+          isDepth: false,
+          isStencil: false,
+          isInteger: false,
+          isBgraSwizzle: false,
+          renderable: false,
         };
       case GpuFormat.RGBA16Float:
       case GpuFormat.RGBA16Unorm:
@@ -2454,7 +2669,7 @@ export class WebGl2Executor implements GpuExecutor {
                 }
               : this.#resolveGlFormat(gl, guestFormat);
         const glTarget =
-          target === GpuTextureTarget.TexCube
+          target === GpuTextureTarget.TexCube || target === GpuTextureTarget.TexCubeArray
             ? gl.TEXTURE_CUBE_MAP
             : target === GpuTextureTarget.Tex2DArray
               ? gl.TEXTURE_2D_ARRAY
@@ -2480,7 +2695,7 @@ export class WebGl2Executor implements GpuExecutor {
         let depthOrLayers =
           target === GpuTextureTarget.Tex3D
             ? Math.min(depth, 256)
-            : target === GpuTextureTarget.TexCube
+            : target === GpuTextureTarget.TexCube || target === GpuTextureTarget.TexCubeArray
               ? 6
               : target === GpuTextureTarget.Tex2DArray
                 ? Math.min(layers, 256)
@@ -2753,17 +2968,19 @@ export class WebGl2Executor implements GpuExecutor {
           const compW = tex.recompressAstcToBcn !== null ? mipW : blocksX * fmtInfo.blockWidth;
           const compH = tex.recompressAstcToBcn !== null ? mipH : blocksY * fmtInfo.blockHeight;
           if (tex.glTarget === gl.TEXTURE_CUBE_MAP) {
-            const face = gl.TEXTURE_CUBE_MAP_POSITIVE_X + Math.min(5, arrayLayer);
-            gl.compressedTexSubImage2D(
-              face,
-              mipLevel,
-              0,
-              0,
-              compW,
-              compH,
-              tex.spec.internalFormat,
-              packed,
-            );
+            if (arrayLayer < 6) {
+              const face = gl.TEXTURE_CUBE_MAP_POSITIVE_X + arrayLayer;
+              gl.compressedTexSubImage2D(
+                face,
+                mipLevel,
+                0,
+                0,
+                compW,
+                compH,
+                tex.spec.internalFormat,
+                packed,
+              );
+            }
           } else if (tex.glTarget === gl.TEXTURE_2D_ARRAY || tex.glTarget === gl.TEXTURE_3D) {
             gl.compressedTexSubImage3D(
               tex.glTarget,
@@ -2792,18 +3009,20 @@ export class WebGl2Executor implements GpuExecutor {
         } else {
           const uploadView = this.#typedTexUploadView(tex.spec.type, packed);
           if (tex.glTarget === gl.TEXTURE_CUBE_MAP) {
-            const face = gl.TEXTURE_CUBE_MAP_POSITIVE_X + Math.min(5, arrayLayer);
-            gl.texSubImage2D(
-              face,
-              mipLevel,
-              0,
-              0,
-              mipW,
-              mipH,
-              tex.spec.format,
-              tex.spec.type,
-              uploadView,
-            );
+            if (arrayLayer < 6) {
+              const face = gl.TEXTURE_CUBE_MAP_POSITIVE_X + arrayLayer;
+              gl.texSubImage2D(
+                face,
+                mipLevel,
+                0,
+                0,
+                mipW,
+                mipH,
+                tex.spec.format,
+                tex.spec.type,
+                uploadView,
+              );
+            }
           } else if (tex.glTarget === gl.TEXTURE_2D_ARRAY || tex.glTarget === gl.TEXTURE_3D) {
             gl.texSubImage3D(
               tex.glTarget,
@@ -2991,29 +3210,51 @@ export class WebGl2Executor implements GpuExecutor {
         let height = view.getUint32(base + o.height, true);
         const colorTexIds = [0, 0, 0, 0, 0, 0, 0, 0];
         const colorViewFormats = [0, 0, 0, 0, 0, 0, 0, 0];
+        const colorViewMips = [0, 0, 0, 0, 0, 0, 0, 0];
+        const colorViewLayers = [0, 0, 0, 0, 0, 0, 0, 0];
         const hasViewFormats = pkt.byteSize >= o.colorViewFormats + 8;
+        const hasViewSlices = pkt.byteSize >= o.depthViewLayer + 2;
+        const depthViewMip = hasViewSlices ? view.getUint16(base + o.depthViewMip, true) : 0;
+        const depthViewLayer = hasViewSlices ? view.getUint16(base + o.depthViewLayer, true) : 0;
         for (let i = 0; i < colorCount; i += 1) {
           colorTexIds[i] = view.getUint32(base + o.colorTexIds + i * 4, true);
           if (hasViewFormats) {
             colorViewFormats[i] = view.getUint8(base + o.colorViewFormats + i);
           }
+          if (hasViewSlices) {
+            colorViewMips[i] = view.getUint8(base + o.colorViewMips + i);
+            colorViewLayers[i] = view.getUint16(base + o.colorViewLayers + i * 2, true);
+          }
           if ((width === 0 || height === 0) && colorTexIds[i] !== 0) {
             const t = this.#textures.get(colorTexIds[i]!);
             if (t) {
-              width = t.width;
-              height = t.height;
+              const mip = Math.min(colorViewMips[i]!, Math.max(0, t.levels - 1));
+              width = Math.max(1, t.width >> mip);
+              height = Math.max(1, t.height >> mip);
             }
           }
         }
         if ((width === 0 || height === 0) && depthTexId !== 0) {
           const dt = this.#textures.get(depthTexId);
           if (dt) {
-            width = dt.width;
-            height = dt.height;
+            const mip = Math.min(depthViewMip, Math.max(0, dt.levels - 1));
+            width = Math.max(1, dt.width >> mip);
+            height = Math.max(1, dt.height >> mip);
           }
         }
 
-        this.#rtState = { colorCount, colorTexIds, colorViewFormats, depthTexId, width, height };
+        this.#rtState = {
+          colorCount,
+          colorTexIds,
+          colorViewFormats,
+          colorViewMips,
+          colorViewLayers,
+          depthTexId,
+          depthViewMip,
+          depthViewLayer,
+          width,
+          height,
+        };
         this.#fboDirty = true;
         return;
       }
@@ -3062,6 +3303,7 @@ export class WebGl2Executor implements GpuExecutor {
           blendDstA: view.getUint32(base + o.blendDstA, true),
           blendOpA: view.getUint32(base + o.blendOpA, true),
           colorWriteMask: view.getUint32(base + o.colorWriteMask, true),
+          perRtWriteMask: (pkt.flags & GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK) !== 0,
         };
         return;
       }
@@ -3159,6 +3401,7 @@ export class WebGl2Executor implements GpuExecutor {
         const mask = rawMask === 0 ? 0xf : rawMask & 0xf;
         const fbo = this.#ensureFramebuffer(gl);
         if (!fbo || rtIndex >= fbo.colorCount) return;
+        this.#syncFboDrawBuffers(gl, fbo, fbo.attachedColorMask);
         this.#clearColorScratch[0] = view.getFloat32(base + o.r, true);
         this.#clearColorScratch[1] = view.getFloat32(base + o.g, true);
         this.#clearColorScratch[2] = view.getFloat32(base + o.b, true);
@@ -3733,6 +3976,8 @@ export class WebGl2Executor implements GpuExecutor {
     }
 
     const colorIds: number[] = [];
+    const colorMips: number[] = [];
+    const colorLayers: number[] = [];
     const colorTextures: Array<GlTextureEntry | null> = [];
     let passW = 0;
     let passH = 0;
@@ -3740,43 +3985,77 @@ export class WebGl2Executor implements GpuExecutor {
     for (let i = 0; i < this.#rtState.colorCount; i += 1) {
       const tid = this.#rtState.colorTexIds[i] ?? 0;
       const tex = this.#textures.get(tid);
-      if (!tex || !tex.spec.renderable || tex.spec.isDepth || tex.glTarget !== gl.TEXTURE_2D) {
+      const isAttachableTarget =
+        tex !== undefined &&
+        (tex.glTarget === gl.TEXTURE_2D ||
+          tex.glTarget === gl.TEXTURE_CUBE_MAP ||
+          tex.glTarget === gl.TEXTURE_2D_ARRAY);
+      if (!tex || !tex.spec.renderable || tex.spec.isDepth || !isAttachableTarget) {
         colorTextures.push(null);
         colorIds.push(0);
+        colorMips.push(0);
+        colorLayers.push(0);
         continue;
       }
+      const mip = Math.min(this.#rtState.colorViewMips[i] ?? 0, Math.max(0, tex.levels - 1));
+      const maxLayer =
+        tex.glTarget === gl.TEXTURE_CUBE_MAP ? 5 : Math.max(0, tex.layers - 1);
+      const layer = Math.min(this.#rtState.colorViewLayers[i] ?? 0, maxLayer);
+      const mipW = Math.max(1, tex.width >> mip);
+      const mipH = Math.max(1, tex.height >> mip);
       if (passW === 0) {
-        passW = tex.width;
-        passH = tex.height;
-      } else if (tex.width !== passW || tex.height !== passH) {
+        passW = mipW;
+        passH = mipH;
+      } else if (mipW !== passW || mipH !== passH) {
         colorTextures.push(null);
         colorIds.push(0);
+        colorMips.push(0);
+        colorLayers.push(0);
         continue;
       }
       colorTextures.push(tex);
       colorIds.push(tid);
+      colorMips.push(mip);
+      colorLayers.push(layer);
     }
 
     while (colorTextures.length > 0 && colorTextures[colorTextures.length - 1] === null) {
       colorTextures.pop();
       colorIds.pop();
+      colorMips.pop();
+      colorLayers.pop();
     }
 
     let depthTex: GlTextureEntry | null = null;
     let depthProxy: GlDepthProxyEntry | null = null;
+    let depthMip = 0;
+    let depthLayer = 0;
     if (this.#rtState.depthTexId !== 0) {
       const dt = this.#textures.get(this.#rtState.depthTexId);
-      if (dt && dt.spec.isDepth && dt.glTarget === gl.TEXTURE_2D) {
+      const isAttachableDepth =
+        dt !== undefined &&
+        (dt.glTarget === gl.TEXTURE_2D ||
+          dt.glTarget === gl.TEXTURE_CUBE_MAP ||
+          dt.glTarget === gl.TEXTURE_2D_ARRAY);
+      if (dt && dt.spec.isDepth && isAttachableDepth) {
+        depthMip = Math.min(this.#rtState.depthViewMip, Math.max(0, dt.levels - 1));
+        const maxDLayer =
+          dt.glTarget === gl.TEXTURE_CUBE_MAP ? 5 : Math.max(0, dt.layers - 1);
+        depthLayer = Math.min(this.#rtState.depthViewLayer, maxDLayer);
+        const dW = Math.max(1, dt.width >> depthMip);
+        const dH = Math.max(1, dt.height >> depthMip);
         if (passW === 0) {
-          passW = dt.width;
-          passH = dt.height;
+          passW = dW;
+          passH = dH;
           depthTex = dt;
-        } else if (dt.width === passW && dt.height === passH) {
+        } else if (dW === passW && dH === passH) {
           depthTex = dt;
         } else {
           depthProxy = this.#getOrCreateDepthProxy(gl, dt, passW, passH);
           if (depthProxy) {
             depthTex = dt;
+            depthMip = 0;
+            depthLayer = 0;
           }
         }
       }
@@ -3788,24 +4067,49 @@ export class WebGl2Executor implements GpuExecutor {
       return null;
     }
 
-    const key = `${colorIds.join(',')}|d:${depthTex ? depthTex.id : 0}:${passW}x${passH}`;
+    const colorKey = colorIds
+      .map((id, i) => (id ? `${id}m${colorMips[i]}l${colorLayers[i]}` : '0'))
+      .join(',');
+    const key = `${colorKey}|d:${depthTex ? `${depthTex.id}m${depthMip}l${depthLayer}` : 0}:${passW}x${passH}`;
     let entry = this.#framebuffers.get(key);
     if (!entry) {
       const fbo = gl.createFramebuffer();
       if (!fbo) return null;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       const drawBufs: number[] = [];
+      let attachedColorMask = 0;
       for (let i = 0; i < colorTextures.length; i += 1) {
         const tex = colorTextures[i];
         if (tex) {
-          gl.framebufferTexture2D(
-            gl.FRAMEBUFFER,
-            gl.COLOR_ATTACHMENT0 + i,
-            gl.TEXTURE_2D,
-            tex.texture,
-            0,
-          );
+          const mip = colorMips[i] ?? 0;
+          const layer = colorLayers[i] ?? 0;
+          if (tex.glTarget === gl.TEXTURE_CUBE_MAP) {
+            gl.framebufferTexture2D(
+              gl.FRAMEBUFFER,
+              gl.COLOR_ATTACHMENT0 + i,
+              gl.TEXTURE_CUBE_MAP_POSITIVE_X + (layer % 6),
+              tex.texture,
+              mip,
+            );
+          } else if (tex.glTarget === gl.TEXTURE_2D_ARRAY) {
+            gl.framebufferTextureLayer(
+              gl.FRAMEBUFFER,
+              gl.COLOR_ATTACHMENT0 + i,
+              tex.texture,
+              mip,
+              layer,
+            );
+          } else {
+            gl.framebufferTexture2D(
+              gl.FRAMEBUFFER,
+              gl.COLOR_ATTACHMENT0 + i,
+              gl.TEXTURE_2D,
+              tex.texture,
+              mip,
+            );
+          }
           drawBufs.push(gl.COLOR_ATTACHMENT0 + i);
+          attachedColorMask |= 1 << i;
         } else {
           drawBufs.push(gl.NONE);
         }
@@ -3815,7 +4119,25 @@ export class WebGl2Executor implements GpuExecutor {
           ? gl.DEPTH_STENCIL_ATTACHMENT
           : gl.DEPTH_ATTACHMENT;
         const depthGlTex = depthProxy ? depthProxy.texture : depthTex.texture;
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, attach, gl.TEXTURE_2D, depthGlTex, 0);
+        if (!depthProxy && depthTex.glTarget === gl.TEXTURE_CUBE_MAP) {
+          gl.framebufferTexture2D(
+            gl.FRAMEBUFFER,
+            attach,
+            gl.TEXTURE_CUBE_MAP_POSITIVE_X + (depthLayer % 6),
+            depthGlTex,
+            depthMip,
+          );
+        } else if (!depthProxy && depthTex.glTarget === gl.TEXTURE_2D_ARRAY) {
+          gl.framebufferTextureLayer(
+            gl.FRAMEBUFFER,
+            attach,
+            depthGlTex,
+            depthMip,
+            depthLayer,
+          );
+        } else {
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, attach, gl.TEXTURE_2D, depthGlTex, depthMip);
+        }
       }
       gl.drawBuffers(drawBufs.length > 0 ? drawBufs : [gl.NONE]);
 
@@ -3826,6 +4148,8 @@ export class WebGl2Executor implements GpuExecutor {
         depthTexId: depthTex ? depthTex.id : 0,
         depthProxy,
         colorCount: colorTextures.length,
+        attachedColorMask,
+        activeDrawBuffersMask: attachedColorMask,
         hasDepth: depthTex !== null,
         hasStencil: depthTex !== null && depthTex.spec.isStencil,
         width: passW,
@@ -3847,7 +4171,46 @@ export class WebGl2Executor implements GpuExecutor {
     vs: GlShaderEntry,
     fs: GlShaderEntry,
   ): GlProgramEntry | null {
-    const key = `v${vs.id}-f${fs.id}`;
+    // Maxwell shaders declare vertex attributes as float vectors even when the vertex format
+    // is integer (*Uint/*Sint) and bitcast via floatBitsToUint. Patch those inputs to uvec/ivec
+    // so WebGL2 uses vertexAttribIPointer instead of int-to-float conversion.
+    const intInputPatches: GlIntVertexInputPatch[] = [];
+    if (this.#vertexAttribs.length > 0 && vs.vertexInputs.length > 0) {
+      const attribByLoc = new Map<number, VertexAttribDesc>();
+      for (const a of this.#vertexAttribs) {
+        attribByLoc.set(a.location, a);
+      }
+      for (const inp of vs.vertexInputs) {
+        const isFloatInput =
+          inp.glslType === 'float' ||
+          inp.glslType === 'vec2' ||
+          inp.glslType === 'vec3' ||
+          inp.glslType === 'vec4';
+        if (!isFloatInput) continue;
+        const desc = attribByLoc.get(inp.location);
+        if (!desc) continue;
+        const fmt = mapVertexAttribFormat(gl, desc.format);
+        if (!fmt.integer) continue;
+        const unpack =
+          desc.format === GpuFormat.RGB10A2Uint
+            ? 'uint10x3a2'
+            : desc.format === GpuFormat.RGB10A2Sint
+              ? 'sint10x3a2'
+              : undefined;
+        intInputPatches.push({
+          location: inp.location,
+          signed: isSignedIntGpuFormat(desc.format),
+          unpack,
+        });
+      }
+      intInputPatches.sort((a, b) => a.location - b.location);
+    }
+
+    const intSig =
+      intInputPatches.length > 0
+        ? `|vi:${intInputPatches.map((p) => `${p.location}${p.unpack ?? (p.signed ? 'i' : 'u')}`).join(',')}`
+        : '';
+    const key = `v${vs.id}-f${fs.id}${intSig}`;
     const cached = this.#programs.get(key);
     if (cached) {
       return cached.failed ? null : cached;
@@ -3857,17 +4220,25 @@ export class WebGl2Executor implements GpuExecutor {
       return null;
     }
 
-    // Patch VS if FS reads varying locations not emitted by VS
+    // Patch VS if FS reads varying locations not emitted by VS, or integer vertex inputs need bitcast
     const vsOutLocs = new Set(vs.stageOutputs.map((o) => o.location));
     const missing = fs.stageInputs.filter((inp) => !vsOutLocs.has(inp.location));
     let vsShader = vs.shader;
-    if (missing.length > 0) {
-      const patchKey = missing
-        .map((m) => `${m.location}:${m.glslType}:${m.flat ? 1 : 0}`)
-        .join(',');
+    let effectiveVsInputs = vs.vertexInputs;
+    if (missing.length > 0 || intInputPatches.length > 0) {
+      const patchKey = [
+        missing.map((m) => `${m.location}:${m.glslType}:${m.flat ? 1 : 0}`).join(','),
+        intSig,
+      ].join('|');
       let patched = vs.patchedShaders.get(patchKey);
       if (!patched) {
-        const patchedGlsl = patchVertexGlslForMissingOutputs(vs.glsl, missing);
+        let patchedGlsl = vs.glsl;
+        if (missing.length > 0) {
+          patchedGlsl = patchVertexGlslForMissingOutputs(patchedGlsl, missing);
+        }
+        if (intInputPatches.length > 0) {
+          patchedGlsl = patchVertexGlslForIntInputs(patchedGlsl, intInputPatches);
+        }
         patched =
           this.#compileGlShader(gl, gl.VERTEX_SHADER, patchedGlsl, `vs-${vs.id}-patch`) ??
           undefined;
@@ -3877,6 +4248,17 @@ export class WebGl2Executor implements GpuExecutor {
       }
       if (patched) {
         vsShader = patched;
+        if (intInputPatches.length > 0) {
+          const patchByLoc = new Map(intInputPatches.map((p) => [p.location, p]));
+          effectiveVsInputs = vs.vertexInputs.map((inp) => {
+            const p = patchByLoc.get(inp.location);
+            if (!p) return inp;
+            return {
+              ...inp,
+              glslType: p.unpack ? 'uint' : glslIntInputType(inp.glslType, p.signed),
+            };
+          });
+        }
       }
     }
 
@@ -3895,6 +4277,7 @@ export class WebGl2Executor implements GpuExecutor {
         program: null,
         failed: true,
         vsInputs: vs.vertexInputs,
+        fsOutputMask: 0,
         uniformBindings: [],
         textureBindings: [],
         readStorageBindings: [],
@@ -3993,11 +4376,19 @@ export class WebGl2Executor implements GpuExecutor {
       }
     }
 
+    let fsOutputMask = 0;
+    for (const stageOut of fs.stageOutputs) {
+      if (stageOut.location >= 0 && stageOut.location < 8) {
+        fsOutputMask |= 1 << stageOut.location;
+      }
+    }
+
     const entry: GlProgramEntry = {
       key,
       program,
       failed: false,
-      vsInputs: vs.vertexInputs,
+      vsInputs: effectiveVsInputs,
+      fsOutputMask,
       uniformBindings,
       textureBindings: texBindings,
       readStorageBindings,
@@ -4271,8 +4662,40 @@ export class WebGl2Executor implements GpuExecutor {
     return dstOffset;
   }
 
-  #applyPipelineState(gl: WebGL2RenderingContext, fbo: GlFramebufferEntry): void {
+  #syncFboDrawBuffers(
+    gl: WebGL2RenderingContext,
+    fbo: GlFramebufferEntry,
+    wantedMask: number,
+  ): void {
+    const effectiveMask = fbo.attachedColorMask & wantedMask;
+    if (fbo.activeDrawBuffersMask === effectiveMask) return;
+    if (fbo.colorCount === 0) {
+      fbo.activeDrawBuffersMask = 0;
+      return;
+    }
+    const drawBufs: number[] = [];
+    for (let i = 0; i < fbo.colorCount; i += 1) {
+      drawBufs.push((effectiveMask & (1 << i)) !== 0 ? gl.COLOR_ATTACHMENT0 + i : gl.NONE);
+    }
+    gl.drawBuffers(drawBufs);
+    fbo.activeDrawBuffersMask = effectiveMask;
+  }
+
+  #applyPipelineState(
+    gl: WebGL2RenderingContext,
+    fbo: GlFramebufferEntry,
+    fsOutputMask: number,
+  ): void {
     const ps = this.#pipelineState;
+    let drawColorMask = fsOutputMask;
+    if (ps.perRtWriteMask) {
+      for (let i = 0; i < fbo.colorCount; i += 1) {
+        if (((ps.colorWriteMask >>> (i * 4)) & 0xf) === 0) {
+          drawColorMask &= ~(1 << i);
+        }
+      }
+    }
+    this.#syncFboDrawBuffers(gl, fbo, drawColorMask);
 
     // Viewport & scissor
     const vpX = Math.max(0, Math.round(this.#viewport.x));
@@ -4336,7 +4759,16 @@ export class WebGl2Executor implements GpuExecutor {
     }
 
     // Color write mask
-    const m = ps.colorWriteMask & 0xf;
+    let m = ps.colorWriteMask & 0xf;
+    if (ps.perRtWriteMask) {
+      let activeMask = 0;
+      for (let i = 0; i < fbo.colorCount; i += 1) {
+        if ((drawColorMask & (1 << i)) !== 0) {
+          activeMask |= (ps.colorWriteMask >>> (i * 4)) & 0xf;
+        }
+      }
+      m = activeMask;
+    }
     gl.colorMask((m & 1) !== 0, (m & 2) !== 0, (m & 4) !== 0, (m & 8) !== 0);
   }
 
@@ -4405,11 +4837,24 @@ export class WebGl2Executor implements GpuExecutor {
       const wantedTarget =
         tb.samplerType === 'samplerCube' || tb.samplerType === 'samplerCubeShadow'
           ? gl.TEXTURE_CUBE_MAP
-          : tb.samplerType === 'sampler2DArray' || tb.samplerType === 'sampler2DArrayShadow'
-            ? gl.TEXTURE_2D_ARRAY
-            : gl.TEXTURE_2D;
+          : tb.samplerType === 'sampler3D' ||
+              tb.samplerType === 'isampler3D' ||
+              tb.samplerType === 'usampler3D'
+            ? gl.TEXTURE_3D
+            : tb.samplerType === 'sampler2DArray' ||
+                tb.samplerType === 'isampler2DArray' ||
+                tb.samplerType === 'usampler2DArray' ||
+                tb.samplerType === 'sampler2DArrayShadow'
+              ? gl.TEXTURE_2D_ARRAY
+              : gl.TEXTURE_2D;
 
-      if (tex && tex.glTarget === wantedTarget && tex.spec.isDepth === tb.isDepth) {
+      const isDepthSampledAsColor =
+        tex !== undefined &&
+        tex.spec.isDepth &&
+        !tb.isDepth &&
+        tex.glTarget === gl.TEXTURE_2D &&
+        wantedTarget === gl.TEXTURE_2D;
+      if (tex && tex.glTarget === wantedTarget && (tex.spec.isDepth === tb.isDepth || isDepthSampledAsColor)) {
         const isColorFeedback = !tex.spec.isDepth && fbo.colorTexIds.includes(tex.id);
         const isDepthFeedback =
           tex.spec.isDepth && fbo.depthTexId === tex.id && fbo.depthProxy === null;
@@ -4565,16 +5010,21 @@ export class WebGl2Executor implements GpuExecutor {
         const dummy =
           wantedTarget === gl.TEXTURE_CUBE_MAP
             ? this.#dummyTextureCube
-            : wantedTarget === gl.TEXTURE_2D_ARRAY
-              ? this.#dummyTexture2DArray
-              : tb.isDepth
-                ? this.#dummyDepthTexture2D
-                : this.#dummyTexture2D;
+            : wantedTarget === gl.TEXTURE_3D
+              ? this.#dummyTexture3D
+              : wantedTarget === gl.TEXTURE_2D_ARRAY
+                ? this.#dummyTexture2DArray
+                : tb.isDepth
+                  ? this.#dummyDepthTexture2D
+                  : this.#dummyTexture2D;
         gl.bindTexture(wantedTarget, dummy);
       }
 
       const sampEntry = binding ? this.#samplers.get(binding.samplerId) : undefined;
-      if (sampEntry && sampEntry.isComparison === tb.isDepth) {
+      if (isDepthSampledAsColor) {
+        // WebGL2 depth textures sampled without comparison require NEAREST filtering.
+        gl.bindSampler(tb.unit, this.#ssboSampler ?? this.#defaultSampler);
+      } else if (sampEntry && sampEntry.isComparison === tb.isDepth) {
         gl.bindSampler(tb.unit, sampEntry.sampler);
       } else {
         gl.bindSampler(
@@ -4681,7 +5131,7 @@ export class WebGl2Executor implements GpuExecutor {
     if (!prog || !prog.program) return;
 
     gl.useProgram(prog.program);
-    this.#applyPipelineState(gl, fbo);
+    this.#applyPipelineState(gl, fbo, prog.fsOutputMask);
     this.#bindResourcesForProgram(gl, prog, fbo);
     this.#bindVertexAttributes(gl, prog.vsInputs, 0);
 
@@ -4785,7 +5235,7 @@ export class WebGl2Executor implements GpuExecutor {
     if (!stagedIdxBuf) return;
 
     gl.useProgram(prog.program);
-    this.#applyPipelineState(gl, fbo);
+    this.#applyPipelineState(gl, fbo, prog.fsOutputMask);
     this.#bindResourcesForProgram(gl, prog, fbo);
     this.#bindVertexAttributes(gl, prog.vsInputs, baseVertex);
     // Dedicated ELEMENT_ARRAY_BUFFER-only staging buffer avoids WebGL2 target-mismatch INVALID_OPERATION
@@ -5395,6 +5845,7 @@ export class WebGl2Executor implements GpuExecutor {
       if (this.#dummyDepthTexture2D) gl.deleteTexture(this.#dummyDepthTexture2D);
       if (this.#dummyTextureCube) gl.deleteTexture(this.#dummyTextureCube);
       if (this.#dummyTexture2DArray) gl.deleteTexture(this.#dummyTexture2DArray);
+      if (this.#dummyTexture3D) gl.deleteTexture(this.#dummyTexture3D);
       if (this.#dummySsboTexture) gl.deleteTexture(this.#dummySsboTexture);
       if (this.#dummyUniformBuffer) gl.deleteBuffer(this.#dummyUniformBuffer);
       if (this.#uniformStagingBuffer) gl.deleteBuffer(this.#uniformStagingBuffer);
@@ -5424,6 +5875,7 @@ export class WebGl2Executor implements GpuExecutor {
     this.#dummyDepthTexture2D = null;
     this.#dummyTextureCube = null;
     this.#dummyTexture2DArray = null;
+    this.#dummyTexture3D = null;
     this.#dummySsboTexture = null;
     this.#dummyUniformBuffer = null;
     this.#uniformStagingBuffer = null;

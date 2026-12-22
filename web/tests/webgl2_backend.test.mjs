@@ -629,9 +629,21 @@ test('translateWgslToGlsl300 flags compute shaders, storage buffers, and 3D/cube
     }
   `;
   const t3Res = translateWgslToGlsl300(tex3dFsWgsl, GpuShaderStage.Fragment);
-  assert.equal(t3Res.ok, false);
-  assert.equal(t3Res.hasUnsupportedFeatures, true);
-  assert.ok(t3Res.warnings.some((w) => w.includes('texture_3d')));
+  assert.equal(t3Res.ok, true, t3Res.error);
+  assert.equal(t3Res.hasUnsupportedFeatures, false);
+  assert.match(t3Res.glsl, /uniform highp sampler3D tex0;/);
+
+  const storageTexFsWgsl = `
+    @group(1) @binding(0) var tex0: texture_storage_2d<rgba8unorm, write>;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(1.0);
+    }
+  `;
+  const stRes = translateWgslToGlsl300(storageTexFsWgsl, GpuShaderStage.Fragment);
+  assert.equal(stRes.ok, false);
+  assert.equal(stRes.hasUnsupportedFeatures, true);
+  assert.ok(stRes.warnings.some((w) => w.includes('texture_storage_2d')));
 });
 
 test('WebGl2Executor runSelfTest executes full WGSL -> GLSL -> WebGL2 path with zero errors', () => {
@@ -1012,4 +1024,364 @@ test('WebGl2Executor executes read-only storage buffer draws via R32UI backing t
   assert.equal(deleted.textures.size, created.textures.size);
   assert.equal(deleted.buffers.size, created.buffers.size);
   assert.equal(deleted.samplers.size, created.samplers.size);
+});
+
+test('WebGl2Executor patches integer vertex attributes for float Maxwell VS inputs and uses vertexAttribIPointer', () => {
+  const { gl, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  gl.RGB9_E5 = 0x8c3d;
+  gl.UNSIGNED_INT_5_9_9_9_REV = 0x8c3e;
+  const iPointerCalls = [];
+  const fPointerCalls = [];
+  gl.vertexAttribIPointer = (loc, size, type, stride, offset) => {
+    iPointerCalls.push({ loc, size, type, stride, offset });
+  };
+  gl.vertexAttribPointer = (loc, size, type, normalized, stride, offset) => {
+    fPointerCalls.push({ loc, size, type, normalized, stride, offset });
+  };
+  const shaderSources = [];
+  const origShaderSource = gl.shaderSource.bind(gl);
+  gl.shaderSource = (sh, src) => {
+    shaderSources.push(src);
+    origShaderSource(sh, src);
+  };
+
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @vertex
+    fn main(@location(0) pos: vec4<f32>, @location(4) wt: vec4<f32>, @location(6) bone: vec4<f32>) -> @builtin(position) vec4<f32> {
+      let b = bitcast<u32>(bone.x);
+      return pos + wt + vec4<f32>(f32(b), 0.0, 0.0, 0.0);
+    }
+  `;
+  const fsWgsl = `
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(1.0, 0.5, 0.25, 1.0);
+    }
+  `;
+
+  const ram = new Uint8Array(65536);
+  const b = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 1,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 640,
+      height: 360,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 2,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 32,
+      height: 32,
+      format: GpuFormat.RGB9E5Ufloat,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([1], 0, 640, 360)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGBA32Float },
+        { location: 4, stream: 1, offset: 0, format: GpuFormat.RGBA8Uscaled },
+        { location: 6, stream: 2, offset: 0, format: GpuFormat.RG8Uint },
+      ],
+      [
+        { stride: 16, divisor: 0 },
+        { stride: 4, divisor: 0 },
+        { stride: 2, divisor: 0 },
+      ],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 256n)
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 1, 1, 256n, 256n)
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 2, 1, 512n, 256n)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.drawArrays.length, 1);
+  // Location 6 (RG8Uint) must use vertexAttribIPointer + uintBitsToFloat in patched GLSL
+  assert.equal(iPointerCalls.length, 1);
+  assert.equal(iPointerCalls[0].loc, 6);
+  assert.equal(iPointerCalls[0].size, 2);
+  assert.equal(iPointerCalls[0].stride, 2);
+  assert.ok(
+    shaderSources.some((s) => s.includes('in uvec4 _wasmnx_vi_6;') && s.includes('uintBitsToFloat(_wasmnx_vi_6)')),
+    'VS GLSL must patch float input at location 6 to uvec4 + uintBitsToFloat',
+  );
+  // Location 4 (RGBA8Uscaled) must use non-normalized vertexAttribPointer
+  const wtCall = fPointerCalls.find((c) => c.loc === 4);
+  assert.ok(wtCall && wtCall.normalized === false && wtCall.size === 4);
+
+  executor.destroy();
+});
+
+test('translateWgslToGlsl300 downgrades texture_cube_array and texture_depth_cube_array to samplerCube', () => {
+  const wgsl = `
+    @group(1) @binding(0) var tex0: texture_cube_array<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @group(1) @binding(2) var tex1: texture_depth_cube_array;
+    @group(1) @binding(3) var samp1: sampler_comparison;
+    @fragment
+    fn main(@location(0) dir: vec3<f32>) -> @location(0) vec4<f32> {
+      let c = textureSampleLevel(tex0, samp0, dir, 1u, 2.0);
+      let s = textureSampleCompareLevel(tex1, samp1, dir, 0u, 0.5);
+      let n = f32(textureNumLayers(tex0));
+      return vec4<f32>(c.rgb * s, n);
+    }
+  `;
+  const res = translateWgslToGlsl300(wgsl, GpuShaderStage.Fragment);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.hasUnsupportedFeatures, false, res.unsupportedReason);
+  assert.ok(res.glsl.includes('uniform highp samplerCube tex0;'));
+  assert.ok(res.glsl.includes('uniform highp samplerCubeShadow tex1;'));
+  assert.match(res.glsl, /textureLod\(tex0,\s*_v_loc0,\s*float\(2\.0\)\)/);
+  assert.match(res.glsl, /texture\(tex1,\s*vec4\(_v_loc0,\s*float\(0\.5\)\)\)/);
+  assert.ok(!res.glsl.includes('textureSize(tex0, 0).z'));
+
+  const gatherWgsl = `
+    @group(1) @binding(0) var td: texture_depth_2d;
+    @group(1) @binding(1) var sd: sampler;
+    @group(1) @binding(2) var ta: texture_2d_array<f32>;
+    @group(1) @binding(3) var sa: sampler;
+    @fragment
+    fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+      let a = textureGather(td, sd, uv, vec2<i32>(1, 0));
+      let b = textureGather(0, ta, sa, uv, 2i);
+      return a + b;
+    }
+  `;
+  const gRes = translateWgslToGlsl300(gatherWgsl, GpuShaderStage.Fragment);
+  assert.equal(gRes.ok, true, gRes.error);
+  assert.match(gRes.glsl, /vec4\(texture\(td,\s*vec3\(_v_loc0,\s*0\.5\)\)\)/);
+  assert.match(gRes.glsl, /vec4\(texture\(ta,\s*vec3\(_v_loc0,\s*float\(2\)\)\)\[int\(0\)\]\)/);
+});
+
+test('WebGl2Executor masks drawBuffers to fragment shader outputs on MRT FBOs and restores for ClearColor', () => {
+  const { gl, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const drawBufferHistory = [];
+  const origDrawBuffers = gl.drawBuffers.bind(gl);
+  gl.drawBuffers = (bufs) => {
+    drawBufferHistory.push([...bufs]);
+    origDrawBuffers(bufs);
+  };
+
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+      return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+  `;
+  const fsSingleOutWgsl = `
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+  `;
+
+  const ram = new Uint8Array(64 * 1024);
+  const b = new GpuCmdStreamBuilder(4096, true);
+  b.createTexture({
+    texId: 1,
+    poolId: 0,
+    poolOffset: 0n,
+    width: 480,
+    height: 272,
+    format: GpuFormat.RGBA8Unorm,
+    target: GpuTextureTarget.Tex2D,
+  })
+    .createTexture({
+      texId: 2,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 480,
+      height: 272,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsSingleOutWgsl)
+    .setRenderTargets([1, 2], 0, 480, 272)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1)
+    .clearColor(1, 0xf, 0.0, 1.0, 0.0, 1.0);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.drawArrays.length, 1);
+  // 1st: FBO creation attaches both C0 and C1
+  // 2nd: single-output FS masks C1 to NONE to prevent ANGLE GL_INVALID_OPERATION
+  // 3rd: ClearColor(rtIndex=1) restores both C0 and C1
+  assert.deepEqual(drawBufferHistory, [
+    [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT0 + 1],
+    [gl.COLOR_ATTACHMENT0, gl.NONE],
+    [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT0 + 1],
+  ]);
+
+  executor.destroy();
+});
+
+test('WebGl2Executor isolates VS and FS textures bound to the same slot (e.g. slot 0)', () => {
+  const { gl, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const boundUnits = new Map();
+  let curUnit = 0;
+  const origActiveTex = gl.activeTexture.bind(gl);
+  gl.activeTexture = (u) => {
+    curUnit = u - gl.TEXTURE0;
+    origActiveTex(u);
+  };
+  const origBindTex = gl.bindTexture.bind(gl);
+  gl.bindTexture = (tgt, tex) => {
+    if (tgt === gl.TEXTURE_2D && tex) boundUnits.set(curUnit, tex);
+    origBindTex(tgt, tex);
+  };
+  const uniformLocations = new Map();
+  let nextLoc = 1;
+  gl.getUniformLocation = (_prog, name) => {
+    const loc = { id: nextLoc++, name };
+    uniformLocations.set(name, loc);
+    return loc;
+  };
+  const assignedUnits = new Map();
+  gl.uniform1i = (loc, val) => {
+    if (loc && loc.name) assignedUnits.set(loc.name, val);
+  };
+
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+      let c = textureSampleLevel(tex0, samp0, vec2<f32>(0.5, 0.5), 0.0);
+      return vec4<f32>(c.xy, 0.0, 1.0);
+    }
+  `;
+  const fsWgsl = `
+    @group(1) @binding(0) var tex0: texture_2d<f32>;
+    @group(1) @binding(1) var samp0: sampler;
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return textureSample(tex0, samp0, vec2<f32>(0.5, 0.5));
+    }
+  `;
+
+  const ram = new Uint8Array(64 * 1024);
+  const b = new GpuCmdStreamBuilder(4096, true);
+  b.createTexture({ texId: 1, poolId: 0, poolOffset: 0n, width: 64, height: 64, format: GpuFormat.RGBA8Unorm, target: GpuTextureTarget.Tex2D })
+    .createTexture({ texId: 10, poolId: 0, poolOffset: 0n, width: 4, height: 4, format: GpuFormat.RGBA8Unorm, target: GpuTextureTarget.Tex2D })
+    .createTexture({ texId: 20, poolId: 0, poolOffset: 0n, width: 64, height: 64, format: GpuFormat.RGBA8Unorm, target: GpuTextureTarget.Tex2D })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([1], 0, 64, 64)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindTextureSampler(GpuShaderStage.Vertex, 0, 10, 0)
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 20, 0)
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.drawArrays.length, 1);
+  assert.ok(assignedUnits.has('_vs_tex0'), 'VS tex0 must be renamed to _vs_tex0');
+  assert.ok(assignedUnits.has('tex0'), 'FS tex0 must keep name tex0');
+  assert.notEqual(assignedUnits.get('_vs_tex0'), assignedUnits.get('tex0'));
+  assert.notEqual(
+    boundUnits.get(assignedUnits.get('_vs_tex0')),
+    boundUnits.get(assignedUnits.get('tex0')),
+    'VS slot 0 and FS slot 0 must bind their own distinct WebGLTexture handles',
+  );
+
+  executor.destroy();
+});
+
+test('WebGl2Executor attaches cubemap faces and mip levels in SetRenderTargets', () => {
+  const { gl, calls } = createMockWebGl2Context({ uboAlign: 256 });
+  const fbAttachments = [];
+  const origFbTex2D = gl.framebufferTexture2D.bind(gl);
+  gl.framebufferTexture2D = (target, attachment, textarget, texture, level) => {
+    fbAttachments.push({ target, attachment, textarget, texture, level });
+    origFbTex2D(target, attachment, textarget, texture, level);
+  };
+
+  const errors = [];
+  const executor = new WebGl2Executor({ width: 1280, height: 720 }, undefined, (msg) =>
+    errors.push(msg),
+  );
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+
+  const vsWgsl = `
+    @vertex
+    fn main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+      return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+  `;
+  const fsWgsl = `
+    @fragment
+    fn main() -> @location(0) vec4<f32> {
+      return vec4<f32>(0.5, 0.5, 0.5, 1.0);
+    }
+  `;
+
+  const ram = new Uint8Array(64 * 1024);
+  const b = new GpuCmdStreamBuilder(4096, true);
+  b.createTexture({
+    texId: 7,
+    poolId: 0,
+    poolOffset: 0n,
+    width: 32,
+    height: 32,
+    levels: 4,
+    layers: 6,
+    format: GpuFormat.RGBA8Unorm,
+    target: GpuTextureTarget.TexCube,
+  })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([7], 0, 16, 16, [0], [1], [3])
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .drawArrays(GpuTopology.TriangleList, 0, 3, 0, 1);
+
+  const stream = b.finish();
+  executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  assert.deepEqual(errors, []);
+  assert.equal(calls.drawArrays.length, 1);
+  assert.ok(
+    fbAttachments.some(
+      (a) =>
+        a.attachment === gl.COLOR_ATTACHMENT0 &&
+        a.textarget === gl.TEXTURE_CUBE_MAP_POSITIVE_X + 3 &&
+        a.level === 1,
+    ),
+    'cubemap RT must attach TEXTURE_CUBE_MAP_POSITIVE_X + face at requested mip level',
+  );
+
+  executor.destroy();
 });
