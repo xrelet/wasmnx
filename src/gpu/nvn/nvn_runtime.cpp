@@ -3676,9 +3676,10 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology top
         p.fs_id = st.fs_id;
         p.topology = static_cast<u32>(topo);
         p.cull_mode = st.cull_mode;
-        // When effective_flip_y is true, VS negates position.y, reversing triangle winding.
-        const bool effective_flip_y = (window_origin_mode_ == 0) ^ vp_neg_y;
-        const bool gpu_cw = effective_flip_y ? st.front_face_ccw : !st.front_face_ccw;
+        // Facing follows the window origin only. NEGATIVE_Y swizzle already mirrors the geometry in
+        // framebuffer space (as it does on hardware), so it must not flip the front face again.
+        const bool lower_left = (window_origin_mode_ == 0);
+        const bool gpu_cw = lower_left ? st.front_face_ccw : !st.front_face_ccw;
         p.front_face = gpu_cw ? 1u : 0u;
         p.depth_test = st.depth_test;
         p.depth_write = st.depth_write;
