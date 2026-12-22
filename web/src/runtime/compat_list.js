@@ -16,14 +16,16 @@ export const COMPAT_LIST = {
     "01002B30028F6000", // Celeste
     "010003F003A34000", // Pokemon: Let's Go, Pikachu!
     "0100187003A36000", // Pokemon: Let's Go, Eevee!
+    "010042D022AEA000", // Seedsow Lullaby Demo
   ],
 
   // Playable with graphical glitches
-  glitches: [],
+  glitches: [
+    "0100152000022000", // Mario Kart 8 Deluxe
+  ],
 
   // Broken or does not reach gameplay
   broken: [
-    "010042D022AEA000", // Seedsow
     "0100C2500FC20000", // Splatoon 3
     "0100F43008C44000", // Pokemon Legends: Z-A
   ],
@@ -33,6 +35,7 @@ export const COMPAT_LIST = {
 export const WEBGL2_COMPAT_LIST = [
   "0100000000001000", // Home Menu
   "01009AA000FAA000", // Sonic Mania
+  "01002B30028F6000", // Celeste
   "0100E3C016D4E000", // OneShot: World Machine Edition
   "0100554023408000", // Pokemon FireRed Version (English)
   "01006FA0233F8000", // Pokemon FireRed Version (Japanese)
