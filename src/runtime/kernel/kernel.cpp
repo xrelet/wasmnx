@@ -1479,7 +1479,9 @@ Result HorizonKernel::HandleSyncRequest(Handle session_handle, VAddr msg_buf_va,
             // intact for RetryPendingSvc after the host feeds the missing chunk.
             return svc_result::kSuccess;
         }
-        if (resp.result.IsFailure() && resp.result != am_result::kNoMessages) {
+        // Programs probe for privileged services and expect to be refused.
+        if (resp.result.IsFailure() && resp.result != am_result::kNoMessages &&
+            resp.result != sm_result::kNotAllowed) {
             LastFailedIpc entry{true, target->Name(), req.command_id, resp.result.raw, {}};
             if (target->Name() && std::strcmp(target->Name(), "sm:") == 0 &&
                 req.command_id == 1 && req.raw_data.size() >= 8) {
