@@ -15,6 +15,17 @@ namespace wasmnx::runtime {
 
 class HorizonKernel;
 
+// Lets a service park the calling guest thread instead of answering right away. The kernel
+// re-runs the same request once wait_object signals or the timeout elapses; the handler sees
+// is_retry / timed_out on that run and must not write any output before deferring.
+struct IpcDeferral {
+    std::shared_ptr<KSynchronizationObject> wait_object;
+    i64 timeout_ns = -1;  // negative: no deadline
+    bool requested = false;
+    bool is_retry = false;
+    bool timed_out = false;
+};
+
 struct IpcContext {
     HorizonKernel& kernel;
     GuestMemory& memory;
@@ -22,6 +33,19 @@ struct IpcContext {
     const ParsedIpcRequest& req;
     BuiltIpcResponse& resp;
     const abi::CpuContext* cpu = nullptr;
+    IpcDeferral* deferral = nullptr;  // null when the caller cannot be parked
+
+    bool CanDefer() const { return deferral != nullptr; }
+    bool IsRetry() const { return deferral && deferral->is_retry; }
+    bool RetryTimedOut() const { return deferral && deferral->timed_out; }
+    // Returns false when deferral is unavailable; the handler must then answer immediately.
+    bool Defer(std::shared_ptr<KSynchronizationObject> wait_object, i64 timeout_ns) {
+        if (!deferral || !wait_object) return false;
+        deferral->wait_object = std::move(wait_object);
+        deferral->timeout_ns = timeout_ns;
+        deferral->requested = true;
+        return true;
+    }
 
     // Add a sub-interface return value: automatically adds a domain object ID if session is in
     // Domain mode, or creates a new KClientSession move handle if session is in standard mode!
