@@ -1973,6 +1973,9 @@ private:
         if (MatchIdent("return")) {
             if (MatchKind(TokKind::Semi)) {
                 if (scope.in_main && (stage_ == GlslStage::Vertex || stage_ == GlslStage::Fragment)) {
+                    if (stage_ == GlslStage::Vertex && opts_.flip_y) {
+                        os << Indent(indent) << "_out.gl_Position.y = -_out.gl_Position.y;\n";
+                    }
                     os << Indent(indent) << "return _out;\n";
                 } else {
                     os << Indent(indent) << "return;\n";

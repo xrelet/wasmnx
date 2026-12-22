@@ -374,6 +374,7 @@ public:
     void OnCommandsDrainedBank(u32& out_bank) {
         out_bank = active_staging_bank_;
         staging_bank_in_use_[out_bank] = true;
+        client_array_cursor_ = 0;
         const u32 next_bank = out_bank ^ 1u;
         if (!staging_bank_in_use_[next_bank]) {
             active_staging_bank_ = next_bank;
@@ -919,9 +920,12 @@ private:
     u32 bound_read_fbo_ = 0;
     u32 current_program_ = 0;
 
-    // Transient client-side vertex/index array staging pool
+    // Transient client-side vertex/index array staging pool (bump-allocated per command stream
+    // so multiple client-side streams within one draw or across draws never overwrite each other)
     u32 client_array_pool_id_ = 0;
     u64 client_array_pool_size_ = 0;
+    u64 client_array_cursor_ = 0;
+    std::pair<u32, u64> StageClientArraySlice(const GuestMemCallbacks& mem, VAddr src_va, u64 bytes);
 
     // Pipeline & Rasterizer state
     i32 vp_x_ = 0, vp_y_ = 0, vp_w_ = 1280, vp_h_ = 720;

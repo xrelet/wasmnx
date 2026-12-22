@@ -451,7 +451,7 @@ public:
             mix_buf_.assign(static_cast<std::size_t>(mix_frames) * 2u, 0.0f);
         }
 
-        bool any_mixed_pcm = false;
+        u32 mixed_frames = 0;
         // Advance every started IAudioOut independently at real-time speed so concurrent streams
         // (e.g., main game audio + libmovie audio) mix cleanly and never starve one another.
         for (const auto& wq : out_sessions_) {
@@ -466,9 +466,10 @@ public:
             } else {
                 q->credit_frames = std::min(max_credit, std::min(q->credit_frames + src_add, 1920.0 * scale));
             }
-            if (q->staged_48k.MixAndConsume(write_output ? mix_buf_.data() : nullptr,
-                                            mix_frames, write_output) > 0) {
-                any_mixed_pcm = true;
+            const u32 taken = q->staged_48k.MixAndConsume(
+                write_output ? mix_buf_.data() : nullptr, mix_frames, write_output);
+            if (taken > mixed_frames) {
+                mixed_frames = taken;
             }
         }
 
@@ -482,17 +483,21 @@ public:
             if (p->credit_frames >= sample_cnt && p->system_event.writable) {
                 p->system_event.writable->Signal();
             }
-            if (p->staged_48k.MixAndConsume(write_output ? mix_buf_.data() : nullptr,
-                                            mix_frames, write_output) > 0) {
-                any_mixed_pcm = true;
+            const u32 taken = p->staged_48k.MixAndConsume(
+                write_output ? mix_buf_.data() : nullptr, mix_frames, write_output);
+            if (taken > mixed_frames) {
+                mixed_frames = taken;
             }
         }
 
-        if (write_output && any_mixed_pcm) {
-            for (f32& s : mix_buf_) {
-                s = std::clamp(s, -1.0f, 1.0f);
+        // Only push the frames actually mixed so short staging ticks (e.g. 3*240=720 < 800
+        // or an audout buffer boundary) never inject hard zero-silence gaps into the PCM stream.
+        if (write_output && mixed_frames > 0) {
+            const std::size_t sample_count = static_cast<std::size_t>(mixed_frames) * 2u;
+            for (std::size_t i = 0; i < sample_count; ++i) {
+                mix_buf_[i] = std::clamp(mix_buf_[i], -1.0f, 1.0f);
             }
-            services.AudioRing().PushFramesF32(mix_buf_.data(), mix_frames);
+            services.AudioRing().PushFramesF32(mix_buf_.data(), mixed_frames);
         }
     }
 
@@ -641,13 +646,14 @@ private:
                 if (is_started) {
                     audio::StereoFrame frame{};
                     if (dsp_->RenderFrame(frame).IsSuccess()) {
+                        // AudioRendererDsp always renders 240 frames at 48 kHz (OutputRate).
                         mixer_->OnRendererProduced(*pace_, frame.data(),
-                                                   audio::FrameSamples, cfg_.sample_rate,
+                                                   audio::FrameSamples, kOutputSampleRate,
                                                    resample_phase_, resample_prev_l_, resample_prev_r_,
                                                    services_);
                     }
                     elapsed_frames_++;
-                    ConsumeFrameAndPaceEvent(audio::FrameSamples);
+                    ConsumeFrameAndPaceEvent(cfg_.sample_count);
                 }
                 if (auto_buf) {
                     ctx.WriteOutAutoBuffer(dsp_out.data(), dsp_out.size(), 0);

@@ -254,15 +254,76 @@ GpuFormat GlVertexAttribToGpuFormat(i32 size, u32 type, bool normalized, bool in
         return size <= 2 ? GpuFormat::RG16Float : GpuFormat::RGBA16Float;
     }
     if (type == gl::kGlUnsignedByte) {
-        if (integer || !normalized) return GpuFormat::RGBA8Uint;
-        return size <= 2 ? GpuFormat::RG8Unorm : GpuFormat::RGBA8Unorm;
+        if (integer) {
+            if (size == 1) return GpuFormat::R8Uint;
+            if (size == 2) return GpuFormat::RG8Uint;
+            if (size == 3) return GpuFormat::RGB8Uint;
+            return GpuFormat::RGBA8Uint;
+        }
+        if (!normalized) {
+            if (size == 1) return GpuFormat::R8Uscaled;
+            if (size == 2) return GpuFormat::RG8Uscaled;
+            if (size == 3) return GpuFormat::RGB8Uscaled;
+            return GpuFormat::RGBA8Uscaled;
+        }
+        if (size == 1) return GpuFormat::R8Unorm;
+        if (size == 2) return GpuFormat::RG8Unorm;
+        if (size == 3) return GpuFormat::RGB8Unorm;
+        return GpuFormat::RGBA8Unorm;
     }
     if (type == gl::kGlByte) {
-        if (integer || !normalized) return GpuFormat::RGBA8Sint;
+        if (integer) {
+            if (size == 1) return GpuFormat::R8Sint;
+            if (size == 2) return GpuFormat::RG8Sint;
+            if (size == 3) return GpuFormat::RGB8Sint;
+            return GpuFormat::RGBA8Sint;
+        }
+        if (!normalized) {
+            if (size == 1) return GpuFormat::R8Sscaled;
+            if (size == 2) return GpuFormat::RG8Sscaled;
+            if (size == 3) return GpuFormat::RGB8Sscaled;
+            return GpuFormat::RGBA8Sscaled;
+        }
+        if (size == 1) return GpuFormat::R8Snorm;
+        if (size == 2) return GpuFormat::RG8Snorm;
+        if (size == 3) return GpuFormat::RGB8Snorm;
         return GpuFormat::RGBA8Snorm;
     }
     if (type == gl::kGlUnsignedShort) {
-        return size <= 2 ? GpuFormat::RG16Unorm : GpuFormat::RGBA16Unorm;
+        if (integer) {
+            if (size == 1) return GpuFormat::R16Uint;
+            if (size == 2) return GpuFormat::RG16Uint;
+            if (size == 3) return GpuFormat::RGB16Uint;
+            return GpuFormat::RGBA16Uint;
+        }
+        if (!normalized) {
+            if (size == 1) return GpuFormat::R16Uscaled;
+            if (size == 2) return GpuFormat::RG16Uscaled;
+            if (size == 3) return GpuFormat::RGB16Uscaled;
+            return GpuFormat::RGBA16Uscaled;
+        }
+        if (size == 1) return GpuFormat::R16Unorm;
+        if (size == 2) return GpuFormat::RG16Unorm;
+        if (size == 3) return GpuFormat::RGB16Unorm;
+        return GpuFormat::RGBA16Unorm;
+    }
+    if (type == gl::kGlShort) {
+        if (integer) {
+            if (size == 1) return GpuFormat::R16Sint;
+            if (size == 2) return GpuFormat::RG16Sint;
+            if (size == 3) return GpuFormat::RGB16Sint;
+            return GpuFormat::RGBA16Sint;
+        }
+        if (!normalized) {
+            if (size == 1) return GpuFormat::R16Sscaled;
+            if (size == 2) return GpuFormat::RG16Sscaled;
+            if (size == 3) return GpuFormat::RGB16Sscaled;
+            return GpuFormat::RGBA16Sscaled;
+        }
+        if (size == 1) return GpuFormat::R16Snorm;
+        if (size == 2) return GpuFormat::RG16Snorm;
+        if (size == 3) return GpuFormat::RGB16Snorm;
+        return GpuFormat::RGBA16Snorm;
     }
     if (type == gl::kGlInt) {
         return GpuFormat::R32Sint;
@@ -813,7 +874,8 @@ u32 GlesRuntime::EglSwapBuffers(u64 /*dpy*/, u64 surface) {
     writer_->EmitPresent(it->second.color_tex_id, 0, 0,
                          static_cast<i32>(it->second.width),
                          static_cast<i32>(it->second.height),
-                         static_cast<u32>(std::max(0, it->second.swap_interval)));
+                         static_cast<u32>(std::max(0, it->second.swap_interval)),
+                         kGpuPresentFlagFlipY);
     egl_error_ = gl::kEglSuccess;
     return gl::kEglTrue;
 }
@@ -975,6 +1037,7 @@ void GlesRuntime::GlClearStencil(i32 s) {
 
 void GlesRuntime::GlClear(u32 mask) {
     FlushRenderTargets();
+    FlushViewportAndScissor();
     if ((mask & gl::kGlColorBufferBit) != 0) {
         if (bound_draw_fbo_ == 0) {
             writer_->EmitClearColor(0, clear_r_, clear_g_, clear_b_, clear_a_);
@@ -995,6 +1058,7 @@ void GlesRuntime::GlClear(u32 mask) {
 
 void GlesRuntime::GlClearBufferfv(const GuestMemCallbacks& mem, u32 buffer, i32 drawbuffer, VAddr value_va) {
     FlushRenderTargets();
+    FlushViewportAndScissor();
     if (buffer == gl::kGlColor && value_va != 0) {
         f32 rgba[4]{};
         mem.ReadBytes(value_va, rgba, sizeof(rgba));
@@ -1007,6 +1071,7 @@ void GlesRuntime::GlClearBufferfv(const GuestMemCallbacks& mem, u32 buffer, i32 
 
 void GlesRuntime::GlClearBufferiv(const GuestMemCallbacks& mem, u32 buffer, i32 drawbuffer, VAddr value_va) {
     FlushRenderTargets();
+    FlushViewportAndScissor();
     if (buffer == gl::kGlStencil && value_va != 0) {
         i32 s = mem.Read<i32>(value_va);
         writer_->EmitClearDepthStencil(clear_depth_, static_cast<u32>(s), 2u);
@@ -1021,6 +1086,7 @@ void GlesRuntime::GlClearBufferiv(const GuestMemCallbacks& mem, u32 buffer, i32 
 
 void GlesRuntime::GlClearBufferuiv(const GuestMemCallbacks& mem, u32 buffer, i32 drawbuffer, VAddr value_va) {
     FlushRenderTargets();
+    FlushViewportAndScissor();
     if (buffer == gl::kGlColor && value_va != 0) {
         u32 rgba[4]{};
         mem.ReadBytes(value_va, rgba, sizeof(rgba));
@@ -1032,6 +1098,7 @@ void GlesRuntime::GlClearBufferuiv(const GuestMemCallbacks& mem, u32 buffer, i32
 
 void GlesRuntime::GlClearBufferfi(u32 /*buffer*/, i32 /*drawbuffer*/, f32 depth, i32 stencil) {
     FlushRenderTargets();
+    FlushViewportAndScissor();
     writer_->EmitClearDepthStencil(depth, static_cast<u32>(stencil), 3u);
 }
 
@@ -2470,6 +2537,10 @@ void GlesRuntime::GlLinkProgram(u32 program) {
 
     GlslCompileOptions opts;
     opts.attrib_locations = prog.attrib_bindings;
+    // Match OpenGL ES lower-left FBO orientation inside WebGPU's top-left FBOs
+    // (paired with inverted front_face and kGpuPresentFlagFlipY on EglSwapBuffers)
+    // so both direct draws and offscreen-FBO passes have consistent Y orientation.
+    opts.flip_y = true;
     prog.link_result = LinkGlslProgramToWgsl(vs_it->second.source, fs_it->second.source, opts);
     prog.linked = prog.link_result.success;
     prog.info_log = prog.link_result.error;
@@ -2836,6 +2907,11 @@ void GlesRuntime::FlushRenderTargets() {
         pkt.width = w > 0 ? w : 1280u;
         pkt.height = h > 0 ? h : 720u;
     }
+    if (active_rt_w_ != pkt.width || active_rt_h_ != pkt.height) {
+        if (!scissor_test_enabled_) {
+            scissor_dirty_ = true;
+        }
+    }
     active_rt_w_ = pkt.width;
     active_rt_h_ = pkt.height;
     writer_->EmitSetRenderTargets(pkt);
@@ -2876,7 +2952,8 @@ void GlesRuntime::FlushPipelineState(GpuTopology topo) {
     } else {
         pkt.cull_mode = 2;
     }
-    pkt.front_face = (front_face_ == gl::kGlCw) ? 1u : 0u;
+    // Vertex shaders negate gl_Position.y for lower-left GLES FBO parity, which inverts winding.
+    pkt.front_face = (front_face_ == gl::kGlCw) ? 0u : 1u;
     pkt.depth_test = depth_test_enabled_ ? 1u : 0u;
     pkt.depth_write = depth_write_enabled_ ? 1u : 0u;
     pkt.depth_func = GlCompareFuncToGpu(depth_func_);
@@ -2892,6 +2969,25 @@ void GlesRuntime::FlushPipelineState(GpuTopology topo) {
     writer_->EmitSetPipelineState(pkt);
     last_topology_ = topo_u;
     pipeline_dirty_ = false;
+}
+
+std::pair<u32, u64> GlesRuntime::StageClientArraySlice(const GuestMemCallbacks& mem, VAddr src_va, u64 bytes) {
+    const u64 upload_len = std::max<u64>(4ULL, (bytes + 3ULL) & ~3ULL);
+    const u64 alloc_step = (upload_len + 255ULL) & ~255ULL;
+    if (client_array_pool_id_ == 0 || client_array_cursor_ + alloc_step > client_array_pool_size_) {
+        const u64 next_size = std::max<u64>(
+            std::max<u64>(65536ULL, client_array_pool_size_ * 2ULL),
+            alloc_step * 2ULL);
+        client_array_pool_id_ = AllocHostPoolId();
+        client_array_pool_size_ = next_size;
+        client_array_cursor_ = 0;
+        writer_->EmitCreateBufferPool(client_array_pool_id_, 0, 0, client_array_pool_size_);
+    }
+    const u64 offset = client_array_cursor_;
+    client_array_cursor_ += alloc_step;
+    const PAddr ram_off = StageOrResolveGuestRange(mem, src_va, upload_len);
+    writer_->EmitUploadBufferData(client_array_pool_id_, offset, upload_len, ram_off);
+    return {client_array_pool_id_, offset};
 }
 
 void GlesRuntime::FlushVertexState(const GuestMemCallbacks& mem, u32 vertex_count_hint) {
@@ -2963,16 +3059,11 @@ void GlesRuntime::FlushVertexState(const GuestMemCallbacks& mem, u32 vertex_coun
                 writer_->EmitBindBuffer(GpuCmdOp::BindVertexBuffer, 0, s, bit->second.pool_id, sk.base_offset, rem);
             }
         } else if (sk.base_offset != 0 && vertex_count_hint > 0) {
-            // Client-side vertex array: upload to transient staging pool
+            // Client-side vertex array: bump-allocate a unique slice so multiple streams
+            // within the same draw or command stream never clobber one another.
             const u64 bytes = std::max<u64>(256ULL, (static_cast<u64>(vertex_count_hint) * sk.stride + 3ULL) & ~3ULL);
-            if (client_array_pool_id_ == 0 || bytes > client_array_pool_size_) {
-                client_array_pool_id_ = AllocHostPoolId();
-                client_array_pool_size_ = bytes;
-                writer_->EmitCreateBufferPool(client_array_pool_id_, 0, 0, client_array_pool_size_);
-            }
-            const PAddr ram_off = StageOrResolveGuestRange(mem, sk.base_offset, bytes);
-            writer_->EmitUploadBufferData(client_array_pool_id_, 0, bytes, ram_off);
-            writer_->EmitBindBuffer(GpuCmdOp::BindVertexBuffer, 0, s, client_array_pool_id_, 0, bytes);
+            const auto [pool_id, slice_off] = StageClientArraySlice(mem, sk.base_offset, bytes);
+            writer_->EmitBindBuffer(GpuCmdOp::BindVertexBuffer, 0, s, pool_id, slice_off, bytes);
         }
     }
 }
@@ -3099,10 +3190,8 @@ void GlesRuntime::GlDrawElementsInstanced(const GuestMemCallbacks& mem, u32 mode
         }
     } else if (indices != 0) {
         const u64 bytes = std::max<u64>(256ULL, (static_cast<u64>(count) * elem_bytes + 3ULL) & ~3ULL);
-        const u32 tmp_pool = AllocHostPoolId();
-        const PAddr ram_off = StageOrResolveGuestRange(mem, indices, bytes);
-        writer_->EmitCreateBufferPool(tmp_pool, 0, ram_off, bytes);
-        writer_->EmitBindBuffer(GpuCmdOp::BindIndexBuffer, 0, 0, tmp_pool, 0, bytes, gpu_idx_type);
+        const auto [pool_id, slice_off] = StageClientArraySlice(mem, indices, bytes);
+        writer_->EmitBindBuffer(GpuCmdOp::BindIndexBuffer, 0, 0, pool_id, slice_off, bytes, gpu_idx_type);
     }
 
     writer_->EmitDrawElements(GlModeToTopology(mode), gpu_idx_type, static_cast<u32>(count),
