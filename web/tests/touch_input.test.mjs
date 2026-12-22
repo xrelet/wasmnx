@@ -36,9 +36,9 @@ test('every touch button name maps to a distinct HID bit', () => {
   }
 });
 
-test('HidDriver merges the virtual pad into each poll', () => {
+test('HidDriver merges the virtual pad', () => {
   const hid = new HidDriver();
-  assert.equal(hid.poll().buttons, 0);
+  assert.equal(hid.getLastSnapshot().buttons, 0);
   hid.setVirtualInput({
     buttons: HidButton.A | HidButton.DpadLeft,
     stickLX: 1000,
@@ -47,12 +47,12 @@ test('HidDriver merges the virtual pad into each poll', () => {
     stickRY: 4000,
     home: true,
   });
-  const snap = hid.poll();
+  const snap = hid.getLastSnapshot();
   assert.equal(snap.buttons, HidButton.A | HidButton.DpadLeft);
   assert.deepEqual([snap.stickLX, snap.stickLY, snap.stickRX, snap.stickRY], [1000, -2000, 3000, 4000]);
   assert.equal(snap.homePressed, true);
   hid.setVirtualInput(EMPTY_VIRTUAL_PAD);
-  const idle = hid.poll();
+  const idle = hid.getLastSnapshot();
   assert.equal(idle.buttons, 0);
   assert.equal(idle.homePressed, false);
   assert.deepEqual([idle.stickLX, idle.stickLY, idle.stickRX, idle.stickRY], [0, 0, 0, 0]);

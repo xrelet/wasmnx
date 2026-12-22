@@ -1,22 +1,23 @@
-// Switch HID SharedMemory ring buffer layout and HTML5 Gamepad + Keyboard driver.
+// Keyboard, Gamepad API, touch and WebHID input for the guest.
 
-export const HID_NPAD_OFFSET = 0x9a00;
-export const HID_NPAD_ENTRY_STRIDE = 0x5000;
-export const HID_NPAD_PLAYER1_INDEX = 0;
-export const HID_NPAD_HANDHELD_INDEX = 8;
-
-export const HID_NPAD_STYLE_SET_OFFSET = 0x0000;
-export const HID_NPAD_FULLKEY_LIFO_OFFSET = 0x0028;
-export const HID_NPAD_HANDHELD_LIFO_OFFSET = 0x0408;
-
-export const HID_LIFO_ENTRY_COUNT = 17;
-export const HID_LIFO_HEADER_SIZE = 0x20;
-export const HID_LIFO_ENTRY_STRIDE = 0x38;
-
-export const HID_STYLE_PRO_CONTROLLER = 1 << 0;
-export const HID_STYLE_HANDHELD = 1 << 1;
-
-export const HID_ATTR_IS_CONNECTED = 1 << 0;
+import {
+  compileGamepad,
+  compileKeys,
+  ControllerSettingsStore,
+  inputBit,
+  type ControllerSettings,
+  type PreferredGamepad,
+} from './controller_settings.ts';
+import {
+  PAD_FLAG_CONNECTED,
+  PAD_FLAG_HOME,
+  PadLane,
+  PadState,
+  PadWord,
+  STICK_MAX,
+  type PadTarget,
+} from './pad_state.ts';
+import { browserHid, SwitchHidManager, type HidApi } from './switch_hid.ts';
 
 export const HidButton = {
   A: 1 << 0,
@@ -38,60 +39,7 @@ export const HidButton = {
 } as const;
 export type HidButton = (typeof HidButton)[keyof typeof HidButton];
 
-export interface HidKeyBinding {
-  code: string;
-  label: string;
-  action: string;
-  button: HidButton;
-}
-
-export const DEFAULT_KEY_BINDINGS: readonly HidKeyBinding[] = [
-  { code: 'ArrowUp', label: 'Up / W', action: 'D-Pad Up / L-Stick Up', button: HidButton.DpadUp },
-  { code: 'ArrowDown', label: 'Down / S', action: 'D-Pad Down / L-Stick Down', button: HidButton.DpadDown },
-  { code: 'ArrowLeft', label: 'Left / A', action: 'D-Pad Left / L-Stick Left', button: HidButton.DpadLeft },
-  { code: 'ArrowRight', label: 'Right / D', action: 'D-Pad Right / L-Stick Right', button: HidButton.DpadRight },
-  { code: 'KeyL', label: 'L / X', action: 'A', button: HidButton.A },
-  { code: 'KeyK', label: 'K / Z', action: 'B', button: HidButton.B },
-  { code: 'KeyI', label: 'I / C', action: 'X', button: HidButton.X },
-  { code: 'KeyJ', label: 'J / V', action: 'Y', button: HidButton.Y },
-  { code: 'KeyQ', label: 'Q / U', action: 'L', button: HidButton.L },
-  { code: 'KeyE', label: 'E / O', action: 'R', button: HidButton.R },
-  { code: 'Digit1', label: '1 / 7', action: 'ZL', button: HidButton.ZL },
-  { code: 'Digit3', label: '3 / 9', action: 'ZR', button: HidButton.ZR },
-  { code: 'Enter', label: 'Enter', action: 'Plus (+)', button: HidButton.Plus },
-  { code: 'ShiftLeft', label: 'Shift', action: 'Minus (-)', button: HidButton.Minus },
-  { code: 'ShiftRight', label: 'Shift', action: 'Minus (-)', button: HidButton.Minus },
-];
-
-const KEY_TO_BUTTON = new Map<string, HidButton>([
-  ['ArrowUp', HidButton.DpadUp],
-  ['ArrowDown', HidButton.DpadDown],
-  ['ArrowLeft', HidButton.DpadLeft],
-  ['ArrowRight', HidButton.DpadRight],
-  ['KeyW', HidButton.DpadUp],
-  ['KeyS', HidButton.DpadDown],
-  ['KeyA', HidButton.DpadLeft],
-  ['KeyD', HidButton.DpadRight],
-  ['KeyL', HidButton.A],
-  ['KeyX', HidButton.A],
-  ['KeyK', HidButton.B],
-  ['KeyZ', HidButton.B],
-  ['KeyI', HidButton.X],
-  ['KeyC', HidButton.X],
-  ['KeyJ', HidButton.Y],
-  ['KeyV', HidButton.Y],
-  ['KeyQ', HidButton.L],
-  ['KeyU', HidButton.L],
-  ['KeyE', HidButton.R],
-  ['KeyO', HidButton.R],
-  ['Digit1', HidButton.ZL],
-  ['Digit7', HidButton.ZL],
-  ['Digit3', HidButton.ZR],
-  ['Digit9', HidButton.ZR],
-  ['Enter', HidButton.Plus],
-  ['ShiftLeft', HidButton.Minus],
-  ['ShiftRight', HidButton.Minus],
-]);
+const ALL_BUTTONS = 0xffff;
 
 /** Input from the on-screen touch controller, merged into every poll. */
 export interface VirtualPadState {
@@ -118,86 +66,107 @@ export interface HidInputSnapshot {
   stickLY: number;
   stickRX: number;
   stickRY: number;
-  samplingNumber: bigint;
   gamepadConnected: boolean;
   gamepadName: string;
   homePressed: boolean;
 }
 
-const STICK_MAX = 32767;
-const STICK_DEADZONE = 0.14;
+const KEYBOARD_LANE = PadState.laneOffset(0, PadLane.Keyboard);
+const TOUCH_LANE = PadState.laneOffset(0, PadLane.Touch);
+const PAD_LANE = PadState.laneOffset(0, PadLane.Pad);
 
-function axisToSwitchStick(raw: number, invert = false): number {
-  if (Math.abs(raw) < STICK_DEADZONE) {
-    return 0;
-  }
-  const scaled = Math.max(-1, Math.min(1, invert ? -raw : raw));
-  return Math.round(scaled * STICK_MAX);
+const HOME_BIT = inputBit('Home');
+const LEFT_X = [inputBit('LeftStickLeft'), inputBit('LeftStickRight')] as const;
+const LEFT_Y = [inputBit('LeftStickDown'), inputBit('LeftStickUp')] as const;
+const RIGHT_X = [inputBit('RightStickLeft'), inputBit('RightStickRight')] as const;
+const RIGHT_Y = [inputBit('RightStickDown'), inputBit('RightStickUp')] as const;
+const DPAD_X = [HidButton.DpadLeft, HidButton.DpadRight] as const;
+const DPAD_Y = [HidButton.DpadDown, HidButton.DpadUp] as const;
+
+function keyAxis(mask: number, [low, high]: readonly [number, number]): number {
+  return ((mask & high) !== 0 ? STICK_MAX : 0) - ((mask & low) !== 0 ? STICK_MAX : 0);
 }
 
+function padAxis(raw: number, deadzone: number): number {
+  if (Math.abs(raw) < deadzone) {
+    return 0;
+  }
+  return Math.round(Math.max(-1, Math.min(1, raw)) * STICK_MAX);
+}
+
+/** The gamepad to read: the preferred one if it is connected, otherwise the first. */
+export function selectGamepad(
+  pads: ReadonlyArray<Gamepad | null>,
+  preferred: PreferredGamepad | null,
+): Gamepad | null {
+  let first: Gamepad | null = null;
+  let sameModel: Gamepad | null = null;
+  for (let i = 0; i < pads.length; i += 1) {
+    const pad = pads[i];
+    if (!pad || !pad.connected) continue;
+    first ??= pad;
+    if (preferred && pad.id === preferred.id) {
+      if (pad.index === preferred.index) return pad;
+      sameModel ??= pad;
+    }
+  }
+  return sameModel ?? first;
+}
+
+// Keys that scroll the page or press the focused control.
+const SCROLL_KEYS = new Set(['Space', 'PageUp', 'PageDown', 'End']);
+
 export class HidDriver {
-  #ramView: DataView | null = null;
-  #hidBaseOffset = 0;
+  readonly pads = new PadState();
+  readonly webHid: SwitchHidManager;
+  #settings: ControllerSettingsStore;
+  #unsubSettings: (() => void) | null = null;
+  #keyMasks = new Map<string, number>();
+  #gamepadMasks: Int32Array = new Int32Array(0);
   #pressedKeys = new Set<string>();
-  #samplingNumber = 0n;
   #attached = false;
-  #virtual: VirtualPadState = { ...EMPTY_VIRTUAL_PAD };
-  #lastSnapshot: HidInputSnapshot = {
-    buttons: 0,
-    stickLX: 0,
-    stickLY: 0,
-    stickRX: 0,
-    stickRY: 0,
-    samplingNumber: 0n,
-    gamepadConnected: false,
-    gamepadName: 'None',
-    homePressed: false,
-  };
+  #paused = false;
+  #target: PadTarget | null = null;
+  #gamepadName: string | null = null;
+
+  constructor(
+    settings = new ControllerSettingsStore(null),
+    hid: HidApi | null = browserHid(),
+  ) {
+    this.#settings = settings;
+    this.webHid = new SwitchHidManager(this.pads, hid);
+    this.#compile(settings.get());
+  }
+
+  get settings(): ControllerSettingsStore {
+    return this.#settings;
+  }
 
   #onKeyDown = (event: KeyboardEvent): void => {
     const target = event.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+    const tag = target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
       return;
     }
-    if (KEY_TO_BUTTON.has(event.code)) {
-      this.#pressedKeys.add(event.code);
-      if (event.code.startsWith('Arrow')) {
-        event.preventDefault();
-      }
+    if (!this.#readsKeyboard() || !this.#keyMasks.has(event.code)) {
+      return;
+    }
+    if (event.code.startsWith('Arrow') || (SCROLL_KEYS.has(event.code) && tag === 'BODY')) {
+      event.preventDefault();
+    }
+    if (!event.repeat) {
+      this.#setKey(event.code, true);
     }
   };
 
   #onKeyUp = (event: KeyboardEvent): void => {
-    this.#pressedKeys.delete(event.code);
+    this.#setKey(event.code, false);
   };
 
   #onBlur = (): void => {
     this.#pressedKeys.clear();
+    this.#updateKeyboard();
   };
-
-  bindSharedMemory(buffer: ArrayBufferLike, hidBaseOffset: number): void {
-    this.#ramView = new DataView(buffer);
-    this.#hidBaseOffset = hidBaseOffset;
-    this.#initializeHeaders();
-  }
-
-  #initializeHeaders(): void {
-    const view = this.#ramView;
-    if (!view) {
-      return;
-    }
-    const p1Base = this.#hidBaseOffset + HID_NPAD_OFFSET + HID_NPAD_PLAYER1_INDEX * HID_NPAD_ENTRY_STRIDE;
-    const hhBase = this.#hidBaseOffset + HID_NPAD_OFFSET + HID_NPAD_HANDHELD_INDEX * HID_NPAD_ENTRY_STRIDE;
-    if (hhBase + HID_NPAD_ENTRY_STRIDE > view.byteLength) {
-      return;
-    }
-
-    view.setUint32(p1Base + HID_NPAD_STYLE_SET_OFFSET, HID_STYLE_PRO_CONTROLLER, true);
-    view.setBigUint64(p1Base + HID_NPAD_FULLKEY_LIFO_OFFSET + 0x08, BigInt(HID_LIFO_ENTRY_COUNT), true);
-
-    view.setUint32(hhBase + HID_NPAD_STYLE_SET_OFFSET, HID_STYLE_HANDHELD, true);
-    view.setBigUint64(hhBase + HID_NPAD_HANDHELD_LIFO_OFFSET + 0x08, BigInt(HID_LIFO_ENTRY_COUNT), true);
-  }
 
   attach(target: Window = window): void {
     if (this.#attached) {
@@ -207,6 +176,8 @@ export class HidDriver {
     target.addEventListener('keyup', this.#onKeyUp);
     target.addEventListener('blur', this.#onBlur);
     this.#attached = true;
+    this.#unsubSettings = this.#settings.subscribe((next) => this.#apply(next));
+    this.#apply(this.#settings.get());
   }
 
   detach(target: Window = window): void {
@@ -216,189 +187,176 @@ export class HidDriver {
     target.removeEventListener('keydown', this.#onKeyDown);
     target.removeEventListener('keyup', this.#onKeyUp);
     target.removeEventListener('blur', this.#onBlur);
-    this.#pressedKeys.clear();
     this.#attached = false;
+    this.#unsubSettings?.();
+    this.#unsubSettings = null;
+    this.webHid.setActive(false);
+    this.bindTarget(null);
+    this.#onBlur();
   }
 
   setKeyStateForTest(code: string, pressed: boolean): void {
-    if (pressed) {
-      this.#pressedKeys.add(code);
-    } else {
-      this.#pressedKeys.delete(code);
-    }
+    this.#setKey(code, pressed);
   }
 
   setVirtualInput(state: Readonly<VirtualPadState>): void {
-    this.#virtual = { ...state };
+    const lanes = this.pads.lanes;
+    lanes[TOUCH_LANE + PadWord.Buttons] = state.buttons;
+    lanes[TOUCH_LANE + PadWord.LX] = state.stickLX;
+    lanes[TOUCH_LANE + PadWord.LY] = state.stickLY;
+    lanes[TOUCH_LANE + PadWord.RX] = state.stickRX;
+    lanes[TOUCH_LANE + PadWord.RY] = state.stickRY;
+    lanes[TOUCH_LANE + PadWord.Flags] = state.home ? PAD_FLAG_HOME : 0;
+    this.pads.commit(0, true);
   }
 
-  poll(): HidInputSnapshot {
-    let buttons = 0;
-    let stickLX = 0;
-    let stickLY = 0;
-    let stickRX = 0;
-    let stickRY = 0;
-
-    for (const code of this.#pressedKeys) {
-      const bit = KEY_TO_BUTTON.get(code);
-      if (bit !== undefined) {
-        buttons |= bit;
-      }
-    }
-
-    if ((buttons & HidButton.DpadLeft) !== 0) {
-      stickLX -= STICK_MAX;
-    }
-    if ((buttons & HidButton.DpadRight) !== 0) {
-      stickLX += STICK_MAX;
-    }
-    if ((buttons & HidButton.DpadUp) !== 0) {
-      stickLY += STICK_MAX;
-    }
-    if ((buttons & HidButton.DpadDown) !== 0) {
-      stickLY -= STICK_MAX;
-    }
-
-    // Touch D-pad presses stay on the D-pad; only keyboard arrows double as the left stick.
-    const touch = this.#virtual;
-    buttons |= touch.buttons;
-    if (touch.stickLX !== 0 || touch.stickLY !== 0) {
-      stickLX = touch.stickLX;
-      stickLY = touch.stickLY;
-    }
-    stickRX = touch.stickRX;
-    stickRY = touch.stickRY;
-
-    let gamepadConnected = false;
-    let gamepadName = 'None';
-    let homePressed = touch.home;
-    if (typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function') {
-      const pads = navigator.getGamepads();
-      for (const pad of pads) {
-        if (!pad || !pad.connected) {
-          continue;
-        }
-        gamepadConnected = true;
-        gamepadName = pad.id || 'Standard Gamepad';
-
-        const b = pad.buttons;
-        if (b[0]?.pressed) buttons |= HidButton.B;
-        if (b[1]?.pressed) buttons |= HidButton.A;
-        if (b[2]?.pressed) buttons |= HidButton.Y;
-        if (b[3]?.pressed) buttons |= HidButton.X;
-        if (b[4]?.pressed) buttons |= HidButton.L;
-        if (b[5]?.pressed) buttons |= HidButton.R;
-        if (b[6]?.pressed) buttons |= HidButton.ZL;
-        if (b[7]?.pressed) buttons |= HidButton.ZR;
-        if (b[8]?.pressed) buttons |= HidButton.Minus;
-        if (b[9]?.pressed) buttons |= HidButton.Plus;
-        if (b[10]?.pressed) buttons |= HidButton.StickL;
-        if (b[11]?.pressed) buttons |= HidButton.StickR;
-        if (b[12]?.pressed) buttons |= HidButton.DpadUp;
-        if (b[13]?.pressed) buttons |= HidButton.DpadDown;
-        if (b[14]?.pressed) buttons |= HidButton.DpadLeft;
-        if (b[15]?.pressed) buttons |= HidButton.DpadRight;
-        if (b[16]?.pressed) homePressed = true;
-
-        const lx = axisToSwitchStick(pad.axes[0] ?? 0, false);
-        const ly = axisToSwitchStick(pad.axes[1] ?? 0, true);
-        const rx = axisToSwitchStick(pad.axes[2] ?? 0, false);
-        const ry = axisToSwitchStick(pad.axes[3] ?? 0, true);
-        if (lx !== 0 || ly !== 0) {
-          stickLX = lx;
-          stickLY = ly;
-        }
-        if (rx !== 0 || ry !== 0) {
-          stickRX = rx;
-          stickRY = ry;
-        }
-        break;
-      }
-    }
-
-    this.#samplingNumber += 1n;
-    this.#writeLifoSample(buttons, stickLX, stickLY, stickRX, stickRY, this.#samplingNumber);
-
-    this.#lastSnapshot = {
-      buttons,
-      stickLX,
-      stickLY,
-      stickRX,
-      stickRY,
-      samplingNumber: this.#samplingNumber,
-      gamepadConnected,
-      gamepadName,
-      homePressed,
-    };
-    return this.#lastSnapshot;
+  /** Sends input to this guest from now on. Cheap to call every frame with the same target. */
+  bindTarget(target: PadTarget | null): void {
+    this.#target = target;
+    this.pads.bind(this.#paused ? null : target);
   }
 
-  #writeLifoSample(
-    buttons: number,
-    stickLX: number,
-    stickLY: number,
-    stickRX: number,
-    stickRY: number,
-    sample: bigint,
-  ): void {
-    const view = this.#ramView;
-    if (!view) {
+  /** While paused the state keeps updating for the settings preview, but the guest sees no input. */
+  setGuestInputPaused(paused: boolean): void {
+    this.#paused = paused;
+    this.bindTarget(this.#target);
+  }
+
+  get homePressed(): boolean {
+    return !this.#paused && (this.pads.merged[PadWord.Flags]! & PAD_FLAG_HOME) !== 0;
+  }
+
+  /** Reads the Gamepad API, the only source without events. The caller publishes the frame's sample. */
+  poll(): void {
+    const settings = this.#settings.get();
+    if (settings.source !== 'auto' && settings.source !== 'gamepad') {
       return;
     }
-
-    const targets = [
-      this.#hidBaseOffset + HID_NPAD_OFFSET + HID_NPAD_PLAYER1_INDEX * HID_NPAD_ENTRY_STRIDE + HID_NPAD_FULLKEY_LIFO_OFFSET,
-      this.#hidBaseOffset + HID_NPAD_OFFSET + HID_NPAD_HANDHELD_INDEX * HID_NPAD_ENTRY_STRIDE + HID_NPAD_HANDHELD_LIFO_OFFSET,
-    ];
-
-    const tailIndex = Number(sample % BigInt(HID_LIFO_ENTRY_COUNT));
-    const count = sample < BigInt(HID_LIFO_ENTRY_COUNT) ? sample : BigInt(HID_LIFO_ENTRY_COUNT);
-
-    for (const lifoBase of targets) {
-      const entryOffset = lifoBase + HID_LIFO_HEADER_SIZE + tailIndex * HID_LIFO_ENTRY_STRIDE;
-      if (entryOffset + HID_LIFO_ENTRY_STRIDE > view.byteLength) {
-        continue;
-      }
-      view.setBigUint64(entryOffset + 0x00, sample, true);
-      view.setBigUint64(entryOffset + 0x08, sample, true);
-      view.setBigUint64(entryOffset + 0x10, BigInt(buttons >>> 0), true);
-      view.setInt32(entryOffset + 0x18, stickLX, true);
-      view.setInt32(entryOffset + 0x1c, stickLY, true);
-      view.setInt32(entryOffset + 0x20, stickRX, true);
-      view.setInt32(entryOffset + 0x24, stickRY, true);
-      view.setUint32(entryOffset + 0x28, HID_ATTR_IS_CONNECTED, true);
-      view.setUint32(entryOffset + 0x2c, 0, true);
-      view.setBigUint64(entryOffset + 0x30, 0n, true);
-
-      view.setBigUint64(lifoBase + 0x08, BigInt(HID_LIFO_ENTRY_COUNT), true);
-      view.setBigUint64(lifoBase + 0x10, BigInt(tailIndex), true);
-      view.setBigUint64(lifoBase + 0x18, count, true);
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+      return;
     }
+    const pad = selectGamepad(navigator.getGamepads(), settings.preferredGamepad);
+    if (!pad) {
+      if (this.#gamepadName !== null) this.#releaseGamepad();
+      return;
+    }
+    this.#gamepadName = pad.id;
+    const { buttons, axes } = pad;
+    const masks = this.#gamepadMasks;
+    const count = Math.min(buttons.length, masks.length);
+    let mask = 0;
+    for (let i = 0; i < count; i += 1) {
+      if (buttons[i]!.pressed) mask |= masks[i]!;
+    }
+    const lanes = this.pads.lanes;
+    const { deadzone } = settings;
+    lanes[PAD_LANE + PadWord.Buttons] = mask & ALL_BUTTONS;
+    lanes[PAD_LANE + PadWord.LX] = padAxis(axes[0] ?? 0, deadzone);
+    lanes[PAD_LANE + PadWord.LY] = -padAxis(axes[1] ?? 0, deadzone);
+    lanes[PAD_LANE + PadWord.RX] = padAxis(axes[2] ?? 0, deadzone);
+    lanes[PAD_LANE + PadWord.RY] = -padAxis(axes[3] ?? 0, deadzone);
+    lanes[PAD_LANE + PadWord.Flags] =
+      PAD_FLAG_CONNECTED | ((mask & HOME_BIT) !== 0 ? PAD_FLAG_HOME : 0);
+    this.pads.commit(0, false);
   }
 
   getLastSnapshot(): HidInputSnapshot {
-    return this.#lastSnapshot;
+    const merged = this.pads.merged;
+    const connected = this.#gamepadName !== null || this.webHid.connected;
+    return {
+      buttons: merged[PadWord.Buttons]!,
+      stickLX: merged[PadWord.LX]!,
+      stickLY: merged[PadWord.LY]!,
+      stickRX: merged[PadWord.RX]!,
+      stickRY: merged[PadWord.RY]!,
+      gamepadConnected: connected,
+      gamepadName:
+        this.#gamepadName !== null
+          ? this.#gamepadName || 'Standard Gamepad'
+          : connected
+            ? 'Nintendo controller (WebHID)'
+            : 'None',
+      homePressed: this.homePressed,
+    };
+  }
+
+  #readsKeyboard(): boolean {
+    const { source } = this.#settings.get();
+    return source === 'auto' || source === 'keyboard';
+  }
+
+  #compile(settings: ControllerSettings): void {
+    this.#keyMasks = compileKeys(settings.keys);
+    this.#gamepadMasks = compileGamepad(settings.gamepad);
+    this.webHid.deadzone = settings.deadzone;
+  }
+
+  #apply(settings: ControllerSettings): void {
+    this.#compile(settings);
+    if (!this.#readsKeyboard()) this.#pressedKeys.clear();
+    this.#updateKeyboard();
+    if (settings.source !== 'auto' && settings.source !== 'gamepad' && this.#gamepadName !== null) {
+      this.#releaseGamepad();
+    }
+    this.webHid.setActive(settings.source === 'webhid');
+  }
+
+  #setKey(code: string, pressed: boolean): void {
+    if (pressed === this.#pressedKeys.has(code)) return;
+    if (pressed) this.#pressedKeys.add(code);
+    else this.#pressedKeys.delete(code);
+    this.#updateKeyboard();
+  }
+
+  #updateKeyboard(): void {
+    let mask = 0;
+    for (const code of this.#pressedKeys) mask |= this.#keyMasks.get(code) ?? 0;
+    let lx = keyAxis(mask, LEFT_X);
+    let ly = keyAxis(mask, LEFT_Y);
+    if (lx === 0 && ly === 0 && this.#settings.get().dpadMovesStick) {
+      lx = keyAxis(mask, DPAD_X);
+      ly = keyAxis(mask, DPAD_Y);
+    }
+    const lanes = this.pads.lanes;
+    lanes[KEYBOARD_LANE + PadWord.Buttons] = mask & ALL_BUTTONS;
+    lanes[KEYBOARD_LANE + PadWord.LX] = lx;
+    lanes[KEYBOARD_LANE + PadWord.LY] = ly;
+    lanes[KEYBOARD_LANE + PadWord.RX] = keyAxis(mask, RIGHT_X);
+    lanes[KEYBOARD_LANE + PadWord.RY] = keyAxis(mask, RIGHT_Y);
+    lanes[KEYBOARD_LANE + PadWord.Flags] = (mask & HOME_BIT) !== 0 ? PAD_FLAG_HOME : 0;
+    this.pads.commit(0, true);
+  }
+
+  #releaseGamepad(): void {
+    this.#gamepadName = null;
+    this.pads.clearLane(0, PadLane.Pad);
+    this.pads.commit(0, false);
   }
 }
 
+const PRESSED_LABELS: ReadonlyArray<readonly [number, string]> = [
+  [HidButton.A, 'A'],
+  [HidButton.B, 'B'],
+  [HidButton.X, 'X'],
+  [HidButton.Y, 'Y'],
+  [HidButton.L, 'L'],
+  [HidButton.R, 'R'],
+  [HidButton.ZL, 'ZL'],
+  [HidButton.ZR, 'ZR'],
+  [HidButton.Plus, 'Plus'],
+  [HidButton.Minus, 'Minus'],
+  [HidButton.DpadUp, 'Up'],
+  [HidButton.DpadDown, 'Down'],
+  [HidButton.DpadLeft, 'Left'],
+  [HidButton.DpadRight, 'Right'],
+  [HidButton.StickL, 'L3'],
+  [HidButton.StickR, 'R3'],
+  [1 << 24, 'SL (left)'],
+  [1 << 25, 'SR (left)'],
+  [1 << 26, 'SL (right)'],
+  [1 << 27, 'SR (right)'],
+];
+
 export function formatPressedButtons(mask: number): string[] {
-  const names: Array<[HidButton, string]> = [
-    [HidButton.A, 'A'],
-    [HidButton.B, 'B'],
-    [HidButton.X, 'X'],
-    [HidButton.Y, 'Y'],
-    [HidButton.L, 'L'],
-    [HidButton.R, 'R'],
-    [HidButton.ZL, 'ZL'],
-    [HidButton.ZR, 'ZR'],
-    [HidButton.Plus, 'Plus'],
-    [HidButton.Minus, 'Minus'],
-    [HidButton.DpadUp, 'Up'],
-    [HidButton.DpadDown, 'Down'],
-    [HidButton.DpadLeft, 'Left'],
-    [HidButton.DpadRight, 'Right'],
-    [HidButton.StickL, 'L3'],
-    [HidButton.StickR, 'R3'],
-  ];
-  return names.filter(([bit]) => (mask & bit) !== 0).map(([, label]) => label);
+  return PRESSED_LABELS.filter(([bit]) => (mask & bit) !== 0).map(([, label]) => label);
 }

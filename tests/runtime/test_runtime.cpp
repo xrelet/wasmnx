@@ -5236,7 +5236,8 @@ void TestLdnVirtualNetwork() {
     std::printf("  PASS\n");
 }
 
-// ============================================================================
+// =====================================================================}
+
 // Friend list: players of the current room, over friend:u IPC
 // ============================================================================
 void TestFriendList() {
@@ -5336,6 +5337,102 @@ static void TestGuestMemoryGrows() {
     }
     mallopt(M_MMAP_MAX, 65536);
 #endif
+=======
+void TestPadStatePublishing() {
+    std::printf("[Test 19] Pad state hand-off and HID ring samples under concurrent readers...\n");
+    static_assert(offsetof(HostPadState, buttons) == 0x00);
+    static_assert(offsetof(HostPadState, lstick_x) == 0x04);
+    static_assert(offsetof(HostPadState, rstick_x) == 0x0C);
+    static_assert(offsetof(HostPadState, flags) == 0x14);
+    static_assert(sizeof(HostPadStates) == 0x100);
+
+    GuestMemory mem(64ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100000000010000ULL);
+    HorizonServices services(kernel, ServiceProfile::Application);
+    auto shmem = services.HidSharedMemory();
+    CHECK(shmem != nullptr);
+
+    constexpr u64 kEntries = 17;
+    constexpr u64 kHandheldRing = 0x9A00 + 8 * 0x5000 + 0x378;
+    constexpr u64 kFullKeyRing = 0x9A00 + 0x28;
+    const auto word = [&](u64 off) {
+        u8* page = mem.RamData() + shmem->PhysicalPages()[off >> 12];
+        return std::atomic_ref<u64>(*reinterpret_cast<u64*>(page + (off & 0xFFF))).load(std::memory_order_acquire);
+    };
+    const auto entry_off = [](u64 ring, u64 index) { return ring + 0x20 + index * 0x30; };
+    const auto pack = [](i32 lo, i32 hi) {
+        return static_cast<u64>(static_cast<u32>(lo)) | (static_cast<u64>(static_cast<u32>(hi)) << 32);
+    };
+
+    HostPadStates pads{};
+    pads[0].buttons = 0x401;  // A + Plus
+    pads[0].lstick_x = 1234;
+    pads[0].lstick_y = -4321;
+    pads[0].flags = 3;
+    pads[1].buttons = 0x2;  // Player 2 has no connected npad
+    services.PublishPadStates(pads);
+    for (const u64 ring : {kHandheldRing, kFullKeyRing}) {
+        const u64 entry = entry_off(ring, word(ring + 0x10));
+        CHECK(word(entry) == word(entry + 8) * 2);
+        CHECK(word(entry + 0x10) == 0x401);
+        CHECK(word(entry + 0x18) == pack(1234, -4321));
+    }
+    const u64 player2 = 0x9A00 + 0x5000 + 0x28;
+    CHECK(word(entry_off(player2, word(player2 + 0x10)) + 0x10) == 0);
+
+    // A deflected stick also reports its direction buttons.
+    pads[0] = HostPadState{0, 32767, 0, 0, -32767, 1, {}};
+    services.PublishPadStates(pads);
+    CHECK(word(entry_off(kHandheldRing, word(kHandheldRing + 0x10)) + 0x10) == ((1ULL << 18) | (1ULL << 23)));
+
+    // Past one lap the ring holds 16 consecutive samples and the newest one is at the tail.
+    for (i32 i = 0; i < 40; ++i) services.PublishPadStates(pads);
+    CHECK(word(kHandheldRing + 0x08) == kEntries);
+    CHECK(word(kHandheldRing + 0x18) == kEntries - 1);
+    const u64 tail = word(kHandheldRing + 0x10);
+    const u64 newest = word(entry_off(kHandheldRing, tail) + 8);
+    CHECK(tail == (newest - 1) % kEntries);
+    for (u64 age = 0; age < kEntries - 1; ++age) {
+        const u64 entry = entry_off(kHandheldRing, (tail + kEntries - age) % kEntries);
+        CHECK(word(entry) == (newest - age) * 2);
+        CHECK(word(entry + 8) == newest - age);
+    }
+
+    // A disconnected slot offers a single Joy-Con sample, because older ones would not be consecutive.
+    services.DisconnectNpad(0);
+    CHECK(word(0x9A00 + 0xA18 + 0x18) == 1);
+
+    // A guest thread that follows the sampling number protocol never sees a torn or older sample.
+    pads[0] = HostPadState{};
+    services.PublishPadStates(pads);
+    std::atomic<bool> done{false};
+    std::atomic<u64> reads{0};
+    std::thread reader([&] {
+        u64 last = 0;
+        while (!done.load(std::memory_order_relaxed)) {
+            const u64 entry = entry_off(kHandheldRing, word(kHandheldRing + 0x10));
+            const u64 before = word(entry);
+            const u64 sample = word(entry + 0x08);
+            const u64 buttons = word(entry + 0x10);
+            const u64 left = word(entry + 0x18);
+            const u64 right = word(entry + 0x20);
+            if ((before & 1) != 0 || word(entry) != before) continue;
+            CHECK(before == sample * 2);
+            CHECK(sample >= last);
+            const i32 value = static_cast<i32>(buttons & 0xFFF);
+            CHECK(left == pack(value, -value) && right == pack(-value, value));
+            last = sample;
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    for (i32 i = 0; i < 200000 || reads.load(std::memory_order_relaxed) < 1000; ++i) {
+        const i32 value = i & 0xFFF;
+        pads[0] = HostPadState{static_cast<u32>(value), value, -value, -value, value, 1, {}};
+        services.PublishPadStates(pads);
+    }
+    done.store(true, std::memory_order_relaxed);
+    reader.join();
+    std::printf("  PASS\n");
 }
 
 int main() {
@@ -5359,6 +5456,7 @@ int main() {
     TestAddressArbiterAndProcessMemoryAccounting();
     TestLdnVirtualNetwork();
     TestFriendList();
+    TestPadStatePublishing();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

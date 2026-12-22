@@ -1,6 +1,7 @@
 #include "runtime/services/services.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -198,6 +199,29 @@ struct HidAtomicHomeButtonState {
 };
 static_assert(sizeof(HidAtomicHomeButtonState) == 0x18);
 
+constexpr u64 kHidLifoEntries  = 17;
+constexpr u64 kHidLifoMaxCount = kHidLifoEntries - 1;  // one entry is always free for the writer
+
+// Appends a sample to a ring that guest threads read concurrently. The outer sampling number is odd
+// while the entry is being written and even once it is complete. The tail moves only after that.
+void AppendLifoSample(KSharedMemory& shmem, u64 ring_off, u64 sample, const void* state, u64 state_size,
+                      u64 max_count = kHidLifoMaxCount) {
+    const u64 tail = (sample - 1) % kHidLifoEntries;
+    const u64 entry_off = ring_off + sizeof(HidRingLifoHeader) + tail * (sizeof(u64) + state_size);
+    shmem.StoreHost64(entry_off, sample * 2 - 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    const u8* in = static_cast<const u8*>(state);
+    for (u64 off = 0; off < state_size; off += sizeof(u64)) {
+        u64 word = 0;
+        std::memcpy(&word, in + off, sizeof(word));
+        shmem.StoreHost64(entry_off + sizeof(u64) + off, word, std::memory_order_relaxed);
+    }
+    shmem.StoreHost64(entry_off, sample * 2, std::memory_order_release);
+    shmem.StoreHost64(ring_off + offsetof(HidRingLifoHeader, tail), tail, std::memory_order_release);
+    shmem.StoreHost64(ring_off + offsetof(HidRingLifoHeader, count), std::min(sample, max_count),
+                      std::memory_order_release);
+}
+
 constexpr u64 kHidDebugPadOffset      = 0x00000;
 constexpr u64 kHidTouchScreenOffset   = 0x00400;
 constexpr u64 kHidMouseOffset         = 0x03400;
@@ -230,6 +254,7 @@ constexpr u32 kDeviceTypeHandheldLeft  = 1u << 2;
 constexpr u32 kDeviceTypeHandheldRight = 1u << 3;
 
 constexpr u32 kNpadAttrConnectedWired = 0x03u;  // IsConnected | IsWired
+constexpr u32 kNpadAttrJoyDual        = 0x17u;  // IsConnected | IsWired | IsLeftConnected | IsRightConnected
 constexpr u32 kNpadAttrHandheldRails  = 0x3Fu;  // IsConnected | IsWired | IsLeftConnected | IsLeftWired | IsRightConnected | IsRightWired
 
 constexpr u64 kNpadSysPropHandheldRail =
@@ -295,6 +320,34 @@ void WriteNpadConditionLocked(KSharedMemory& shmem,
     shmem.WriteHost(kHidNpadConditionOffset, &cond, sizeof(cond));
 }
 
+// Writes one sample to every ring the slot's style reads. Attributes follow the connection state.
+void AppendNpadSample(KSharedMemory& shmem, u32 idx, bool connected, HidNpadCommonState state) {
+    const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
+    auto append = [&](u64 ring_off, u32 attributes) {
+        state.attributes = connected ? attributes : 0u;
+        AppendLifoSample(shmem, base + ring_off, state.sampling_number, &state, sizeof(state));
+    };
+    if (idx == 8u) {
+        append(kNpadHandheldRingOff, kNpadAttrHandheldRails);
+        append(kNpadSystemExtRingOff, kNpadAttrHandheldRails);
+    } else {
+        append(kNpadFullKeyRingOff, kNpadAttrConnectedWired);
+        append(kNpadSystemExtRingOff, kNpadAttrConnectedWired);
+        append(kNpadJoyDualRingOff, kNpadAttrJoyDual);
+    }
+}
+
+// The console reports a deflected stick as direction buttons too.
+u64 StickDirectionButtons(i32 x, i32 y, u32 first_bit) {
+    constexpr i32 kThreshold = 0x4000;
+    u64 mask = 0;
+    if (x <= -kThreshold) mask |= 1ULL << first_bit;        // Left
+    if (y >= kThreshold) mask |= 1ULL << (first_bit + 1);   // Up
+    if (x >= kThreshold) mask |= 1ULL << (first_bit + 2);   // Right
+    if (y <= -kThreshold) mask |= 1ULL << (first_bit + 3);  // Down
+    return mask;
+}
+
 void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
                                  u32 idx,
                                  bool connected,
@@ -351,46 +404,13 @@ void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
 
     if (!write_ring_sample) return;
 
-    const u64 sample = ++sample_counters[idx];
-    const u64 tail = (sample - 1) % 17;
-    const u64 count = std::min<u64>(sample, 16);
-
-    HidRingLifoHeader hdr{};
-    hdr.buffer_count = 17;
-    hdr.tail = tail;
-    hdr.count = count;
-
-    HidAtomicNpadState entry{};
-    entry.sampling_number = sample * 2;
-    entry.state.sampling_number = sample;
-    entry.state.attributes = connected
-        ? (idx == 8u ? kNpadAttrHandheldRails : kNpadAttrConnectedWired)
-        : 0u;
-
-    HidAtomicNpadState disconn{};
-    disconn.sampling_number = sample * 2;
-    disconn.state.sampling_number = sample;
-    disconn.state.attributes = 0u;
-
-    auto write_ring = [&](u64 ring_off, const HidAtomicNpadState& e) {
-        shmem.WriteHost(base + ring_off + sizeof(HidRingLifoHeader) + tail * sizeof(HidAtomicNpadState),
-                        &e, sizeof(e));
-        shmem.WriteHost(base + ring_off, &hdr, sizeof(hdr));
-    };
-
-    if (idx == 8u) {
-        write_ring(kNpadHandheldRingOff, entry);
-        write_ring(kNpadSystemExtRingOff, entry);
-    } else {
-        write_ring(kNpadFullKeyRingOff, entry);
-        write_ring(kNpadSystemExtRingOff, entry);
-        HidAtomicNpadState joy_dual = entry;
-        joy_dual.state.attributes = connected ? 0x17u : 0u;
-        write_ring(kNpadJoyDualRingOff, joy_dual);
-        if (!connected) {
-            write_ring(kNpadJoyLeftRingOff, disconn);
-            write_ring(kNpadJoyRightRingOff, disconn);
-        }
+    HidNpadCommonState state{};
+    state.sampling_number = ++sample_counters[idx];
+    AppendNpadSample(shmem, idx, connected, state);
+    if (idx != 8u && !connected) {
+        // These rings only change on disconnect, so their older entries are not consecutive samples.
+        AppendLifoSample(shmem, base + kNpadJoyLeftRingOff, state.sampling_number, &state, sizeof(state), 1);
+        AppendLifoSample(shmem, base + kNpadJoyRightRingOff, state.sampling_number, &state, sizeof(state), 1);
     }
 }
 
@@ -932,24 +952,10 @@ void HorizonServices::PulseHomeButton() {
     {
         std::lock_guard lock(hid_mutex_);
         if (hid_shmem_) {
-            const u64 sample = ++hid_home_button_counter_;
-            const u64 tail = (sample - 1) % 17;
-            const u64 count = std::min<u64>(sample, 16);
-
-            HidAtomicHomeButtonState entry{};
-            entry.sampling_number = sample * 2;
-            entry.state.sampling_number = sample;
-            entry.state.buttons = 1ULL;  // HOME pressed
-
-            HidRingLifoHeader hdr{};
-            hdr.buffer_count = 17;
-            hdr.tail = tail;
-            hdr.count = count;
-
-            hid_shmem_->WriteHost(kHidHomeButtonOffset + sizeof(HidRingLifoHeader) +
-                                      tail * sizeof(HidAtomicHomeButtonState),
-                                  &entry, sizeof(entry));
-            hid_shmem_->WriteHost(kHidHomeButtonOffset, &hdr, sizeof(hdr));
+            HidHomeButtonState state{};
+            state.sampling_number = ++hid_home_button_counter_;
+            state.buttons = 1ULL;  // HOME pressed
+            AppendLifoSample(*hid_shmem_, kHidHomeButtonOffset, state.sampling_number, &state, sizeof(state));
             hid_home_button_hold_frames_ = 3u;
         }
         auto it = hid_home_button_events_.begin();
@@ -975,24 +981,10 @@ void HorizonServices::TickHomeButtonRelease() {
         --hid_home_button_hold_frames_;
         if (hid_home_button_hold_frames_ != 0u || !hid_shmem_) return;
 
-        const u64 sample = ++hid_home_button_counter_;
-        const u64 tail = (sample - 1) % 17;
-        const u64 count = std::min<u64>(sample, 16);
-
-        HidAtomicHomeButtonState entry{};
-        entry.sampling_number = sample * 2;
-        entry.state.sampling_number = sample;
-        entry.state.buttons = 0ULL;  // HOME released
-
-        HidRingLifoHeader hdr{};
-        hdr.buffer_count = 17;
-        hdr.tail = tail;
-        hdr.count = count;
-
-        hid_shmem_->WriteHost(kHidHomeButtonOffset + sizeof(HidRingLifoHeader) +
-                                  tail * sizeof(HidAtomicHomeButtonState),
-                              &entry, sizeof(entry));
-        hid_shmem_->WriteHost(kHidHomeButtonOffset, &hdr, sizeof(hdr));
+        HidHomeButtonState state{};
+        state.sampling_number = ++hid_home_button_counter_;
+        state.buttons = 0ULL;  // HOME released
+        AppendLifoSample(*hid_shmem_, kHidHomeButtonOffset, state.sampling_number, &state, sizeof(state));
 
         auto it = hid_home_button_events_.begin();
         while (it != hid_home_button_events_.end()) {
@@ -1074,49 +1066,29 @@ void HorizonServices::SetPadInput(u32 controller_index, const HidPadInput& input
 
         const bool connected = (controller_index < 9u) ? npad_connected_[controller_index] : false;
 
-        const u64 sample = ++hid_sample_counters_[controller_index];
-        const u64 tail = (sample - 1) % 17;
-        const u64 count = std::min<u64>(sample, 16);
-
-        HidAtomicNpadState entry{};
-        entry.sampling_number = sample * 2;  // Even seqlock value (bit 0 = 0 = committed)
-        entry.state.sampling_number = sample;
-        entry.state.buttons = input.buttons;
-        entry.state.lstick_x = input.lstick_x;
-        entry.state.lstick_y = input.lstick_y;
-        entry.state.rstick_x = input.rstick_x;
-        entry.state.rstick_y = input.rstick_y;
-        entry.state.attributes = connected
-            ? (controller_index == 8u ? kNpadAttrHandheldRails : kNpadAttrConnectedWired)
-            : 0u;
-
-        HidRingLifoHeader hdr{};
-        hdr.buffer_count = 17;
-        hdr.tail = tail;
-        hdr.count = count;
-
-        const u64 npad_base = kHidNpadsOffset + static_cast<u64>(controller_index) * kHidNpadStride;
-        auto write_ring = [&](u64 ring_off, const HidAtomicNpadState& e) {
-            hid_shmem_->WriteHost(npad_base + ring_off + sizeof(HidRingLifoHeader) + tail * sizeof(HidAtomicNpadState),
-                                  &e, sizeof(e));
-            hid_shmem_->WriteHost(npad_base + ring_off, &hdr, sizeof(hdr));
-        };
-
-        if (controller_index == 8) {
-            write_ring(kNpadHandheldRingOff, entry);
-            write_ring(kNpadSystemExtRingOff, entry);
-        } else {
-            write_ring(kNpadFullKeyRingOff, entry);
-            write_ring(kNpadSystemExtRingOff, entry);
-            HidAtomicNpadState joy_dual_entry = entry;
-            joy_dual_entry.state.attributes = connected ? 0x17u : 0u;
-            write_ring(kNpadJoyDualRingOff, joy_dual_entry);
-        }
+        HidNpadCommonState state{};
+        state.sampling_number = ++hid_sample_counters_[controller_index];
+        state.buttons = input.buttons | StickDirectionButtons(input.lstick_x, input.lstick_y, 16) |
+                        StickDirectionButtons(input.rstick_x, input.rstick_y, 20);
+        state.lstick_x = input.lstick_x;
+        state.lstick_y = input.lstick_y;
+        state.rstick_x = input.rstick_x;
+        state.rstick_y = input.rstick_y;
+        AppendNpadSample(*hid_shmem_, controller_index, connected, state);
     }
     if (lr_reconnected) {
         SignalHidStyleUpdateEvents();
         SignalHidFooterUpdateEvents();
     }
+}
+
+void HorizonServices::PublishPadStates(const HostPadStates& states) {
+    // Player 1 is both the wireless controller and the handheld one. Whichever is connected in the
+    // current operation mode reports as connected.
+    const HostPadState& pad = states[0];
+    const HidPadInput input{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y};
+    SetPadInput(0, input);
+    SetPadInput(8, input);
 }
 
 void HorizonServices::SetTouchInput(bool active, u32 x, u32 y) {
@@ -1128,69 +1100,45 @@ void HorizonServices::SetTouchInput(bool active, u32 x, u32 y) {
 
     auto push_touch_sample = [&](bool has_touch, u32 attr, u32 tx, u32 ty) {
         const u64 sample = ++hid_touch_sample_counter_;
-        const u64 tail = (sample - 1) % 17;
-        const u64 count = std::min<u64>(sample, 16);
-
-        HidAtomicTouchScreenState entry{};
-        entry.sampling_number = sample * 2;  // Even seqlock value (bit 0 = 0 = committed)
-        entry.state.sampling_number = sample;
+        HidTouchScreenState state{};
+        state.sampling_number = sample;
         if (has_touch) {
-            entry.state.count = 1;
-            entry.state.touches[0].delta_time = sample;
-            entry.state.touches[0].attribute = attr;
-            entry.state.touches[0].finger_id = 0;
-            entry.state.touches[0].x = tx;
-            entry.state.touches[0].y = ty;
-            entry.state.touches[0].diameter_x = 16;
-            entry.state.touches[0].diameter_y = 16;
-            entry.state.touches[0].rotation_angle = 0;
+            state.count = 1;
+            state.touches[0].delta_time = sample;
+            state.touches[0].attribute = attr;
+            state.touches[0].finger_id = 0;
+            state.touches[0].x = tx;
+            state.touches[0].y = ty;
+            state.touches[0].diameter_x = 16;
+            state.touches[0].diameter_y = 16;
+            state.touches[0].rotation_angle = 0;
         } else {
-            entry.state.count = 0;
+            state.count = 0;
         }
 
-        HidRingLifoHeader hdr{};
-        hdr.buffer_count = 17;
-        hdr.tail = tail;
-        hdr.count = count;
-
-        hid_shmem_->WriteHost(kHidTouchScreenOffset + sizeof(HidRingLifoHeader) +
-                                  tail * sizeof(HidAtomicTouchScreenState),
-                              &entry, sizeof(entry));
-        hid_shmem_->WriteHost(kHidTouchScreenOffset, &hdr, sizeof(hdr));
+        AppendLifoSample(*hid_shmem_, kHidTouchScreenOffset, sample, &state, sizeof(state));
     };
 
     auto push_gesture_event = [&](u32 type, u32 attrs, i32 gx, i32 gy,
                                   i32 dx, i32 dy, f32 vx, f32 vy, bool with_point) {
         const u64 event_num = ++hid_gesture_event_counter_;
-        const u64 tail = (event_num - 1) % 17;
-        const u64 count = std::min<u64>(event_num, 16);
-
-        HidAtomicGestureState entry{};
-        entry.sampling_number = event_num * 2;  // Even seqlock value (bit 0 = 0 = committed)
-        entry.state.event_number = event_num;
-        entry.state.context_number = hid_gesture_context_counter_;
-        entry.state.type = type;
-        entry.state.attributes = attrs;
-        entry.state.x = gx;
-        entry.state.y = gy;
-        entry.state.delta_x = dx;
-        entry.state.delta_y = dy;
-        entry.state.velocity_x = vx;
-        entry.state.velocity_y = vy;
+        HidGestureState state{};
+        state.event_number = event_num;
+        state.context_number = hid_gesture_context_counter_;
+        state.type = type;
+        state.attributes = attrs;
+        state.x = gx;
+        state.y = gy;
+        state.delta_x = dx;
+        state.delta_y = dy;
+        state.velocity_x = vx;
+        state.velocity_y = vy;
         if (with_point) {
-            entry.state.point_count = 1;
-            entry.state.points[0] = HidGesturePoint{gx, gy};
+            state.point_count = 1;
+            state.points[0] = HidGesturePoint{gx, gy};
         }
 
-        HidRingLifoHeader hdr{};
-        hdr.buffer_count = 17;
-        hdr.tail = tail;
-        hdr.count = count;
-
-        hid_shmem_->WriteHost(kHidGestureOffset + sizeof(HidRingLifoHeader) +
-                                  tail * sizeof(HidAtomicGestureState),
-                              &entry, sizeof(entry));
-        hid_shmem_->WriteHost(kHidGestureOffset, &hdr, sizeof(hdr));
+        AppendLifoSample(*hid_shmem_, kHidGestureOffset, event_num, &state, sizeof(state));
     };
 
     const bool was_active = hid_touch_prev_active_;

@@ -1,10 +1,11 @@
-import { IconExitFullscreen, IconFullscreen, IconGamepad } from './Icons';
+import { IconExitFullscreen, IconFullscreen, IconGamepad, IconSettings } from './Icons';
 
 export interface PlayToolbarProps {
   isFullscreen: boolean;
   fullscreenSupported: boolean;
   touchCapable: boolean;
   touchControlsOn: boolean;
+  onOpenControls: () => void;
   onExit: () => void;
   onRequestFullscreen: () => void;
   onToggleTouchControls: () => void;
@@ -15,6 +16,7 @@ export function PlayToolbar({
   fullscreenSupported,
   touchCapable,
   touchControlsOn,
+  onOpenControls,
   onExit,
   onRequestFullscreen,
   onToggleTouchControls,
@@ -46,6 +48,16 @@ export function PlayToolbar({
           <IconGamepad size={18} />
         </button>
       )}
+      <button
+        type="button"
+        class="play-toolbar-btn"
+        id="btn-play-controls"
+        aria-label="Controller settings"
+        title="Controller settings"
+        onClick={onOpenControls}
+      >
+        <IconSettings size={18} />
+      </button>
       <button
         type="button"
         class="play-toolbar-btn"

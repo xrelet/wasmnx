@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
+import { controllerSettings, inputLabel, keyLabel, SWITCH_INPUTS } from '../input/controller_settings';
+import { formatPressedButtons } from '../input/hid_driver';
 import {
   SYSTEM_APPLETS,
   type LoadedModuleInfo,
@@ -157,17 +158,6 @@ export function InspectorDrawer({
     [logs, logFilter],
   );
 
-  const uniqueBindings = useMemo(() => {
-    const seen = new Set<string>();
-    return DEFAULT_KEY_BINDINGS.filter((binding) => {
-      if (seen.has(binding.action)) {
-        return false;
-      }
-      seen.add(binding.action);
-      return true;
-    });
-  }, []);
-
   useEffect(() => {
     if (activeTab === 'console' && logStreamRef.current) {
       logStreamRef.current.scrollTop = logStreamRef.current.scrollHeight;
@@ -286,6 +276,8 @@ export function InspectorDrawer({
 
   const timingEntries = Object.entries(dev.phaseTimingsMs);
   const pressedButtons = formatPressedButtons(hid.buttons);
+  const { keys } = controllerSettings.get();
+  const boundInputs = SWITCH_INPUTS.filter((input) => keys[input].length > 0);
   const backendDisplayName = gpuBackend === 'webgl2' ? 'WebGL2 (Limited 2D)' : 'WebGPU';
 
   return (
@@ -1275,10 +1267,10 @@ export function InspectorDrawer({
               </tr>
             </thead>
             <tbody>
-              {uniqueBindings.map((binding) => (
-                <tr key={binding.action}>
-                  <td>{binding.label}</td>
-                  <td>{binding.action}</td>
+              {boundInputs.map((input) => (
+                <tr key={input}>
+                  <td>{keys[input].map(keyLabel).join(' / ')}</td>
+                  <td>{inputLabel(input)}</td>
                 </tr>
               ))}
             </tbody>

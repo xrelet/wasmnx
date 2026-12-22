@@ -1,0 +1,336 @@
+// Where controller input comes from and how keys and gamepad buttons map to the Switch controller.
+
+export type InputSource = 'auto' | 'keyboard' | 'gamepad' | 'webhid';
+export const INPUT_SOURCES: readonly InputSource[] = ['auto', 'keyboard', 'gamepad', 'webhid'];
+
+/** Bindable inputs. The first 16 are in HID button bit order. */
+export const SWITCH_INPUTS = [
+  'A',
+  'B',
+  'X',
+  'Y',
+  'StickL',
+  'StickR',
+  'L',
+  'R',
+  'ZL',
+  'ZR',
+  'Plus',
+  'Minus',
+  'DpadLeft',
+  'DpadUp',
+  'DpadRight',
+  'DpadDown',
+  'LeftStickLeft',
+  'LeftStickUp',
+  'LeftStickRight',
+  'LeftStickDown',
+  'RightStickLeft',
+  'RightStickUp',
+  'RightStickRight',
+  'RightStickDown',
+  'Home',
+] as const;
+export type SwitchInput = (typeof SWITCH_INPUTS)[number];
+
+/** Gamepad sticks are read as axes, so only buttons can be assigned there. */
+export const GAMEPAD_INPUTS: readonly SwitchInput[] = SWITCH_INPUTS.filter(
+  (input) => !input.startsWith('LeftStick') && !input.startsWith('RightStick'),
+);
+
+export function inputBit(input: SwitchInput): number {
+  return 1 << SWITCH_INPUTS.indexOf(input);
+}
+
+export const KEYS_PER_INPUT = 2;
+export const MAX_DEADZONE = 0.5;
+export const DEFAULT_DEADZONE = 0.14;
+
+export type KeyBindings = Readonly<Record<SwitchInput, readonly string[]>>;
+export type GamepadBindings = Readonly<Partial<Record<SwitchInput, number>>>;
+
+const NO_KEYS = Object.fromEntries(SWITCH_INPUTS.map((input) => [input, []])) as unknown as KeyBindings;
+
+export const DEFAULT_KEYS: KeyBindings = {
+  ...NO_KEYS,
+  A: ['KeyL', 'KeyX'],
+  B: ['KeyK', 'KeyZ'],
+  X: ['KeyI', 'KeyC'],
+  Y: ['KeyJ', 'KeyV'],
+  L: ['KeyQ', 'KeyU'],
+  R: ['KeyE', 'KeyO'],
+  ZL: ['Digit1', 'Digit7'],
+  ZR: ['Digit3', 'Digit9'],
+  Plus: ['Enter'],
+  Minus: ['ShiftLeft', 'ShiftRight'],
+  DpadUp: ['ArrowUp', 'KeyW'],
+  DpadDown: ['ArrowDown', 'KeyS'],
+  DpadLeft: ['ArrowLeft', 'KeyA'],
+  DpadRight: ['ArrowRight', 'KeyD'],
+};
+
+/** Button indices of the W3C standard gamepad, by position. */
+export const DEFAULT_GAMEPAD: GamepadBindings = {
+  B: 0,
+  A: 1,
+  Y: 2,
+  X: 3,
+  L: 4,
+  R: 5,
+  ZL: 6,
+  ZR: 7,
+  Minus: 8,
+  Plus: 9,
+  StickL: 10,
+  StickR: 11,
+  DpadUp: 12,
+  DpadDown: 13,
+  DpadLeft: 14,
+  DpadRight: 15,
+  Home: 16,
+};
+
+/** Keys the page uses itself: cancel, focus, HOME Menu, Quick Settings. */
+const RESERVED_KEYS = new Set(['Escape', 'Tab', 'Home', 'F9', 'MetaLeft', 'MetaRight']);
+
+export function isAssignableKey(code: string): boolean {
+  return code !== '' && code !== 'Unidentified' && !RESERVED_KEYS.has(code);
+}
+
+export interface PreferredGamepad {
+  readonly id: string;
+  readonly index: number;
+}
+
+export interface ControllerSettings {
+  readonly source: InputSource;
+  readonly keys: KeyBindings;
+  readonly gamepad: GamepadBindings;
+  readonly deadzone: number;
+  /** D-pad keys also push the left stick. */
+  readonly dpadMovesStick: boolean;
+  /** The gamepad to read when several are connected. null picks the first. */
+  readonly preferredGamepad: PreferredGamepad | null;
+}
+
+export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
+  source: 'auto',
+  keys: DEFAULT_KEYS,
+  gamepad: DEFAULT_GAMEPAD,
+  deadzone: DEFAULT_DEADZONE,
+  dpadMovesStick: true,
+  preferredGamepad: null,
+};
+
+/** Puts a key into a slot of an input. A key drives one input, so it leaves its previous one. */
+export function assignKey(
+  keys: KeyBindings,
+  input: SwitchInput,
+  slot: number,
+  code: string,
+): { keys: KeyBindings; movedFrom: SwitchInput | null } {
+  const next = {} as Record<SwitchInput, readonly string[]>;
+  let movedFrom: SwitchInput | null = null;
+  for (const name of SWITCH_INPUTS) {
+    if (name === input) {
+      const own = [...keys[name]];
+      own[Math.min(slot, own.length)] = code;
+      next[name] = own.filter((key, i) => key !== code || i === Math.min(slot, keys[name].length));
+    } else {
+      if (keys[name].includes(code)) movedFrom = name;
+      next[name] = keys[name].filter((key) => key !== code);
+    }
+  }
+  return { keys: next, movedFrom };
+}
+
+export function assignGamepadButton(
+  gamepad: GamepadBindings,
+  input: SwitchInput,
+  button: number,
+): { gamepad: GamepadBindings; movedFrom: SwitchInput | null } {
+  const next: Partial<Record<SwitchInput, number>> = {};
+  let movedFrom: SwitchInput | null = null;
+  for (const name of GAMEPAD_INPUTS) {
+    const bound = gamepad[name];
+    if (bound === undefined || name === input) continue;
+    if (bound === button) movedFrom = name;
+    else next[name] = bound;
+  }
+  next[input] = button;
+  return { gamepad: next, movedFrom };
+}
+
+/** Input bits by KeyboardEvent.code. */
+export function compileKeys(keys: KeyBindings): Map<string, number> {
+  const masks = new Map<string, number>();
+  for (const input of SWITCH_INPUTS) {
+    for (const code of keys[input]) masks.set(code, (masks.get(code) ?? 0) | inputBit(input));
+  }
+  return masks;
+}
+
+/** Input bits by gamepad button index. */
+export function compileGamepad(gamepad: GamepadBindings): Int32Array {
+  const masks = new Int32Array(Math.max(-1, ...Object.values(gamepad)) + 1);
+  for (const input of GAMEPAD_INPUTS) {
+    const button = gamepad[input];
+    if (button !== undefined) masks[button]! |= inputBit(input);
+  }
+  return masks;
+}
+
+const STORAGE_KEY = 'wasmnx.controllers';
+const MAX_GAMEPAD_BUTTONS = 64;
+
+type SettingsStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseKeys(raw: unknown): KeyBindings {
+  if (!isRecord(raw)) return DEFAULT_KEYS;
+  const used = new Set<string>();
+  const next = {} as Record<SwitchInput, readonly string[]>;
+  for (const input of SWITCH_INPUTS) {
+    const codes = Array.isArray(raw[input]) ? raw[input] : [];
+    const own: string[] = [];
+    for (const code of codes) {
+      if (typeof code !== 'string' || !isAssignableKey(code) || used.has(code)) continue;
+      if (own.length === KEYS_PER_INPUT) break;
+      used.add(code);
+      own.push(code);
+    }
+    next[input] = own;
+  }
+  return next;
+}
+
+function parseGamepad(raw: unknown): GamepadBindings {
+  if (!isRecord(raw)) return DEFAULT_GAMEPAD;
+  const used = new Set<number>();
+  const next: Partial<Record<SwitchInput, number>> = {};
+  for (const input of GAMEPAD_INPUTS) {
+    const button = raw[input];
+    if (typeof button !== 'number' || !Number.isInteger(button) || used.has(button)) continue;
+    if (button < 0 || button >= MAX_GAMEPAD_BUTTONS) continue;
+    used.add(button);
+    next[input] = button;
+  }
+  return next;
+}
+
+export function parseControllerSettings(raw: unknown): ControllerSettings {
+  if (!isRecord(raw)) return DEFAULT_CONTROLLER_SETTINGS;
+  const preferred = raw.preferredGamepad;
+  return {
+    source: INPUT_SOURCES.find((source) => source === raw.source) ?? 'auto',
+    keys: parseKeys(raw.keys),
+    gamepad: parseGamepad(raw.gamepad),
+    deadzone:
+      typeof raw.deadzone === 'number' && raw.deadzone >= 0 && raw.deadzone <= MAX_DEADZONE
+        ? raw.deadzone
+        : DEFAULT_DEADZONE,
+    dpadMovesStick: raw.dpadMovesStick !== false,
+    preferredGamepad:
+      isRecord(preferred) && typeof preferred.id === 'string' && typeof preferred.index === 'number'
+        ? { id: preferred.id, index: preferred.index }
+        : null,
+  };
+}
+
+export class ControllerSettingsStore {
+  #storage: SettingsStorage | null;
+  #settings: ControllerSettings;
+  #listeners = new Set<(settings: ControllerSettings) => void>();
+
+  constructor(storage: SettingsStorage | null) {
+    this.#storage = storage;
+    let raw: unknown = null;
+    try {
+      raw = JSON.parse(storage?.getItem(STORAGE_KEY) ?? 'null');
+    } catch {
+      // Unreadable storage leaves the defaults.
+    }
+    this.#settings = parseControllerSettings(raw);
+  }
+
+  get(): ControllerSettings {
+    return this.#settings;
+  }
+
+  update(patch: Partial<ControllerSettings>): void {
+    this.#settings = { ...this.#settings, ...patch };
+    try {
+      this.#storage?.setItem(STORAGE_KEY, JSON.stringify(this.#settings));
+    } catch {
+      // Storage is optional.
+    }
+    for (const listener of this.#listeners) listener(this.#settings);
+  }
+
+  subscribe(listener: (settings: ControllerSettings) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+}
+
+function browserStorage(): Storage | null {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export const controllerSettings = new ControllerSettingsStore(browserStorage());
+
+const INPUT_LABELS: Partial<Record<SwitchInput, string>> = {
+  Plus: 'Plus (+)',
+  Minus: 'Minus (-)',
+  StickL: 'Left stick press',
+  StickR: 'Right stick press',
+  Home: 'HOME',
+};
+
+export function inputLabel(input: SwitchInput): string {
+  const known = INPUT_LABELS[input];
+  if (known) return known;
+  const words = input.replace('Dpad', 'D-pad ').replace(/([a-z])([A-Z])/g, '$1 $2');
+  return words.length <= 2 ? words : words[0]! + words.slice(1).toLowerCase();
+}
+
+export function keyLabel(code: string): string {
+  const plain = /^(?:Key|Digit)(.)$/.exec(code);
+  if (plain) return plain[1]!;
+  const sided = /^(Arrow|Shift|Control|Alt)(Up|Down|Left|Right)$/.exec(code);
+  if (sided) {
+    return sided[1] === 'Arrow' ? `${sided[2]} arrow` : `${sided[2]} ${sided[1]}`;
+  }
+  return code.replace(/([a-z])([A-Z0-9])/g, '$1 $2');
+}
+
+const STANDARD_BUTTON_LABELS: readonly string[] = [
+  'Bottom button',
+  'Right button',
+  'Left button',
+  'Top button',
+  'Left bumper',
+  'Right bumper',
+  'Left trigger',
+  'Right trigger',
+  'Select',
+  'Start',
+  'Left stick press',
+  'Right stick press',
+  'D-pad up',
+  'D-pad down',
+  'D-pad left',
+  'D-pad right',
+  'Guide',
+];
+
+export function gamepadButtonLabel(button: number, standard: boolean): string {
+  return (standard ? STANDARD_BUTTON_LABELS[button] : undefined) ?? `Button ${button + 1}`;
+}
