@@ -3394,6 +3394,17 @@ export class WebGl2Executor implements GpuExecutor {
         return;
       }
 
+      case GpuCmdOp.SetBlendConstant: {
+        const o = GPU_CMD_OFFSETS.SetBlendConstant;
+        gl.blendColor(
+          view.getFloat32(base + o.r, true),
+          view.getFloat32(base + o.g, true),
+          view.getFloat32(base + o.b, true),
+          view.getFloat32(base + o.a, true),
+        );
+        return;
+      }
+
       case GpuCmdOp.ClearColor: {
         const o = GPU_CMD_OFFSETS.ClearColor;
         const rtIndex = view.getUint32(base + o.rtIndex, true);

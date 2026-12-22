@@ -239,6 +239,7 @@ void NvnRuntime::MarkTextureGpuRendered(NvnTextureInfo& tex) {
     tex.dirty_upload = false;
     tex.initial_pool_upload = false;
     tex.render_gen += 1;
+    tex.last_render_seq = ++render_seq_;
     EnsureHostTextureCreated(tex);
     if (first_render && tex.base_tex_id == 0) {
         const u32 base_id = tex.tex_id;
@@ -296,16 +297,98 @@ u32 NvnRuntime::ResolveBoundTextureId(u32 tex_id) {
             }
         }
     }
+    SyncTextureAliases(tex_id);
     return tex_id;
+}
+
+void NvnRuntime::RefreshAliasPeers(u32 tex_id, NvnTextureInfo& t) {
+    if (t.alias_scan_gen == texture_set_gen_) return;
+    t.alias_scan_gen = texture_set_gen_;
+    t.alias_peers.clear();
+    if (t.base_tex_id != 0 || t.pool_id == 0) return;
+    auto pit = textures_by_pool_.find(t.pool_id);
+    if (pit == textures_by_pool_.end()) return;
+    for (u32 pid : pit->second) {
+        if (pid == tex_id) continue;
+        auto pt = textures_.find(pid);
+        if (pt == textures_.end()) continue;
+        const NvnTextureInfo& p = pt->second;
+        if (p.base_tex_id == 0 && p.pool_offset == t.pool_offset && p.width == t.width &&
+            p.height == t.height && p.depth == t.depth && p.levels == t.levels && p.layers == t.layers &&
+            p.nvn_format == t.nvn_format && p.nvn_target == t.nvn_target && p.is_pitch == t.is_pitch) {
+            t.alias_peers.push_back(pid);
+        }
+    }
+}
+
+u32 NvnRuntime::CanonicalAliasId(u32 tex_id) {
+    auto it = textures_.find(tex_id);
+    if (it == textures_.end()) return tex_id;
+    RefreshAliasPeers(tex_id, it->second);
+    if (it->second.alias_peers.empty()) return tex_id;
+    // Textures that share memory and layout but differ only in view swizzle: render into one host
+    // texture, preferring the identity-swizzled alias, so writes through any of them land together.
+    auto is_identity = [](const NvnTextureInfo& t) {
+        return t.swizzle[0] == 2 && t.swizzle[1] == 3 && t.swizzle[2] == 4 && t.swizzle[3] == 5;
+    };
+    u32 best = tex_id;
+    bool best_identity = is_identity(it->second);
+    for (u32 pid : it->second.alias_peers) {
+        auto pt = textures_.find(pid);
+        if (pt == textures_.end()) continue;
+        const bool ident = is_identity(pt->second);
+        if ((ident && !best_identity) || (ident == best_identity && pid < best)) {
+            best = pid;
+            best_identity = ident;
+        }
+    }
+    return best;
+}
+
+void NvnRuntime::SyncTextureAliases(u32 tex_id) {
+    const u32 canon_id = CanonicalAliasId(tex_id);
+    if (canon_id == tex_id) return;
+    auto it = textures_.find(tex_id);
+    auto cit = textures_.find(canon_id);
+    if (it == textures_.end() || cit == textures_.end()) return;
+    NvnTextureInfo& t = it->second;
+    NvnTextureInfo& canon = cit->second;
+    if (!canon.gpu_rendered || canon.last_render_seq <= t.alias_synced_seq) return;
+    // Copy the rendered data and let the host apply this view's swizzle.
+    EnsureHostTextureCreated(canon);
+    EnsureHostTextureCreated(t);
+    t.dirty_upload = false;
+    t.initial_pool_upload = false;
+    t.gpu_rendered = true;
+    const bool is_3d = (t.nvn_target == kNvnTarget3D);
+    for (u32 m = 0; m < t.levels; ++m) {
+        const u32 slices = is_3d ? 1u : t.layers;
+        for (u32 l = 0; l < slices; ++l) {
+            GpuCmdCopyTextureToTexture cpy{};
+            cpy.src_tex = canon_id;
+            cpy.dst_tex = tex_id;
+            cpy.width = std::max(1u, t.width >> m);
+            cpy.height = std::max(1u, t.height >> m);
+            cpy.depth = is_3d ? std::max(1u, t.depth >> m) : 1u;
+            cpy.src_mip = m;
+            cpy.dst_mip = m;
+            cpy.src_layer = l;
+            cpy.dst_layer = l;
+            cmd_writer_.EmitCopyTextureToTexture(cpy, kGpuCopyFlagApplyDstSwizzle);
+        }
+    }
+    t.alias_synced_seq = canon.last_render_seq;
 }
 
 void NvnRuntime::RegisterTextureInPoolIndex(u32 pool_id, u32 tex_id) {
     if (pool_id == 0 || tex_id == 0) return;
+    ++texture_set_gen_;
     textures_by_pool_[pool_id].push_back(tex_id);
 }
 
 void NvnRuntime::UnregisterTextureFromPoolIndex(u32 pool_id, u32 tex_id) {
     if (pool_id == 0 || tex_id == 0) return;
+    ++texture_set_gen_;
     auto it = textures_by_pool_.find(pool_id);
     if (it == textures_by_pool_.end()) return;
     auto& vec = it->second;
@@ -3017,6 +3100,83 @@ void NvnRuntime::CommandBufferClearColor(const GuestMemCallbacks& mem, VAddr cmd
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::RecordClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view,
+                                    VAddr region, const std::array<f32, 4>& color, i32 mask) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || tex == 0 || (mask & 0xF) == 0) return;
+    const u32 tid = EnsureTextureAlive(mem, tex);
+    if (tid == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::ClearTexture;
+    c.u0 = tid;
+    c.u1 = static_cast<u32>(mask & 0xF);
+    if (view != 0) {
+        const u64 word = mem.Read<u64>(view);
+        if (word & (1ULL << 58)) {  // ViewHasFormat
+            const i32 vf = mem.Read<i32>(view + 8);
+            if (vf != 0) c.u5 = static_cast<u32>(NvnFormatToGpuFormat(vf));
+        }
+        if (word & (1ULL << 56)) c.u2 = static_cast<u32>((word >> 32) & 0xFFu);  // ViewHasLevels
+        if (word & (1ULL << 57)) c.u3 = static_cast<u32>(word & 0xFFFFu);         // ViewHasLayers
+    }
+    // NVNcopyRegion: xoffset, yoffset, zoffset, width, height, depth (i32 each).
+    i32 rx = 0, ry = 0, rz = 0, rw = 0, rh = 0, rd = 1;
+    if (region != 0) {
+        rx = mem.Read<i32>(region + 0);
+        ry = mem.Read<i32>(region + 4);
+        rz = mem.Read<i32>(region + 8);
+        rw = mem.Read<i32>(region + 12);
+        rh = mem.Read<i32>(region + 16);
+        rd = mem.Read<i32>(region + 20);
+    }
+    c.u3 += static_cast<u32>(std::max(rz, 0));
+    c.u4 = static_cast<u32>(std::clamp(rd, 1, 2048));
+    c.words = {static_cast<u32>(rx), static_cast<u32>(ry), static_cast<u32>(rw), static_cast<u32>(rh)};
+    c.f0 = color[0];
+    c.f1 = color[1];
+    c.f2 = color[2];
+    c.f3 = color[3];
+    cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view,
+                                           VAddr region, VAddr color, i32 mask) {
+    if (color == 0) return;
+    const std::array<f32, 4> c{mem.Read<f32>(color), mem.Read<f32>(color + 4), mem.Read<f32>(color + 8),
+                               mem.Read<f32>(color + 12)};
+    RecordClearTexture(mem, cmd_buf, tex, view, region, c, mask);
+}
+
+void NvnRuntime::CommandBufferClearTexturei(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view,
+                                            VAddr region, VAddr color, i32 mask) {
+    if (color == 0) return;
+    const std::array<f32, 4> c{static_cast<f32>(mem.Read<i32>(color)), static_cast<f32>(mem.Read<i32>(color + 4)),
+                               static_cast<f32>(mem.Read<i32>(color + 8)),
+                               static_cast<f32>(mem.Read<i32>(color + 12))};
+    RecordClearTexture(mem, cmd_buf, tex, view, region, c, mask);
+}
+
+void NvnRuntime::CommandBufferClearTextureui(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view,
+                                             VAddr region, VAddr color, i32 mask) {
+    if (color == 0) return;
+    const std::array<f32, 4> c{static_cast<f32>(mem.Read<u32>(color)), static_cast<f32>(mem.Read<u32>(color + 4)),
+                               static_cast<f32>(mem.Read<u32>(color + 8)),
+                               static_cast<f32>(mem.Read<u32>(color + 12))};
+    RecordClearTexture(mem, cmd_buf, tex, view, region, c, mask);
+}
+
+void NvnRuntime::CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr color) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || color == 0) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::SetBlendColor;
+    c.f0 = mem.Read<f32>(color + 0);
+    c.f1 = mem.Read<f32>(color + 4);
+    c.f2 = mem.Read<f32>(color + 8);
+    c.f3 = mem.Read<f32>(color + 12);
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording || (depth_mask == 0 && stencil_mask == 0)) return;
@@ -4036,6 +4196,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (24 + i < cmd.words.size()) {
                         pkt.color_view_layers[i] = static_cast<u16>(cmd.words[24 + i] & 0xFFFFu);
                     }
+                    if (pkt.color_tex_ids[i] != 0) pkt.color_tex_ids[i] = CanonicalAliasId(pkt.color_tex_ids[i]);
                     if (auto tit = textures_.find(pkt.color_tex_ids[i]); tit != textures_.end()) {
                         MarkTextureGpuRendered(tit->second);
                     }
@@ -4050,6 +4211,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     }
                 }
                 cmd_writer_.EmitSetRenderTargets(pkt);
+                st.last_rt = pkt;
+                st.has_last_rt = true;
                 break;
             }
             case RecordedOp::SetViewport:
@@ -4096,6 +4259,47 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     st.scissor_dirty = false;
                 }
                 cmd_writer_.EmitClearDepthStencil(cmd.f0, cmd.u0, cmd.u1);
+                break;
+            case RecordedOp::ClearTexture: {
+                // Clear through a temporary render target binding, then restore the guest's targets.
+                const u32 clear_id = CanonicalAliasId(cmd.u0);
+                auto tit = textures_.find(clear_id);
+                if (tit == textures_.end()) break;
+                auto& td = tit->second;
+                EnsureHostTextureCreated(td);
+                MarkTextureGpuRendered(td);
+                const u32 mip = std::min(cmd.u2, 15u);
+                const u32 mw = std::max(1u, td.width >> mip);
+                const u32 mh = std::max(1u, td.height >> mip);
+                i32 rx = static_cast<i32>(cmd.words.size() > 0 ? cmd.words[0] : 0);
+                i32 ry = static_cast<i32>(cmd.words.size() > 1 ? cmd.words[1] : 0);
+                i32 rw = static_cast<i32>(cmd.words.size() > 2 ? cmd.words[2] : 0);
+                i32 rh = static_cast<i32>(cmd.words.size() > 3 ? cmd.words[3] : 0);
+                if (rw <= 0 || rh <= 0) {
+                    rx = 0; ry = 0;
+                    rw = static_cast<i32>(mw); rh = static_cast<i32>(mh);
+                }
+                for (u32 l = 0; l < cmd.u4; ++l) {
+                    GpuCmdSetRenderTargets pkt{};
+                    pkt.color_count = 1;
+                    pkt.color_tex_ids[0] = clear_id;
+                    pkt.color_view_formats[0] = static_cast<u8>(cmd.u5 & 0xFFu);
+                    pkt.color_view_mips[0] = static_cast<u8>(mip);
+                    pkt.color_view_layers[0] = static_cast<u16>((cmd.u3 + l) & 0xFFFFu);
+                    pkt.width = mw;
+                    pkt.height = mh;
+                    cmd_writer_.EmitSetRenderTargets(pkt);
+                    cmd_writer_.EmitSetScissor(rx, ry, rw, rh);
+                    cmd_writer_.EmitClearColor(0, cmd.f0, cmd.f1, cmd.f2, cmd.f3, cmd.u1);
+                }
+                GpuCmdSetRenderTargets restore{};
+                if (st.has_last_rt) restore = st.last_rt;
+                cmd_writer_.EmitSetRenderTargets(restore);
+                st.scissor_dirty = true;
+                break;
+            }
+            case RecordedOp::SetBlendColor:
+                cmd_writer_.EmitSetBlendConstant(cmd.f0, cmd.f1, cmd.f2, cmd.f3);
                 break;
             case RecordedOp::DrawArrays: {
                 if (st.rasterizer_discard || !st.render_enable || st.cull_mode == 3u) break;

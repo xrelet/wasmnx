@@ -2662,6 +2662,127 @@ void TestNvnDrawSuppressionStates() {
     EXPECT_EQ(draw_count, 1u);
 }
 
+void TestNvnClearTextureBlendColorAndSwizzleAliases() {
+    std::cout << "[TEST] NVN ClearTexture, SetBlendColor, and same-memory swizzled texture aliases...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, kRamBase + 0x100000, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr tb = kRamBase + 0x3000;
+    const VAddr tex_rgba = kRamBase + 0x3100;
+    const VAddr tex_gbar = kRamBase + 0x3200;
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr rt_arr = kRamBase + 0x4300;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr color = kRamBase + 0x4500;
+    const VAddr tpool = kRamBase + 0x4600;
+    const VAddr spool = kRamBase + 0x4700;
+    const VAddr ctrl = kRamBase + 0x5000;
+
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    // Two NVN textures over the same memory and layout; only the view swizzle differs.
+    auto init_tex = [&](VAddr obj, i32 r, i32 g, i32 b, i32 a) {
+        rt.TextureBuilderSetDefaults(mem, tb);
+        rt.TextureBuilderSetDevice(mem, tb, dev);
+        rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+        rt.TextureBuilderSetSize2D(mem, tb, 64, 32);
+        rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+        rt.TextureBuilderSetSwizzle(mem, tb, r, g, b, a);
+        rt.TextureBuilderSetStorage(mem, tb, pool, 0x40000);
+        EXPECT_EQ(rt.TextureInitialize(mem, obj, tb), 1);
+    };
+    init_tex(tex_rgba, 2, 3, 4, 5);
+    init_tex(tex_gbar, 3, 4, 5, 2);
+    const u32 id_rgba = mem.Read<u32>(tex_rgba + nvn_off::kTexHostId);
+    const u32 id_gbar = mem.Read<u32>(tex_gbar + nvn_off::kTexHostId);
+    EXPECT_TRUE(id_rgba != 0u && id_gbar != 0u && id_rgba != id_gbar);
+
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, tpool, pool, 0x10000, 16), 1);
+    EXPECT_EQ(rt.SamplerPoolInitialize(mem, spool, pool, 0x12000, 16), 1);
+    rt.TexturePoolRegisterTexture(mem, tpool, 1, tex_gbar, 0);
+    const u64 gbar_handle = rt.DeviceGetTextureHandle(1, 0);
+
+    mem.Write<f32>(color + 0, 0.25f);
+    mem.Write<f32>(color + 4, 0.5f);
+    mem.Write<f32>(color + 8, 0.75f);
+    mem.Write<f32>(color + 12, 1.0f);
+
+    rt.DrainCommands();
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferSetBlendColor(mem, cb, color);
+    rt.CommandBufferClearTexture(mem, cb, tex_gbar, 0, 0, color, 0xF);
+    mem.Write<u64>(rt_arr, tex_gbar);
+    rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_arr, 0, 0, 0);
+    rt.CommandBufferSetTexturePool(mem, cb, tpool);
+    rt.CommandBufferSetSamplerPool(mem, cb, spool);
+    rt.CommandBufferBindTexture(mem, cb, kNvnStageFragment, 0, gbar_handle);
+    const u64 h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, h);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+    rt.DeviceFinalizeCommandHandle(h);
+
+    const auto stream = rt.DrainCommands();
+    bool saw_blend = false;
+    u32 clears = 0;
+    u32 rt_sets_to_gbar = 0;
+    u32 rt_sets_to_rgba = 0;
+    u32 swizzle_copies = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        const auto op = static_cast<GpuCmdOp>(hdr.op);
+        if (op == GpuCmdOp::SetBlendConstant) {
+            GpuCmdSetBlendConstant p{};
+            std::memcpy(&p, stream.data() + off, sizeof(p));
+            saw_blend = p.r == 0.25f && p.g == 0.5f && p.b == 0.75f && p.a == 1.0f;
+        } else if (op == GpuCmdOp::ClearColor) {
+            ++clears;
+        } else if (op == GpuCmdOp::SetRenderTargets) {
+            GpuCmdSetRenderTargets p{};
+            std::memcpy(&p, stream.data() + off, sizeof(p));
+            if (p.color_count > 0 && p.color_tex_ids[0] == id_gbar) ++rt_sets_to_gbar;
+            if (p.color_count > 0 && p.color_tex_ids[0] == id_rgba) ++rt_sets_to_rgba;
+        } else if (op == GpuCmdOp::CopyTextureToTexture) {
+            GpuCmdCopyTextureToTexture p{};
+            std::memcpy(&p, stream.data() + off, sizeof(p));
+            if ((hdr.flags & kGpuCopyFlagApplyDstSwizzle) != 0 && p.src_tex == id_rgba && p.dst_tex == id_gbar) {
+                ++swizzle_copies;
+            }
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_TRUE(saw_blend);
+    EXPECT_EQ(clears, 1u);
+    // Rendering and clearing through the swizzled alias land in the identity-swizzled host texture...
+    EXPECT_EQ(rt_sets_to_gbar, 0u);
+    EXPECT_EQ(rt_sets_to_rgba, 2u);
+    // ...and sampling the swizzled alias pulls the rendered data through a swizzling copy.
+    EXPECT_EQ(swizzle_copies, 1u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2680,6 +2801,7 @@ int main(int argc, char** argv) {
     TestNvnCopyCommandsFormatsAndScissorClear();
     TestGlesClientStreamsAndFlipY();
     TestNvnDrawSuppressionStates();
+    TestNvnClearTextureBlendColorAndSwizzleAliases();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

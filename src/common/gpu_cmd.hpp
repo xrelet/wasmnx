@@ -15,6 +15,7 @@ inline constexpr u32 kGpuCmdStreamMagic   = 0x574E5847u;  // "WNXG"
 inline constexpr u32 kGpuCmdStreamVersion = 1;
 inline constexpr u16 kGpuPresentFlagFlipY = 1u << 0;
 inline constexpr u16 kGpuPipelineFlagPerRtWriteMask = 1u << 0;
+inline constexpr u16 kGpuCopyFlagApplyDstSwizzle = 1u << 0;
 
 enum class GpuCmdOp : u16 {
     Nop                  = 0,
@@ -47,6 +48,7 @@ enum class GpuCmdOp : u16 {
     CopyTextureToTexture = 27,  // src_tex, dst_tex, regions...
     Present              = 28,  // tex_id, crop_x, crop_y, crop_w, crop_h, swap_interval
     SignalSync           = 29,  // sync_id, value
+    SetBlendConstant     = 30,  // r, g, b, a (f32x4)
 };
 
 struct GpuCmdHeader {
@@ -325,6 +327,12 @@ struct GpuCmdClearColor {
     u32 mask;  // 4-bit RGBA write mask (0 treated as 0xF for backwards compatibility)
     f32 r, g, b, a;
 };
+
+struct GpuCmdSetBlendConstant {
+    GpuCmdHeader hdr;
+    f32 r, g, b, a;
+};
+static_assert(sizeof(GpuCmdSetBlendConstant) == 24);
 
 struct GpuCmdClearDepthStencil {
     GpuCmdHeader hdr;

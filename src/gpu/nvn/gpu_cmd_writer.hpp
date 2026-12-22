@@ -318,6 +318,12 @@ public:
         WriteFixed(GpuCmdOp::ClearColor, pkt);
     }
 
+    void EmitSetBlendConstant(f32 r, f32 g, f32 b, f32 a) {
+        GpuCmdSetBlendConstant pkt{};
+        pkt.r = r; pkt.g = g; pkt.b = b; pkt.a = a;
+        WriteFixed(GpuCmdOp::SetBlendConstant, pkt);
+    }
+
     void EmitClearDepthStencil(f32 depth, u32 stencil, u32 mask) {
         GpuCmdClearDepthStencil pkt{};
         pkt.depth = depth;
@@ -372,8 +378,8 @@ public:
         WriteFixed(GpuCmdOp::CopyBufferToTexture, in_pkt);
     }
 
-    void EmitCopyTextureToTexture(const GpuCmdCopyTextureToTexture& in_pkt) {
-        WriteFixed(GpuCmdOp::CopyTextureToTexture, in_pkt);
+    void EmitCopyTextureToTexture(const GpuCmdCopyTextureToTexture& in_pkt, u16 flags = 0) {
+        WriteFixed(GpuCmdOp::CopyTextureToTexture, in_pkt, flags);
     }
 
     void EmitPresent(u32 tex_id, i32 crop_x, i32 crop_y, i32 crop_w, i32 crop_h,

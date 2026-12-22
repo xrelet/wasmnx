@@ -454,6 +454,9 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferClearColor", CommandBufferClearColor);
     NVN_FN("nvnCommandBufferClearColori", CommandBufferClearColor);
     NVN_FN("nvnCommandBufferClearColorui", CommandBufferClearColor);
+    NVN_FN("nvnCommandBufferClearTexture", CommandBufferClearTexture);
+    NVN_FN("nvnCommandBufferClearTexturei", CommandBufferClearTexturei);
+    NVN_FN("nvnCommandBufferClearTextureui", CommandBufferClearTextureui);
     NVN_CUSTOM("nvnCommandBufferClearDepthStencil", {
         d.runtime_.CommandBufferClearDepthStencil(mem, ctx.x[0], GetFloatArg(ctx, 0),
                                                   static_cast<i32>(static_cast<u8>(ctx.x[1])),
@@ -493,7 +496,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferPopDebugGroupId", CommandBufferPopDebugGroup);
     NVN_NOOP("nvnCommandBufferDiscardColor");
     NVN_NOOP("nvnCommandBufferDiscardDepthStencil");
-    NVN_NOOP("nvnCommandBufferSetBlendColor");
+    NVN_FN("nvnCommandBufferSetBlendColor", CommandBufferSetBlendColor);
     NVN_NOOP("nvnCommandBufferSetAlphaRef");
     NVN_NOOP("nvnCommandBufferSetLineWidth");
     NVN_NOOP("nvnCommandBufferSetPointSize");

@@ -72,6 +72,8 @@ enum class RecordedOp : u16 {
     SignalEvent,
     PushDebugGroup,
     PopDebugGroup,
+    ClearTexture,
+    SetBlendColor,
 };
 
 struct RecordedCommand {
@@ -224,6 +226,11 @@ struct NvnTextureInfo {
     bool gpu_rendered = false;
     u64 render_gen = 0;
     u64 synced_render_gen = 0;
+    // Same-memory aliases (identical layout, different swizzle): newest render seen by this texture.
+    u64 last_render_seq = 0;
+    u64 alias_synced_seq = 0;
+    u64 alias_scan_gen = ~0ULL;
+    std::vector<u32> alias_peers;
     u32 base_tex_id = 0;
     u32 view_min_layer = 0;
     u32 registered_count = 0;
@@ -336,6 +343,8 @@ struct NvnQueueState {
     bool scissor_dirty = true;
     bool rasterizer_discard = false;
     bool render_enable = true;
+    GpuCmdSetRenderTargets last_rt{};
+    bool has_last_rt = false;
     u32 last_topology = static_cast<u32>(GpuTopology::TriangleList);
 };
 
@@ -676,6 +685,10 @@ public:
     void CommandBufferSetRenderEnable(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable);
     void CommandBufferClearColor(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 index, VAddr color, i32 mask);
     void CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask);
+    void CommandBufferClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
+    void CommandBufferClearTexturei(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
+    void CommandBufferClearTextureui(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
+    void CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr color);
     void CommandBufferDrawArrays(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 first, i32 count, i32 base_inst, i32 inst_count);
     void CommandBufferDrawElements(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 type, i32 count, u64 index_buf, i32 base_vtx, i32 base_inst, i32 inst_count);
     void CommandBufferDispatchCompute(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 gx, i32 gy, i32 gz);
@@ -796,6 +809,11 @@ private:
     bool HasLivePoolSlotRefs(u32 tex_id) const;
     void ReleaseTexturePoolSlotRef(u32 tex_id);
     u32 EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture);
+    void RefreshAliasPeers(u32 tex_id, NvnTextureInfo& t);
+    u32 CanonicalAliasId(u32 tex_id);
+    void SyncTextureAliases(u32 tex_id);
+    void RecordClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region,
+                            const std::array<f32, 4>& color, i32 mask);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     void MarkPoolDirty(NvnPoolInfo& pool);
     void MarkTextureDirty(NvnTextureInfo& tex);
@@ -888,6 +906,8 @@ private:
     std::unordered_map<u32, NvnTextureInfo> textures_;
     std::unordered_map<u64, u32> tex_view_aliases_;
     std::unordered_map<u32, u32> tex_gpu_redirects_;
+    u64 render_seq_ = 0;
+    u64 texture_set_gen_ = 0;
     std::unordered_map<u32, NvnSamplerInfo> samplers_;
     std::unordered_map<u32, NvnDescriptorPool> tex_pools_;
     std::unordered_map<u32, NvnDescriptorPool> samp_pools_;

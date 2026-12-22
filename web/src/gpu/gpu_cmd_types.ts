@@ -3,6 +3,7 @@ export const GPU_CMD_STREAM_VERSION = 1;
 export const GPU_CMD_STREAM_HEADER_SIZE = 16;
 export const GPU_PRESENT_FLAG_FLIP_Y = 1;
 export const GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK = 1;
+export const GPU_COPY_FLAG_APPLY_DST_SWIZZLE = 1;
 
 export const GpuCmdOp = {
   Nop: 0,
@@ -35,10 +36,11 @@ export const GpuCmdOp = {
   CopyTextureToTexture: 27,
   Present: 28,
   SignalSync: 29,
+  SetBlendConstant: 30,
 } as const;
 export type GpuCmdOp = (typeof GpuCmdOp)[keyof typeof GpuCmdOp];
 
-export const GPU_CMD_OP_MAX = GpuCmdOp.SignalSync;
+export const GPU_CMD_OP_MAX = GpuCmdOp.SetBlendConstant;
 
 export const GpuFormat = {
   Unknown: 0,
@@ -249,6 +251,7 @@ export const GPU_CMD_SIZES = {
   CopyTextureToTexture: 72,
   Present: 32,
   SignalSync: 24,
+  SetBlendConstant: 24,
 } as const;
 
 export const GPU_CMD_OFFSETS = {
@@ -385,6 +388,7 @@ export const GPU_CMD_OFFSETS = {
   },
   Present: { texId: 0x08, swapInterval: 0x0c, cropX: 0x10, cropY: 0x14, cropW: 0x18, cropH: 0x1c },
   SignalSync: { syncId: 0x08, value: 0x10 },
+  SetBlendConstant: { r: 0x08, g: 0x0c, b: 0x10, a: 0x14 },
 } as const;
 
 export interface GpuFormatInfo {
@@ -1468,6 +1472,16 @@ export class GpuCmdStreamBuilder {
     const o = GPU_CMD_OFFSETS.SignalSync;
     this.#view.setUint32(base + o.syncId, syncId, true);
     this.#view.setBigUint64(base + o.value, value, true);
+    return this;
+  }
+
+  setBlendConstant(r: number, g: number, b: number, a: number): this {
+    const base = this.#beginPacket(GpuCmdOp.SetBlendConstant, GPU_CMD_SIZES.SetBlendConstant);
+    const o = GPU_CMD_OFFSETS.SetBlendConstant;
+    this.#view.setFloat32(base + o.r, r, true);
+    this.#view.setFloat32(base + o.g, g, true);
+    this.#view.setFloat32(base + o.b, b, true);
+    this.#view.setFloat32(base + o.a, a, true);
     return this;
   }
 

@@ -2,6 +2,7 @@ import {
   GPU_CMD_OFFSETS,
   GPU_CMD_SIZES,
   GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
+  GPU_COPY_FLAG_APPLY_DST_SWIZZLE,
   GPU_PRESENT_FLAG_FLIP_Y,
   GpuCmdOp,
   GpuCmdStreamBuilder,
@@ -1105,6 +1106,38 @@ fn fs_main_opaque(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+// Fullscreen copy that applies an NVN component swizzle (0=zero, 1=one, 2..5=r,g,b,a).
+const SWIZZLE_BLIT_WGSL = /* wgsl */ `
+override SR: u32 = 2u;
+override SG: u32 = 3u;
+override SB: u32 = 4u;
+override SA: u32 = 5u;
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn pick(code: u32, v: vec4f) -> f32 {
+  switch code {
+    case 0u: { return 0.0; }
+    case 1u: { return 1.0; }
+    case 2u: { return v.r; }
+    case 3u: { return v.g; }
+    case 4u: { return v.b; }
+    default: { return v.a; }
+  }
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let v = textureLoad(src, vec2i(pos.xy), 0);
+  return vec4f(pick(SR, v), pick(SG, v), pick(SB, v), pick(SA, v));
+}
+`;
+
 const EXTERNAL_VIDEO_BLIT_WGSL = /* wgsl */ `
 struct VideoBlitParams {
   uv_rect: vec4<f32>,
@@ -1457,6 +1490,9 @@ export class WebGpuExecutor implements GpuExecutor {
   };
   #viewport = { x: 0, y: 0, w: 1280, h: 720, zNear: 0, zFar: 1 };
   #scissor = { x: 0, y: 0, w: 1280, h: 720, active: false };
+  #blendConstant: GPUColorDict = { r: 0, g: 0, b: 0, a: 0 };
+  #swizzleBlitModule: GPUShaderModule | null = null;
+  #swizzleBlitPipelines = new Map<string, GPURenderPipeline>();
   #pipelineState: PipelineStateSnapshot = {
     vsId: 0,
     fsId: 0,
@@ -3538,6 +3574,18 @@ export class WebGpuExecutor implements GpuExecutor {
         return;
       }
 
+      case GpuCmdOp.SetBlendConstant: {
+        const o = GPU_CMD_OFFSETS.SetBlendConstant;
+        this.#blendConstant = {
+          r: view.getFloat32(base + o.r, true),
+          g: view.getFloat32(base + o.g, true),
+          b: view.getFloat32(base + o.b, true),
+          a: view.getFloat32(base + o.a, true),
+        };
+        this.#activePass?.setBlendConstant(this.#blendConstant);
+        return;
+      }
+
       case GpuCmdOp.ClearDepthStencil: {
         this.#endActiveRenderPass();
         const o = GPU_CMD_OFFSETS.ClearDepthStencil;
@@ -3880,6 +3928,25 @@ export class WebGpuExecutor implements GpuExecutor {
           return;
         }
         const dstMip = view.getUint32(base + o.dstMip, true);
+        if (
+          (pkt.flags & GPU_COPY_FLAG_APPLY_DST_SWIZZLE) !== 0 &&
+          dstTex.swizzle !== null &&
+          this.#blitSwizzled(
+            device,
+            srcTex,
+            dstTex,
+            view.getUint32(base + o.srcMip, true),
+            view.getUint32(base + o.srcLayer, true),
+            dstMip,
+            view.getUint32(base + o.dstLayer, true),
+          )
+        ) {
+          this.#recordMipPopulated(dstTex, dstMip);
+          return;
+        }
+        if (srcTex.texture.format !== dstTex.texture.format) {
+          return;
+        }
         this.#activeEncoder.copyTextureToTexture(
           {
             texture: srcTex.texture,
@@ -3937,6 +4004,85 @@ export class WebGpuExecutor implements GpuExecutor {
         return;
       }
     }
+  }
+
+  /** Copies one subresource while applying the destination view's NVN swizzle (baked into host data). */
+  #blitSwizzled(
+    device: GPUDevice,
+    srcTex: TextureEntry,
+    dstTex: TextureEntry,
+    srcMip: number,
+    srcLayer: number,
+    dstMip: number,
+    dstLayer: number,
+  ): boolean {
+    const encoder = this.#activeEncoder;
+    const swizzle = dstTex.swizzle;
+    if (!encoder || !swizzle || srcTex.isDepth || dstTex.isDepth) {
+      return false;
+    }
+    const srcFmt = srcTex.texture.format;
+    const dstFmt = dstTex.texture.format;
+    if (
+      srcTex.texture.sampleCount !== 1 ||
+      dstTex.texture.sampleCount !== 1 ||
+      /int$/.test(srcFmt) ||
+      /int$/.test(dstFmt) ||
+      srcFmt.startsWith('bc') ||
+      srcFmt.startsWith('astc') ||
+      srcFmt.startsWith('etc2')
+    ) {
+      return false;
+    }
+    const key = `${dstFmt}:${swizzle.join('')}`;
+    let pipeline = this.#swizzleBlitPipelines.get(key);
+    if (!pipeline) {
+      this.#swizzleBlitModule ??= device.createShaderModule({
+        label: 'swizzle-blit',
+        code: SWIZZLE_BLIT_WGSL,
+      });
+      pipeline = device.createRenderPipeline({
+        label: `swizzle-blit-${key}`,
+        layout: 'auto',
+        vertex: { module: this.#swizzleBlitModule, entryPoint: 'vs' },
+        fragment: {
+          module: this.#swizzleBlitModule,
+          entryPoint: 'fs',
+          targets: [{ format: dstFmt }],
+          constants: { SR: swizzle[0], SG: swizzle[1], SB: swizzle[2], SA: swizzle[3] },
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      this.#swizzleBlitPipelines.set(key, pipeline);
+    }
+    const srcView = srcTex.texture.createView({
+      dimension: '2d',
+      baseMipLevel: srcMip,
+      mipLevelCount: 1,
+      baseArrayLayer: srcLayer,
+      arrayLayerCount: 1,
+    });
+    const dstView = dstTex.texture.createView({
+      dimension: '2d',
+      baseMipLevel: dstMip,
+      mipLevelCount: 1,
+      baseArrayLayer: dstLayer,
+      arrayLayerCount: 1,
+    });
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: srcView }],
+    });
+    const pass = encoder.beginRenderPass({
+      label: 'swizzle-blit',
+      colorAttachments: [{ view: dstView, loadOp: 'load', storeOp: 'store' }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    this.#encoderHasCommands = true;
+    return true;
   }
 
   #buildRenderTargetKey(
@@ -4365,6 +4511,10 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#applyViewport(pass);
     if (this.#scissor.active) {
       this.#applyScissor(pass);
+    }
+    const bc = this.#blendConstant;
+    if (bc.r !== 0 || bc.g !== 0 || bc.b !== 0 || bc.a !== 0) {
+      pass.setBlendConstant(bc);
     }
     return pass;
   }
