@@ -371,7 +371,7 @@ export interface TelemetrySnapshot {
   fatalError: FatalErrorState | null;
 }
 
-export type HostListener = (snapshot: TelemetrySnapshot) => void;
+export type HostListener = (snapshot: TelemetrySnapshot, periodic: boolean) => void;
 export type LogListener = (entries: readonly LogEntry[]) => void;
 export type ModuleListener = (modules: readonly LoadedModuleInfo[]) => void;
 
@@ -963,6 +963,8 @@ export class EmulatorHost {
   #devNsoUploadBusy = false;
   #devLastNsoUpload: string | null = null;
   #rafId = 0;
+  #idleTickTimer = 0;
+  #vsyncTick: ((now: number) => void) | null = null;
   #selfTestPhase = 0;
   #fps = 0;
   #fpsFrameAccum = 0;
@@ -1602,7 +1604,7 @@ export class EmulatorHost {
 
   subscribeTelemetry(listener: HostListener): () => void {
     this.#telemetryListeners.add(listener);
-    listener(this.getTelemetry());
+    listener(this.getTelemetry(), false);
     return () => this.#telemetryListeners.delete(listener);
   }
 
@@ -8442,6 +8444,8 @@ export class EmulatorHost {
 
   setVirtualPadInput(state: Readonly<VirtualPadState>): void {
     this.#hid.setVirtualInput(state);
+    // A short Home tap must reach the loop even while it is slowed down.
+    this.#wakeVsyncTick();
   }
 
   setTouchInput(active: boolean, x: number, y: number): void {
@@ -8605,7 +8609,7 @@ export class EmulatorHost {
   }
 
   #startVsyncLoop(): void {
-    if (this.#rafId !== 0) {
+    if (this.#vsyncTick) {
       return;
     }
     this.#fpsWindowStart = performance.now();
@@ -8683,16 +8687,49 @@ export class EmulatorHost {
           this.#fps = Math.round((this.#fpsFrameAccum * 1000) / elapsed);
           this.#fpsFrameAccum = 0;
           this.#fpsWindowStart = now;
-          this.#emitTelemetry();
+          this.#emitTelemetry(true);
         }
       } catch (err) {
         this.#appendLog('SYS', 'error', `VSync tick fault: ${this.#formatError(err)}`);
       }
 
-      this.#rafId = requestAnimationFrame(tick);
+      this.#rafId = 0;
+      this.#scheduleVsyncTick();
     };
 
-    this.#rafId = requestAnimationFrame(tick);
+    this.#vsyncTick = tick;
+    this.#scheduleVsyncTick();
+  }
+
+  /** The loop runs per frame while a guest does, and otherwise only often enough to notice input. */
+  #scheduleVsyncTick(): void {
+    const tick = this.#vsyncTick;
+    if (!tick) return;
+    const perFrame =
+      (this.#runMode === 'guest' || this.#runMode === 'self-test-loop') &&
+      (!this.#paused || this.#hid.getLastSnapshot().gamepadConnected);
+    if (perFrame) {
+      this.#rafId = requestAnimationFrame(tick);
+    } else {
+      this.#idleTickTimer = window.setTimeout(() => {
+        this.#idleTickTimer = 0;
+        tick(performance.now());
+      }, 250);
+    }
+  }
+
+  /** Runs the next tick on the next frame when the loop has slowed down. */
+  #wakeVsyncTick(): void {
+    if (this.#idleTickTimer === 0 || !this.#vsyncTick) return;
+    this.#cancelVsyncTick();
+    this.#rafId = requestAnimationFrame(this.#vsyncTick);
+  }
+
+  #cancelVsyncTick(): void {
+    if (this.#rafId !== 0) cancelAnimationFrame(this.#rafId);
+    if (this.#idleTickTimer !== 0) window.clearTimeout(this.#idleTickTimer);
+    this.#rafId = 0;
+    this.#idleTickTimer = 0;
   }
 
   #recordPhaseTiming(phase: string, elapsedMs: number): void {
@@ -8787,18 +8824,19 @@ export class EmulatorHost {
     }
   }
 
-  #emitTelemetry(): void {
+  /** `periodic` marks the regular report, as opposed to one made because something changed. */
+  #emitTelemetry(periodic = false): void {
+    // Leaving idle or pause is always reported, so this also gets the loop back to full rate.
+    if (!periodic) this.#wakeVsyncTick();
     const snapshot = this.getTelemetry();
     for (const listener of this.#telemetryListeners) {
-      listener(snapshot);
+      listener(snapshot, periodic);
     }
   }
 
   destroy(): void {
-    if (this.#rafId !== 0) {
-      cancelAnimationFrame(this.#rafId);
-      this.#rafId = 0;
-    }
+    this.#cancelVsyncTick();
+    this.#vsyncTick = null;
     this.#bootGeneration += 1;
     this.#terminateWorkerPool();
     this.stopGuestThreads();

@@ -5,6 +5,7 @@ import {
   type LogEntry,
   type TelemetrySnapshot,
 } from '../runtime/emulator_host';
+import { sameVisibleTelemetry } from './telemetry_view';
 import { TabInstanceLock, type TabLockState } from '../runtime/tab_lock';
 
 export interface EmulatorHostSession {
@@ -28,6 +29,8 @@ export function useEmulatorHost(drawerOpen: boolean): EmulatorHostSession {
   const tabLockRef = useRef<TabInstanceLock | null>(null);
   const [tabLockState, setTabLockState] = useState<TabLockState>('acquiring');
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => host.getTelemetry());
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
   const [logs, setLogs] = useState<readonly LogEntry[]>([]);
   const [modules, setModules] = useState<readonly LoadedModuleInfo[]>([]);
 
@@ -57,8 +60,11 @@ export function useEmulatorHost(drawerOpen: boolean): EmulatorHostSession {
   }, [uiTheme]);
 
   useEffect(() => {
-    const unsubTelemetry = host.subscribeTelemetry((snap) => {
-      setTelemetry(snap);
+    // The inspector shows live counters; everything else only needs visible changes.
+    const unsubTelemetry = host.subscribeTelemetry((snap, periodic) => {
+      setTelemetry((prev) =>
+        periodic && !drawerOpenRef.current && sameVisibleTelemetry(prev, snap) ? prev : snap,
+      );
     });
     const unsubModules = host.subscribeModules((mods) => {
       setModules(mods);
@@ -78,6 +84,7 @@ export function useEmulatorHost(drawerOpen: boolean): EmulatorHostSession {
     if (!drawerOpen) {
       return;
     }
+    setTelemetry(host.getTelemetry());
     const unsubLogs = host.subscribeLogs((entries) => {
       setLogs(entries);
     });
