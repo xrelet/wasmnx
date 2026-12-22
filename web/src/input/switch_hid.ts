@@ -164,7 +164,8 @@ class SwitchController {
       await this.device.sendReport(REPORT_USB_COMMAND, Uint8Array.of(0x04));
     }
     const info = await this.#command(COMMAND_DEVICE_INFO, []);
-    this.kind = (info && kindFromInfo(info.getUint8(REPLY_DATA + 2))) ?? this.kind;
+    if (!info) throw new Error('controller did not answer');
+    this.kind = kindFromInfo(info.getUint8(REPLY_DATA + 2)) ?? this.kind;
     if (!this.kind) throw new Error('unknown controller type');
 
     const factory = await this.#readFlash(FLASH_FACTORY_STICKS.address, FLASH_FACTORY_STICKS.size);

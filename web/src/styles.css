@@ -2248,7 +2248,7 @@ html.is-playing .error-toast {
 }
 
 /* Controller settings */
-.ctl-sources {
+.segmented.ctl-sources {
   align-self: flex-start;
   max-width: 100%;
 }
@@ -2433,7 +2433,7 @@ html.is-playing .error-toast {
 }
 
 @media (max-width: 639px) {
-  .ctl-sources {
+  .segmented.ctl-sources {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
     align-self: stretch;
