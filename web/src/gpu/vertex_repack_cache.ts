@@ -97,6 +97,11 @@ export class VertexRepackCache {
     }
   }
 
+  markStale(key: string): void {
+    const entry = this.#entries.get(key);
+    if (entry) entry.valid = false;
+  }
+
   dropPool(poolUid: number): void {
     const list = this.#byPool.get(poolUid);
     if (!list) return;

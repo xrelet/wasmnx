@@ -9,6 +9,7 @@ import {
   GpuTextureTarget,
   GpuTopology,
 } from '../src/gpu/gpu_cmd_types.ts';
+import { BindGroupCache, BindGroupDraft, BindKind } from '../src/gpu/bind_group_cache.ts';
 import { VertexRepackCache } from '../src/gpu/vertex_repack_cache.ts';
 import { WebGpuExecutor } from '../src/gpu/webgpu_executor.ts';
 
@@ -36,14 +37,15 @@ const FS = `
 `;
 
 function createHarness() {
-  const counts = { dispatch: 0, renderPass: 0, sampler: 0, bindGroup: 0, stagingCopy: 0, failNextSubmit: false };
+  const counts = { dispatch: 0, renderPass: 0, sampler: 0, bindGroup: 0, pipeline: 0, stagingCopy: 0, failNextSubmit: false };
   const draws = [];
   const destroyed = new Set();
   const makePass = () => {
     const vertexBuffers = [];
     const bindGroups = [];
+    let pipeline = null;
     return {
-      setPipeline() {},
+      setPipeline(next) { pipeline = next; },
       setBindGroup(i, group) { bindGroups[i] = group; },
       setVertexBuffer(i, buffer, offset) { vertexBuffers[i] = { buffer, offset }; },
       setIndexBuffer() {},
@@ -51,13 +53,16 @@ function createHarness() {
       setScissorRect() {},
       setBlendConstant() {},
       setStencilReference() {},
-      draw() { draws.push({ vertex: vertexBuffers[0], bindGroups: bindGroups.slice() }); },
+      draw() { draws.push({ pipeline, vertex: vertexBuffers[0], bindGroups: bindGroups.slice() }); },
       drawIndexed() {},
       dispatchWorkgroups() { counts.dispatch += 1; },
       end() {},
     };
   };
-  const makePipeline = () => ({ getBindGroupLayout: (group) => ({ group }) });
+  const makePipeline = (desc) => {
+    counts.pipeline += 1;
+    return { desc, getBindGroupLayout: (group) => ({ group }) };
+  };
   const device = {
     limits: {},
     features: new Set(['texture-compression-bc']),
@@ -251,6 +256,88 @@ test('a 64 KiB uniform block near the end of a pool binds without a staging copy
   assert.equal(resource.size, 65536);
   assert.ok(resource.buffer.size >= resource.offset + resource.size);
   executor.destroy();
+});
+
+test('a cached pipeline is dropped when its shader, targets or state change', () => {
+  const { counts, draws, executor, run } = createHarness();
+  setupScene(run);
+  run((b) => { draw(b); draw(b); });
+  const first = draws.at(-1).pipeline;
+  const pipelinesFor = (build) => {
+    const before = counts.pipeline;
+    run(build);
+    return counts.pipeline - before;
+  };
+  assert.equal(pipelinesFor(draw), 0);
+
+  const state = { vsId: 1, fsId: 2, topology: GpuTopology.TriangleList };
+  assert.equal(pipelinesFor((b) => draw(b.setPipelineState({ ...state, cullMode: 1 }))), 1);
+  assert.equal(pipelinesFor((b) => draw(b.setPipelineState(state))), 0);
+  assert.equal(draws.at(-1).pipeline, first);
+
+  assert.equal(pipelinesFor((b) => draw(b.createShaderModule(2, GpuShaderStage.Fragment, FS))), 1);
+  assert.notEqual(draws.at(-1).pipeline, first);
+
+  // The same texture id, now with another format.
+  assert.equal(pipelinesFor((b) => draw(b.destroyTexture(1).createTexture({
+    texId: 1, poolId: 2, poolOffset: 0n, width: 64, height: 64,
+    format: GpuFormat.RGBA16Float, target: GpuTextureTarget.Tex2D,
+  }))), 1);
+  assert.equal(draws.at(-1).pipeline.desc.fragment.targets[0].format, 'rgba16float');
+  executor.destroy();
+});
+
+test('each process slot resolves its own pipelines and shaders', () => {
+  const { draws, executor, run } = createHarness();
+  setupScene(run);
+  run(draw);
+  const first = draws.at(-1);
+  executor.setActiveSlot('applet');
+  setupScene(run);
+  run(draw);
+  assert.notEqual(draws.at(-1).pipeline, first.pipeline);
+  assert.notEqual(draws.at(-1).bindGroups[0], first.bindGroups[0]);
+  executor.setActiveSlot('default');
+  run(draw);
+  assert.equal(draws.at(-1).pipeline, first.pipeline);
+  assert.equal(draws.at(-1).bindGroups[0], first.bindGroups[0]);
+  executor.destroy();
+});
+
+test('draw bindings are set again after a masked clear used the same pass', () => {
+  const { counts, draws, executor, run } = createHarness();
+  setupScene(run);
+  run((b) => draw(b));
+  run((b) => draw(b));
+  const passes = counts.renderPass;
+  run((b) => { draw(b); b.clearColor(0, 1, 0, 0, 1, 0x7); draw(b); });
+  assert.equal(counts.renderPass - passes, 1);
+  const [before, clear, after] = draws.slice(-3);
+  assert.notEqual(clear.bindGroups[0], before.bindGroups[0]);
+  assert.equal(after.pipeline, before.pipeline);
+  assert.deepEqual(after.bindGroups, before.bindGroups);
+  executor.destroy();
+});
+
+test('BindGroupCache compares whole keys, not just their hash', () => {
+  const cache = new BindGroupCache(2);
+  const draft = new BindGroupDraft();
+  const key = (owner, offset) => {
+    draft.reset(owner, 0);
+    draft.addBuffer(BindKind.Uniform, 0, 7, {}, offset, 256);
+    return draft;
+  };
+  cache.set(key(1, 256), 'a');
+  assert.equal(cache.get(key(1, 256)), 'a');
+  assert.equal(cache.get(key(2, 256)), null);
+  // Offsets that agree in their low 32 bits hash alike.
+  assert.equal(cache.get(key(1, 256 + 2 ** 32)), null);
+  cache.set(key(1, 256 + 2 ** 32), 'b');
+  assert.equal(cache.get(key(1, 256)), 'a');
+  assert.equal(cache.get(key(1, 256 + 2 ** 32)), 'b');
+  cache.set(key(3, 0), 'c');
+  assert.equal(cache.size, 1);
+  assert.equal(cache.get(key(1, 256)), null);
 });
 
 test('VertexRepackCache evicts least recently used buffers within its byte budget', () => {
