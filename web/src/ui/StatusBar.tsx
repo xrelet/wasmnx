@@ -1,10 +1,37 @@
 import type { ComponentChildren } from 'preact';
-import type { TelemetrySnapshot } from '../runtime/emulator_host';
+import type { EmulatorHost, TelemetrySnapshot } from '../runtime/emulator_host';
 import { formatGpuStatusSummary } from '../gpu/adapter_label';
 import type { WorkspaceSection } from './ConsoleWorkspace';
 import { IconDocked, IconHandheld } from './Icons';
+import { useTelemetryValue } from './telemetry_view';
+
+const selectFps = (t: TelemetrySnapshot): number => t.fps;
+const selectDraws = (t: TelemetrySnapshot): number => t.gpu.drawsLastFrame;
+const selectThreads = (t: TelemetrySnapshot): number => t.activeThreads;
+
+/** A counter that changes several times a second, kept apart so the rest need not rerender. */
+function LiveMetric({
+  host,
+  label,
+  id,
+  select,
+}: {
+  host: EmulatorHost;
+  label: string;
+  id: string;
+  select: (telemetry: TelemetrySnapshot) => number;
+}) {
+  const value = useTelemetryValue(host, select);
+  return (
+    <div class="metric">
+      <dt>{label}</dt>
+      <dd id={id}>{value}</dd>
+    </div>
+  );
+}
 
 export interface StatusBarProps {
+  host: EmulatorHost;
   telemetry: TelemetrySnapshot;
   diagnosticsOnly: boolean;
   onOpenCompatGate: () => void;
@@ -15,6 +42,7 @@ export interface StatusBarProps {
 }
 
 export function StatusBar({
+  host,
   telemetry,
   diagnosticsOnly,
   onOpenCompatGate,
@@ -130,18 +158,9 @@ export function StatusBar({
       </div>
 
       <dl class="metric-strip">
-        <div class="metric">
-          <dt>FPS</dt>
-          <dd id="metric-fps">{telemetry.fps}</dd>
-        </div>
-        <div class="metric">
-          <dt>Draws</dt>
-          <dd id="metric-draws">{telemetry.gpu.drawsLastFrame}</dd>
-        </div>
-        <div class="metric">
-          <dt>Threads</dt>
-          <dd id="metric-threads">{telemetry.activeThreads}</dd>
-        </div>
+        <LiveMetric host={host} label="FPS" id="metric-fps" select={selectFps} />
+        <LiveMetric host={host} label="Draws" id="metric-draws" select={selectDraws} />
+        <LiveMetric host={host} label="Threads" id="metric-threads" select={selectThreads} />
         <div class="metric metric-hide-sm">
           <dt>Audio</dt>
           <dd id="metric-audio">{audioStatusText}</dd>

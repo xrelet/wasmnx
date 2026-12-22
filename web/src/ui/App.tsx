@@ -336,6 +336,7 @@ export function App() {
           </ViewportStage>
 
           <StatusBar
+            host={host}
             telemetry={telemetry}
             diagnosticsOnly={gpu.diagnosticsOnly}
             onOpenCompatGate={gpu.openCompatGate}

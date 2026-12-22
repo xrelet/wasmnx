@@ -5236,8 +5236,7 @@ void TestLdnVirtualNetwork() {
     std::printf("  PASS\n");
 }
 
-// =====================================================================}
-
+// ============================================================================
 // Friend list: players of the current room, over friend:u IPC
 // ============================================================================
 void TestFriendList() {
@@ -5337,7 +5336,8 @@ static void TestGuestMemoryGrows() {
     }
     mallopt(M_MMAP_MAX, 65536);
 #endif
-=======
+}
+
 void TestPadStatePublishing() {
     std::printf("[Test 19] Pad state hand-off and HID ring samples under concurrent readers...\n");
     static_assert(offsetof(HostPadState, buttons) == 0x00);

@@ -247,6 +247,11 @@ public:
         (void)gles_bank;
         return stream;
     }
+    /// False while a guest core is recording commands, when a drain would have to wait for it.
+    bool GpuDrainReady() {
+        std::unique_lock lock(nvn_mutex_, std::try_to_lock);
+        return lock.owns_lock();
+    }
     void CompleteGpuDrain(u32 bank) {
         std::lock_guard lock(nvn_mutex_);
         gpu_.CompleteCommandStreamDrain(bank);

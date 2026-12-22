@@ -1111,8 +1111,9 @@ test('WebGpuExecutor hardens vertex compaction, dummy VS slots, attachmentView, 
   );
 
   // 3. Sampler anisotropy check: nearest mip forces 1, linear mip keeps 8
-  const samp1 = createdSamplers.find((s) => s.label === 'sampler-1');
-  const samp2 = createdSamplers.find((s) => s.label === 'sampler-2');
+  const samp1 = createdSamplers.find((s) => s.mipmapFilter === 'nearest' && s.maxAnisotropy === 1);
+  const samp2 = createdSamplers.find((s) => s.maxAnisotropy === 8);
+  assert.ok(samp1 && samp2);
   assert.equal(samp1.mipmapFilter, 'nearest');
   assert.equal(samp1.maxAnisotropy, 1);
   assert.equal(samp2.mipmapFilter, 'linear');
