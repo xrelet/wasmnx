@@ -94,17 +94,14 @@ export interface MultiCoreCreateOptions {
   callbacks: MultiCoreCallbacks;
 }
 
+const LOW_END_MAX_CORES = 2;
+
 export function computeMultiCoreWorkerCount(lowEndMode: boolean, hardwareConcurrency?: number): number {
-  if (lowEndMode) {
-    return 1;
-  }
-  const hw =
-    typeof hardwareConcurrency === 'number' && hardwareConcurrency > 0
-      ? hardwareConcurrency
-      : typeof navigator !== 'undefined' && navigator.hardwareConcurrency > 0
-        ? navigator.hardwareConcurrency
-        : 4;
-  return Math.min(MULTICORE_MAX_CORES, Math.max(1, hw - 2));
+  const reported = hardwareConcurrency ?? globalThis.navigator?.hardwareConcurrency ?? 0;
+  const hostThreads = reported > 0 ? reported : 4;
+  // Leave room for the page itself and the GPU process.
+  const available = Math.max(1, hostThreads - 2);
+  return Math.min(available, lowEndMode ? LOW_END_MAX_CORES : MULTICORE_MAX_CORES);
 }
 
 export function isMultiCoreSupported(emu: MultiCoreEmuHandle): boolean {

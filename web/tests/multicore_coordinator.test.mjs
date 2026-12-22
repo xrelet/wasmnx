@@ -66,7 +66,8 @@ function createFakeMultiCoreEnv(workerCount) {
 }
 
 test('computeMultiCoreWorkerCount clamps Switch 3-core budget and low-end mode', () => {
-  assert.equal(computeMultiCoreWorkerCount(true, 16), 1);
+  assert.equal(computeMultiCoreWorkerCount(true, 16), 2);
+  assert.equal(computeMultiCoreWorkerCount(true, 2), 1);
   assert.equal(computeMultiCoreWorkerCount(false, 2), 1);
   assert.equal(computeMultiCoreWorkerCount(false, 4), 2);
   assert.equal(computeMultiCoreWorkerCount(false, 6), 3);
