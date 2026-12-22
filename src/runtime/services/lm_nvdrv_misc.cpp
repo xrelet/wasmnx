@@ -1331,6 +1331,8 @@ public:
                 ldn::SockAddr addr{};
                 if (!ReadSockAddr(ctx.ReadInAutoBuffer(0), addr)) return push_pair(-1, ldn::bsd_errno::kInval);
                 const i32 r = ctx.req.command_id == 13 ? net_->SocketBind(id, addr) : net_->SocketConnect(id, addr);
+                Log(ctx, "[bsd] %s fd=%d %u.%u.%u.%u:%u -> %d", ctx.req.command_id == 13 ? "bind" : "connect", fd,
+                    addr.ip >> 24, (addr.ip >> 16) & 0xFF, (addr.ip >> 8) & 0xFF, addr.ip & 0xFF, addr.port, r);
                 return r < 0 ? push_pair(-1, -r) : push_pair(0, 0);
             }
             case 15:    // GetPeerName(fd) -> (ret, errno, addrlen)
@@ -1442,6 +1444,16 @@ private:
     static constexpr i16 kPollWrNorm = 0x4;
     static constexpr std::size_t kMaxDatagram = 65535;
 
+    // Socket traffic is high volume; cap diagnostics per service.
+    template <typename... Args>
+    void Log(IpcContext& ctx, const char* fmt, Args... args) {
+        if (log_budget_ == 0) return;
+        --log_budget_;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), fmt, args...);
+        ctx.kernel.AppendLog(buf);
+    }
+
     i32 SocketId(i32 fd) const {
         auto it = sockets_.find(fd);
         return it == sockets_.end() ? 0 : it->second;
@@ -1491,6 +1503,7 @@ private:
         net_ = &net;
         const i32 fd = AllocFd();
         sockets_[fd] = id;
+        Log(ctx, "[bsd] socket fd=%d type=0x%X proto=%u", fd, type, protocol);
         return Push(ctx, fd, 0);
     }
 
@@ -1530,6 +1543,10 @@ private:
         ldn::SockAddr to{};
         const bool has_to = with_addr && ReadSockAddr(ctx.ReadInAutoBuffer(1), to);
         const i32 r = net_->SocketSendTo(id, has_to ? &to : nullptr, data);
+        if (r < 0) {
+            Log(ctx, "[bsd] send fd=%d to %u.%u.%u.%u:%u len=%zu -> errno %d", fd, to.ip >> 24, (to.ip >> 16) & 0xFF,
+                (to.ip >> 8) & 0xFF, to.ip & 0xFF, to.port, data.size(), -r);
+        }
         return r < 0 ? Push(ctx, -1, -r) : Push(ctx, r, 0);
     }
 
@@ -1542,6 +1559,7 @@ private:
         const auto val = ctx.ReadInAutoBuffer(0);
         i32 flag = 0;
         if (val.size() >= 4) std::memcpy(&flag, val.data(), 4);
+        Log(ctx, "[bsd] setsockopt fd=%d level=0x%X opt=0x%X len=%zu val=%d", fd, level, opt, val.size(), flag);
         if (level == kSolSocket) {
             switch (opt) {
                 case kSoReuseAddr:
@@ -1628,6 +1646,7 @@ private:
             net_->SocketSetNonBlocking(id, on != 0);
             return Push(ctx, 0, 0);
         }
+        Log(ctx, "[bsd] ioctl fd=%d request=0x%X unsupported", fd, request);
         return Push(ctx, -1, ldn::bsd_errno::kInval);
     }
 
@@ -1732,6 +1751,7 @@ private:
     std::unordered_map<i32, u64> event_fds_;
     std::unordered_map<i32, i32> sockets_;  // fd -> VirtualNetwork socket id
     ldn::VirtualNetwork* net_ = nullptr;
+    u32 log_budget_ = 256;
 };
 
 // ============================================================================

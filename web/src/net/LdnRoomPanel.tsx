@@ -184,6 +184,11 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
                 ))}
               </ul>
               {peerCount === 0 && <p class="ldn-room-hint">Waiting for others to join this room.</p>}
+              {snap && (snap.stats.framesIn > 0 || snap.stats.framesOut > 0) && (
+                <p class="ldn-room-hint" id="ldn-room-traffic">
+                  Packets sent {snap.stats.framesOut}, received {snap.stats.framesIn}
+                </p>
+              )}
               <button type="button" class="ldn-room-button ldn-room-secondary" id="ldn-room-leave" onClick={leave}>
                 Leave room
               </button>

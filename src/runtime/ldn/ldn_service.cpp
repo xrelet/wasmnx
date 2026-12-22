@@ -1,6 +1,7 @@
 #include "runtime/ldn/ldn_service.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -87,6 +88,18 @@ bool HandleCommonQuery(VirtualNetwork& net, IpcContext& ctx, Result& out) {
     }
 }
 
+// Queries are polled every frame; only commands that change something are logged.
+void LogCommand(IpcContext& ctx, const VirtualNetwork& net, Result r) {
+    const u32 cmd = ctx.req.command_id;
+    // The lobby rescans by cycling OpenStation/CloseStation/Scan, so those are skipped as well.
+    if (cmd <= 5 || cmd == 100 || cmd == 101 || cmd == 102 || cmd == 300 || cmd == 301) return;
+    if (ctx.deferral && ctx.deferral->requested) return;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "[ldn] cmd %u -> 0x%X (state %u)", cmd, r.raw,
+                  static_cast<unsigned>(net.LdnState()));
+    ctx.kernel.AppendLog(buf);
+}
+
 class LocalCommunicationService final : public IService {
 public:
     explicit LocalCommunicationService(const char* name)
@@ -96,6 +109,13 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         VirtualNetwork& net = NetworkFor(ctx.kernel);
+        const Result r = Dispatch(ctx, net);
+        LogCommand(ctx, net, r);
+        return r;
+    }
+
+private:
+    Result Dispatch(IpcContext& ctx, VirtualNetwork& net) {
         if (!listening_) {
             net.AddStateListener(state_event_.writable);
             listening_ = true;
@@ -173,7 +193,6 @@ public:
         }
     }
 
-private:
     Result Scan(VirtualNetwork& net, IpcContext& ctx) {
         const State st = net.LdnState();
         if (st != State::AccessPointCreated && st != State::StationOpened && st != State::StationConnected) {
