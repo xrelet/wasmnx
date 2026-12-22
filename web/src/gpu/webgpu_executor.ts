@@ -1409,6 +1409,13 @@ export class WebGpuExecutor implements GpuExecutor {
   #samplers = new Map<number, SamplerEntry>();
   #shaders = new Map<number, ShaderEntry>();
   #renderPipelines = new Map<string, RenderPipelineEntry>();
+  // Pipelines compiling off-thread (key -> request token) and keys whose compile failed.
+  #pendingPipelines = new Map<string, number>();
+  #pipelineToken = 0;
+  #failedPipelineKeys = new Set<string>();
+  // Present count, and per render target the last two Present counts it was drawn in.
+  #presentFrame = 0;
+  #passHistory = new WeakMap<TextureEntry, [number, number]>();
   #computePipelines = new Map<string, GPUComputePipeline>();
   #bindGroupCache = new Map<string, GPUBindGroup>();
 
@@ -2144,11 +2151,7 @@ export class WebGpuExecutor implements GpuExecutor {
       this.#destroySlotGpuResources(slot);
     }
     const rpPrefix = `${slotId}|`;
-    for (const key of this.#renderPipelines.keys()) {
-      if (key.startsWith(rpPrefix)) {
-        this.#renderPipelines.delete(key);
-      }
-    }
+    this.#evictRenderPipelines((key) => key.startsWith(rpPrefix));
     const cpPrefix = `${slotId}:`;
     for (const key of this.#computePipelines.keys()) {
       if (key.startsWith(cpPrefix)) {
@@ -2217,7 +2220,7 @@ export class WebGpuExecutor implements GpuExecutor {
       this.#destroySlotGpuResources(slot);
     }
     this.#slots.clear();
-    this.#renderPipelines.clear();
+    this.#clearRenderPipelines();
     this.#computePipelines.clear();
     this.#clearColorPipelines.clear();
     this.#uniformStagingBuffer?.destroy();
@@ -3257,11 +3260,7 @@ export class WebGpuExecutor implements GpuExecutor {
             ? `diagnostic(off, derivative_uniformity);\n${rawWgsl}`
             : rawWgsl;
 
-        const module = device.createShaderModule({
-          label: this.#slotLabel(`shader-${shaderId}-s${stage}`),
-          code: wgsl,
-        });
-
+        const label = this.#slotLabel(`shader-${shaderId}-s${stage}`);
         const bindings = parseWgslBindings(wgsl);
         const vertexInputs =
           stage === GpuShaderStage.Vertex ? parseWgslVertexInputs(wgsl) : [];
@@ -3274,24 +3273,10 @@ export class WebGpuExecutor implements GpuExecutor {
         const stageInputs =
           stage === GpuShaderStage.Fragment ? parseWgslEntryInputs(wgsl, '@fragment') : [];
 
-        const entry: ShaderEntry = {
-          id: shaderId,
-          stage,
-          module,
-          wgsl,
-          bindings,
-          vertexInputs,
-          stageOutputs: stageOut.outputs,
-          stageOutputsAuthoritative: stageOut.authoritative,
-          returnStructName: stageOut.returnStructName,
-          stageInputs,
-          failed: false,
-          reportedCompileError: false,
-          patchedVariants: new Map(),
-        };
-
-        if (typeof module.getCompilationInfo === 'function') {
-          void module
+        let module: GPUShaderModule | null = null;
+        const watchCompile = (mod: GPUShaderModule): void => {
+          if (typeof mod.getCompilationInfo !== 'function') return;
+          void mod
             .getCompilationInfo()
             .then((info) => {
               for (const msg of info.messages) {
@@ -3309,17 +3294,46 @@ export class WebGpuExecutor implements GpuExecutor {
             .catch(() => {
               // Ignore compilation info errors on teardown.
             });
-        }
+        };
+        const entry: ShaderEntry = {
+          id: shaderId,
+          stage,
+          // Compiled on first use: titles upload far more shaders than they draw with, and each
+          // createShaderModule costs milliseconds on this thread.
+          get module(): GPUShaderModule {
+            if (!module) {
+              module = device.createShaderModule({ label, code: wgsl });
+              watchCompile(module);
+            }
+            return module;
+          },
+          wgsl,
+          bindings,
+          vertexInputs,
+          stageOutputs: stageOut.outputs,
+          stageOutputsAuthoritative: stageOut.authoritative,
+          returnStructName: stageOut.returnStructName,
+          stageInputs,
+          failed: false,
+          reportedCompileError: false,
+          patchedVariants: new Map(),
+        };
 
+        // Only a redefined shader id can invalidate cached pipelines; evicting everything on each
+        // new shader forced every live pipeline to recompile while a level streams in shaders.
+        const replaced = this.#shaders.has(shaderId);
         this.#shaders.set(shaderId, entry);
-        const rpPrefix = `${this.#activeSlotId}|`;
-        for (const key of this.#renderPipelines.keys()) {
-          if (key.startsWith(rpPrefix)) {
-            this.#renderPipelines.delete(key);
-          }
+        if (replaced) {
+          const rpPrefix = `${this.#activeSlotId}|`;
+          const sid = String(shaderId);
+          this.#evictRenderPipelines((key) => {
+            if (!key.startsWith(rpPrefix)) return false;
+            const parts = key.split('|', 3);
+            return parts[1] === sid || parts[2] === sid;
+          });
+          this.#computePipelines.delete(`${this.#activeSlotId}:${shaderId}`);
+          this.#bindGroupCache.clear();
         }
-        this.#computePipelines.delete(`${this.#activeSlotId}:${shaderId}`);
-        this.#bindGroupCache.clear();
         return;
       }
 
@@ -3983,6 +3997,7 @@ export class WebGpuExecutor implements GpuExecutor {
       case GpuCmdOp.Present: {
         this.#flushPendingClears(device);
         this.#endActiveRenderPass();
+        this.#presentFrame++;
         const o = GPU_CMD_OFFSETS.Present;
         const texId = view.getUint32(base + o.texId, true);
         const cropX = view.getInt32(base + o.cropX, true);
@@ -4393,6 +4408,10 @@ export class WebGpuExecutor implements GpuExecutor {
     if (!resolved.hasAny) {
       return null;
     }
+    for (const tex of resolved.colorTextures) {
+      if (tex) this.#markRenderedThisFrame(tex);
+    }
+    if (resolved.depthTexture) this.#markRenderedThisFrame(resolved.depthTexture);
 
     const colorAttachments: Array<GPURenderPassColorAttachment | null> =
       resolved.colorTextures.map((tex, i) => {
@@ -5030,6 +5049,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (cached) {
       return cached;
     }
+    if (this.#pendingPipelines.has(key) || this.#failedPipelineKeys.has(key)) {
+      return null;
+    }
 
     const maxVB = this.#maxVertexBuffers;
     const maxVA = this.#maxVertexAttributes;
@@ -5503,22 +5525,85 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       };
     }
 
+    // A synchronous compile stalls the GPU process for every draw queued behind it, which is
+    // the hitch seen when a scene streams in hundreds of new pipelines. Targets that are redrawn
+    // every frame can afford to skip a draw for a frame or two, so those compile off-thread.
+    // Anything else (a first-time or one-off render) keeps the synchronous path so its output
+    // is never lost.
+    const asyncCompile =
+      typeof device.createRenderPipelineAsync === 'function' &&
+      resolved.colorTextures.every((t) => !t || this.#renderedRecently(t)) &&
+      (!resolved.depthTexture || this.#renderedRecently(resolved.depthTexture));
+    if (asyncCompile) {
+      const token = ++this.#pipelineToken;
+      this.#pendingPipelines.set(key, token);
+      device.createRenderPipelineAsync(desc).then(
+        (pipeline) => {
+          if (this.#pendingPipelines.get(key) !== token) return;
+          this.#pendingPipelines.delete(key);
+          this.#storeRenderPipeline({ pipeline, key, streamToSlot, slotLayouts, dummyVertexSlot });
+        },
+        (err: unknown) => {
+          if (this.#pendingPipelines.get(key) !== token) return;
+          this.#pendingPipelines.delete(key);
+          this.#failedPipelineKeys.add(key);
+          this.#reportError(
+            `Render pipeline v${ps.vsId}/f${ps.fsId} failed to compile: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
+      );
+      return null;
+    }
+
     const pipeline = device.createRenderPipeline(desc);
-    const entry: RenderPipelineEntry = {
-      pipeline,
-      key,
-      streamToSlot,
-      slotLayouts,
-      dummyVertexSlot,
-    };
+    return this.#storeRenderPipeline({ pipeline, key, streamToSlot, slotLayouts, dummyVertexSlot });
+  }
+
+  #storeRenderPipeline(entry: RenderPipelineEntry): RenderPipelineEntry {
     if (this.#renderPipelines.size >= 4096) {
       const oldestKey = this.#renderPipelines.keys().next().value;
       if (oldestKey !== undefined) {
         this.#renderPipelines.delete(oldestKey);
       }
     }
-    this.#renderPipelines.set(key, entry);
+    this.#renderPipelines.set(entry.key, entry);
     return entry;
+  }
+
+  #evictRenderPipelines(match: (key: string) => boolean): void {
+    for (const key of this.#renderPipelines.keys()) {
+      if (match(key)) this.#renderPipelines.delete(key);
+    }
+    for (const key of this.#pendingPipelines.keys()) {
+      if (match(key)) this.#pendingPipelines.delete(key);
+    }
+    for (const key of this.#failedPipelineKeys) {
+      if (match(key)) this.#failedPipelineKeys.delete(key);
+    }
+  }
+
+  #clearRenderPipelines(): void {
+    this.#renderPipelines.clear();
+    this.#pendingPipelines.clear();
+    this.#failedPipelineKeys.clear();
+  }
+
+  #markRenderedThisFrame(tex: TextureEntry): void {
+    const h = this.#passHistory.get(tex);
+    if (!h) {
+      this.#passHistory.set(tex, [this.#presentFrame, -1]);
+    } else if (h[0] !== this.#presentFrame) {
+      h[1] = h[0];
+      h[0] = this.#presentFrame;
+    }
+  }
+
+  /** True when the texture was a render target in one of the last two frames before this one. */
+  #renderedRecently(tex: TextureEntry): boolean {
+    const h = this.#passHistory.get(tex);
+    if (!h) return false;
+    const last = h[0] === this.#presentFrame ? h[1] : h[0];
+    return last >= 0 && this.#presentFrame - last <= 2;
   }
 
   #getDummyTextureView(
@@ -8273,7 +8358,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#dummyNoopFragmentModule = null;
     this.#depthResolveModule = null;
     this.#depthResolvePipeline = null;
-    this.#renderPipelines.clear();
+    this.#clearRenderPipelines();
     this.#computePipelines.clear();
     this.#clearColorPipelines.clear();
     this.#clearColorModules.clear();
