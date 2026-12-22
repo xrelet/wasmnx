@@ -945,6 +945,7 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
             std::vector<VAddr> targets;
             CollectTerminalTargets(ir_block->GetTerminal(), targets);
             for (VAddr t : targets) {
+                if (t >= fn.vaddr && t <= blk_pc) fn.has_loop = true;
                 enqueue_intra(t, this_cmp_bound);
             }
 

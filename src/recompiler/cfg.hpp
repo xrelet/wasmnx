@@ -43,6 +43,7 @@ struct LiftedFunction {
     VAddr catch_end = 0;
 
     bool is_interposed = false;
+    bool has_loop = false;       // Branches back to one of its own earlier blocks
     u32 hook_id = 0;
     u32 lifted_block_count = 0;  // Preserved after streaming emission releases `blocks`
 

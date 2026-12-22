@@ -98,8 +98,18 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     let sliceCheckCounter = 0;
     let nextRpcId = 1;
 
+    // Refills for the counter of backward branches that recompiled code runs down between checks
+    const CTX_YIELD_FUEL = 0x380;
+    const MIN_YIELD_FUEL = 16;
+    const MAX_YIELD_FUEL = 0x4000;
+    const YIELD_CHECK_MS = 2;
+    const yieldFuel = new Map();
+    let lastYieldCheckMs = 0;
+    let lastYieldCheckCtx = null;
+
     const LOWEST_PRIORITY = 63;
     let seenWakeSeq = 0;
+    let polledWakeSeq = 0;
     const parkedResolvers = new Map();
     const ownedThreads = new Set();
     const threadIdxByCtx = new Map();
@@ -166,6 +176,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const runNext = () => {
       if (resumeQueued || inWasmCount > 0 || runQueue.length === 0 || isPaused() || isBarrier()) return;
       resumeQueued = true;
+      sliceStartMs = performance.now();
       runQueue.shift().resolve();
     };
 
@@ -244,6 +255,19 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       sliceCheckCounter = (sliceCheckCounter + 1) & 63;
       if (sliceCheckCounter !== 0) return false;
       return performance.now() - sliceStartMs >= 8;
+    };
+
+    // Aims the next yield check of a thread about YIELD_CHECK_MS ahead, whatever its loops cost.
+    const refillYieldFuel = (ctxBig, now) => {
+      let fuel = yieldFuel.get(ctxBig) ?? MAX_YIELD_FUEL;
+      const since = lastYieldCheckCtx === ctxBig ? Math.max(lastYieldCheckMs, sliceStartMs) : sliceStartMs;
+      const target = Math.round((fuel * YIELD_CHECK_MS) / Math.max(now - since, 0.01));
+      fuel = Math.max(MIN_YIELD_FUEL, Math.min(MAX_YIELD_FUEL, fuel * 2, target));
+      yieldFuel.set(ctxBig, fuel);
+      lastYieldCheckCtx = ctxBig;
+      lastYieldCheckMs = now;
+      refreshViews();
+      cachedI32[(Number(ctxBig) + CTX_YIELD_FUEL) / 4] = fuel;
     };
 
     const findThreadIdx = (ctxBig) => {
@@ -420,7 +444,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
 
     const armWakeWatcher = () => {
       if (waitingWake || disposed || isStopped()) return;
-      const curSeq = Atomics.load(ctrl, coreId);
+      // Compared with the last poll, so a wake that arrived since then is not slept through.
+      const curSeq = started && !isPaused() && !isBarrier() ? polledWakeSeq : Atomics.load(ctrl, coreId);
       if (typeof Atomics.waitAsync === 'function') {
         const res = Atomics.waitAsync(ctrl, coreId, curSeq);
         if (!res.async) {
@@ -490,7 +515,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
         }
       }
 
-      seenWakeSeq = Atomics.load(ctrl, coreId);
+      polledWakeSeq = Atomics.load(ctrl, coreId);
+      seenWakeSeq = polledWakeSeq;
       mod._wasmnx_emu_poll_scheduler(0);
       // Woken threads first, then those that yielded, each in guest priority order.
       const queuedBefore = runQueue.length;
@@ -625,7 +651,9 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
             writeHaltReason(ctxBig, 1);
             return undefined;
           }
-          if (isPaused() || isBarrier() || performance.now() - sliceStartMs >= 8 || shouldPreempt(ctxBig)) {
+          const now = performance.now();
+          refillYieldFuel(ctxBig, now);
+          if (isPaused() || isBarrier() || now - sliceStartMs >= 8 || shouldPreempt(ctxBig)) {
             return yieldLocal(ctxBig);
           }
           return undefined;

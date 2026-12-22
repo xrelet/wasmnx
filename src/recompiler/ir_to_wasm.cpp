@@ -53,6 +53,10 @@ constexpr u32 HostFn(HostImport h) {
     return static_cast<u32>(h);
 }
 
+// Most backward branches between two chances for another thread to run. The host lowers it for slow
+// loops, where a frame would otherwise wait behind a loading thread of the same core.
+constexpr u32 kMaxYieldFuel = 0x4000;
+
 // Internal module-level helper function indices (emitted right after all guest functions)
 struct ModuleHelpers {
     u32 ty_guest_func = 0;
@@ -781,9 +785,9 @@ private:
     void PopEnd() { fb_.End(); --extra_depth_; }
 
     // Lightweight cooperative yield check on backward branches (PageTable mode only).
-    // Counts up modulo 65536 from zero-initialized [ctx + kOffYieldFuel], calling
-    // Interpose(ctx, kCooperativeYieldHookId) every 65536 back-edges so pure-Wasm
-    // infinite loops yield to the browser and unwind immediately when halt_reason != 0.
+    // Counts [ctx + kOffYieldFuel] down and calls Interpose(ctx, kCooperativeYieldHookId) when it runs
+    // out, so pure-Wasm infinite loops yield to the browser and unwind immediately when
+    // halt_reason != 0. The hook may refill the counter with less than kMaxYieldFuel.
     void EmitCooperativeYieldCheck() {
         if (opts_.memory_mode != abi::MemoryMode::PageTable) {
             return;
@@ -792,14 +796,16 @@ private:
         fb_.LocalGet(kParamCtx);
         fb_.I32Load(2, abi::kOffYieldFuel, kMemRam);
         fb_.I32Const(1);
-        fb_.I32Add();
-        fb_.I32ConstU(0x3FFFFu);
-        fb_.I32And();
+        fb_.I32Sub();
         fb_.LocalTee(loc_tmp32_a_);
         fb_.I32Store(2, abi::kOffYieldFuel, kMemRam);
         fb_.LocalGet(loc_tmp32_a_);
-        fb_.I32Eqz();
+        fb_.I32Const(0);
+        fb_.I32LeS();
         PushIf();
+            fb_.LocalGet(kParamCtx);
+            fb_.I32ConstU(kMaxYieldFuel);
+            fb_.I32Store(2, abi::kOffYieldFuel, kMemRam);
             EmitSpillHotRegs();  // svcGetThreadContext3 reads the registers of a thread paused here
             fb_.LocalGet(kParamCtx);
             fb_.I32ConstU(interpose::kCooperativeYieldHookId);
@@ -5038,14 +5044,16 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
         fb.LocalGet(kParamCtx);
         fb.I32Load(2, abi::kOffYieldFuel, kMemRam);
         fb.I32Const(1);
-        fb.I32Add();
-        fb.I32ConstU(0x3FFFFu);
-        fb.I32And();
+        fb.I32Sub();
         fb.LocalTee(loc_fuel);
         fb.I32Store(2, abi::kOffYieldFuel, kMemRam);
         fb.LocalGet(loc_fuel);
-        fb.I32Eqz();
+        fb.I32Const(0);
+        fb.I32LeS();
         fb.If(BlockType::Empty);
+            fb.LocalGet(kParamCtx);
+            fb.I32ConstU(kMaxYieldFuel);
+            fb.I32Store(2, abi::kOffYieldFuel, kMemRam);
             for (u32 r = 0; r < 4; ++r) {
                 fb.LocalGet(kParamCtx);
                 fb.LocalGet(kParamX0 + r);
@@ -5425,7 +5433,8 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
             const bool inline_pt =
                 options.memory_mode == abi::MemoryMode::PageTable &&
                 (total_funcs <= 20000 ||
-                 (total_funcs <= 60000 && fn.blocks.size() <= 16 && total_ir_insts <= 200));
+                 (total_funcs <= 60000 && fn.blocks.size() <= 16 && total_ir_insts <= 200) ||
+                 (fn.has_loop && total_ir_insts <= 600));
             const bool eager_split = (fn.blocks.size() > kSplitBlockThreshold ||
                                       total_ir_insts > kSplitIrThreshold) &&
                                      fn.blocks.size() > 1;
