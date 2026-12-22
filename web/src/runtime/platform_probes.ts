@@ -4,6 +4,15 @@
 
 export type FullscreenSupport = 'standard' | 'webkit' | 'none';
 
+/** Browsers that get their own setup advice in the compatibility check. */
+export type BrowserFamily = 'ios-webkit' | 'mac-safari' | 'firefox' | 'other';
+
+export interface BrowserIdentity {
+  userAgent: string;
+  platform: string;
+  maxTouchPoints: number;
+}
+
 export interface PlatformFeatureReport {
   webCodecs: boolean;
   gamepad: boolean;
@@ -14,6 +23,7 @@ export interface PlatformFeatureReport {
   touch: boolean;
   hardwareConcurrency: number | null;
   deviceMemoryGiB: number | null;
+  browser: BrowserFamily;
 }
 
 export const WEBGPU_FEATURES_OF_INTEREST = [
@@ -56,6 +66,29 @@ interface DeviceMemoryNavigator {
   deviceMemory?: number;
 }
 
+// The user agent only picks the wording of advice; every capability decision
+// still comes from the feature probes.
+export function detectBrowserFamily({ userAgent, platform, maxTouchPoints }: BrowserIdentity): BrowserFamily {
+  const iosDevice = /\b(iPhone|iPad|iPod)\b/.test(userAgent) || /^(iPhone|iPad|iPod)/.test(platform);
+  const macPlatform = /^Mac/.test(platform) || (!platform && /\bMacintosh\b/.test(userAgent));
+  // iPadOS requests desktop sites and then reports a Mac platform. Macs have no
+  // touch screen, so more than one touch point means an iPad.
+  if (iosDevice || (macPlatform && maxTouchPoints > 1)) {
+    return 'ios-webkit';
+  }
+  if (/\bFirefox\/\d/.test(userAgent) && /\bGecko\/\d/.test(userAgent)) {
+    return 'firefox';
+  }
+  if (
+    macPlatform &&
+    /\bVersion\/[\d.]+.*\bSafari\//.test(userAgent) &&
+    !/\b(Chrome|Chromium|CriOS|Edg|EdgiOS|OPR|FxiOS)\//.test(userAgent)
+  ) {
+    return 'mac-safari';
+  }
+  return 'other';
+}
+
 export function detectFullscreenSupport(): FullscreenSupport {
   if (typeof document === 'undefined') {
     return 'none';
@@ -89,6 +122,13 @@ export function probePlatformFeatures(): PlatformFeatureReport {
     touch: coarse || Boolean(nav && nav.maxTouchPoints > 0),
     hardwareConcurrency: concurrency,
     deviceMemoryGiB: typeof memory === 'number' ? memory : null,
+    browser: nav
+      ? detectBrowserFamily({
+          userAgent: nav.userAgent ?? '',
+          platform: nav.platform ?? '',
+          maxTouchPoints: nav.maxTouchPoints ?? 0,
+        })
+      : 'other',
   };
 }
 

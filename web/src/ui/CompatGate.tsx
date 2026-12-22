@@ -7,6 +7,7 @@ import type {
 import {
   probeWebGpuAdapter,
   WEBGPU_FEATURES_OF_INTEREST,
+  type BrowserFamily,
   type WebGpuAdapterReport,
 } from '../runtime/platform_probes';
 import type { WasmFeatureResult } from '../runtime/wasm_feature_probes';
@@ -62,7 +63,24 @@ function usageLabel(feature: WasmFeatureResult): string {
   return `${feature.required ? 'Required' : 'Recommended'} · ${where}`;
 }
 
-function wasmRow(feature: WasmFeatureResult): CapabilityRow {
+// Safari setup paths. Memory64 and relaxed SIMD shipped in Safari 27.3 (iOS 27.3
+// and macOS); JSPI shipped in Safari 27.0. Flag names are not spelled out
+// because they change between releases.
+const IOS_FLAGS_PATH = 'Settings > Apps > Safari > Advanced > Feature Flags';
+const MAC_FLAGS_STEPS =
+  'turn on Show features for web developers in Safari > Settings > Advanced, then the WebAssembly flags in Develop > Feature Flags';
+
+function safariMemory64Advice(browser: BrowserFamily): string | null {
+  if (browser === 'ios-webkit') {
+    return `Safari adds Memory64 in iOS 27.3. Update iOS. If it is still missing, turn on the WebAssembly flags in ${IOS_FLAGS_PATH}.`;
+  }
+  if (browser === 'mac-safari') {
+    return `Safari adds Memory64 in Safari 27.3. Update Safari. If it is still missing, ${MAC_FLAGS_STEPS}.`;
+  }
+  return null;
+}
+
+function wasmRow(feature: WasmFeatureResult, browser: BrowserFamily): CapabilityRow {
   let statusLabel = 'Available';
   let tone: Tone = 'ok';
   if (!feature.supported) {
@@ -70,8 +88,15 @@ function wasmRow(feature: WasmFeatureResult): CapabilityRow {
     tone = feature.required ? 'err' : 'warn';
   }
   let detail = feature.purpose;
+  if (feature.id === 'memory64' && !feature.supported) {
+    detail = safariMemory64Advice(browser) ?? detail;
+  }
   if (feature.id === 'jspi' && !feature.supported) {
-    detail = 'Not available, so guest threads run in synchronous fallback mode.';
+    const release =
+      browser === 'ios-webkit' ? 'iOS 27' : browser === 'mac-safari' ? 'Safari 27' : null;
+    detail = release
+      ? `Safari adds JSPI in ${release}. Until then guest threads run in synchronous fallback mode.`
+      : 'Not available, so guest threads run in synchronous fallback mode.';
   }
   return { id: `wasm-${feature.id}`, label: feature.label, requirement: usageLabel(feature), statusLabel, tone, detail };
 }
@@ -234,7 +259,7 @@ function buildCapabilityGroups(
       id: 'wasm',
       title: 'WebAssembly engine',
       rows: [
-        ...cap.wasmFeatures.map(wasmRow),
+        ...cap.wasmFeatures.map((feature) => wasmRow(feature, p.browser)),
         {
           id: 'sab',
           label: 'Cross-origin isolation',
@@ -328,6 +353,22 @@ export function CompatGate({
     missingCore.push('cross-origin isolation (SharedArrayBuffer)');
   }
   const requiredTotal = capabilities.wasmFeatures.filter((f) => f.required).length + 1;
+  const browser = capabilities.platform.browser;
+  const memory64Missing = capabilities.wasmFeatures.some((f) => f.id === 'memory64' && !f.supported);
+  const wasmMissing = missingCore.length > (sabReady ? 0 : 1);
+  let browserAdvice = 'Chrome or Edge 137 or later supports every required feature.';
+  if (browser === 'ios-webkit') {
+    browserAdvice = memory64Missing
+      ? `On iPhone and iPad, update to iOS 27.3 or later. If Memory64 is still missing, turn on the WebAssembly flags in ${IOS_FLAGS_PATH}.`
+      : 'On iPhone and iPad, update to the latest iOS.';
+  } else if (browser === 'mac-safari') {
+    browserAdvice = memory64Missing
+      ? `Update to Safari 27.3 or later. If Memory64 is still missing, ${MAC_FLAGS_STEPS}.`
+      : 'Update Safari to the latest release, or use Chrome or Edge 137 or later.';
+  }
+  const isolationAdvice = sabReady
+    ? ''
+    : ' Serve WasmNX over HTTPS or localhost with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp headers.';
 
   const hasWebGpu = capabilities.webgpu;
   const hasWebGl2 = capabilities.webgl2;
@@ -382,7 +423,18 @@ export function CompatGate({
               Missing required runtime feature{missingCore.length === 1 ? '' : 's'}
             </strong>
             <p class="compat-callout-body">
-              {missingCore.join(', ')}. Chrome or Edge 137 or later supports every required feature. Serve WasmNX over HTTPS or localhost with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp headers.
+              {missingCore.join(', ')}.{wasmMissing ? ` ${browserAdvice}` : ''}
+              {isolationAdvice}
+            </p>
+          </div>
+        )}
+
+        {missingCore.length === 0 && browser === 'firefox' && (
+          <div class="compat-callout is-warn" role="note">
+            <strong class="compat-callout-title">Firefox runs WasmNX with limits</strong>
+            <p class="compat-callout-body">
+              Performance and compatibility are lower than in Chromium-based browsers. Chrome or Edge
+              gives the best experience.
             </p>
           </div>
         )}

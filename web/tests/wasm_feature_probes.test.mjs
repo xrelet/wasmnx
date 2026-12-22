@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { detectBrowserFamily } from '../src/runtime/platform_probes.ts';
 import test from 'node:test';
 
 import {
@@ -83,4 +84,23 @@ test('required features name which binaries use them', () => {
   }
   const aotOnly = WASM_FEATURE_SPECS.filter((s) => s.usedBy.length === 1 && s.usedBy[0] === 'aot');
   assert.deepEqual(aotOnly.map((s) => s.id).sort(), ['multiMemory', 'tailCall']);
+});
+
+test('browser family detection separates iOS, macOS Safari and Firefox', () => {
+  const cases = [
+    ['ios-webkit', 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1', 'iPhone', 5],
+    ['ios-webkit', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15', 'MacIntel', 5],
+    ['ios-webkit', 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1', 'iPhone', 5],
+    ['ios-webkit', 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/146.0 Mobile/15E148 Safari/605.1.15', 'iPhone', 5],
+    ['mac-safari', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15', 'MacIntel', 0],
+    ['other', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36', 'MacIntel', 0],
+    ['other', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0', 'MacIntel', 0],
+    ['firefox', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0', 'MacIntel', 0],
+    ['firefox', 'Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0', 'Linux x86_64', 0],
+    ['firefox', 'Mozilla/5.0 (Android 15; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0', 'Linux armv8l', 5],
+    ['other', 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36', 'Linux armv8l', 5],
+  ];
+  for (const [expected, userAgent, platform, maxTouchPoints] of cases) {
+    assert.equal(detectBrowserFamily({ userAgent, platform, maxTouchPoints }), expected, userAgent);
+  }
 });
