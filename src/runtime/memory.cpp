@@ -54,6 +54,7 @@ GuestMemory::~GuestMemory() {
         std::free(owned_ram_raw_);
         owned_ram_raw_ = nullptr;
     }
+    for (u8* raw : added_ram_raw_) std::free(raw);
 }
 
 void GuestMemory::InitAllocator() {
@@ -62,6 +63,7 @@ void GuestMemory::InitAllocator() {
         return;
     }
     total_phys_pages_ = (ram_size_ - abi::kGuestPhysAllocBase) >> abi::kPageShift;
+    backed_phys_pages_ = total_phys_pages_;
     used_phys_pages_ = 0;
     page_refcounts_.assign(static_cast<std::size_t>(total_phys_pages_), 0);
     free_page_stack_.resize(static_cast<std::size_t>(total_phys_pages_));
@@ -77,6 +79,43 @@ void GuestMemory::InitAllocator() {
         zero_page_pa_ = abi::kGuestPhysAllocBase + (zidx << abi::kPageShift);
         std::memset(ram_ + zero_page_pa_, 0, abi::kPageSize);
     }
+}
+
+bool GuestMemory::EnsureFreePagesLocked(u64 page_count) {
+    if (free_page_stack_.size() >= page_count) return true;
+    constexpr u64 kBlockPages = (256ULL << 20) >> abi::kPageShift;
+    constexpr u64 kSmallBlockPages = (32ULL << 20) >> abi::kPageShift;
+
+    const u64 max_pages = max_ram_bytes_ >> abi::kPageShift;
+    const u64 growable = max_pages > backed_phys_pages_ ? max_pages - backed_phys_pages_ : 0;
+    if (!owned_ram_raw_ || growable < page_count) return false;
+
+    // The host may be short of memory, so fall back to smaller blocks
+    for (u64 block : {std::max(kBlockPages, page_count), std::max(kSmallBlockPages, page_count), page_count}) {
+        block = std::min(block, growable);
+        const u64 bytes = block << abi::kPageShift;
+        u8* raw = static_cast<u8*>(std::malloc(static_cast<std::size_t>(bytes + abi::kPageSize)));
+        if (!raw) continue;
+        const auto addr = (reinterpret_cast<std::uintptr_t>(raw) + abi::kPageMask) &
+                          ~static_cast<std::uintptr_t>(abi::kPageMask);
+        const auto base = reinterpret_cast<std::uintptr_t>(ram_);
+        if (addr < base) {  // Physical addresses are offsets from the first block
+            std::free(raw);
+            return false;
+        }
+        added_ram_raw_.push_back(raw);
+        const u64 first = (static_cast<u64>(addr - base) - abi::kGuestPhysAllocBase) >> abi::kPageShift;
+        if (first + block > total_phys_pages_) {
+            total_phys_pages_ = first + block;
+            page_refcounts_.resize(static_cast<std::size_t>(total_phys_pages_), 0);
+            ram_size_ = abi::kGuestPhysAllocBase + (total_phys_pages_ << abi::kPageShift);
+        }
+        backed_phys_pages_ += block;
+        free_page_stack_.reserve(free_page_stack_.size() + static_cast<std::size_t>(block));
+        for (u64 i = block; i-- > 0;) free_page_stack_.push_back(first + i);
+        return true;
+    }
+    return false;
 }
 
 abi::CpuContext* GuestMemory::GetCpuContext(u32 slot) {
@@ -171,7 +210,7 @@ bool GuestMemory::MaterializeDemandZeroLocked(VAddr page_va) {
     if (!reg || !HasPerm(reg->permission, MemoryPermission::Write)) {
         return false;
     }
-    if (free_page_stack_.empty()) {
+    if (!EnsureFreePagesLocked(1)) {
         return false;
     }
     const u64 page_idx = free_page_stack_.back();
@@ -228,7 +267,7 @@ Result GuestMemory::AllocatePhysicalPages(u64 page_count, std::vector<PAddr>& ou
         out_pages.clear();
         return svc_result::kSuccess;
     }
-    if (free_page_stack_.size() < page_count) {
+    if (!EnsureFreePagesLocked(page_count)) {
         return svc_result::kOutOfMemory;
     }
     out_pages.resize(static_cast<std::size_t>(page_count));
@@ -272,7 +311,8 @@ void GuestMemory::ReleasePhysicalPages(const std::vector<PAddr>& pages) {
 }
 
 u64 GuestMemory::TotalPhysicalBytes() const {
-    return total_phys_pages_ << abi::kPageShift;
+    std::lock_guard lock(mutex_);
+    return backed_phys_pages_ << abi::kPageShift;
 }
 
 u64 GuestMemory::UsedPhysicalBytes() const {

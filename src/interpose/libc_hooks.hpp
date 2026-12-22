@@ -59,7 +59,7 @@ struct MemoryAccessor {
     // Compatible with wasmnx::runtime::GuestMemory without introducing a link dependency.
     template <typename GuestMemT>
     static MemoryAccessor FromGuestMemory(GuestMemT& mem) noexcept {
-        return FromPageTable(mem.RamData(), mem.RamSize(),
+        return FromPageTable(mem.RamData(), mem.PhysAddressLimit(),
                              mem.PageTableData(), mem.PageTableEntries());
     }
 

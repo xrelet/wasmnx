@@ -130,6 +130,10 @@ public:
     u8* RamData() { return ram_; }
     const u8* RamData() const { return ram_; }
     u64 RamSize() const { return ram_size_; }
+    // Lets the guest use up to `max_bytes` by adding memory whenever the free pages run out
+    void SetMaxRam(u64 max_bytes) { max_ram_bytes_ = max_bytes; }
+    // Bound for physical addresses that stays valid when memory is added
+    u64 PhysAddressLimit() const { return max_ram_bytes_ != 0 ? ~0ULL : ram_size_.load(); }
 
     u64* PageTableData() { return pt_; }
     const u64* PageTableData() const { return pt_; }
@@ -259,6 +263,7 @@ private:
 
     // VMA region map manipulation (caller holds mutex_)
     bool IsRangeFreeLocked(VAddr va, u64 size) const;
+    bool EnsureFreePagesLocked(u64 page_count);
     void InsertRegionLocked(const MappedRegion& reg);
     void RemoveRegionLocked(VAddr va, u64 size);
     void UpdateRegionRangeLocked(VAddr va, u64 size,
@@ -269,14 +274,17 @@ private:
 
     // Backing buffers
     u8* owned_ram_raw_ = nullptr;
+    std::vector<u8*> added_ram_raw_;
     std::vector<u64> owned_pt_;
     u8* ram_ = nullptr;
-    u64 ram_size_ = 0;
+    std::atomic<u64> ram_size_{0};  // End of the last RAM block; blocks can have gaps between them
+    u64 max_ram_bytes_ = 0;         // 0 = fixed size
     u64* pt_ = nullptr;
     u64 pt_entries_ = 0;
 
     // Physical page pool (page index 0 corresponds to kGuestPhysAllocBase)
     u64 total_phys_pages_ = 0;
+    u64 backed_phys_pages_ = 0;
     u64 used_phys_pages_ = 0;
     PAddr zero_page_pa_ = 0;
     std::vector<u32> page_refcounts_;

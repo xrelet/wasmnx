@@ -666,13 +666,44 @@ type EmulatorFactory = () => Promise<WasmNxEmulatorModule>;
 
 const MAX_LOG_ENTRIES = 400;
 const GUEST_RAM_BYTES_NSO = 128n * 1024n * 1024n;
-const GUEST_RAM_BYTES_NSP = 2048n * 1024n * 1024n;
-const GUEST_RAM_BYTES_NSP_LOW_END = 768n * 1024n * 1024n;
+// Initial sizes; the emulator adds memory when a program needs more.
+const GUEST_RAM_BYTES_NSP = 768n * 1024n * 1024n;
 const GUEST_RAM_BYTES_QLAUNCH = 320n * 1024n * 1024n;
 const GUEST_RAM_BYTES_APPLET = 256n * 1024n * 1024n;
-const GUEST_RAM_BYTES_WEB_APPLET = 512n * 1024n * 1024n;
-const GUEST_RAM_BYTES_WEB_APPLET_LOW_END = 384n * 1024n * 1024n;
+const GUEST_RAM_BYTES_WEB_APPLET = 384n * 1024n * 1024n;
 const GUEST_RAM_BYTES_OVERLAY = 160n * 1024n * 1024n;
+
+type BootTarget =
+  | { kind: 'nso'; name: string; nsoBytes: Uint8Array }
+  | {
+      kind: 'nsp';
+      name: string;
+      baseNsp: Blob;
+      updateNsp: Blob | null;
+      preselectedAccountUid?: string | null;
+      fromQlaunchPreselected?: boolean;
+    }
+  | {
+      kind: 'applet';
+      name: string;
+      programId: bigint;
+      callerInData?: Uint8Array[];
+      callerSlotId?: ProcessSlotId | null;
+      callerAppletId?: number;
+      callerProgramId?: bigint;
+      libraryAppletMode?: number;
+      suspendCallerOutOfFocus?: boolean;
+    };
+
+function initialGuestRamBytes(slotId: ProcessSlotId, target: BootTarget): bigint {
+  if (slotId === 'overlay') return GUEST_RAM_BYTES_OVERLAY;
+  if (slotId === 'qlaunch') return GUEST_RAM_BYTES_QLAUNCH;
+  if (slotId === 'applet' || slotId === 'subapplet') {
+    const isWebApplet = target.kind === 'applet' && isWebKitAppletProgramId(target.programId);
+    return isWebApplet ? GUEST_RAM_BYTES_WEB_APPLET : GUEST_RAM_BYTES_APPLET;
+  }
+  return target.kind === 'nso' ? GUEST_RAM_BYTES_NSO : GUEST_RAM_BYTES_NSP;
+}
 
 interface LoadedDynamicNroEntry {
   baseVa: bigint;
@@ -5930,27 +5961,7 @@ export class EmulatorHost {
 
   async #bootSlot(
     slotId: ProcessSlotId,
-    target:
-      | { kind: 'nso'; name: string; nsoBytes: Uint8Array }
-      | {
-          kind: 'nsp';
-          name: string;
-          baseNsp: Blob;
-          updateNsp: Blob | null;
-          preselectedAccountUid?: string | null;
-          fromQlaunchPreselected?: boolean;
-        }
-      | {
-          kind: 'applet';
-          name: string;
-          programId: bigint;
-          callerInData?: Uint8Array[];
-          callerSlotId?: ProcessSlotId | null;
-          callerAppletId?: number;
-          callerProgramId?: bigint;
-          libraryAppletMode?: number;
-          suspendCallerOutOfFocus?: boolean;
-        },
+    target: BootTarget,
     gen: number,
     startedAtMs: number,
     options?: { keepExistingSlots?: boolean; silent?: boolean },
@@ -6035,23 +6046,7 @@ export class EmulatorHost {
     }
     emu._ptView = ptView;
 
-    const lowEndRam = this.#settingsStore.getSnapshot().resolved.lowEndMode;
-    const ramSize =
-      slotId === 'overlay'
-        ? GUEST_RAM_BYTES_OVERLAY
-        : slotId === 'qlaunch'
-          ? GUEST_RAM_BYTES_QLAUNCH
-          : slotId === 'applet' || slotId === 'subapplet'
-            ? target.kind === 'applet' && isWebKitAppletProgramId(target.programId)
-              ? lowEndRam
-                ? GUEST_RAM_BYTES_WEB_APPLET_LOW_END
-                : GUEST_RAM_BYTES_WEB_APPLET
-              : GUEST_RAM_BYTES_APPLET
-            : target.kind === 'nso'
-              ? GUEST_RAM_BYTES_NSO
-              : lowEndRam
-                ? GUEST_RAM_BYTES_NSP_LOW_END
-                : GUEST_RAM_BYTES_NSP;
+    const ramSize = initialGuestRamBytes(slotId, target);
     const serviceProfile = target.kind === 'applet' ? 1 : 0;
 
     if (!silent) {

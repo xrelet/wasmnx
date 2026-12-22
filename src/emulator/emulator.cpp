@@ -424,6 +424,7 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
       services_(kernel_, service_profile),
       gles_(gpu_.Runtime().CmdWriter(), 100000),
       vk_(gpu_.Runtime().CmdWriter(), 200000) {
+    memory_.SetMaxRam(0xCD500000ULL);  // What svcGetInfo reports to applications
     gpu_mem_cb_.user_data = &memory_;
     gpu_mem_cb_.read_fn = &GpuMemRead;
     gpu_mem_cb_.write_fn = &GpuMemWrite;

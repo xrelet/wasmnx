@@ -34,6 +34,10 @@
 #include "runtime/services/icon_resize.hpp"
 #include "runtime/services/services.hpp"
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include <opus.h>
 #include <opus_multistream.h>
 
@@ -5299,8 +5303,44 @@ void TestFriendList() {
     DefaultFriendList().Set({});
 }
 
+static void TestGuestMemoryGrows() {
+    std::printf("[TEST] Guest memory grows on demand...\n");
+#if defined(__GLIBC__)
+    // Added blocks must lie above the first one, which glibc only does for memory from the heap
+    mallopt(M_MMAP_MAX, 0);
+    constexpr u64 kSize = 8ULL << 20;
+    auto map = [](GuestMemory& mem, u64 index) {
+        return mem.MapPages(abi::kHeapRegionBase + index * kSize, kSize, MemoryState::Normal,
+                            MemoryPermission::ReadWrite);
+    };
+
+    GuestMemory fixed(16ULL << 20);
+    CHECK(map(fixed, 0).IsSuccess());
+    CHECK(!map(fixed, 1).IsSuccess());
+
+    GuestMemory mem(16ULL << 20);
+    mem.SetMaxRam(40ULL << 20);
+    for (u64 i = 0; i < 4; ++i) CHECK(map(mem, i).IsSuccess());
+    CHECK(!map(mem, 4).IsSuccess());
+    CHECK(mem.TotalPhysicalBytes() == 40ULL << 20);
+    for (u64 i = 0; i < 4; ++i) {
+        const VAddr last = abi::kHeapRegionBase + (i + 1) * kSize - 8;
+        u64 value = 1;
+        CHECK(mem.ReadBytes(last, &value, sizeof(value)) && value == 0);
+        value = i + 1;
+        CHECK(mem.WriteBytes(last, &value, sizeof(value)));
+    }
+    for (u64 i = 0; i < 4; ++i) {
+        u64 value = 0;
+        CHECK(mem.ReadBytes(abi::kHeapRegionBase + (i + 1) * kSize - 8, &value, sizeof(value)) && value == i + 1);
+    }
+    mallopt(M_MMAP_MAX, 65536);
+#endif
+}
+
 int main() {
     TestGuestMemoryAndAliasing();
+    TestGuestMemoryGrows();
     TestHostHelpers();
     TestKernelAndServices();
     TestCryptoVectors();
