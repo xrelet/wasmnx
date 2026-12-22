@@ -12,6 +12,8 @@ const BURST = 10;
 export interface RoomProfile {
   name: string;
   game: string | null;
+  // Title ID of the current game as 16 hex digits.
+  titleId: string | null;
 }
 
 export interface RoomChatMessage {
@@ -42,10 +44,19 @@ function clean(value: unknown, limit: number): string {
     .slice(0, limit);
 }
 
+function cleanProfile(value: { name?: unknown; game?: unknown; titleId?: unknown }): RoomProfile {
+  const titleId = typeof value.titleId === 'string' ? value.titleId.toUpperCase() : '';
+  return {
+    name: clean(value.name, MAX_NAME),
+    game: clean(value.game, MAX_GAME) || null,
+    titleId: /^[0-9A-F]{16}$/.test(titleId) ? titleId : null,
+  };
+}
+
 export class RoomChat {
   #send: (peerId: string, text: string) => boolean;
   #now: () => number;
-  #self: RoomProfile = { name: '', game: null };
+  #self: RoomProfile = { name: '', game: null, titleId: null };
   #peers = new Set<string>();
   #profiles = new Map<string, RoomProfile>();
   #allowance = new Map<string, Allowance>();
@@ -69,10 +80,10 @@ export class RoomChat {
   }
 
   setProfile(profile: RoomProfile): void {
-    const name = clean(profile.name, MAX_NAME);
-    const game = clean(profile.game, MAX_GAME) || null;
-    if (name === this.#self.name && game === this.#self.game) return;
-    this.#self = { name, game };
+    const next = cleanProfile(profile);
+    const { name, game, titleId } = this.#self;
+    if (next.name === name && next.game === game && next.titleId === titleId) return;
+    this.#self = next;
     for (const id of this.#peers) this.#sendProfile(id);
   }
 
@@ -98,17 +109,14 @@ export class RoomChat {
 
   receive(peerId: string, payload: string): void {
     if (!this.#peers.has(peerId) || payload.length > CHAT_MAX_TEXT * 8 || !this.#allow(peerId)) return;
-    let message: { t?: unknown; name?: unknown; game?: unknown; text?: unknown } | null;
+    let message: { t?: unknown; name?: unknown; game?: unknown; titleId?: unknown; text?: unknown } | null;
     try {
       message = JSON.parse(payload) as typeof message;
     } catch {
       return;
     }
     if (message?.t === 'profile') {
-      this.#profiles.set(peerId, {
-        name: clean(message.name, MAX_NAME),
-        game: clean(message.game, MAX_GAME) || null,
-      });
+      this.#profiles.set(peerId, cleanProfile(message));
       this.#emit();
     } else if (message?.t === 'msg') {
       const text = clean(message.text, CHAT_MAX_TEXT);

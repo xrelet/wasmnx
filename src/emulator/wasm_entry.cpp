@@ -17,6 +17,7 @@
 #include "emulator/emulator.hpp"
 #include "gpu/texture/bcn_encoder.hpp"
 #include "runtime/ldn/virtual_network.hpp"
+#include "runtime/services/friend_service.hpp"
 
 namespace {
 
@@ -1659,6 +1660,22 @@ EMSCRIPTEN_KEEPALIVE uint8_t* wasmnx_emu_net_in_ptr() {
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_push_inbound(uint32_t size) {
     if (size > g_net_in.size()) return;
     wasmnx::runtime::ldn::DefaultNetwork().PushInbound(g_net_in.data(), size);
+}
+
+// Players of the current room, as packed 0x38 byte records:
+// u64 id, u64 application id, char name[0x21], u8 playing, padding.
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_friends(const uint8_t* records, uint32_t count) {
+    constexpr std::size_t kRecordSize = 0x38;
+    std::vector<wasmnx::runtime::FriendEntry> friends(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* r = records + i * kRecordSize;
+        std::memcpy(&friends[i].id, r, 8);
+        std::memcpy(&friends[i].application_id, r + 8, 8);
+        const char* name = reinterpret_cast<const char*>(r + 0x10);
+        friends[i].name.assign(name, strnlen(name, 0x20));
+        friends[i].playing = r[0x31] != 0;
+    }
+    wasmnx::runtime::DefaultFriendList().Set(std::move(friends));
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_peer_lost(uint32_t ip) {

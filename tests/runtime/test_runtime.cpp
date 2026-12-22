@@ -27,6 +27,7 @@
 #include "runtime/ipc/ipc_message.hpp"
 #include "runtime/kernel/kernel.hpp"
 #include "runtime/ldn/virtual_network.hpp"
+#include "runtime/services/friend_service.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/process_loader.hpp"
 #include "runtime/services/default_avatar_jpeg.hpp"
@@ -5187,6 +5188,73 @@ void TestLdnVirtualNetwork() {
     std::printf("  PASS\n");
 }
 
+// ============================================================================
+// Friend list: players of the current room, over friend:u IPC
+// ============================================================================
+void TestFriendList() {
+    using namespace ldnt;
+    std::printf("[Test 19] Friend list, presence and update notifications...\n");
+    VirtualNetwork net;
+    GuestClient guest(net);
+    Handle sm = ConnectSm(*guest.kernel, guest.ctx);
+    Handle factory = GetService(*guest.kernel, guest.ctx, sm, "friend:u");
+    const std::array<u8, 16> uid{1, 2, 3};
+    auto open = [&](const IpcRequestBuilder& b) {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(factory, b, r));
+        CHECK(r.result.IsSuccess() && r.move_handles.size() == 1);
+        return r.move_handles[0];
+    };
+    const Handle friends = open(IpcRequestBuilder().SetCommand(0));
+    const Handle notifications = open(IpcRequestBuilder().SetCommand(1).Push(uid));
+    auto pop = [&] {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(notifications, IpcRequestBuilder().SetCommand(2), r));
+        u32 type = 0xFFFF;
+        CHECK(r.ReadOut(0, type));
+        return type;
+    };
+    struct Filter {
+        u32 presence = 0;
+        u32 flags = 0;
+        u64 group = 0;
+    };
+    auto list = [&](u32 command, i32 offset, Filter filter, u64 size) {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(friends,
+                           IpcRequestBuilder().SetCommand(command).Push(uid).Push<i32>(offset).Push<u32>(0)
+                               .Push(filter).AddRecvBuffer(guest.scratch, size),
+                           r));
+        CHECK(r.result.IsSuccess());
+        i32 count = -1;
+        CHECK(r.ReadOut(0, count));
+        return count;
+    };
+
+    CHECK(pop() == 0);
+    CHECK(list(20108, 0, {}, 0x220 * 4) == 0);
+    DefaultFriendList().Set({{.id = 7, .application_id = kLcid, .name = "Ann", .playing = true},
+                             {.id = 8, .application_id = 0, .name = "Bo", .playing = false}});
+    CHECK(pop() == 1);
+    CHECK(pop() == 0);
+
+    CHECK(list(20108, 0, {}, 0x220 * 4) == 2);
+    std::array<u8, 0x220> record{};
+    CHECK(guest.mem->ReadBytes(guest.scratch, record.data(), record.size()));
+    u64 id = 0, title = 0;
+    std::memcpy(&id, record.data() + 0x10, 8);
+    std::memcpy(&title, record.data() + 0xE0, 8);
+    CHECK(std::memcmp(record.data(), uid.data(), 16) == 0 && id == 7 && title == kLcid);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(record.data() + 0x18), "Ann") == 0);
+    CHECK(record[0x100] == 2 && record[0x21F] == 1);
+    CHECK(list(20108, 1, {}, 0x220 * 4) == 1);
+    CHECK(list(20108, 5, {}, 0x220 * 4) == 0);
+    CHECK(list(20108, 0, {}, 0x220) == 1);
+    CHECK(list(20108, 0, {.presence = 2}, 0x220 * 4) == 1);
+    CHECK(list(10101, 0, {}, 0x200 * 4) == 2);
+    DefaultFriendList().Set({});
+}
+
 int main() {
     TestGuestMemoryAndAliasing();
     TestHostHelpers();
@@ -5206,6 +5274,7 @@ int main() {
     TestViSharedSurfacesAndSystemBufferSharing();
     TestAddressArbiterAndProcessMemoryAccounting();
     TestLdnVirtualNetwork();
+    TestFriendList();
     std::printf("\nALL RUNTIME TESTS PASSED!\n");
     return 0;
 }

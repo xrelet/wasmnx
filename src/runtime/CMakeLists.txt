@@ -19,6 +19,7 @@ add_library(wasmnx_runtime STATIC
     services/am.cpp
     services/apm_set_time_acc.cpp
     services/audren.cpp
+    services/friend_service.cpp
     services/icon_resize.cpp
     services/lm_nvdrv_misc.cpp
     services/ro.cpp

@@ -1013,6 +1013,7 @@ inline void RegisterPrivilegedOrProfileService(HorizonKernel& kernel,
 }
 
 // Individual service registration functions (implemented across src/runtime/services/*.cpp)
+std::shared_ptr<IService> CreateFriendService(const char* name);
 void RegisterSmService(HorizonKernel& kernel, HorizonServices& services);
 void RegisterFspSrvService(HorizonKernel& kernel, HorizonServices& services);
 void RegisterHidService(HorizonKernel& kernel, HorizonServices& services);

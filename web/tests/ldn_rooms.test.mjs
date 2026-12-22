@@ -52,18 +52,18 @@ function pair() {
     }, () => time);
   chats.a = make('a', 'b');
   chats.b = make('b', 'a');
-  chats.a.setProfile({ name: 'Ann', game: null });
-  chats.b.setProfile({ name: 'Bo', game: 'Kart' });
+  chats.a.setProfile({ name: 'Ann', game: null, titleId: null });
+  chats.b.setProfile({ name: 'Bo', game: 'Kart', titleId: '0100152000022000' });
   chats.a.peerUp({ id: 'b', ip: 2 });
   chats.b.peerUp({ id: 'a', ip: 1 });
-  chats.a.setProfile({ name: 'Ann', game: 'Kart' });
+  chats.a.setProfile({ name: 'Ann', game: 'Kart', titleId: null });
   return { ...chats, advance: (ms) => (time += ms) };
 }
 
 test('players see names, games and messages', () => {
   const { a, b } = pair();
-  assert.deepEqual(a.snapshot().profiles.get('b'), { name: 'Bo', game: 'Kart' });
-  assert.deepEqual(b.snapshot().profiles.get('a'), { name: 'Ann', game: 'Kart' });
+  assert.deepEqual(a.snapshot().profiles.get('b'), { name: 'Bo', game: 'Kart', titleId: '0100152000022000' });
+  assert.deepEqual(b.snapshot().profiles.get('a'), { name: 'Ann', game: 'Kart', titleId: null });
   assert.equal(a.say('  hello\n there '), true);
   assert.equal(a.say('   '), false);
   assert.deepEqual(

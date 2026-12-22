@@ -5,6 +5,7 @@ import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { HidDriver, type HidInputSnapshot, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import type { LdnNetExports } from '../net/ldn_bridge';
+import type { RoomFriend } from '../net/LdnRoomPanel';
 import { featureFlags } from './feature_flags';
 import {
   AotCache,
@@ -632,6 +633,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_thread_host_core?(idx: number): number;
   _wasmnx_emu_set_worker_core_id?(coreId: number): void;
   _wasmnx_emu_net_set_enabled?(enabled: number): void;
+  _wasmnx_emu_set_friends?(records: number, count: number): void;
   _wasmnx_emu_spawn_core_worker?(coreId: number): bigint;
   _wasmnx_emu_is_core_worker_ready?(coreId: number): number;
   _wasmnx_emu_poll_scheduler(expireIfStalled: number): number;
@@ -912,6 +914,8 @@ export class EmulatorHost {
   #prewarmGen = 0;
 
   #slots = new Map<ProcessSlotId, GuestProcessSlot>();
+  #roomFriends: readonly RoomFriend[] = [];
+  #roomFriendsKey = '[]';
   #foregroundSlotId: ProcessSlotId | null = null;
   #partialAppletSlotId: ProcessSlotId | null = null;
   #bcnEncodeSlot: GuestProcessSlot | null = null;
@@ -1209,6 +1213,33 @@ export class EmulatorHost {
 
   getGpuBackend(): GpuBackendKind {
     return this.#gpuBackend;
+  }
+
+  // Players of the current room, listed as online friends by the system's friend service.
+  setRoomFriends(friends: readonly RoomFriend[]): void {
+    const key = JSON.stringify(friends);
+    if (key === this.#roomFriendsKey) return;
+    this.#roomFriendsKey = key;
+    this.#roomFriends = friends;
+    for (const slot of this.#slots.values()) {
+      if (!slot.exited && !slot.stopRequested) this.#pushRoomFriends(slot.emu);
+    }
+  }
+
+  #pushRoomFriends(emu: WasmNxEmulatorModule): void {
+    if (!emu._wasmnx_emu_set_friends) return;
+    const recordSize = 0x38;
+    const records = this.#allocBytes(emu, new Uint8Array(Math.max(1, this.#roomFriends.length) * recordSize));
+    const view = new DataView(emu.wasmMemory.buffer);
+    this.#roomFriends.forEach(({ id, name, titleId }, i) => {
+      const at = records + i * recordSize;
+      view.setBigUint64(at, BigInt(id), true);
+      view.setBigUint64(at + 8, titleId ? BigInt(`0x${titleId}`) : 0n, true);
+      emu.stringToUTF8(name, at + 0x10, 0x21);
+      view.setUint8(at + 0x31, titleId ? 1 : 0);
+    });
+    emu._wasmnx_emu_set_friends(records, this.#roomFriends.length);
+    emu._free(records);
   }
 
   // Frame exports of the running application, for the local wireless room bridge.
@@ -6040,6 +6071,7 @@ export class EmulatorHost {
     }
     this.#pushSettingsToEmulator(emu);
     emu._wasmnx_emu_net_set_enabled?.(featureFlags.isEnabled('localPlay') ? 1 : 0);
+    this.#pushRoomFriends(emu);
 
     const hasFirmwareForLle = Boolean(this.#firmwareZipBytes && this.#prodKeysText);
     if (slotId === 'qlaunch' || slotId === 'game' || slotId === 'applet') {

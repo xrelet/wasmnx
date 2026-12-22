@@ -501,79 +501,6 @@ public:
 };
 
 // ============================================================================
-// friend:u (Friend service stub)
-// ============================================================================
-class FriendSessionService final : public IService {
-public:
-    FriendSessionService() : event_(KEventPair::Create(false)) {}
-    const char* Name() const override { return "IFriendService"; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 0:  // GetCompletionEvent
-                if (event_.writable) event_.writable->Signal();
-                return ctx.PushCopyHandle(event_.readable);
-            case 10100:  // GetFriendListIds -> out i32 count = 0
-            case 10101:  // GetFriendList -> out i32 count = 0
-            case 10400:  // GetBlockedUserListIds -> out i32 count = 0
-            case 20108:  // FW 20.0+ friend query -> i32(0)
-                ctx.resp.Push<i32>(0);
-                return svc_result::kSuccess;
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    KEventPair event_;
-};
-
-class FriendNotificationService final : public IService {
-public:
-    FriendNotificationService() : event_(KEventPair::Create(false)) {}
-    const char* Name() const override { return "INotificationService"; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 0:  // GetEvent -> CopyHandle
-                return ctx.PushCopyHandle(event_.readable);
-            case 1:  // Clear
-                return svc_result::kSuccess;
-            case 2:  // Pop -> 0x10 zero bytes
-                ctx.resp.PushZero(0x10);
-                return svc_result::kSuccess;
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    KEventPair event_;
-};
-
-class FriendFactoryService final : public IService {
-public:
-    explicit FriendFactoryService(const char* name = "friend:u") : name_(name) {}
-    const char* Name() const override { return name_; }
-
-    Result HandleCommand(IpcContext& ctx) override {
-        switch (ctx.req.command_id) {
-            case 0:  // CreateFriendService
-                return ctx.PushInterface(std::make_shared<FriendSessionService>());
-            case 1:  // CreateNotificationService
-                return ctx.PushInterface(std::make_shared<FriendNotificationService>());
-            case 2:  // CreateDaemonSuspendSessionService
-                return ctx.PushInterface(std::make_shared<FriendSessionService>());
-            default:
-                return svc_result::kSuccess;
-        }
-    }
-
-private:
-    const char* name_;
-};
-
-// ============================================================================
 // prepo:u (Play Report stub) & generic permissive stubs
 // ============================================================================
 class GenericStubService final : public IService {
@@ -2266,7 +2193,7 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     kernel.RegisterService("nvdrv",    [&services]() { return std::make_shared<NvDrvService>("nvdrv", services); });
     kernel.RegisterService("aoc:u",    []() { return std::make_shared<AocService>(); });
     kernel.RegisterService("pctl",     []() { return std::make_shared<PctlFactoryService>(); });
-    kernel.RegisterService("friend:u", []() { return std::make_shared<FriendFactoryService>(); });
+    kernel.RegisterService("friend:u", []() { return CreateFriendService("friend:u"); });
     kernel.RegisterService("prepo:u",  []() { return std::make_shared<GenericStubService>("prepo:u"); });
     kernel.RegisterService("nifm:u",   []() { return std::make_shared<NifmStaticService>("nifm:u"); });
     kernel.RegisterService("ssl",      []() { return std::make_shared<SslService>("ssl"); });
@@ -2292,10 +2219,10 @@ void RegisterLmNvdrvMiscServices(HorizonKernel& kernel, HorizonServices& service
     reg_priv("pctl:a",   []() { return std::make_shared<PctlFactoryService>(); });
     reg_priv("pctl:s",   []() { return std::make_shared<PctlFactoryService>(); });
     reg_priv("pctl:r",   []() { return std::make_shared<PctlFactoryService>(); });
-    reg_priv("friend:a", []() { return std::make_shared<FriendFactoryService>("friend:a"); });
-    reg_priv("friend:m", []() { return std::make_shared<FriendFactoryService>("friend:m"); });
-    reg_priv("friend:s", []() { return std::make_shared<FriendFactoryService>("friend:s"); });
-    reg_priv("friend:v", []() { return std::make_shared<FriendFactoryService>("friend:v"); });
+    reg_priv("friend:a", []() { return CreateFriendService("friend:a"); });
+    reg_priv("friend:m", []() { return CreateFriendService("friend:m"); });
+    reg_priv("friend:s", []() { return CreateFriendService("friend:s"); });
+    reg_priv("friend:v", []() { return CreateFriendService("friend:v"); });
     reg_priv("prepo:a",  []() { return std::make_shared<GenericStubService>("prepo:a"); });
     reg_priv("prepo:a2", []() { return std::make_shared<GenericStubService>("prepo:a2"); });
     reg_priv("prepo:m",  []() { return std::make_shared<GenericStubService>("prepo:m"); });

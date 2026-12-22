@@ -8,11 +8,19 @@ import { normalizeRoomCode, randomRoomCode } from './transport.ts';
 import { useLdnServers } from './useLdnServers.ts';
 import './ldn_room_panel.css';
 
+export interface RoomFriend {
+  id: number;
+  name: string;
+  titleId: string | null;
+}
+
 interface LdnRoomPanelProps {
-  host: LdnEmuSource;
+  // Room members also appear as online friends in the system's own friend list.
+  host: LdnEmuSource & { setRoomFriends(friends: readonly RoomFriend[]): void };
   // Shown to the other players in the room.
   playerName: string;
   gameName: string | null;
+  titleId: string | null;
 }
 
 const LDN_STATE_LABELS: Record<number, string> = {
@@ -51,7 +59,7 @@ function inviteLink({ room, kind, server }: LdnSession): string {
 
 const EMPTY_CHAT: RoomChatSnapshot = { profiles: new Map(), messages: [] };
 
-export function LdnRoomPanel({ host, playerName, gameName }: LdnRoomPanelProps) {
+export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPanelProps) {
   const initial = useRef(readInvite());
   const servers = useLdnServers();
   // A link's server is used for that room without adding it to the saved list.
@@ -128,8 +136,19 @@ export function LdnRoomPanel({ host, playerName, gameName }: LdnRoomPanelProps) 
   }, [session]);
 
   useEffect(() => {
-    session?.chat.setProfile({ name: playerName, game: gameName });
-  }, [session, playerName, gameName]);
+    session?.chat.setProfile({ name: playerName, game: gameName, titleId });
+  }, [session, playerName, gameName, titleId]);
+
+  const peers = snap?.peers;
+  useEffect(() => {
+    host.setRoomFriends(
+      (peers ?? []).flatMap(({ id, ip }) => {
+        const profile = chat.profiles.get(id);
+        return ip && profile?.name ? [{ id: ip, name: profile.name, titleId: profile.titleId }] : [];
+      }),
+    );
+  }, [host, peers, chat.profiles]);
+  useEffect(() => () => host.setRoomFriends([]), [host]);
 
   const lastMessage = chat.messages[chat.messages.length - 1]?.id ?? 0;
   useEffect(() => {

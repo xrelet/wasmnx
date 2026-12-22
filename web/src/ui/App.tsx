@@ -346,6 +346,7 @@ export function App() {
                   host={host}
                   playerName={telemetry.settings.resolved.nickname}
                   gameName={telemetry.processes.gameAlive ? telemetry.processes.foregroundName : null}
+                  titleId={telemetry.processes.gameAlive ? telemetry.processes.foregroundTitleId : null}
                 />
               )
             }
