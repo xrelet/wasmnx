@@ -217,6 +217,32 @@ std::string Sample(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot
     }
 }
 
+std::string QueryLod(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot, bool fragment) {
+    if (!fragment || desc.is_multisample) {
+        return "vec4<f32>(0.0f)";
+    }
+    const auto coord = Value(inst.Arg(1));
+    const auto max_lod = format("f32(max(1u, textureNumLevels(tex{})) - 1u)", slot);
+    switch (desc.type) {
+    case Color1D:
+        return format("wasmnx_query_lod_1d({} * f32(textureDimensions(tex{}, 0)), {})",
+                      coord, slot, max_lod);
+    case Color2D:
+    case ColorArray2D:
+        return format("wasmnx_query_lod_2d(({}).xy * vec2<f32>(textureDimensions(tex{}, 0)), {})",
+                      coord, slot, max_lod);
+    case Color3D:
+        return format("wasmnx_query_lod_3d(({}).xyz * vec3<f32>(textureDimensions(tex{}, 0)), {})",
+                      coord, slot, max_lod);
+    case ColorCube:
+    case ColorArrayCube:
+        return format("wasmnx_query_lod_cube(({}).xyz, f32(textureDimensions(tex{}, 0).x), {})",
+                      coord, slot, max_lod);
+    default:
+        return "vec4<f32>(0.0f)";
+    }
+}
+
 } // namespace
 
 void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
@@ -288,6 +314,71 @@ void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
         out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * d.bind_slot + 1,
                            d.slot, d.is_depth ? "sampler_comparison" : "sampler");
     }
+
+    if (program.stage == Shader::Stage::Fragment) {
+        bool need_lod_1d = false;
+        bool need_lod_2d = false;
+        bool need_lod_3d = false;
+        bool need_lod_cube = false;
+        for (const auto* block : program.blocks) {
+            for (const auto& inst : *block) {
+                if (inst.GetOpcode() != ImageQueryLod) continue;
+                const auto flags = inst.Flags<IR::TextureInstInfo>();
+                const auto idx = flags.descriptor_index.Value();
+                if (idx >= info.texture_descriptors.size()) continue;
+                const auto& desc = info.texture_descriptors[idx];
+                if (desc.is_multisample) continue;
+                switch (desc.type) {
+                case Color1D: need_lod_1d = true; break;
+                case Color2D:
+                case ColorArray2D: need_lod_2d = true; break;
+                case Color3D: need_lod_3d = true; break;
+                case ColorCube:
+                case ColorArrayCube: need_lod_cube = true; break;
+                default: break;
+                }
+            }
+        }
+        if (need_lod_1d) {
+            out.wgsl +=
+                "fn wasmnx_query_lod_1d(tc: f32, max_lod: f32) -> vec4<f32> {\n"
+                "  let dx = abs(dpdx(tc));\n"
+                "  let dy = abs(dpdy(tc));\n"
+                "  let lod = log2(max(max(dx, dy), 1e-6f));\n"
+                "  return vec4<f32>(clamp(lod, 0.0f, max_lod), lod, 0.0f, 0.0f);\n"
+                "}\n";
+        }
+        if (need_lod_2d) {
+            out.wgsl +=
+                "fn wasmnx_query_lod_2d(tc: vec2<f32>, max_lod: f32) -> vec4<f32> {\n"
+                "  let dx = dpdx(tc);\n"
+                "  let dy = dpdy(tc);\n"
+                "  let lod = 0.5f * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12f));\n"
+                "  return vec4<f32>(clamp(lod, 0.0f, max_lod), lod, 0.0f, 0.0f);\n"
+                "}\n";
+        }
+        if (need_lod_3d) {
+            out.wgsl +=
+                "fn wasmnx_query_lod_3d(tc: vec3<f32>, max_lod: f32) -> vec4<f32> {\n"
+                "  let dx = dpdx(tc);\n"
+                "  let dy = dpdy(tc);\n"
+                "  let lod = 0.5f * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12f));\n"
+                "  return vec4<f32>(clamp(lod, 0.0f, max_lod), lod, 0.0f, 0.0f);\n"
+                "}\n";
+        }
+        if (need_lod_cube) {
+            out.wgsl +=
+                "fn wasmnx_query_lod_cube(dir: vec3<f32>, face_dim: f32, max_lod: f32) -> vec4<f32> {\n"
+                "  let len = max(length(dir), 1e-6f);\n"
+                "  let n = dir / len;\n"
+                "  let s = face_dim * 0.5f;\n"
+                "  let dx = dpdx(n) * s;\n"
+                "  let dy = dpdy(n) * s;\n"
+                "  let lod = 0.5f * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12f));\n"
+                "  return vec4<f32>(clamp(lod, 0.0f, max_lod), lod, 0.0f, 0.0f);\n"
+                "}\n";
+        }
+    }
 }
 
 std::string EmitTexture(const Shader::IR::Program& program, const Shader::IR::Inst& inst) {
@@ -307,7 +398,7 @@ std::string EmitTexture(const Shader::IR::Program& program, const Shader::IR::In
         case ImageQueryDimensions: return Dimensions(desc, inst, slot);
         case ImageFetch: return Fetch(desc, inst, slot);
         case ImageQueryLod:
-            throw std::invalid_argument("WGSL has no texture LOD query");
+            return QueryLod(desc, inst, slot, program.stage == Shader::Stage::Fragment);
         default: return Sample(desc, inst, slot, program.stage == Shader::Stage::Fragment);
         }
     };

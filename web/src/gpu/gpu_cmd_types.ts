@@ -2,6 +2,7 @@ export const GPU_CMD_STREAM_MAGIC = 0x574e5847; // "WNXG"
 export const GPU_CMD_STREAM_VERSION = 1;
 export const GPU_CMD_STREAM_HEADER_SIZE = 16;
 export const GPU_PRESENT_FLAG_FLIP_Y = 1;
+export const GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK = 1;
 
 export const GpuCmdOp = {
   Nop: 0,
@@ -135,6 +136,48 @@ export const GpuFormat = {
   ASTC12x10Srgb: 92,
   ASTC12x12Srgb: 93,
   RGB10A2Snorm: 94,
+  RGB9E5Ufloat: 95,
+  BGR565Unorm: 96,
+  BGR5A1Unorm: 97,
+  A1BGR5Unorm: 98,
+  RGB8Unorm: 99,
+  RGB8Snorm: 100,
+  RGB8Uint: 101,
+  RGB8Sint: 102,
+  RGB16Float: 103,
+  RGB16Unorm: 104,
+  RGB16Snorm: 105,
+  RGB16Uint: 106,
+  RGB16Sint: 107,
+  R8Uscaled: 108,
+  R8Sscaled: 109,
+  RG8Uscaled: 110,
+  RG8Sscaled: 111,
+  RGB8Uscaled: 112,
+  RGB8Sscaled: 113,
+  RGBA8Uscaled: 114,
+  RGBA8Sscaled: 115,
+  R16Uscaled: 116,
+  R16Sscaled: 117,
+  RG16Uscaled: 118,
+  RG16Sscaled: 119,
+  RGB16Uscaled: 120,
+  RGB16Sscaled: 121,
+  RGBA16Uscaled: 122,
+  RGBA16Sscaled: 123,
+  R32Uscaled: 124,
+  R32Sscaled: 125,
+  RG32Uscaled: 126,
+  RG32Sscaled: 127,
+  RGB32Uscaled: 128,
+  RGB32Sscaled: 129,
+  RGBA32Uscaled: 130,
+  RGBA32Sscaled: 131,
+  RGB10A2Uint: 132,
+  RGB10A2Sint: 133,
+  RGB10A2Uscaled: 134,
+  RGB10A2Sscaled: 135,
+  ABGR4Unorm: 136,
 } as const;
 export type GpuFormat = (typeof GpuFormat)[keyof typeof GpuFormat];
 
@@ -352,7 +395,7 @@ export interface GpuFormatInfo {
   isDepth: boolean;
   isStencil: boolean;
   requiresFeature?: 'texture-compression-bc' | 'texture-compression-astc';
-  softwareConvert?: 'rgb565' | 'rgba4' | 'rgb5a1';
+  softwareConvert?: 'rgb565' | 'bgr565' | 'rgba4' | 'abgr4' | 'rgb5a1' | 'bgr5a1' | 'a1bgr5';
   astc?: { readonly blockWidth: number; readonly blockHeight: number; readonly srgb: boolean };
 }
 
@@ -382,8 +425,13 @@ const FORMAT_TABLE: Readonly<Record<number, GpuFormatInfo>> = {
   [GpuFormat.BGRA8Unorm]: { webgpuFormat: 'bgra8unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.BGRA8UnormSrgb]: { webgpuFormat: 'bgra8unorm-srgb', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB10A2Unorm]: { webgpuFormat: 'rgb10a2unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB10A2Uint]: { webgpuFormat: 'rgb10a2uint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB10A2Sint]: { webgpuFormat: 'rgb10a2uint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB10A2Snorm]: { webgpuFormat: 'rgb10a2unorm', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB10A2Uscaled]: { webgpuFormat: 'rgb10a2uint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB10A2Sscaled]: { webgpuFormat: 'rgb10a2uint', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RG11B10Float]: { webgpuFormat: 'rg11b10ufloat', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB9E5Ufloat]: { webgpuFormat: 'rgb9e5ufloat', bytesPerBlock: 4, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RG32Float]: { webgpuFormat: 'rg32float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGBA16Float]: { webgpuFormat: 'rgba16float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGBA16Unorm]: { webgpuFormat: 'rgba16float', bytesPerBlock: 8, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
@@ -436,8 +484,21 @@ const FORMAT_TABLE: Readonly<Record<number, GpuFormatInfo>> = {
   [GpuFormat.ASTC12x12Unorm]: { webgpuFormat: 'astc-12x12-unorm', bytesPerBlock: 16, blockWidth: 12, blockHeight: 12, isDepth: false, isStencil: false, requiresFeature: 'texture-compression-astc', astc: { blockWidth: 12, blockHeight: 12, srgb: false } },
   [GpuFormat.ASTC12x12Srgb]: { webgpuFormat: 'astc-12x12-unorm-srgb', bytesPerBlock: 16, blockWidth: 12, blockHeight: 12, isDepth: false, isStencil: false, requiresFeature: 'texture-compression-astc', astc: { blockWidth: 12, blockHeight: 12, srgb: true } },
   [GpuFormat.RGB565Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgb565' },
+  [GpuFormat.BGR565Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'bgr565' },
   [GpuFormat.RGBA4Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgba4' },
+  [GpuFormat.ABGR4Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'abgr4' },
   [GpuFormat.RGB5A1Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'rgb5a1' },
+  [GpuFormat.BGR5A1Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'bgr5a1' },
+  [GpuFormat.A1BGR5Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 2, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false, softwareConvert: 'a1bgr5' },
+  [GpuFormat.RGB8Unorm]: { webgpuFormat: 'rgba8unorm', bytesPerBlock: 3, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB8Snorm]: { webgpuFormat: 'rgba8snorm', bytesPerBlock: 3, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB8Uint]: { webgpuFormat: 'rgba8uint', bytesPerBlock: 3, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB8Sint]: { webgpuFormat: 'rgba8sint', bytesPerBlock: 3, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB16Float]: { webgpuFormat: 'rgba16float', bytesPerBlock: 6, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB16Unorm]: { webgpuFormat: 'rgba16float', bytesPerBlock: 6, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB16Snorm]: { webgpuFormat: 'rgba16float', bytesPerBlock: 6, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB16Uint]: { webgpuFormat: 'rgba16uint', bytesPerBlock: 6, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
+  [GpuFormat.RGB16Sint]: { webgpuFormat: 'rgba16sint', bytesPerBlock: 6, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB32Float]: { webgpuFormat: 'rgba32float', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB32Uint]: { webgpuFormat: 'rgba32uint', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
   [GpuFormat.RGB32Sint]: { webgpuFormat: 'rgba32sint', bytesPerBlock: 12, blockWidth: 1, blockHeight: 1, isDepth: false, isStencil: false },
@@ -478,20 +539,32 @@ export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
       return 'snorm8x2';
     case GpuFormat.R8Uint:
     case GpuFormat.RG8Uint:
+    case GpuFormat.R8Uscaled:
+    case GpuFormat.RG8Uscaled:
       return 'uint8x2';
     case GpuFormat.R8Sint:
     case GpuFormat.RG8Sint:
+    case GpuFormat.R8Sscaled:
+    case GpuFormat.RG8Sscaled:
       return 'sint8x2';
+    case GpuFormat.RGB8Unorm:
     case GpuFormat.RGBA8Unorm:
     case GpuFormat.RGBA8UnormSrgb:
     case GpuFormat.BGRA8Unorm:
     case GpuFormat.BGRA8UnormSrgb:
       return 'unorm8x4';
+    case GpuFormat.RGB8Snorm:
     case GpuFormat.RGBA8Snorm:
       return 'snorm8x4';
+    case GpuFormat.RGB8Uint:
     case GpuFormat.RGBA8Uint:
+    case GpuFormat.RGB8Uscaled:
+    case GpuFormat.RGBA8Uscaled:
       return 'uint8x4';
+    case GpuFormat.RGB8Sint:
     case GpuFormat.RGBA8Sint:
+    case GpuFormat.RGB8Sscaled:
+    case GpuFormat.RGBA8Sscaled:
       return 'sint8x4';
     case GpuFormat.R16Unorm:
     case GpuFormat.RG16Unorm:
@@ -501,54 +574,246 @@ export function gpuFormatToVertexFormat(format: GpuFormat): GPUVertexFormat {
       return 'snorm16x2';
     case GpuFormat.R16Uint:
     case GpuFormat.RG16Uint:
+    case GpuFormat.R16Uscaled:
+    case GpuFormat.RG16Uscaled:
       return 'uint16x2';
     case GpuFormat.R16Sint:
     case GpuFormat.RG16Sint:
+    case GpuFormat.R16Sscaled:
+    case GpuFormat.RG16Sscaled:
       return 'sint16x2';
     case GpuFormat.R16Float:
     case GpuFormat.RG16Float:
       return 'float16x2';
+    case GpuFormat.RGB16Unorm:
     case GpuFormat.RGBA16Unorm:
       return 'unorm16x4';
+    case GpuFormat.RGB16Snorm:
     case GpuFormat.RGBA16Snorm:
       return 'snorm16x4';
+    case GpuFormat.RGB16Uint:
     case GpuFormat.RGBA16Uint:
+    case GpuFormat.RGB16Uscaled:
+    case GpuFormat.RGBA16Uscaled:
       return 'uint16x4';
+    case GpuFormat.RGB16Sint:
     case GpuFormat.RGBA16Sint:
+    case GpuFormat.RGB16Sscaled:
+    case GpuFormat.RGBA16Sscaled:
       return 'sint16x4';
+    case GpuFormat.RGB16Float:
     case GpuFormat.RGBA16Float:
       return 'float16x4';
     case GpuFormat.RGB10A2Unorm:
       return 'unorm10-10-10-2';
     case GpuFormat.RGB10A2Snorm:
+    case GpuFormat.RGB10A2Uint:
+    case GpuFormat.RGB10A2Sint:
+    case GpuFormat.RGB10A2Uscaled:
+    case GpuFormat.RGB10A2Sscaled:
       return 'uint32';
     case GpuFormat.R32Float:
       return 'float32';
     case GpuFormat.R32Uint:
+    case GpuFormat.R32Uscaled:
       return 'uint32';
     case GpuFormat.R32Sint:
+    case GpuFormat.R32Sscaled:
       return 'sint32';
     case GpuFormat.RG32Float:
       return 'float32x2';
     case GpuFormat.RG32Uint:
+    case GpuFormat.RG32Uscaled:
       return 'uint32x2';
     case GpuFormat.RG32Sint:
+    case GpuFormat.RG32Sscaled:
       return 'sint32x2';
     case GpuFormat.RGB32Float:
       return 'float32x3';
     case GpuFormat.RGB32Uint:
+    case GpuFormat.RGB32Uscaled:
       return 'uint32x3';
     case GpuFormat.RGB32Sint:
+    case GpuFormat.RGB32Sscaled:
       return 'sint32x3';
     case GpuFormat.RGBA32Float:
       return 'float32x4';
     case GpuFormat.RGBA32Uint:
+    case GpuFormat.RGBA32Uscaled:
       return 'uint32x4';
     case GpuFormat.RGBA32Sint:
+    case GpuFormat.RGBA32Sscaled:
       return 'sint32x4';
     case GpuFormat.Unknown:
     default:
       return 'float32x3';
+  }
+}
+
+export function gpuFormatRawVertexBytes(format: GpuFormat): number {
+  switch (format) {
+    case GpuFormat.R8Unorm:
+    case GpuFormat.R8Snorm:
+    case GpuFormat.R8Uint:
+    case GpuFormat.R8Sint:
+    case GpuFormat.R8Uscaled:
+    case GpuFormat.R8Sscaled:
+      return 1;
+    case GpuFormat.RG8Unorm:
+    case GpuFormat.RG8Snorm:
+    case GpuFormat.RG8Uint:
+    case GpuFormat.RG8Sint:
+    case GpuFormat.RG8Uscaled:
+    case GpuFormat.RG8Sscaled:
+    case GpuFormat.R16Float:
+    case GpuFormat.R16Unorm:
+    case GpuFormat.R16Snorm:
+    case GpuFormat.R16Uint:
+    case GpuFormat.R16Sint:
+    case GpuFormat.R16Uscaled:
+    case GpuFormat.R16Sscaled:
+      return 2;
+    case GpuFormat.RGB8Unorm:
+    case GpuFormat.RGB8Snorm:
+    case GpuFormat.RGB8Uint:
+    case GpuFormat.RGB8Sint:
+    case GpuFormat.RGB8Uscaled:
+    case GpuFormat.RGB8Sscaled:
+      return 3;
+    case GpuFormat.RGB16Float:
+    case GpuFormat.RGB16Unorm:
+    case GpuFormat.RGB16Snorm:
+    case GpuFormat.RGB16Uint:
+    case GpuFormat.RGB16Sint:
+    case GpuFormat.RGB16Uscaled:
+    case GpuFormat.RGB16Sscaled:
+      return 6;
+    case GpuFormat.RG32Float:
+    case GpuFormat.RG32Uint:
+    case GpuFormat.RG32Sint:
+    case GpuFormat.RG32Uscaled:
+    case GpuFormat.RG32Sscaled:
+    case GpuFormat.RGBA16Float:
+    case GpuFormat.RGBA16Unorm:
+    case GpuFormat.RGBA16Snorm:
+    case GpuFormat.RGBA16Uint:
+    case GpuFormat.RGBA16Sint:
+    case GpuFormat.RGBA16Uscaled:
+    case GpuFormat.RGBA16Sscaled:
+      return 8;
+    case GpuFormat.RGB32Float:
+    case GpuFormat.RGB32Uint:
+    case GpuFormat.RGB32Sint:
+    case GpuFormat.RGB32Uscaled:
+    case GpuFormat.RGB32Sscaled:
+      return 12;
+    case GpuFormat.RGBA32Float:
+    case GpuFormat.RGBA32Uint:
+    case GpuFormat.RGBA32Sint:
+    case GpuFormat.RGBA32Uscaled:
+    case GpuFormat.RGBA32Sscaled:
+      return 16;
+    default:
+      return 4;
+  }
+}
+
+export function gpuFormatVertexComponents(format: GpuFormat): 1 | 2 | 3 | 4 {
+  switch (format) {
+    case GpuFormat.R8Unorm:
+    case GpuFormat.R8Snorm:
+    case GpuFormat.R8Uint:
+    case GpuFormat.R8Sint:
+    case GpuFormat.R8Uscaled:
+    case GpuFormat.R8Sscaled:
+    case GpuFormat.R16Float:
+    case GpuFormat.R16Unorm:
+    case GpuFormat.R16Snorm:
+    case GpuFormat.R16Uint:
+    case GpuFormat.R16Sint:
+    case GpuFormat.R16Uscaled:
+    case GpuFormat.R16Sscaled:
+    case GpuFormat.R32Float:
+    case GpuFormat.R32Uint:
+    case GpuFormat.R32Sint:
+    case GpuFormat.R32Uscaled:
+    case GpuFormat.R32Sscaled:
+      return 1;
+    case GpuFormat.RG8Unorm:
+    case GpuFormat.RG8Snorm:
+    case GpuFormat.RG8Uint:
+    case GpuFormat.RG8Sint:
+    case GpuFormat.RG8Uscaled:
+    case GpuFormat.RG8Sscaled:
+    case GpuFormat.RG16Float:
+    case GpuFormat.RG16Unorm:
+    case GpuFormat.RG16Snorm:
+    case GpuFormat.RG16Uint:
+    case GpuFormat.RG16Sint:
+    case GpuFormat.RG16Uscaled:
+    case GpuFormat.RG16Sscaled:
+    case GpuFormat.RG32Float:
+    case GpuFormat.RG32Uint:
+    case GpuFormat.RG32Sint:
+    case GpuFormat.RG32Uscaled:
+    case GpuFormat.RG32Sscaled:
+      return 2;
+    case GpuFormat.RGB8Unorm:
+    case GpuFormat.RGB8Snorm:
+    case GpuFormat.RGB8Uint:
+    case GpuFormat.RGB8Sint:
+    case GpuFormat.RGB8Uscaled:
+    case GpuFormat.RGB8Sscaled:
+    case GpuFormat.RGB16Float:
+    case GpuFormat.RGB16Unorm:
+    case GpuFormat.RGB16Snorm:
+    case GpuFormat.RGB16Uint:
+    case GpuFormat.RGB16Sint:
+    case GpuFormat.RGB16Uscaled:
+    case GpuFormat.RGB16Sscaled:
+    case GpuFormat.RGB32Float:
+    case GpuFormat.RGB32Uint:
+    case GpuFormat.RGB32Sint:
+    case GpuFormat.RGB32Uscaled:
+    case GpuFormat.RGB32Sscaled:
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+export function isGpuFormatScaledToFloat(format: GpuFormat): 'uscaled' | 'sscaled' | null {
+  switch (format) {
+    case GpuFormat.R8Uscaled:
+    case GpuFormat.RG8Uscaled:
+    case GpuFormat.RGB8Uscaled:
+    case GpuFormat.RGBA8Uscaled:
+    case GpuFormat.R16Uscaled:
+    case GpuFormat.RG16Uscaled:
+    case GpuFormat.RGB16Uscaled:
+    case GpuFormat.RGBA16Uscaled:
+    case GpuFormat.R32Uscaled:
+    case GpuFormat.RG32Uscaled:
+    case GpuFormat.RGB32Uscaled:
+    case GpuFormat.RGBA32Uscaled:
+    case GpuFormat.RGB10A2Uscaled:
+      return 'uscaled';
+    case GpuFormat.R8Sscaled:
+    case GpuFormat.RG8Sscaled:
+    case GpuFormat.RGB8Sscaled:
+    case GpuFormat.RGBA8Sscaled:
+    case GpuFormat.R16Sscaled:
+    case GpuFormat.RG16Sscaled:
+    case GpuFormat.RGB16Sscaled:
+    case GpuFormat.RGBA16Sscaled:
+    case GpuFormat.R32Sscaled:
+    case GpuFormat.RG32Sscaled:
+    case GpuFormat.RGB32Sscaled:
+    case GpuFormat.RGBA32Sscaled:
+    case GpuFormat.RGB10A2Sscaled:
+      return 'sscaled';
+    default:
+      return null;
   }
 }
 
@@ -965,8 +1230,13 @@ export class GpuCmdStreamBuilder {
     blendDstA?: number;
     blendOpA?: number;
     colorWriteMask?: number;
+    flags?: number;
   }): this {
-    const base = this.#beginPacket(GpuCmdOp.SetPipelineState, GPU_CMD_SIZES.SetPipelineState);
+    const base = this.#beginPacket(
+      GpuCmdOp.SetPipelineState,
+      GPU_CMD_SIZES.SetPipelineState,
+      params.flags ?? 0,
+    );
     const o = GPU_CMD_OFFSETS.SetPipelineState;
     this.#view.setUint32(base + o.vsId, params.vsId, true);
     this.#view.setUint32(base + o.fsId, params.fsId, true);

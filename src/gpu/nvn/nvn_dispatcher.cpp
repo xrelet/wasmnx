@@ -483,7 +483,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferUpdateUniformBuffer", CommandBufferUpdateUniformBuffer);
     NVN_FN("nvnCommandBufferBarrier", CommandBufferBarrier);
     NVN_FN("nvnCommandBufferCallCommands", CommandBufferCallCommands);
-    NVN_FN("nvnCommandBufferCopyCommands", CommandBufferCallCommands);
+    NVN_FN("nvnCommandBufferCopyCommands", CommandBufferCopyCommands);
     NVN_FN("nvnCommandBufferFenceSync", CommandBufferFenceSync);
     NVN_FN("nvnCommandBufferWaitSync", CommandBufferWaitSync);
     NVN_FN("nvnCommandBufferPushDebugGroup", CommandBufferPushDebugGroup);
@@ -503,6 +503,8 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnCommandBufferSetStencilValueMask");
     NVN_NOOP("nvnCommandBufferSetStencilMask");
     NVN_NOOP("nvnCommandBufferSetPrimitiveRestart");
+    NVN_FN("nvnCommandBufferSetRasterizerDiscard", CommandBufferSetRasterizerDiscard);
+    NVN_FN("nvnCommandBufferSetRenderEnable", CommandBufferSetRenderEnable);
     NVN_FN("nvnCommandBufferSetCopyRowStride", CommandBufferSetCopyRowStride);
     NVN_FN("nvnCommandBufferSetCopyImageStride", CommandBufferSetCopyImageStride);
     NVN_FN("nvnCommandBufferGetCopyRowStride", CommandBufferGetCopyRowStride);

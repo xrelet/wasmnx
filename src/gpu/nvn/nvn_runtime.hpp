@@ -52,6 +52,8 @@ enum class RecordedOp : u16 {
     SetViewportSwizzles,
     SetScissor,
     SetDepthRange,
+    SetRasterizerDiscard,
+    SetRenderEnable,
     ClearColor,
     ClearDepthStencil,
     DrawArrays,
@@ -91,6 +93,9 @@ struct NvnCommandList {
     u64 cmd_end = 0;
     u64 ctrl_start = 0;
     u64 ctrl_end = 0;
+    u64 record_seq = 0;
+    u64 created_submit_seq = 0;
+    u64 last_exec_submit_seq = 0;
     u64 last_used_seq = 0;
     u64 approx_bytes = 0;
     std::multimap<u64, u64>::iterator cmd_idx_it{};
@@ -217,9 +222,13 @@ struct NvnTextureInfo {
     u8 swizzle[4] = {2, 3, 4, 5};
     bool host_video_owned = false;
     bool gpu_rendered = false;
+    u64 render_gen = 0;
+    u64 synced_render_gen = 0;
     u32 base_tex_id = 0;
     u32 view_min_layer = 0;
     u32 registered_count = 0;
+    u32 pool_slot_refcount = 0;
+    bool finalized_by_guest = false;
 };
 
 struct NvnSamplerInfo {
@@ -304,7 +313,7 @@ struct NvnQueueState {
     u32 blend_src_a = 1;
     u32 blend_dst_a = 0;
     u32 blend_op_a = 0;
-    u32 color_write_mask = 0xFu;
+    u32 color_write_mask = 0xFFFFFFFFu;
 
     std::vector<GpuVertexAttrib> vertex_attribs;
     std::vector<GpuVertexStream> vertex_streams;
@@ -325,6 +334,8 @@ struct NvnQueueState {
     bool vertex_format_dirty = true;
     bool viewport_dirty = true;
     bool scissor_dirty = true;
+    bool rasterizer_discard = false;
+    bool render_enable = true;
     u32 last_topology = static_cast<u32>(GpuTopology::TriangleList);
 };
 
@@ -661,6 +672,8 @@ public:
     void CommandBufferSetScissors(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr rects);
     void CommandBufferSetDepthRange(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 near_v, f32 far_v);
     void CommandBufferSetDepthRanges(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr ranges);
+    void CommandBufferSetRasterizerDiscard(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 discard);
+    void CommandBufferSetRenderEnable(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable);
     void CommandBufferClearColor(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 index, VAddr color, i32 mask);
     void CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask);
     void CommandBufferDrawArrays(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 first, i32 count, i32 base_inst, i32 inst_count);
@@ -678,6 +691,7 @@ public:
     void CommandBufferUpdateUniformBuffer(const GuestMemCallbacks& mem, VAddr cmd_buf, u64 buffer, u64 buf_size, u64 update_off, u64 update_size, VAddr data);
     void CommandBufferBarrier(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 barrier);
     void CommandBufferCallCommands(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_commands, VAddr handles);
+    void CommandBufferCopyCommands(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 num_commands, VAddr handles);
     void CommandBufferFenceSync(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr sync, i32 cond, i32 flags);
     void CommandBufferWaitSync(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr sync);
     void CommandBufferPushDebugGroup(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr label);
@@ -769,6 +783,9 @@ private:
                              std::span<const u8> cb1_bytes = {},
                              std::optional<bool> flip_y_override = std::nullopt);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
+    void CopyCommandListCommands(std::vector<RecordedCommand>& dst, const NvnCommandList& src, u32 depth);
+    u32 ResolveBoundTextureId(u32 tex_id);
+    void MarkTextureGpuRendered(NvnTextureInfo& tex);
     void EmitCreateTextureForInfo(const NvnTextureInfo& info);
     void EnsureHostTextureCreated(NvnTextureInfo& tex);
     void EnsureHostTextureCreatedById(u32 tex_id);
@@ -776,6 +793,8 @@ private:
                                 u32 levels, u32 layers, i32 nvn_format, i32 nvn_target,
                                 bool is_pitch, const u8 swizzle[4]) const;
     void DestroyTextureById(u32 tex_id);
+    bool HasLivePoolSlotRefs(u32 tex_id) const;
+    void ReleaseTexturePoolSlotRef(u32 tex_id);
     u32 EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);
     void MarkPoolDirty(NvnPoolInfo& pool);
@@ -805,6 +824,7 @@ public:
 
 private:
     void EraseRecordedList(u64 handle);
+    bool IsRecordedListReclaimable(const NvnCommandList& list) const;
     void ReclaimRecordedListsForCommandRange(u32 pool_id, u64 start, u64 end);
     void ReclaimRecordedListsForControlRange(u64 start, u64 end);
     void ReclaimRecordedListsForPool(u32 pool_id);
@@ -813,6 +833,7 @@ private:
 
     static constexpr std::size_t kMaxRecordedLists = 65536;
     static constexpr u64 kMaxRecordedListBytes = 256ULL * 1024 * 1024;
+    u64 recorded_list_record_seq_ = 0;
     u64 recorded_list_lru_seq_ = 1;
     u64 recorded_lists_bytes_ = 0;
 
@@ -866,6 +887,7 @@ private:
     std::unordered_map<u32, NvnPoolInfo> pools_;
     std::unordered_map<u32, NvnTextureInfo> textures_;
     std::unordered_map<u64, u32> tex_view_aliases_;
+    std::unordered_map<u32, u32> tex_gpu_redirects_;
     std::unordered_map<u32, NvnSamplerInfo> samplers_;
     std::unordered_map<u32, NvnDescriptorPool> tex_pools_;
     std::unordered_map<u32, NvnDescriptorPool> samp_pools_;

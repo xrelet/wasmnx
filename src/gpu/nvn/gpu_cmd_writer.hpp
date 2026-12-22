@@ -261,8 +261,8 @@ public:
         WriteFixed(GpuCmdOp::SetScissor, pkt);
     }
 
-    void EmitSetPipelineState(const GpuCmdSetPipelineState& in_pkt) {
-        WriteFixed(GpuCmdOp::SetPipelineState, in_pkt);
+    void EmitSetPipelineState(const GpuCmdSetPipelineState& in_pkt, u16 flags = 0) {
+        WriteFixed(GpuCmdOp::SetPipelineState, in_pkt, flags);
     }
 
     void EmitSetVertexFormat(

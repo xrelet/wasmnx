@@ -14,6 +14,7 @@ namespace wasmnx::gpu {
 inline constexpr u32 kGpuCmdStreamMagic   = 0x574E5847u;  // "WNXG"
 inline constexpr u32 kGpuCmdStreamVersion = 1;
 inline constexpr u16 kGpuPresentFlagFlipY = 1u << 0;
+inline constexpr u16 kGpuPipelineFlagPerRtWriteMask = 1u << 0;
 
 enum class GpuCmdOp : u16 {
     Nop                  = 0,
@@ -152,6 +153,48 @@ enum class GpuFormat : u32 {
     ASTC12x10Srgb   = 92,
     ASTC12x12Srgb   = 93,
     RGB10A2Snorm    = 94,
+    RGB9E5Ufloat    = 95,
+    BGR565Unorm     = 96,
+    BGR5A1Unorm     = 97,
+    A1BGR5Unorm     = 98,
+    RGB8Unorm       = 99,
+    RGB8Snorm       = 100,
+    RGB8Uint        = 101,
+    RGB8Sint        = 102,
+    RGB16Float      = 103,
+    RGB16Unorm      = 104,
+    RGB16Snorm      = 105,
+    RGB16Uint       = 106,
+    RGB16Sint       = 107,
+    R8Uscaled       = 108,
+    R8Sscaled       = 109,
+    RG8Uscaled      = 110,
+    RG8Sscaled      = 111,
+    RGB8Uscaled     = 112,
+    RGB8Sscaled     = 113,
+    RGBA8Uscaled    = 114,
+    RGBA8Sscaled    = 115,
+    R16Uscaled      = 116,
+    R16Sscaled      = 117,
+    RG16Uscaled     = 118,
+    RG16Sscaled     = 119,
+    RGB16Uscaled    = 120,
+    RGB16Sscaled    = 121,
+    RGBA16Uscaled   = 122,
+    RGBA16Sscaled   = 123,
+    R32Uscaled      = 124,
+    R32Sscaled      = 125,
+    RG32Uscaled     = 126,
+    RG32Sscaled     = 127,
+    RGB32Uscaled    = 128,
+    RGB32Sscaled    = 129,
+    RGBA32Uscaled   = 130,
+    RGBA32Sscaled   = 131,
+    RGB10A2Uint     = 132,
+    RGB10A2Sint     = 133,
+    RGB10A2Uscaled  = 134,
+    RGB10A2Sscaled  = 135,
+    ABGR4Unorm      = 136,
 };
 
 enum class GpuTopology : u32 {

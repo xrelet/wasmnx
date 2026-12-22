@@ -1,6 +1,7 @@
 import {
   GPU_CMD_OFFSETS,
   GPU_CMD_SIZES,
+  GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
   GPU_PRESENT_FLAG_FLIP_Y,
   GpuCmdOp,
   GpuCmdStreamBuilder,
@@ -11,8 +12,11 @@ import {
   GpuTextureTarget,
   GpuTopology,
   getGpuFormatInfo,
+  gpuFormatRawVertexBytes,
   gpuFormatToVertexFormat,
+  gpuFormatVertexComponents,
   gpuTopologyToWebGpu,
+  isGpuFormatScaledToFloat,
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
 import {
@@ -510,7 +514,42 @@ function replaceWgslTypeScalar(wgslType: string, target: WgslScalarKind): string
 export interface VertexFormatPatch {
   location: number;
   targetScalar: WgslScalarKind;
-  unpack?: 'snorm10x3a2';
+  mode?: 'bitcast' | 'float';
+  unpack?: 'snorm10x3a2' | 'uint10x3a2' | 'sint10x3a2' | 'uscaled10x3a2' | 'sscaled10x3a2';
+  componentCount?: number;
+}
+
+function wgslTypeComponentCount(wgslType: string): 1 | 2 | 3 | 4 {
+  const n = wgslType.replace(/\s+/g, '');
+  if (n.startsWith('vec4')) return 4;
+  if (n.startsWith('vec3')) return 3;
+  if (n.startsWith('vec2')) return 2;
+  return 1;
+}
+
+function wgslFloatVecType(comps: 1 | 2 | 3 | 4): string {
+  return comps === 1 ? 'f32' : `vec${comps}<f32>`;
+}
+
+function wgslMaskVecLanes(
+  expr: string,
+  scalar: WgslScalarKind,
+  origComps: 1 | 2 | 3 | 4,
+  rawComps: number | undefined,
+): string {
+  if (rawComps !== 1 && rawComps !== 3) {
+    return expr;
+  }
+  const zero = scalar === 'f32' ? '0.0f' : scalar === 'u32' ? '0u' : '0i';
+  const one = scalar === 'f32' ? '1.0f' : scalar === 'u32' ? '1u' : '1i';
+  if (rawComps === 1) {
+    if (origComps === 4) return `vec4<${scalar}>(${expr}.x, ${zero}, ${zero}, ${one})`;
+    if (origComps === 3) return `vec3<${scalar}>(${expr}.x, ${zero}, ${zero})`;
+    if (origComps === 2) return `vec2<${scalar}>(${expr}.x, ${zero})`;
+    return expr;
+  }
+  if (origComps === 4) return `vec4<${scalar}>(${expr}.xyz, ${one})`;
+  return expr;
 }
 
 export function patchVertexShaderForVertexFormats(
@@ -563,33 +602,99 @@ export function patchVertexShaderForVertexFormats(
     const attrsPrefix = declMatch[1]!;
     const paramName = declMatch[2]!;
     const origType = declMatch[3]!.trim();
+    const origScalar = wgslTypeScalarKind(origType);
+    const origComps = wgslTypeComponentCount(origType);
     const syntheticName = `wasmnx_vi_${loc}`;
-    if (patch.unpack === 'snorm10x3a2') {
-      const normType = origType.replace(/\s+/g, '');
-      let swiz = '';
-      if (normType === 'vec3<f32>' || normType === 'vec3f') swiz = '.xyz';
-      else if (normType === 'vec2<f32>' || normType === 'vec2f') swiz = '.xy';
-      else if (normType === 'f32') swiz = '.x';
-      else if (normType !== 'vec4<f32>' && normType !== 'vec4f') return rawParam;
+    const swiz = origComps === 4 ? '' : origComps === 3 ? '.xyz' : origComps === 2 ? '.xy' : '.x';
+
+    if (patch.unpack) {
       changed = true;
-      preamble.push(
-        `  let wasmnx_vi_s_${loc}: i32 = bitcast<i32>(${syntheticName});`,
-        `  let wasmnx_vi_u_${loc}: vec4<f32> = vec4<f32>(`,
-        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 0u, 10u)) / 511.0f, -1.0f, 1.0f),`,
-        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 10u, 10u)) / 511.0f, -1.0f, 1.0f),`,
-        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 20u, 10u)) / 511.0f, -1.0f, 1.0f),`,
-        `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 30u, 2u)), -1.0f, 1.0f),`,
-        `  );`,
-        `  let ${paramName}: ${origType} = wasmnx_vi_u_${loc}${swiz};`,
-      );
+      const uvar = `wasmnx_vi_u_${loc}`;
+      let unpackedScalar: WgslScalarKind = 'f32';
+      if (patch.unpack === 'snorm10x3a2') {
+        preamble.push(
+          `  let wasmnx_vi_s_${loc}: i32 = bitcast<i32>(${syntheticName});`,
+          `  let ${uvar}: vec4<f32> = vec4<f32>(`,
+          `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 0u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+          `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 10u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+          `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 20u, 10u)) / 511.0f, -1.0f, 1.0f),`,
+          `    clamp(f32(extractBits(wasmnx_vi_s_${loc}, 30u, 2u)), -1.0f, 1.0f),`,
+          `  );`,
+        );
+      } else if (patch.unpack === 'uscaled10x3a2') {
+        preamble.push(
+          `  let ${uvar}: vec4<f32> = vec4<f32>(`,
+          `    f32(extractBits(${syntheticName}, 0u, 10u)),`,
+          `    f32(extractBits(${syntheticName}, 10u, 10u)),`,
+          `    f32(extractBits(${syntheticName}, 20u, 10u)),`,
+          `    f32(extractBits(${syntheticName}, 30u, 2u)),`,
+          `  );`,
+        );
+      } else if (patch.unpack === 'sscaled10x3a2') {
+        preamble.push(
+          `  let wasmnx_vi_s_${loc}: i32 = bitcast<i32>(${syntheticName});`,
+          `  let ${uvar}: vec4<f32> = vec4<f32>(`,
+          `    f32(extractBits(wasmnx_vi_s_${loc}, 0u, 10u)),`,
+          `    f32(extractBits(wasmnx_vi_s_${loc}, 10u, 10u)),`,
+          `    f32(extractBits(wasmnx_vi_s_${loc}, 20u, 10u)),`,
+          `    f32(extractBits(wasmnx_vi_s_${loc}, 30u, 2u)),`,
+          `  );`,
+        );
+      } else if (patch.unpack === 'uint10x3a2') {
+        unpackedScalar = 'u32';
+        preamble.push(
+          `  let ${uvar}: vec4<u32> = vec4<u32>(`,
+          `    extractBits(${syntheticName}, 0u, 10u),`,
+          `    extractBits(${syntheticName}, 10u, 10u),`,
+          `    extractBits(${syntheticName}, 20u, 10u),`,
+          `    extractBits(${syntheticName}, 30u, 2u),`,
+          `  );`,
+        );
+      } else {
+        unpackedScalar = 'i32';
+        preamble.push(
+          `  let wasmnx_vi_s_${loc}: i32 = bitcast<i32>(${syntheticName});`,
+          `  let ${uvar}: vec4<i32> = vec4<i32>(`,
+          `    extractBits(wasmnx_vi_s_${loc}, 0u, 10u),`,
+          `    extractBits(wasmnx_vi_s_${loc}, 10u, 10u),`,
+          `    extractBits(wasmnx_vi_s_${loc}, 20u, 10u),`,
+          `    extractBits(wasmnx_vi_s_${loc}, 30u, 2u),`,
+          `  );`,
+        );
+      }
+      const sliced = `${uvar}${swiz}`;
+      const expr = origScalar === unpackedScalar ? sliced : `bitcast<${origType}>(${sliced})`;
+      preamble.push(`  let ${paramName}: ${origType} = ${expr};`);
       return `${attrsPrefix}${syntheticName}: u32`;
     }
+
     const patchedType = replaceWgslTypeScalar(origType, patch.targetScalar);
-    if (patchedType === origType) {
+    if (patch.mode === 'float') {
+      changed = true;
+      const floatType = wgslFloatVecType(origComps);
+      const converted = `${floatType}(${syntheticName})`;
+      const masked = wgslMaskVecLanes(converted, 'f32', origComps, patch.componentCount);
+      const finalExpr = origScalar === 'f32' ? masked : `bitcast<${origType}>(${masked})`;
+      preamble.push(`  let ${paramName}: ${origType} = ${finalExpr};`);
+      return `${attrsPrefix}${syntheticName}: ${patchedType}`;
+    }
+
+    const needsLaneMask =
+      (patch.componentCount === 1 && origComps > 1) ||
+      (patch.componentCount === 3 && origComps === 4);
+    if (patchedType === origType && !needsLaneMask) {
       return rawParam;
     }
     changed = true;
-    preamble.push(`  let ${paramName}: ${origType} = bitcast<${origType}>(${syntheticName});`);
+    const masked = wgslMaskVecLanes(
+      syntheticName,
+      patch.targetScalar,
+      origComps,
+      patch.componentCount,
+    );
+    const expr =
+      patchedType === origType ? masked : `bitcast<${origType}>(${masked})`;
+    preamble.push(`  let ${paramName}: ${origType} = ${expr};`);
     return `${attrsPrefix}${syntheticName}: ${patchedType}`;
   });
 
@@ -728,6 +833,7 @@ interface TextureEntry {
   texture: GPUTexture;
   view: GPUTextureView;
   view2dArray: GPUTextureView | null;
+  viewCubeArray: GPUTextureView | null;
   attachmentView: GPUTextureView | null;
   altSrgbFormat: GPUTextureFormat | null;
   altSrgbAttachmentView: GPUTextureView | null;
@@ -790,20 +896,29 @@ interface ShaderEntry {
   patchedVariants: Map<string, GPUShaderModule>;
 }
 
+interface ByteRepackAttrib {
+  srcOffset: number;
+  dstOffset: number;
+  copyBytes: number;
+}
+
 interface PackedVertexSource {
   guestStream: number;
   srcStride: number;
   copyBytes: number;
   dstOffset: number;
+  repackAttribs?: ByteRepackAttrib[];
 }
 
 interface BoundVertexSlotLayout {
   guestStream: number;
   gpuSlot: number;
   arrayStride: number;
+  rawStride: number;
   stepMode: GPUVertexStepMode;
   divisor: number;
   minElementBytes: number;
+  needsByteRepack: boolean;
   packedSources?: PackedVertexSource[];
 }
 
@@ -889,6 +1004,7 @@ interface PipelineStateSnapshot {
   blendDstA: number;
   blendOpA: number;
   colorWriteMask: number;
+  perRtWriteMask: boolean;
 }
 
 interface RenderTargetState {
@@ -1192,6 +1308,7 @@ const NON_RENDERABLE_FORMATS = new Set<GPUTextureFormat>([
   'r8snorm',
   'rg8snorm',
   'rgba8snorm',
+  'rgb9e5ufloat',
 ]);
 
 function textureTargetToViewDimension(target: GpuTextureTarget): WgslTextureDimension {
@@ -1282,6 +1399,8 @@ export class WebGpuExecutor implements GpuExecutor {
   #vertexScratchBuffers = new Map<number, { buffer: GPUBuffer; capacity: number }>();
   #strideScatterPipeline: GPUComputePipeline | null = null;
   #strideScatterParamsScratch = new Uint32Array(8);
+  #byteRepackPipeline: GPUComputePipeline | null = null;
+  #byteRepackParamsScratch = new Uint32Array(8);
   #u8IndexExpandPipeline: GPUComputePipeline | null = null;
   #u8IndexExpandParamsScratch = new Uint32Array(4);
   #indexScratchBuffer: GPUBuffer | null = null;
@@ -1355,6 +1474,7 @@ export class WebGpuExecutor implements GpuExecutor {
     blendDstA: 0,
     blendOpA: 0,
     colorWriteMask: 0xf,
+    perRtWriteMask: false,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -1827,6 +1947,7 @@ export class WebGpuExecutor implements GpuExecutor {
         blendDstA: 0,
         blendOpA: 0,
         colorWriteMask: 0xf,
+        perRtWriteMask: false,
       },
       pendingColorClears: new Map(),
       pendingDepthClear: null,
@@ -2734,6 +2855,7 @@ export class WebGpuExecutor implements GpuExecutor {
             highestUploadedMip: 0,
           }),
           view2dArray: null,
+          viewCubeArray: null,
           attachmentView,
           altSrgbFormat,
           altSrgbAttachmentView,
@@ -3300,6 +3422,7 @@ export class WebGpuExecutor implements GpuExecutor {
           blendDstA: view.getUint32(base + o.blendDstA, true),
           blendOpA: view.getUint32(base + o.blendOpA, true),
           colorWriteMask: view.getUint32(base + o.colorWriteMask, true),
+          perRtWriteMask: (pkt.flags & GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK) !== 0,
         };
         return;
       }
@@ -4602,9 +4725,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     const maxH = Math.max(0, rtH - y);
     const w = Math.max(0, Math.min(Math.floor(this.#scissor.w), maxW));
     const h = Math.max(0, Math.min(Math.floor(this.#scissor.h), maxH));
-    if (w > 0 && h > 0) {
-      pass.setScissorRect(x, y, w, h);
-    }
+    pass.setScissorRect(x, y, w, h);
   }
 
   #resolveCompatibleVertexModule(
@@ -4637,7 +4758,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       ...missing.map((m) => `+${m.location}:${m.wgslType}:${m.interpolateAttr}`),
       ...interpUpdates.map((u) => `~${u.location}:${u.interpolateAttr}`),
       ...vertexFormatMismatches.map((v) =>
-        v.unpack ? `u${v.location}:${v.unpack}` : `v${v.location}:${v.targetScalar}`,
+        v.unpack
+          ? `u${v.location}:${v.unpack}`
+          : `v${v.location}:${v.targetScalar}:${v.mode ?? 'bitcast'}:${v.componentCount ?? 0}`,
       ),
     ].join(',');
     const cached = vs.patchedVariants.get(patchKey);
@@ -4746,6 +4869,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       blendDstA,
       alphaOp,
       ps.colorWriteMask,
+      ps.perRtWriteMask ? 1 : 0,
       colorFormats.map((f) => f ?? 'null').join(','),
       depthFormat,
       attribSig,
@@ -4761,9 +4885,19 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     const maxVA = this.#maxVertexAttributes;
     const maxStride = this.#maxVertexBufferArrayStride;
 
-    const attribsByStream = new Map<number, GPUVertexAttribute[]>();
+    interface GuestVertexAttribEntry {
+      shaderLocation: number;
+      rawOffset: number;
+      rawBytes: number;
+      guestFormat: GpuFormat;
+      gpuFormat: GPUVertexFormat;
+      gpuBytes: number;
+      fmtAlign: number;
+    }
+
+    const attribsByStream = new Map<number, GuestVertexAttribEntry[]>();
+    const guestFormatByLocation = new Map<number, GpuFormat>();
     const usedLocations = new Set<number>();
-    const snorm10Locations = new Set<number>();
     for (const attrib of this.#vertexAttribs) {
       if (attrib.location < 0 || attrib.location >= maxVA) {
         continue;
@@ -4771,13 +4905,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       if (usedLocations.has(attrib.location)) {
         continue;
       }
-      if (attrib.format === GpuFormat.RGB10A2Snorm) {
-        snorm10Locations.add(attrib.location);
-      }
-      const format = gpuFormatToVertexFormat(attrib.format);
-      const fmtAlign = Math.min(4, vertexFormatByteSize(format));
-      const safeOffset = attrib.offset >= 0 ? attrib.offset - (attrib.offset % fmtAlign) : 0;
+      const gpuFormat = gpuFormatToVertexFormat(attrib.format);
+      const gpuBytes = vertexFormatByteSize(gpuFormat);
+      const rawBytes = gpuFormatRawVertexBytes(attrib.format) || gpuBytes;
+      const fmtAlign = Math.min(4, gpuBytes);
       usedLocations.add(attrib.location);
+      guestFormatByLocation.set(attrib.location, attrib.format);
       let list = attribsByStream.get(attrib.stream);
       if (!list) {
         list = [];
@@ -4785,8 +4918,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       }
       list.push({
         shaderLocation: attrib.location,
-        offset: safeOffset,
-        format,
+        rawOffset: Math.max(0, attrib.offset),
+        rawBytes,
+        guestFormat: attrib.format,
+        gpuFormat,
+        gpuBytes,
+        fmtAlign,
       });
     }
 
@@ -4797,50 +4934,99 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       stepMode: GPUVertexStepMode;
       divisor: number;
       arrayStride: number;
+      rawStride: number;
       minElementBytes: number;
+      needsByteRepack: boolean;
       attributes: GPUVertexAttribute[];
       sources: PackedVertexSource[];
     }
 
     const candidateSlots: CandidateVertexSlot[] = [];
     for (const streamIdx of sortedStreams) {
-      const attributes = attribsByStream.get(streamIdx)!;
+      const entries = attribsByStream.get(streamIdx)!;
       const streamDesc = this.#vertexStreams[streamIdx] ?? { stride: 0, divisor: 0 };
-      let arrayStride = streamDesc.stride > 0 ? alignUp4(streamDesc.stride) : 0;
+      const rawStride = Math.max(0, streamDesc.stride);
+      const needsByteRepack =
+        (rawStride > 0 && (rawStride & 3) !== 0) ||
+        entries.some((e) => (e.rawOffset % e.fmtAlign) !== 0 || e.rawBytes < e.gpuBytes);
 
       const validAttribs: GPUVertexAttribute[] = [];
+      let arrayStride = 0;
       let minElementBytes = 0;
-      for (const attr of attributes) {
-        const endByte = attr.offset + vertexFormatByteSize(attr.format);
-        if (arrayStride > 0 && endByte > arrayStride) {
-          arrayStride = alignUp4(endByte);
+      let repackAttribs: ByteRepackAttrib[] | undefined;
+
+      if (needsByteRepack) {
+        repackAttribs = [];
+        let dstCursor = 0;
+        for (const e of entries) {
+          const dstOff = alignUp4(dstCursor);
+          const nextCursor = alignUp4(dstOff + e.gpuBytes);
+          if (nextCursor > maxStride) {
+            continue;
+          }
+          dstCursor = nextCursor;
+          validAttribs.push({
+            shaderLocation: e.shaderLocation,
+            offset: dstOff,
+            format: e.gpuFormat,
+          });
+          repackAttribs.push({
+            srcOffset: e.rawOffset,
+            dstOffset: dstOff,
+            copyBytes: e.rawBytes,
+          });
+          allocatedLocations.add(e.shaderLocation);
         }
-        if (arrayStride > maxStride || (arrayStride === 0 && endByte > maxStride)) {
-          continue;
+        arrayStride = rawStride > 0 ? alignUp4(Math.max(4, dstCursor)) : 0;
+        minElementBytes = alignUp4(Math.max(4, dstCursor));
+      } else {
+        arrayStride = rawStride > 0 ? alignUp4(rawStride) : 0;
+        for (const e of entries) {
+          const endByte = e.rawOffset + e.gpuBytes;
+          if (arrayStride > 0 && endByte > arrayStride) {
+            arrayStride = alignUp4(endByte);
+          }
+          if (arrayStride > maxStride || (arrayStride === 0 && endByte > maxStride)) {
+            continue;
+          }
+          if (endByte > minElementBytes) {
+            minElementBytes = endByte;
+          }
+          validAttribs.push({
+            shaderLocation: e.shaderLocation,
+            offset: e.rawOffset,
+            format: e.gpuFormat,
+          });
+          allocatedLocations.add(e.shaderLocation);
         }
-        if (endByte > minElementBytes) {
-          minElementBytes = endByte;
-        }
-        validAttribs.push(attr);
-        allocatedLocations.add(attr.shaderLocation);
+        minElementBytes = alignUp4(Math.max(4, minElementBytes));
       }
+
       if (validAttribs.length === 0) {
         continue;
       }
       const stepMode: GPUVertexStepMode = streamDesc.divisor > 0 ? 'instance' : 'vertex';
-      const alignedMin = alignUp4(Math.max(4, minElementBytes));
       candidateSlots.push({
         stepMode,
         divisor: streamDesc.divisor >>> 0,
         arrayStride,
-        minElementBytes: alignedMin,
+        rawStride,
+        minElementBytes,
+        needsByteRepack,
         attributes: validAttribs,
         sources: [
           {
             guestStream: streamIdx,
-            srcStride: arrayStride,
-            copyBytes: arrayStride > 0 ? arrayStride : alignedMin,
+            srcStride: needsByteRepack ? rawStride : arrayStride,
+            copyBytes: needsByteRepack
+              ? rawStride > 0
+                ? rawStride
+                : minElementBytes
+              : arrayStride > 0
+                ? arrayStride
+                : minElementBytes,
             dstOffset: 0,
+            repackAttribs,
           },
         ],
       });
@@ -4900,12 +5086,20 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       const srcBaseStride = srcSlot.arrayStride > 0 ? srcSlot.arrayStride : srcSlot.minElementBytes;
       dstSlot.arrayStride = dstBaseStride + srcBaseStride;
       dstSlot.minElementBytes = dstSlot.arrayStride;
+      if (srcSlot.needsByteRepack) {
+        dstSlot.needsByteRepack = true;
+      }
       for (const src of srcSlot.sources) {
         dstSlot.sources.push({
           guestStream: src.guestStream,
           srcStride: src.srcStride,
           copyBytes: src.copyBytes,
           dstOffset: src.dstOffset + dstBaseStride,
+          repackAttribs: src.repackAttribs?.map((ra) => ({
+            srcOffset: ra.srcOffset,
+            dstOffset: ra.dstOffset + dstBaseStride,
+            copyBytes: ra.copyBytes,
+          })),
         });
       }
       for (const attr of srcSlot.attributes) {
@@ -4926,17 +5120,19 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         break;
       }
       const compactedSlot = vertexBuffers.length;
-      const isPacked = slot.sources.length > 1;
+      const isPacked = slot.sources.length > 1 || slot.needsByteRepack;
       if (!isPacked) {
         streamToSlot.set(slot.sources[0]!.guestStream, compactedSlot);
       }
       slotLayouts.push({
-        guestStream: isPacked ? -1 : slot.sources[0]!.guestStream,
+        guestStream: slot.sources.length > 1 ? -1 : slot.sources[0]!.guestStream,
         gpuSlot: compactedSlot,
         arrayStride: slot.arrayStride,
+        rawStride: slot.rawStride,
         stepMode: slot.stepMode,
         divisor: slot.divisor,
         minElementBytes: slot.minElementBytes,
+        needsByteRepack: slot.needsByteRepack,
         packedSources: isPacked ? slot.sources : undefined,
       });
       vertexBuffers.push({
@@ -4983,9 +5179,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         return null;
       }
       const hasFsOutput = fsOutputLocs === null || fsOutputLocs.has(idx);
+      const rtWriteMask = ps.perRtWriteMask
+        ? (ps.colorWriteMask >>> (idx * 4)) & 0xf
+        : ps.colorWriteMask & 0xf;
       const target: GPUColorTargetState = {
         format,
-        writeMask: hasFsOutput ? ps.colorWriteMask & 0xf : 0,
+        writeMask: hasFsOutput ? rtWriteMask : 0,
       };
       const isIntFormat = format.endsWith('uint') || format.endsWith('sint');
       const isUnblendableFloat32 =
@@ -5017,15 +5216,16 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       ps.cullMode === 1 ? 'front' : ps.cullMode === 2 ? 'back' : 'none';
     const frontFace: GPUFrontFace = ps.frontFace === 1 ? 'cw' : 'ccw';
 
-    // Reconcile WebGPU vertex attribute scalar base types (uint*/sint* vs WGSL vec4<f32>)
-    // and unpack signed 10-10-10-2 normalized attributes (NVN_FORMAT_RGB10A2SN).
+    // Reconcile WebGPU vertex attribute scalar base types (uint*/sint* vs WGSL vec4<f32>),
+    // scaled int-to-float formats (*_UI2F/*_I2F), packed 10-10-10-2 formats, and 1/3-comp lane masks.
     const vsInputByLoc = new Map(vs.vertexInputs.map((inp) => [inp.location, inp]));
     const vertexFormatMismatches: VertexFormatPatch[] = [];
     for (const vb of vertexBuffers) {
       for (const attr of vb.attributes) {
         const inp = vsInputByLoc.get(attr.shaderLocation);
         if (!inp) continue;
-        if (snorm10Locations.has(attr.shaderLocation)) {
+        const guestFmt = guestFormatByLocation.get(attr.shaderLocation);
+        if (guestFmt === GpuFormat.RGB10A2Snorm) {
           vertexFormatMismatches.push({
             location: attr.shaderLocation,
             targetScalar: 'u32',
@@ -5033,12 +5233,61 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
           });
           continue;
         }
+        if (guestFmt === GpuFormat.RGB10A2Uscaled) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: 'u32',
+            unpack: 'uscaled10x3a2',
+          });
+          continue;
+        }
+        if (guestFmt === GpuFormat.RGB10A2Sscaled) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: 'u32',
+            unpack: 'sscaled10x3a2',
+          });
+          continue;
+        }
+        if (guestFmt === GpuFormat.RGB10A2Uint) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: 'u32',
+            unpack: 'uint10x3a2',
+          });
+          continue;
+        }
+        if (guestFmt === GpuFormat.RGB10A2Sint) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: 'u32',
+            unpack: 'sint10x3a2',
+          });
+          continue;
+        }
         const expectedScalar = vertexFormatScalarKind(attr.format);
         const shaderScalar = wgslTypeScalarKind(inp.wgslType);
-        if (expectedScalar !== shaderScalar) {
+        const rawBytes = guestFmt !== undefined ? gpuFormatRawVertexBytes(guestFmt) : 0;
+        const rawComps = guestFmt !== undefined ? gpuFormatVertexComponents(guestFmt) : 0;
+        const needsLaneMask =
+          rawBytes > 0 &&
+          rawBytes < vertexFormatByteSize(attr.format) &&
+          (rawComps === 1 || rawComps === 3)
+            ? rawComps
+            : undefined;
+        if (guestFmt !== undefined && isGpuFormatScaledToFloat(guestFmt)) {
           vertexFormatMismatches.push({
             location: attr.shaderLocation,
             targetScalar: expectedScalar,
+            mode: 'float',
+            componentCount: needsLaneMask,
+          });
+        } else if (expectedScalar !== shaderScalar || needsLaneMask !== undefined) {
+          vertexFormatMismatches.push({
+            location: attr.shaderLocation,
+            targetScalar: expectedScalar,
+            mode: 'bitcast',
+            componentCount: needsLaneMask,
           });
         }
       }
@@ -5427,6 +5676,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       tex.highestUploadedMip = mipLevel;
       tex.view = this.#createSamplingView(tex);
       tex.view2dArray = null;
+      tex.viewCubeArray = null;
       tex.feedbackCopyView = null;
       tex.feedbackCopyView2dArray = null;
       this.#bindGroupCache.clear();
@@ -5915,6 +6165,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         const texDim = tex ? textureTargetToViewDimension(tex.target) : null;
         const canReinterpretAs2dArray =
           tex !== undefined && reqDim === '2d-array' && texDim === '2d';
+        const canReinterpretAsCubeArray =
+          tex !== undefined && reqDim === 'cube-array' && texDim === 'cube';
         const isDepthSampledAsColor =
           tex !== undefined &&
           tex.isDepth &&
@@ -5925,7 +6177,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           tex !== undefined &&
           tex.isDepth === reqDepth &&
           !isUnfilterableFloat32 &&
-          (texDim === reqDim || canReinterpretAs2dArray);
+          (texDim === reqDim || canReinterpretAs2dArray || canReinterpretAsCubeArray);
 
         if (isDepthSampledAsColor && tex) {
           const resolvedView = this.#prepareDepthAsColorView(
@@ -6000,9 +6252,21 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
                 });
               }
               view = tex.view2dArray;
+            } else if (canReinterpretAsCubeArray) {
+              if (!tex.viewCubeArray) {
+                tex.viewCubeArray = tex.texture.createView({
+                  dimension: 'cube-array',
+                  baseMipLevel: 0,
+                  mipLevelCount: Math.max(1, Math.min(tex.highestUploadedMip + 1, tex.levels)),
+                  arrayLayerCount: Math.max(6, Math.floor(tex.layers / 6) * 6),
+                });
+              }
+              view = tex.viewCubeArray;
             }
             group1Entries.push({ binding: req.binding, resource: view });
-            group1KeyParts.push(`t${req.binding}:${tex.id}${canReinterpretAs2dArray ? 'a' : ''}`);
+            group1KeyParts.push(
+              `t${req.binding}:${tex.id}${canReinterpretAs2dArray ? 'a' : canReinterpretAsCubeArray ? 'ca' : ''}`,
+            );
           }
         } else {
           const dummyView = this.#getDummyTextureView(device, reqDim, reqDepth);
@@ -6349,6 +6613,66 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return this.#strideScatterPipeline;
   }
 
+  #ensureByteRepackPipeline(device: GPUDevice): GPUComputePipeline | null {
+    if (this.#byteRepackPipeline) {
+      return this.#byteRepackPipeline;
+    }
+    if (typeof device.createComputePipeline !== 'function') {
+      return null;
+    }
+    const mod = device.createShaderModule({
+      label: 'wasmnx-vb-byte-repack',
+      code: /* wgsl */ `
+struct ByteRepackParams {
+  src_byte_base: u32,
+  src_total_bytes: u32,
+  src_stride_bytes: u32,
+  dst_elem_count: u32,
+  dst_stride_words: u32,
+  dst_word_offset: u32,
+  copy_bytes: u32,
+  divisor: u32,
+};
+@group(0) @binding(0) var<uniform> params: ByteRepackParams;
+@group(0) @binding(1) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let copy_words = (params.copy_bytes + 3u) >> 2u;
+  let total_words = params.dst_elem_count * copy_words;
+  let idx = gid.x;
+  if (idx >= total_words) {
+    return;
+  }
+  let elem = idx / copy_words;
+  let word_in_attr = idx - elem * copy_words;
+  let src_elem = select(elem / params.divisor, 0u, params.src_stride_bytes == 0u);
+  let byte_in_attr = word_in_attr * 4u;
+  let base_byte = params.src_byte_base + src_elem * params.src_stride_bytes + byte_in_attr;
+  var out_word = 0u;
+  for (var b = 0u; b < 4u; b = b + 1u) {
+    if (byte_in_attr + b < params.copy_bytes) {
+      let src_b = base_byte + b;
+      if (src_b < params.src_total_bytes) {
+        let raw_w = src_buf[src_b >> 2u];
+        let byte_val = (raw_w >> ((src_b & 3u) * 8u)) & 0xFFu;
+        out_word = out_word | (byte_val << (b * 8u));
+      }
+    }
+  }
+  let dst_idx = elem * params.dst_stride_words + params.dst_word_offset + word_in_attr;
+  dst_buf[dst_idx] = out_word;
+}
+`,
+    });
+    this.#byteRepackPipeline = device.createComputePipeline({
+      label: 'wasmnx-vb-byte-repack-pipe',
+      layout: 'auto',
+      compute: { module: mod, entryPoint: 'cs_main' },
+    });
+    return this.#byteRepackPipeline;
+  }
+
   #prepareVertexBuffers(
     device: GPUDevice,
     rp: RenderPipelineEntry,
@@ -6360,23 +6684,52 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   ): Map<number, { buffer: GPUBuffer; offset: number; size: number }> | null {
     let overrides: Map<number, { buffer: GPUBuffer; offset: number; size: number }> | null = null;
     for (const slot of rp.slotLayouts) {
-      if (slot.packedSources && slot.packedSources.length > 0) {
-        const dstStride = Math.max(4, slot.arrayStride);
+      const directBinding = slot.guestStream >= 0 ? this.#vertexBuffers.get(slot.guestStream) : undefined;
+      const runtimeUnaligned = Boolean(
+        !slot.packedSources && directBinding && (directBinding.offset & 3) !== 0,
+      );
+      const effectiveSources: PackedVertexSource[] | null =
+        slot.packedSources && slot.packedSources.length > 0
+          ? slot.packedSources
+          : runtimeUnaligned && slot.guestStream >= 0
+            ? [
+                {
+                  guestStream: slot.guestStream,
+                  srcStride: slot.rawStride,
+                  copyBytes: slot.rawStride > 0 ? slot.rawStride : slot.minElementBytes,
+                  dstOffset: 0,
+                },
+              ]
+            : null;
+      const useByteRepack =
+        slot.needsByteRepack ||
+        runtimeUnaligned ||
+        Boolean(
+          effectiveSources?.some((s) => {
+            const b = this.#vertexBuffers.get(s.guestStream);
+            return Boolean(s.repackAttribs || (b && (b.offset & 3) !== 0) || (s.srcStride & 3) !== 0);
+          }),
+        );
+
+      if (effectiveSources && effectiveSources.length > 0) {
+        const dstStride = Math.max(4, slot.arrayStride > 0 ? slot.arrayStride : slot.minElementBytes);
         let dstElemCount = 1;
-        if (slot.stepMode === 'instance') {
+        if (slot.arrayStride === 0) {
+          dstElemCount = 1;
+        } else if (slot.stepMode === 'instance') {
           dstElemCount = Math.max(1, firstInstance + instanceCount);
         } else if (!isIndexed) {
           dstElemCount = Math.max(1, firstVertex + vertexCount);
         } else {
           let maxSrcElems = Math.max(1, vertexCount);
-          for (const src of slot.packedSources) {
+          for (const src of effectiveSources) {
             if (src.srcStride <= 0) {
               continue;
             }
             const b = this.#vertexBuffers.get(src.guestStream);
             const p = b ? this.#pools.get(b.poolId) : undefined;
             if (b && p && b.offset < p.allocatedSize) {
-              const avail = p.allocatedSize - (b.offset & ~3);
+              const avail = p.allocatedSize - b.offset;
               const rawSz = b.size > 0 ? Math.min(b.size, avail) : avail;
               const elems = Math.floor(rawSz / src.srcStride);
               if (elems > maxSrcElems) {
@@ -6398,7 +6751,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const clampedDstElems = Math.floor(paddedBytes / dstStride);
         this.#endActiveRenderPass();
         const scratch = this.#ensureVertexScratchBuffer(device, slot.gpuSlot, paddedBytes);
-        const scatterPipe = this.#ensureStrideScatterPipeline(device);
+        const computePipe = useByteRepack
+          ? this.#ensureByteRepackPipeline(device)
+          : this.#ensureStrideScatterPipeline(device);
 
         const dispatches: Array<{
           bg: GPUBindGroup;
@@ -6407,8 +6762,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           start: number;
           end: number;
         }> = [];
-        if (scatterPipe && clampedDstElems > 0) {
-          const needUniformBytes = slot.packedSources.length * 256;
+        if (computePipe && clampedDstElems > 0) {
+          const totalJobs = useByteRepack
+            ? effectiveSources.reduce((acc, s) => acc + (s.repackAttribs?.length ?? 1), 0)
+            : effectiveSources.length;
+          const needUniformBytes = totalJobs * 256;
           if (
             this.#uniformStagingBuffer &&
             this.#uniformStagingCursor + needUniformBytes > this.#uniformStagingCapacity
@@ -6418,11 +6776,84 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
           const effectiveDivisor = Math.max(1, slot.divisor);
           const dstStrideWords = dstStride >>> 2;
-          for (const src of slot.packedSources) {
+          for (const src of effectiveSources) {
             const binding = this.#vertexBuffers.get(src.guestStream);
             const pool = binding ? this.#pools.get(binding.poolId) : undefined;
             const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
             if (!binding || !pool || !poolBuf || binding.offset >= pool.allocatedSize) {
+              continue;
+            }
+            if (useByteRepack) {
+              const rawOffset = binding.offset;
+              const avail = pool.allocatedSize - rawOffset;
+              const rawSize = binding.size > 0 ? Math.min(binding.size, avail) : avail;
+              if (rawSize <= 0) {
+                continue;
+              }
+              const storageBase = rawOffset & ~255;
+              const srcRelBytes = rawOffset - storageBase;
+              const srcTotalBytes = Math.min(
+                pool.allocatedSize - storageBase,
+                this.#maxStorageBufferBindingSize,
+                srcRelBytes + Math.max(rawSize, src.copyBytes),
+              );
+              const srcSpan = alignUp4(
+                Math.min(pool.allocatedSize - storageBase, this.#maxStorageBufferBindingSize, srcTotalBytes),
+              );
+              if (srcSpan < 4 || srcTotalBytes <= srcRelBytes) {
+                continue;
+              }
+              const jobs: ByteRepackAttrib[] =
+                src.repackAttribs && src.repackAttribs.length > 0
+                  ? src.repackAttribs
+                  : [
+                      {
+                        srcOffset: 0,
+                        dstOffset: src.dstOffset,
+                        copyBytes: src.copyBytes,
+                      },
+                    ];
+              for (const job of jobs) {
+                if (job.copyBytes <= 0) continue;
+                const copyWords = (job.copyBytes + 3) >>> 2;
+                this.#byteRepackParamsScratch[0] = (srcRelBytes + job.srcOffset) >>> 0;
+                this.#byteRepackParamsScratch[1] = srcTotalBytes >>> 0;
+                this.#byteRepackParamsScratch[2] = src.srcStride >>> 0;
+                this.#byteRepackParamsScratch[3] = clampedDstElems >>> 0;
+                this.#byteRepackParamsScratch[4] = dstStrideWords >>> 0;
+                this.#byteRepackParamsScratch[5] = job.dstOffset >>> 2;
+                this.#byteRepackParamsScratch[6] = job.copyBytes >>> 0;
+                this.#byteRepackParamsScratch[7] = effectiveDivisor >>> 0;
+                const staged = this.#stageComputeUniform(
+                  device,
+                  new Uint8Array(this.#byteRepackParamsScratch.buffer, 0, 32),
+                );
+                if (!staged) continue;
+                const bg = device.createBindGroup({
+                  layout: computePipe.getBindGroupLayout(0),
+                  entries: [
+                    {
+                      binding: 0,
+                      resource: { buffer: staged.buffer, offset: staged.offset, size: 32 },
+                    },
+                    {
+                      binding: 1,
+                      resource: { buffer: poolBuf, offset: storageBase, size: srcSpan },
+                    },
+                    {
+                      binding: 2,
+                      resource: { buffer: scratch, offset: 0, size: paddedBytes },
+                    },
+                  ],
+                });
+                dispatches.push({
+                  bg,
+                  groups: Math.ceil((clampedDstElems * copyWords) / 64),
+                  poolId: binding.poolId,
+                  start: rawOffset & ~3,
+                  end: alignUp4(rawOffset + rawSize),
+                });
+              }
               continue;
             }
             const alignedOffset = binding.offset & ~3;
@@ -6466,7 +6897,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
               continue;
             }
             const bg = device.createBindGroup({
-              layout: scatterPipe.getBindGroupLayout(0),
+              layout: computePipe.getBindGroupLayout(0),
               entries: [
                 {
                   binding: 0,
@@ -6497,9 +6928,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (typeof encoder.clearBuffer === 'function') {
             encoder.clearBuffer(scratch, 0, paddedBytes);
           }
-          if (scatterPipe && dispatches.length > 0 && typeof encoder.beginComputePass === 'function') {
+          if (computePipe && dispatches.length > 0 && typeof encoder.beginComputePass === 'function') {
             const cpass = encoder.beginComputePass();
-            cpass.setPipeline(scatterPipe);
+            cpass.setPipeline(computePipe);
             for (const d of dispatches) {
               cpass.setBindGroup(0, d.bg);
               cpass.dispatchWorkgroups(d.groups, 1, 1);
@@ -7648,6 +8079,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#indexScratchBuffer = null;
     this.#indexScratchCapacity = 0;
     this.#strideScatterPipeline = null;
+    this.#byteRepackPipeline = null;
     this.#u8IndexExpandPipeline = null;
     this.#blitUniformBuffer?.destroy();
     this.#partialBlitUniformBuffer?.destroy();

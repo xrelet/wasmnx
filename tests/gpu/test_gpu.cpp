@@ -9,6 +9,7 @@
 
 #include "common/abi.hpp"
 #include "common/gpu_cmd.hpp"
+#include "gpu/gles/gles_runtime.hpp"
 #include "gpu/nvn/gpu_cmd_writer.hpp"
 #include "gpu/nvn/nvn_dispatcher.hpp"
 #include "gpu/nvn/nvn_mem.hpp"
@@ -1720,10 +1721,26 @@ void TestNvnCommandListReclamation() {
         EXPECT_EQ(draw_count, 20u);
     }
 
-    // Ring wraparound back to arena base must reclaim all 20 lists cleanly
+    // Merely resetting the arena via AddCommandMemory/AddControlMemory must NOT eagerly nuke
+    // existing display lists (persistent material lists in the same pool must survive).
     rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x40000, arena_cmd_size);
     rt.CommandBufferAddControlMemory(mem, cb, arena_ctrl_base, arena_ctrl_size);
-    EXPECT_TRUE(rt.RecordedCommandListCount() <= 4);
+    EXPECT_TRUE(rt.RecordedCommandListCount() >= 20);
+    // Once subsequent frames advance past the in-flight grace window and overwrite the wrapped
+    // slots via EndRecording, the stale lists are reclaimed cleanly without leaking.
+    for (u32 f = 0; f < 5; ++f) {
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x40000, arena_cmd_size);
+        rt.CommandBufferAddControlMemory(mem, cb, arena_ctrl_base, arena_ctrl_size);
+        for (u32 j = 0; j < 20; ++j) {
+            rt.CommandBufferBeginRecording(mem, cb);
+            rt.CommandBufferDrawArrays(mem, cb, 4 /* TRIANGLES */, 0, 3, 0, 1);
+            const u64 h = rt.CommandBufferEndRecording(mem, cb);
+            mem.Write<u64>(multi_sub_arr + j * 8, h);
+        }
+        rt.QueueSubmitCommands(mem, q, 20, multi_sub_arr);
+        rt.DrainCommands();
+    }
+    EXPECT_TRUE(rt.RecordedCommandListCount() <= 104);
 
     // Verify virtual memory pool textures (storage=0, non-zero offset) NEVER emit UploadTexture from 0x0
     const VAddr vpool_b = kRamBase + 0xE000;
@@ -2197,18 +2214,452 @@ void TestNvnTextureDeduplicationAndPoolFinalize() {
     // Finalizing transient wrappers must not have destroyed the primary texture.
     EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x10000), primary_id);
 
-    // Overwriting primary_tex in place with a different offset must destroy old primary_id
-    // immediately, and lazily create second_id only once bound.
+    // Reusing the same stack NVNtexture address for a different texture must NOT destroy
+    // primary_id (engines such as nn::gfx copy NVNtexture POD structs by value out of a
+    // reused stack temporary).
     init_tex(primary_tex, 0x80000, 512, 512);
     const u32 second_id = mem.Read<u32>(primary_tex + nvn_off::kTexHostId);
     EXPECT_TRUE(second_id != 0u && second_id != primary_id);
-    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 1u);
+    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 0u);
+    EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x10000), primary_id);
     bind_as_rt(primary_tex);
     EXPECT_EQ(count_ops(GpuCmdOp::CreateTexture), 1u);
 
-    // Finalizing the owning MemoryPool must emit DestroyTexture for remaining live pool textures.
+    // Finalizing the owning MemoryPool must emit DestroyTexture for both live pool textures.
     rt.MemoryPoolFinalize(mem, pool);
-    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 1u);
+    EXPECT_EQ(count_ops(GpuCmdOp::DestroyTexture), 2u);
+}
+
+void TestNvnCopyCommandsFormatsAndScissorClear() {
+    std::cout << "[TEST] NVN CopyCommands deep copy, RT view reuse, per-RT write mask, scissor clear, and formats...\n";
+    // Format table regressions (MK8DX HDR, NVN LSB->MSB 16-bit packed formats, scaled int-to-float, RGB10A2UI)
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(57)), static_cast<u32>(GpuFormat::ABGR4Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(58)), static_cast<u32>(GpuFormat::A1BGR5Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(59)), static_cast<u32>(GpuFormat::A1BGR5Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(60)), static_cast<u32>(GpuFormat::BGR565Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(64)), static_cast<u32>(GpuFormat::RGB9E5Ufloat));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(62)), static_cast<u32>(GpuFormat::RGB10A2Uint));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(99)), static_cast<u32>(GpuFormat::RGBA8Uscaled));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(102)), static_cast<u32>(GpuFormat::RGBA16Sscaled));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(149)), static_cast<u32>(GpuFormat::RGB565Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(151)), static_cast<u32>(GpuFormat::BGR5A1Unorm));
+    EXPECT_EQ(static_cast<u32>(NvnFormatToGpuFormat(152)), static_cast<u32>(GpuFormat::RGB5A1Unorm));
+
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(8ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev = kRamBase + 0x1000;
+    const VAddr dev_b = kRamBase + 0x1800;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    const VAddr pool_storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, pool_storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr qb = kRamBase + 0x3000;
+    const VAddr q = kRamBase + 0x3100;
+    const VAddr cb_src = kRamBase + 0x3200;
+    const VAddr cb_dst = kRamBase + 0x3300;
+    const VAddr tb = kRamBase + 0x3400;
+    const VAddr rt_tex = kRamBase + 0x3500;
+    const VAddr tpool = kRamBase + 0x3600;
+    const VAddr tview = kRamBase + 0x3700;
+    const VAddr cmask = kRamBase + 0x3800;
+    const VAddr rt_arr = kRamBase + 0x3900;
+    const VAddr handle_arr = kRamBase + 0x3A00;
+    const VAddr clear_rgba = kRamBase + 0x3B00;
+    const VAddr ctrl_src = kRamBase + 0x4000;
+    const VAddr ctrl_dst = kRamBase + 0x5000;
+
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb_src, dev), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb_dst, dev), 1);
+
+    // Create RT texture and register a swizzled view after marking it as RT: must NOT spawn empty alias
+    rt.TextureBuilderSetDefaults(mem, tb);
+    rt.TextureBuilderSetDevice(mem, tb, dev);
+    rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, tb, 1280, 720);
+    rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+    rt.TextureBuilderSetFlags(mem, tb, kNvnTexFlagCompressible);
+    rt.TextureBuilderSetStorage(mem, tb, pool, 0x20000);
+    EXPECT_EQ(rt.TextureInitialize(mem, rt_tex, tb), 1);
+    const u32 rt_id = mem.Read<u32>(rt_tex + nvn_off::kTexHostId);
+
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, tpool, pool, 0x10000, 64), 1);
+    rt.TextureViewSetDefaults(mem, tview);
+    rt.TextureViewSetSwizzle(mem, tview, 2, 2, 2, 2);
+    rt.TexturePoolRegisterTexture(mem, tpool, 5, rt_tex, tview);
+
+    // Record a source command list in [0x0, 0x4000) with SetScissor + ClearColor + per-RT channel mask
+    rt.ChannelMaskStateSetDefaults(mem, cmask);
+    rt.ChannelMaskStateSetChannelMask(mem, cmask, 0, 1, 1, 0, 0);  // RT0 = RG (0x3)
+    rt.ChannelMaskStateSetChannelMask(mem, cmask, 1, 0, 0, 1, 1);  // RT1 = BA (0xC)
+    mem.Write<u64>(rt_arr, rt_tex);
+    mem.Write<f32>(clear_rgba + 0, 0.25f);
+    mem.Write<f32>(clear_rgba + 4, 0.50f);
+    mem.Write<f32>(clear_rgba + 8, 0.75f);
+    mem.Write<f32>(clear_rgba + 12, 1.0f);
+
+    rt.CommandBufferAddCommandMemory(mem, cb_src, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb_src, ctrl_src, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_src);
+    rt.CommandBufferSetRenderTargets(mem, cb_src, 1, rt_arr, 0, 0, 0);
+    rt.CommandBufferSetScissor(mem, cb_src, 0, 0, 1280, 720);
+    rt.CommandBufferClearColor(mem, cb_src, 0, clear_rgba, 0xF);
+    rt.CommandBufferBindChannelMaskState(mem, cb_src, cmask);
+    rt.CommandBufferDrawArrays(mem, cb_src, 4 /* TRIANGLES */, 0, 3, 0, 1);
+    const u64 src_handle = rt.CommandBufferEndRecording(mem, cb_src);
+
+    // Deep-copy src_handle into cb_dst, then immediately reclaim cb_src's command memory!
+    mem.Write<u64>(handle_arr, src_handle);
+    rt.CommandBufferAddCommandMemory(mem, cb_dst, pool, 0x4000, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb_dst, ctrl_dst, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_dst);
+    rt.CommandBufferCopyCommands(mem, cb_dst, 1, handle_arr);
+    const u64 dst_handle = rt.CommandBufferEndRecording(mem, cb_dst);
+
+    // Reclaim cb_src's ring slice (would destroy src_handle if CopyCommands only aliased CallCommands)
+    rt.CommandBufferAddCommandMemory(mem, cb_src, pool, 0x0, 0x4000);
+    rt.DrainCommands();
+
+    mem.Write<u64>(handle_arr, dst_handle);
+    rt.QueueSubmitCommands(mem, q, 1, handle_arr);
+
+    const auto stream = rt.DrainCommands();
+    bool saw_scissor_before_clear = false;
+    bool saw_clear = false;
+    bool saw_per_rt_mask = false;
+    u32 create_tex_count = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        const auto op = static_cast<GpuCmdOp>(hdr.op);
+        if (op == GpuCmdOp::CreateTexture) {
+            ++create_tex_count;
+        } else if (op == GpuCmdOp::SetScissor && !saw_clear) {
+            GpuCmdSetScissor sc{};
+            std::memcpy(&sc, stream.data() + off, sizeof(sc));
+            if (sc.w == 1280 && sc.h == 720) saw_scissor_before_clear = true;
+        } else if (op == GpuCmdOp::ClearColor) {
+            saw_clear = true;
+        } else if (op == GpuCmdOp::SetPipelineState) {
+            GpuCmdSetPipelineState ps{};
+            std::memcpy(&ps, stream.data() + off, sizeof(ps));
+            if ((hdr.flags & kGpuPipelineFlagPerRtWriteMask) != 0 &&
+                (ps.color_write_mask & 0xFFu) == 0xC3u) {
+                saw_per_rt_mask = true;
+            }
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_TRUE(saw_scissor_before_clear);
+    EXPECT_TRUE(saw_clear);
+    EXPECT_TRUE(saw_per_rt_mask);
+    // Only the single RT texture should be created (no disconnected empty view alias for slot 5)
+    EXPECT_EQ(create_tex_count, 1u);
+    EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x20000), rt_id);
+
+    // CPU_NO_ACCESS BNTX texture registered with a swizzled TextureView and populated via
+    // CopyBufferToTexture must keep its view swizzle (never stripped by is_gpu_owned_rt).
+    const VAddr gpu_pool = kRamBase + 0x6000;
+    const VAddr gpu_pb = kRamBase + 0x6200;
+    const VAddr bntx_tex = kRamBase + 0x6400;
+    const VAddr bntx_view = kRamBase + 0x6600;
+    const VAddr region = kRamBase + 0x6700;
+    rt.MemoryPoolBuilderSetDefaults(mem, gpu_pb);
+    rt.MemoryPoolBuilderSetDevice(mem, gpu_pb, dev);
+    rt.MemoryPoolBuilderSetFlags(mem, gpu_pb, 0x01 /* CPU_NO_ACCESS */ | 0x08 /* GPU_CACHED */);
+    rt.MemoryPoolBuilderSetStorage(mem, gpu_pb, kRamBase + 0x200000, 0x100000);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, gpu_pool, gpu_pb), 1);
+
+    rt.TextureBuilderSetDefaults(mem, tb);
+    rt.TextureBuilderSetDevice(mem, tb, dev);
+    rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, tb, 16, 16);
+    rt.TextureBuilderSetFormat(mem, tb, 1 /* R8 */);
+    rt.TextureBuilderSetStorage(mem, tb, gpu_pool, 0);
+    EXPECT_EQ(rt.TextureInitialize(mem, bntx_tex, tb), 1);
+
+    rt.TextureViewSetDefaults(mem, bntx_view);
+    rt.TextureViewSetSwizzle(mem, bntx_view, 1, 1, 1, 2);  // (1, 1, 1, R) white glyph mask
+    rt.TexturePoolRegisterTexture(mem, tpool, 6, bntx_tex, bntx_view);
+
+    mem.Write<i32>(region + 0, 0);
+    mem.Write<i32>(region + 4, 0);
+    mem.Write<i32>(region + 8, 0);
+    mem.Write<i32>(region + 12, 16);
+    mem.Write<i32>(region + 16, 16);
+    mem.Write<i32>(region + 20, 1);
+    rt.CommandBufferAddCommandMemory(mem, cb_dst, pool, 0x8000, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb_dst, ctrl_dst, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_dst);
+    rt.CommandBufferCopyBufferToTexture(mem, cb_dst, rt.MemoryPoolGetBufferAddress(mem, pool) + 0x30000, bntx_tex, 0, region, 0);
+    const u64 cpy_handle = rt.CommandBufferEndRecording(mem, cb_dst);
+    mem.Write<u64>(handle_arr, cpy_handle);
+    rt.QueueSubmitCommands(mem, q, 1, handle_arr);
+    const auto bntx_stream = rt.DrainCommands();
+    bool saw_swizzled_bntx = false;
+    const u32 bntx_id = mem.Read<u32>(bntx_tex + nvn_off::kTexHostId);
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= bntx_stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, bntx_stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::CreateTexture) {
+            GpuCmdCreateTexture ct{};
+            std::memcpy(&ct, bntx_stream.data() + off, sizeof(ct));
+            if (ct.tex_id == bntx_id) {
+                const bool has_sw = (ct.flags & (1u << 31)) != 0;
+                const u32 sw0 = (ct.flags >> 16) & 7u;
+                const u32 sw3 = (ct.flags >> 25) & 7u;
+                if (has_sw && sw0 == 1u && sw3 == 2u) {
+                    saw_swizzled_bntx = true;
+                }
+            }
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_TRUE(saw_swizzled_bntx);
+
+    // TextureFinalize after TexturePoolRegisterTexture must keep the texture alive while still
+    // referenced by live TexturePool slots (qlaunch / overlay / agl pattern), then free it once
+    // the slot is overwritten or TexturePoolFinalize runs.
+    const VAddr pooled_tex = kRamBase + 0x6800;
+    rt.TextureBuilderSetDefaults(mem, tb);
+    rt.TextureBuilderSetDevice(mem, tb, dev);
+    rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, tb, 64, 64);
+    rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+    rt.TextureBuilderSetStorage(mem, tb, pool, 0x40000);
+    EXPECT_EQ(rt.TextureInitialize(mem, pooled_tex, tb), 1);
+    const u32 pooled_id = mem.Read<u32>(pooled_tex + nvn_off::kTexHostId);
+    rt.TexturePoolRegisterTexture(mem, tpool, 7, pooled_tex, 0);
+    rt.TextureFinalize(mem, pooled_tex);
+    // Must STILL be alive because tpool[7] references it!
+    EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x40000), pooled_id);
+    // Overwriting tpool[7] with 0 drops the last slot ref and frees the finalized texture.
+    rt.TexturePoolRegisterTexture(mem, tpool, 7, 0, 0);
+    EXPECT_EQ(rt.FindTextureIdAtGuestVa(pool_storage + 0x40000), 0u);
+
+    // Re-adding a whole command-memory arena [0x9000, 0x9200) and re-recording only the first
+    // sub-list must NOT evict adjacent persistent display lists in the same pool.
+    rt.CommandBufferAddCommandMemory(mem, cb_src, pool, 0x9000, 0x200);
+    rt.CommandBufferAddControlMemory(mem, cb_src, ctrl_src, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_src);
+    rt.CommandBufferBarrier(mem, cb_src, 1);
+    const u64 sub_h0 = rt.CommandBufferEndRecording(mem, cb_src);
+    rt.CommandBufferBeginRecording(mem, cb_src);
+    rt.CommandBufferSetScissor(mem, cb_src, 11, 22, 333, 444);
+    const u64 sub_h1 = rt.CommandBufferEndRecording(mem, cb_src);
+    EXPECT_TRUE(sub_h0 != 0 && sub_h1 != 0);
+
+    // Re-pass entire [0x9000, 0x9200) arena and re-record ONLY sub_h0 at offset 0x9000
+    rt.CommandBufferAddCommandMemory(mem, cb_src, pool, 0x9000, 0x200);
+    rt.CommandBufferAddControlMemory(mem, cb_src, ctrl_src, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_src);
+    rt.CommandBufferBarrier(mem, cb_src, 2);
+    const u64 sub_h0_new = rt.CommandBufferEndRecording(mem, cb_src);
+    EXPECT_TRUE(sub_h0_new != 0);
+
+    // sub_h1 must still execute cleanly!
+    rt.DrainCommands();
+    mem.Write<u64>(handle_arr, sub_h1);
+    rt.QueueSubmitCommands(mem, q, 1, handle_arr);
+    // Flush scissor via ClearColor on cb_dst or verify sub_h1 was executed
+    rt.CommandBufferAddCommandMemory(mem, cb_dst, pool, 0xA000, 0x200);
+    rt.CommandBufferAddControlMemory(mem, cb_dst, ctrl_dst, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb_dst);
+    rt.CommandBufferClearColor(mem, cb_dst, 0, clear_rgba, 0xF);
+    const u64 clr_h = rt.CommandBufferEndRecording(mem, cb_dst);
+    mem.Write<u64>(handle_arr, clr_h);
+    rt.QueueSubmitCommands(mem, q, 1, handle_arr);
+    const auto sub_stream = rt.DrainCommands();
+    bool saw_sub_h1_scissor = false;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= sub_stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, sub_stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::SetScissor) {
+            GpuCmdSetScissor sc{};
+            std::memcpy(&sc, sub_stream.data() + off, sizeof(sc));
+            if (sc.x == 11 && sc.y == 22 && sc.w == 333 && sc.h == 444) saw_sub_h1_scissor = true;
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_TRUE(saw_sub_h1_scissor);
+}
+
+void TestGlesClientStreamsAndFlipY() {
+    std::cout << "[TEST] GLES multi-stream client vertex arrays and LowerLeft flipY parity...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(2ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    GlesRuntime gl_rt;
+
+    const u64 dpy = gl_rt.EglGetDisplay(0);
+    gl_rt.EglInitialize(mem, dpy, 0, 0);
+    const u64 surf = gl_rt.EglCreateWindowSurface(mem, dpy, 1, 0, 0);
+    const u64 ctx = gl_rt.EglCreateContext(mem, dpy, 1, 0, 0);
+    gl_rt.EglMakeCurrent(dpy, surf, surf, ctx);
+
+    const u32 vs = gl_rt.GlCreateShader(gl::kGlVertexShader);
+    const u32 fs = gl_rt.GlCreateShader(gl::kGlFragmentShader);
+    const char* vs_src =
+        "#version 300 es\n"
+        "layout(location=0) in vec4 position;\n"
+        "layout(location=1) in vec2 coord;\n"
+        "out vec2 v_uv;\n"
+        "void main() { gl_Position = position; v_uv = coord; }\n";
+    const char* fs_src =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "in vec2 v_uv;\n"
+        "out vec4 o_color;\n"
+        "void main() { o_color = vec4(v_uv, 0.0, 1.0); }\n";
+    const VAddr vs_va = kRamBase + 0x1000;
+    const VAddr fs_va = kRamBase + 0x2000;
+    const VAddr ptr_arr = kRamBase + 0x3000;
+    mem.WriteBytes(vs_va, vs_src, std::strlen(vs_src) + 1);
+    mem.WriteBytes(fs_va, fs_src, std::strlen(fs_src) + 1);
+    mem.Write<u64>(ptr_arr, vs_va);
+    gl_rt.GlShaderSource(mem, vs, 1, ptr_arr, 0);
+    gl_rt.GlCompileShader(vs);
+    mem.Write<u64>(ptr_arr, fs_va);
+    gl_rt.GlShaderSource(mem, fs, 1, ptr_arr, 0);
+    gl_rt.GlCompileShader(fs);
+    const u32 prog = gl_rt.GlCreateProgram();
+    gl_rt.GlAttachShader(prog, vs);
+    gl_rt.GlAttachShader(prog, fs);
+    gl_rt.GlLinkProgram(prog);
+    gl_rt.GlUseProgram(prog);
+
+    // Two distinct client-side arrays (buffer=0): positions at 0x10000 and UVs at 0x20000
+    const VAddr pos_va = kRamBase + 0x10000;
+    const VAddr uv_va = kRamBase + 0x20000;
+    const f32 positions[12] = {-1,-1,0,1,  1,-1,0,1,  -1,1,0,1};
+    const f32 uvs[6] = {0,0, 1,0, 0,1};
+    mem.WriteBytes(pos_va, positions, sizeof(positions));
+    mem.WriteBytes(uv_va, uvs, sizeof(uvs));
+
+    gl_rt.GlEnableVertexAttribArray(0);
+    gl_rt.GlEnableVertexAttribArray(1);
+    gl_rt.GlVertexAttribPointer(0, 4, gl::kGlFloat, 0, 16, pos_va);
+    gl_rt.GlVertexAttribPointer(1, 2, gl::kGlFloat, 0, 8, uv_va);
+    gl_rt.GlDrawArrays(mem, gl::kGlTriangles, 0, 3);
+    gl_rt.EglSwapBuffers(dpy, surf);
+
+    const auto stream = gl_rt.DrainCommands();
+    u64 vb0_off = ~0ULL;
+    u64 vb1_off = ~0ULL;
+    bool vs_flips_y = false;
+    bool present_flips_y = false;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        const auto op = static_cast<GpuCmdOp>(hdr.op);
+        if (op == GpuCmdOp::CreateShaderModule) {
+            GpuCmdCreateShaderModuleHeader sm{};
+            std::memcpy(&sm, stream.data() + off, sizeof(sm));
+            if (sm.stage == 0u && off + sizeof(sm) + sm.wgsl_byte_len <= stream.size()) {
+                std::string_view code(reinterpret_cast<const char*>(stream.data() + off + sizeof(sm)), sm.wgsl_byte_len);
+                if (code.find("_out.gl_Position.y = -_out.gl_Position.y;") != std::string_view::npos) {
+                    vs_flips_y = true;
+                }
+            }
+        } else if (op == GpuCmdOp::BindVertexBuffer) {
+            GpuCmdBindBuffer bb{};
+            std::memcpy(&bb, stream.data() + off, sizeof(bb));
+            if (bb.slot == 0) vb0_off = bb.offset;
+            if (bb.slot == 1) vb1_off = bb.offset;
+        } else if (op == GpuCmdOp::Present) {
+            if ((hdr.flags & kGpuPresentFlagFlipY) != 0) {
+                present_flips_y = true;
+            }
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_TRUE(vs_flips_y);
+    EXPECT_TRUE(present_flips_y);
+    EXPECT_TRUE(vb0_off != ~0ULL && vb1_off != ~0ULL && vb0_off != vb1_off);
+}
+
+void TestNvnDrawSuppressionStates() {
+    std::cout << "[TEST] NVN cull FRONT_AND_BACK, SetRasterizerDiscard, and SetRenderEnable...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev = kRamBase + 0x1000;
+    const VAddr dev_b = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, kRamBase + 0x100000, 0x100000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr qb = kRamBase + 0x3000;
+    const VAddr q = kRamBase + 0x3100;
+    const VAddr cb = kRamBase + 0x3200;
+    const VAddr poly = kRamBase + 0x3300;
+    const VAddr handle_arr = kRamBase + 0x3400;
+    const VAddr ctrl = kRamBase + 0x4000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+
+    rt.CommandBufferBeginRecording(mem, cb);
+    // 1. cull=FRONT_AND_BACK (3) must suppress draw
+    rt.PolygonStateSetDefaults(mem, poly);
+    rt.PolygonStateSetCullFace(mem, poly, 3);
+    rt.CommandBufferBindPolygonState(mem, cb, poly);
+    rt.CommandBufferDrawArrays(mem, cb, 4 /* TRIANGLES */, 0, 3, 0, 1);
+    // 2. cull=BACK (2) + RasterizerDiscard=1 must suppress draw
+    rt.PolygonStateSetCullFace(mem, poly, 2);
+    rt.CommandBufferBindPolygonState(mem, cb, poly);
+    rt.CommandBufferSetRasterizerDiscard(mem, cb, 1);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    // 3. RasterizerDiscard=0 + RenderEnable=0 must suppress draw
+    rt.CommandBufferSetRasterizerDiscard(mem, cb, 0);
+    rt.CommandBufferSetRenderEnable(mem, cb, 0);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    // 4. RenderEnable=1 must emit exactly 1 DrawArrays
+    rt.CommandBufferSetRenderEnable(mem, cb, 1);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    const u64 h = rt.CommandBufferEndRecording(mem, cb);
+
+    mem.Write<u64>(handle_arr, h);
+    rt.QueueSubmitCommands(mem, q, 1, handle_arr);
+    const auto stream = rt.DrainCommands();
+    u32 draw_count = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::DrawArrays) ++draw_count;
+        off += hdr.byte_size;
+    }
+    EXPECT_EQ(draw_count, 1u);
 }
 
 }  // namespace
@@ -2226,6 +2677,9 @@ int main(int argc, char** argv) {
     TestNvnCommandListReclamation();
     TestNvnDeferredAndSeparateBindings();
     TestNvnTextureDeduplicationAndPoolFinalize();
+    TestNvnCopyCommandsFormatsAndScissorClear();
+    TestGlesClientStreamsAndFlipY();
+    TestNvnDrawSuppressionStates();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

@@ -4372,3 +4372,230 @@ fn main(@location(0) pos: vec4<f32>, @location(1) nrm: vec4<f32>) -> @builtin(po
 
   exec.destroy();
 });
+
+test('WebGpuExecutor repacks non-4-byte strides, converts scaled vertex formats, honors per-RT masks, and reinterprets cube as cube-array', () => {
+  globalThis.GPUBufferUsage ??= {
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  };
+  globalThis.GPUTextureUsage ??= {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+
+  const createdModules = [];
+  const createdPipelines = [];
+  const createdComputePipelines = [];
+  const createdTextures = [];
+  const createdViews = [];
+  let computeDispatches = 0;
+
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer: (desc) => ({ label: desc.label ?? 'buf', size: desc.size, destroy() {} }),
+    createTexture(desc) {
+      createdTextures.push(desc);
+      return {
+        label: desc.label,
+        createView(vdesc) {
+          createdViews.push({ label: desc.label, desc: vdesc });
+          return { label: desc.label, desc: vdesc };
+        },
+        destroy() {},
+      };
+    },
+    createSampler: () => ({}),
+    createShaderModule(desc) {
+      createdModules.push(desc);
+      return { label: desc.label, code: desc.code };
+    },
+    createRenderPipeline(desc) {
+      createdPipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createComputePipeline(desc) {
+      createdComputePipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => ({ layout: desc.layout, entries: desc.entries }),
+    createCommandEncoder: () => ({
+      clearBuffer() {},
+      copyBufferToBuffer() {},
+      beginComputePass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        dispatchWorkgroups() {
+          computeDispatches += 1;
+        },
+        end() {},
+      }),
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setViewport() {},
+        setScissorRect() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        draw() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const mockCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      configure() {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    }),
+  };
+
+  const exec = new WebGpuExecutor(mockCanvas);
+  exec.initializeWithDevice(mockDevice, mockCanvas.getContext(), 'bgra8unorm');
+
+  const vsWgsl = `
+@vertex
+fn main(@location(0) pos: vec4<f32>, @location(4) wt: vec4<f32>, @location(6) bone: vec4<f32>) -> @builtin(position) vec4<f32> {
+  return pos + wt + bone;
+}
+`;
+  const fsWgsl = `
+@group(1) @binding(0) var tex0: texture_cube_array<f32>;
+@group(1) @binding(1) var samp0: sampler;
+struct FsOut { @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32> };
+@fragment fn main() -> FsOut {
+  var o: FsOut;
+  o.c0 = textureSample(tex0, samp0, vec3<f32>(1.0, 0.0, 0.0), 0);
+  o.c1 = o.c0;
+  return o;
+}
+`;
+  const ram = new Uint8Array(64 * 1024);
+  const stream = new GpuCmdStreamBuilder(8192, true)
+    .createBufferPool(1, 0n, 4096n, 0)
+    .createTexture({
+      texId: 10,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 11,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 256,
+      height: 256,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createTexture({
+      texId: 20,
+      poolId: 0,
+      poolOffset: 0n,
+      width: 32,
+      height: 32,
+      layers: 6,
+      format: GpuFormat.RGB9E5Ufloat,
+      target: GpuTextureTarget.TexCube,
+    })
+    .createSampler({ samplerId: 1 })
+    .createShaderModule(1, GpuShaderStage.Vertex, vsWgsl)
+    .createShaderModule(2, GpuShaderStage.Fragment, fsWgsl)
+    .setRenderTargets([10, 11], 0, 256, 256)
+    .setPipelineState({
+      vsId: 1,
+      fsId: 2,
+      topology: GpuTopology.TriangleList,
+      colorWriteMask: 0xc3, // RT0 = 0x3 (RG), RT1 = 0xC (BA)
+      flags: 1, // GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK
+    })
+    .setVertexFormat(
+      [
+        { location: 0, stream: 0, offset: 0, format: GpuFormat.RGB8Uscaled },
+        { location: 4, stream: 1, offset: 0, format: GpuFormat.RG8Unorm },
+        { location: 6, stream: 2, offset: 0, format: GpuFormat.RG8Uint },
+      ],
+      [
+        { stride: 3, divisor: 0 },
+        { stride: 2, divisor: 0 },
+        { stride: 2, divisor: 0 },
+      ],
+    )
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 0, 1, 0n, 256n)
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 1, 1, 256n, 256n)
+    .bindBuffer(GpuCmdOp.BindVertexBuffer, 0, 2, 1, 512n, 256n)
+    .bindTextureSampler(GpuShaderStage.Fragment, 0, 20, 1)
+    .drawArrays(GpuTopology.TriangleList, 0, 6)
+    .finish();
+
+  exec.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
+
+  // RGB9E5Ufloat must NOT request RENDER_ATTACHMENT usage in WebGPU
+  const cubeTexDesc = createdTextures.find((t) => t.format === 'rgb9e5ufloat');
+  assert.ok(cubeTexDesc, 'RGB9E5Ufloat texture must use native rgb9e5ufloat');
+  assert.equal(cubeTexDesc.usage & globalThis.GPUTextureUsage.RENDER_ATTACHMENT, 0);
+
+  // Cube texture must be reinterpreted as cube-array when shader samples texture_cube_array
+  assert.ok(
+    createdViews.some((v) => v.label === 'tex-20' && v.desc?.dimension === 'cube-array'),
+    'TexCube must create cube-array view for texture_cube_array shader binding',
+  );
+
+  // Byte-repack compute pipeline must run for stride=3 and stride=2 streams
+  assert.ok(
+    createdComputePipelines.some((p) => p.label === 'wasmnx-vb-byte-repack-pipe'),
+    'byte-level repack compute pipeline must be created for non-4-byte strides',
+  );
+  assert.ok(computeDispatches >= 3, 'all 3 non-4-byte streams must dispatch byte repack');
+
+  // Per-RT color write mask must apply RT0=0x3, RT1=0xC independently
+  const drawPipe = createdPipelines.find((p) => p.label?.startsWith('rp-'));
+  assert.ok(drawPipe);
+  assert.equal(drawPipe.fragment.targets[0].writeMask, 0x3);
+  assert.equal(drawPipe.fragment.targets[1].writeMask, 0xc);
+
+  // RGB8Uscaled converts via vec4<f32>(wasmnx_vi_0) with .w=1.0f mask; RG8Uint bitcasts
+  const patchedVs = createdModules.find((m) => m.label?.includes('v0:u32:float:3'));
+  assert.ok(patchedVs, 'VS must patch RGB8Uscaled as float conversion with 3-comp mask');
+  assert.ok(patchedVs.code.includes('vec4<f32>(vec4<f32>(wasmnx_vi_0).xyz, 1.0f)'));
+  assert.ok(patchedVs.code.includes('let bone: vec4<f32> = bitcast<vec4<f32>>(wasmnx_vi_6);'));
+
+  // 16-bit packed format conversions (NVN LSB-to-MSB vs GLES MSB-to-LSB)
+  const bgrBuf = new Uint8Array(6);
+  const bgrDv = new DataView(bgrBuf.buffer);
+  bgrDv.setUint16(0, 0xf800, true); // bgr565 high 5 bits = blue -> (0,0,255,255)
+  bgrDv.setUint16(2, 0x001f, true); // bgr565 low 5 bits = red -> (255,0,0,255)
+  assert.deepEqual([...convert16BitToRgba8(bgrBuf.subarray(0, 4), 2, 'bgr565')], [
+    0, 0, 255, 255, 255, 0, 0, 255,
+  ]);
+  // abgr4 (NVN RGBA4): R in [3:0], G in [7:4], B in [11:8], A in [15:12]
+  bgrDv.setUint16(0, 0xf00f, true); // red opaque -> (255,0,0,255)
+  bgrDv.setUint16(2, 0x0f00, true); // blue transparent -> (0,0,255,0)
+  assert.deepEqual([...convert16BitToRgba8(bgrBuf.subarray(0, 4), 2, 'abgr4')], [
+    255, 0, 0, 255, 0, 0, 255, 0,
+  ]);
+  // bgr5a1 (NVN BGR5A1 = A1R5G5B5): A in [15], R in [14:10], G in [9:5], B in [4:0]
+  bgrDv.setUint16(0, 0xfc00, true); // red opaque -> (255,0,0,255)
+  bgrDv.setUint16(2, 0x801f, true); // blue opaque -> (0,0,255,255)
+  assert.deepEqual([...convert16BitToRgba8(bgrBuf.subarray(0, 4), 2, 'bgr5a1')], [
+    255, 0, 0, 255, 0, 0, 255, 255,
+  ]);
+
+  exec.destroy();
+});

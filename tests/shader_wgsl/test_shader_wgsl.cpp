@@ -125,6 +125,23 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "gather", GatherFragment(), 1, 0, 0, {32}, {"textureGather(2, tex0, samp0"});
     Translate(out_dir, "depth", DepthCompareFragment(), 1, 0, 0, {32},
               {"@interpolate(linear)", "texture_depth_2d", "sampler_comparison", "textureSampleCompare"});
+    // TMML (ImageQueryLod) in fragment shader -> derivative-based WGSL LOD query helper
+    {
+        auto query_lod_frag = Binary({
+            0xe0000007cff7ff07, // IPA R7, a[0x7c]
+            0x5080000000470707, // MUFU.RCP R7, R7
+            0xe04000080077ff04, // IPA.MUL R4, a[0x80], R7
+            0xe04000084077ff05, // IPA.MUL R5, a[0x84], R7
+            0xdf580081aff70400, // TMML R0, R4, RZ, 0x08 (byte 0x20 = slot 0), 2D, RG
+            kExit,
+        }, kFragmentHeader);
+        query_lod_frag[0x17] = 0x80;
+        query_lod_frag[0x18] = 0x0a;
+        query_lod_frag[0x48] = 0x0f;
+        Translate(out_dir, "query_lod", query_lod_frag, 1, 0, 0, {32},
+                  {"wasmnx_query_lod_2d", "dpdx(", "dpdy(", "textureDimensions(tex0, 0)",
+                   "textureNumLevels(tex0)"});
+    }
     Translate(out_dir, "compute", Compute(), 2, 1, 1, {},
               {"@compute @workgroup_size(32, 1, 1)", "@builtin(local_invocation_id)",
                "@builtin(workgroup_id)", "@group(0) @binding(0)", "@group(0) @binding(16)",

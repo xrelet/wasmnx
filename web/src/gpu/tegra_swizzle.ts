@@ -118,7 +118,7 @@ export function swizzleTegraBlockLinear(
 export function convert16BitToRgba8(
   src: Uint8Array,
   pixelCount: number,
-  mode: 'rgb565' | 'rgba4' | 'rgb5a1',
+  mode: 'rgb565' | 'bgr565' | 'rgba4' | 'abgr4' | 'rgb5a1' | 'bgr5a1' | 'a1bgr5',
 ): Uint8Array {
   const out = new Uint8Array(pixelCount * 4);
   const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
@@ -138,6 +138,14 @@ export function convert16BitToRgba8(
       out[d + 1] = (g6 << 2) | (g6 >> 4);
       out[d + 2] = (b5 << 3) | (b5 >> 2);
       out[d + 3] = 255;
+    } else if (mode === 'bgr565') {
+      const b5 = (v >> 11) & 0x1f;
+      const g6 = (v >> 5) & 0x3f;
+      const r5 = v & 0x1f;
+      out[d] = (r5 << 3) | (r5 >> 2);
+      out[d + 1] = (g6 << 2) | (g6 >> 4);
+      out[d + 2] = (b5 << 3) | (b5 >> 2);
+      out[d + 3] = 255;
     } else if (mode === 'rgba4') {
       const r4 = (v >> 12) & 0xf;
       const g4 = (v >> 8) & 0xf;
@@ -147,6 +155,35 @@ export function convert16BitToRgba8(
       out[d + 1] = (g4 << 4) | g4;
       out[d + 2] = (b4 << 4) | b4;
       out[d + 3] = (a4 << 4) | a4;
+    } else if (mode === 'abgr4') {
+      const a4 = (v >> 12) & 0xf;
+      const b4 = (v >> 8) & 0xf;
+      const g4 = (v >> 4) & 0xf;
+      const r4 = v & 0xf;
+      out[d] = (r4 << 4) | r4;
+      out[d + 1] = (g4 << 4) | g4;
+      out[d + 2] = (b4 << 4) | b4;
+      out[d + 3] = (a4 << 4) | a4;
+    } else if (mode === 'bgr5a1') {
+      // NVN BGR5A1 (LSB->MSB: B5 G5 R5 A1 = VK_FORMAT_A1R5G5B5_UNORM_PACK16)
+      const a1 = (v >> 15) & 1;
+      const r5 = (v >> 10) & 0x1f;
+      const g5 = (v >> 5) & 0x1f;
+      const b5 = v & 0x1f;
+      out[d] = (r5 << 3) | (r5 >> 2);
+      out[d + 1] = (g5 << 3) | (g5 >> 2);
+      out[d + 2] = (b5 << 3) | (b5 >> 2);
+      out[d + 3] = a1 ? 255 : 0;
+    } else if (mode === 'a1bgr5') {
+      // NVN RGB5A1 (LSB->MSB: R5 G5 B5 A1 = VK_FORMAT_A1B5G5R5_UNORM_PACK16)
+      const a1 = (v >> 15) & 1;
+      const b5 = (v >> 10) & 0x1f;
+      const g5 = (v >> 5) & 0x1f;
+      const r5 = v & 0x1f;
+      out[d] = (r5 << 3) | (r5 >> 2);
+      out[d + 1] = (g5 << 3) | (g5 >> 2);
+      out[d + 2] = (b5 << 3) | (b5 >> 2);
+      out[d + 3] = a1 ? 255 : 0;
     } else {
       const r5 = (v >> 11) & 0x1f;
       const g5 = (v >> 6) & 0x1f;
