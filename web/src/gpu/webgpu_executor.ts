@@ -44,6 +44,7 @@ import {
   type NvnSwizzleQuad,
   unpackNvnSwizzle,
 } from './tegra_swizzle.ts';
+import { VertexRepackCache, type VertexRepackSource } from './vertex_repack_cache.ts';
 
 export type {
   GpuBackendKind,
@@ -890,6 +891,8 @@ export function parseWgslBindings(wgsl: string): WgslBindingInfo[] {
 
 interface PoolEntry {
   id: number;
+  /** Unique across recreated pool ids and guest processes. */
+  uid: number;
   buffer: GPUBuffer | null;
   guestRamOffset: number;
   rawSize: number;
@@ -1008,6 +1011,8 @@ interface BoundVertexSlotLayout {
   minElementBytes: number;
   needsByteRepack: boolean;
   packedSources?: PackedVertexSource[];
+  /** Identifies the conversion this slot needs; equal layouts of different pipelines share it. */
+  repackLayoutKey: string;
 }
 
 interface RenderPipelineEntry {
@@ -1532,6 +1537,8 @@ export class WebGpuExecutor implements GpuExecutor {
   #copyBufferScratchCapacity = 0;
   #rwStorageScratch = new Map<number, { buffer: GPUBuffer; capacity: number }>();
   #vertexScratchBuffers = new Map<number, { buffer: GPUBuffer; capacity: number }>();
+  #repackCache = new VertexRepackCache((buffer) => this.#deferredDestroyBuffers.push(buffer));
+  #nextPoolUid = 1;
   #strideScatterPipeline: GPUComputePipeline | null = null;
   #strideScatterParamsScratch = new Uint32Array(8);
   #byteRepackPipeline: GPUComputePipeline | null = null;
@@ -1802,6 +1809,8 @@ export class WebGpuExecutor implements GpuExecutor {
       const handler = (event: Event): void => {
         const errEvent = event as GPUUncapturedErrorEvent;
         const msg = errEvent.error?.message ?? String(errEvent.error ?? 'Unknown WebGPU error');
+        // The failed command buffer may have held vertex conversions that are marked as done.
+        this.#repackCache.clear();
         this.#reportError(msg);
       };
       this.#errorListenerDevice = device;
@@ -1809,6 +1818,7 @@ export class WebGpuExecutor implements GpuExecutor {
       device.addEventListener('uncapturederror', handler);
     }
 
+    this.#repackCache.clear();
     this.#samplerCache.clear();
     this.#device = device;
     this.#deviceLost = false;
@@ -2168,6 +2178,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #destroySlotGpuResources(slot: ProcessGpuSlot): void {
     for (const pool of slot.pools.values()) {
       pool.buffer?.destroy();
+      this.#repackCache.dropPool(pool.uid);
     }
     for (const tex of slot.textures.values()) {
       tex.texture.destroy();
@@ -2342,6 +2353,7 @@ export class WebGpuExecutor implements GpuExecutor {
       entry.buffer.destroy();
     }
     this.#vertexScratchBuffers.clear();
+    this.#repackCache.clear();
     this.#indexScratchBuffer?.destroy();
     this.#indexScratchBuffer = null;
     this.#indexScratchCapacity = 0;
@@ -2507,7 +2519,13 @@ export class WebGpuExecutor implements GpuExecutor {
         this.#flushPendingClears(device);
         this.#endActiveRenderPass();
         this.#submitPendingWork(device);
+      } else {
+        this.#repackCache.clear();
       }
+    } catch (err) {
+      // Recorded conversions never reached the queue, so their buffers hold nothing.
+      this.#repackCache.clear();
+      throw err;
     } finally {
       this.#activePass = null;
       this.#activeEncoder = null;
@@ -2549,6 +2567,7 @@ export class WebGpuExecutor implements GpuExecutor {
           if (existing.buffer) {
             this.#deferredDestroyBuffers.push(existing.buffer);
           }
+          this.#repackCache.dropPool(existing.uid);
           this.#bindGroupCache.clear();
         }
 
@@ -2559,6 +2578,7 @@ export class WebGpuExecutor implements GpuExecutor {
         // physical, shader-code, and texture-only pools never consume GPUBuffer VRAM.
         this.#pools.set(poolId, {
           id: poolId,
+          uid: this.#nextPoolUid++,
           buffer: null,
           guestRamOffset,
           rawSize,
@@ -2582,6 +2602,7 @@ export class WebGpuExecutor implements GpuExecutor {
           if (entry.buffer) {
             this.#deferredDestroyBuffers.push(entry.buffer);
           }
+          this.#repackCache.dropPool(entry.uid);
           this.#pools.delete(poolId);
           this.#encoderTouchedPools.delete(poolId);
           this.#bindGroupCache.clear();
@@ -2610,6 +2631,7 @@ export class WebGpuExecutor implements GpuExecutor {
         const delta = poolOffset & 3;
         const alignedPoolOff = poolOffset - delta;
         const maxPoolLen = pool.allocatedSize - alignedPoolOff;
+        this.#repackCache.invalidateRange(pool.uid, alignedPoolOff, alignUp4(poolOffset + size));
 
         const writeUpload = (srcOff: number, roundedLen: number, paddedCopyBytes = -1): void => {
           const enc = this.#activeEncoder;
@@ -3791,6 +3813,7 @@ export class WebGpuExecutor implements GpuExecutor {
             srcOff + size <= srcPool.allocatedSize &&
             dstOff + size <= dstPool.allocatedSize
           ) {
+            this.#repackCache.invalidateRange(dstPool.uid, dstOff, dstOff + size);
             if (srcBuf === dstBuf) {
               if (srcOff !== dstOff) {
                 const scratch = this.#ensureCopyBufferScratch(device, size);
@@ -5565,6 +5588,13 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         minElementBytes: slot.minElementBytes,
         needsByteRepack: slot.needsByteRepack,
         packedSources: isPacked ? slot.sources : undefined,
+        repackLayoutKey: JSON.stringify([
+          slot.arrayStride,
+          slot.rawStride,
+          slot.minElementBytes,
+          slot.divisor,
+          isPacked ? slot.sources : slot.needsByteRepack,
+        ]),
       });
       vertexBuffers.push({
         arrayStride: slot.arrayStride,
@@ -6465,7 +6495,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           end: binding.offset + Math.max(rawSize, desiredSize),
         });
 
-        if ((binding.offset & 255) === 0 && desiredSize <= avail) {
+        if ((binding.offset & 255) === 0 && desiredSize <= avail + pool.uniformTail) {
           readOnlyBuffers.add(poolBuf);
           group0Entries.push({
             binding: req.binding,
@@ -6524,7 +6554,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           end: binding.offset + Math.max(rawSize, desiredSize),
         });
 
-        if ((binding.offset & 255) === 0 && desiredSize <= avail + pool.uniformTail) {
+        if ((binding.offset & 255) === 0 && desiredSize <= avail) {
           readOnlyBuffers.add(poolBuf);
           group0Entries.push({
             binding: req.binding,
@@ -6587,6 +6617,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         start: binding.offset,
         end: binding.offset + Math.max(rawSize, desiredSize),
       });
+      this.#repackCache.invalidateRange(
+        pool.uid,
+        binding.offset & ~3,
+        binding.offset + Math.max(rawSize, desiredSize),
+      );
       const canBindDirect =
         (binding.offset & 255) === 0 && desiredSize <= avail && !readOnlyBuffers.has(poolBuf);
 
@@ -7187,6 +7222,39 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return this.#byteRepackPipeline;
   }
 
+  /**
+   * Everything the converted bytes depend on apart from the source contents, or '' when a source
+   * is unbound and the result must not be kept.
+   */
+  #buildRepackKey(
+    device: GPUDevice,
+    slot: BoundVertexSlotLayout,
+    sources: readonly PackedVertexSource[],
+    dstElemCount: number,
+  ): string {
+    let key = `${dstElemCount}|`;
+    for (let i = 0; i < sources.length; i += 1) {
+      const binding = this.#vertexBuffers.get(sources[i]!.guestStream);
+      const pool = binding ? this.#pools.get(binding.poolId) : undefined;
+      if (!binding || !pool || !this.#ensurePoolBuffer(device, pool)) return '';
+      if (binding.offset >= pool.allocatedSize) return '';
+      key += `${pool.uid}@${binding.offset}+${binding.size}|`;
+    }
+    return key + slot.repackLayoutKey;
+  }
+
+  #repackSourceRanges(sources: readonly PackedVertexSource[]): VertexRepackSource[] {
+    return sources.map((src) => {
+      const binding = this.#vertexBuffers.get(src.guestStream)!;
+      const pool = this.#pools.get(binding.poolId)!;
+      return {
+        poolUid: pool.uid,
+        start: binding.offset & ~3,
+        end: binding.size > 0 ? alignUp4(binding.offset + Math.max(binding.size, src.copyBytes)) : pool.allocatedSize,
+      };
+    });
+  }
+
   #prepareVertexBuffers(
     device: GPUDevice,
     rp: RenderPipelineEntry,
@@ -7263,8 +7331,30 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           alignUp4(Math.max(16, dstElemCount * dstStride)),
         );
         const clampedDstElems = Math.floor(paddedBytes / dstStride);
+        const repackKey = this.#buildRepackKey(device, slot, effectiveSources, dstElemCount);
+        const cached = repackKey === '' ? null : this.#repackCache.lookup(repackKey);
+        if (cached) {
+          if (!overrides) {
+            overrides = new Map();
+          }
+          overrides.set(slot.gpuSlot, { buffer: cached, offset: 0, size: paddedBytes });
+          continue;
+        }
         this.#endActiveRenderPass();
-        const scratch = this.#ensureVertexScratchBuffer(device, slot.gpuSlot, paddedBytes);
+        const scratch =
+          (repackKey === ''
+            ? null
+            : this.#repackCache.prepare(
+                repackKey,
+                paddedBytes,
+                this.#repackSourceRanges(effectiveSources),
+                (bytes) =>
+                  device.createBuffer({
+                    label: 'wasmnx-vb-repack',
+                    size: bytes,
+                    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                  }),
+              )) ?? this.#ensureVertexScratchBuffer(device, slot.gpuSlot, paddedBytes);
         const computePipe = useByteRepack
           ? this.#ensureByteRepackPipeline(device)
           : this.#ensureStrideScatterPipeline(device);
@@ -8589,6 +8679,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       entry.buffer.destroy();
     }
     this.#vertexScratchBuffers.clear();
+    this.#repackCache.clear();
+    this.#flushDeferredDestroys();
     this.#indexScratchBuffer?.destroy();
     this.#indexScratchBuffer = null;
     this.#indexScratchCapacity = 0;
