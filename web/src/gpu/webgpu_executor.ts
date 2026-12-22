@@ -895,6 +895,8 @@ interface PoolEntry {
   rawSize: number;
   size: number;
   allocatedSize: number;
+  /** Zeroed bytes past allocatedSize, there so a large uniform block still fits near the end. */
+  uniformTail: number;
   flags: number;
   needsInitialUpload: boolean;
   lastUploadOffset: number;
@@ -2401,9 +2403,13 @@ export class WebGpuExecutor implements GpuExecutor {
       return null;
     }
     const allocSize = Math.max(256, Math.min(pool.size, this.#maxBufferSize)) & ~3;
+    // Shaders often declare a full 64 KiB block for a small guest binding. Without the tail such a
+    // binding near the end of a pool has to be copied elsewhere first, which ends the render pass.
+    const uniformTail =
+      allocSize + MAX_UNIFORM_BINDING_BYTES <= this.#maxBufferSize ? MAX_UNIFORM_BINDING_BYTES : 0;
     const buffer = device.createBuffer({
       label: this.#slotLabel(`pool-${pool.id}`),
-      size: allocSize,
+      size: allocSize + uniformTail,
       usage:
         GPUBufferUsage.VERTEX |
         GPUBufferUsage.INDEX |
@@ -2414,6 +2420,7 @@ export class WebGpuExecutor implements GpuExecutor {
     });
     pool.buffer = buffer;
     pool.allocatedSize = allocSize;
+    pool.uniformTail = uniformTail;
     const ram = guestRam ?? this.#currentGuestRam;
     if (pool.needsInitialUpload && ram && pool.rawSize > 0 && pool.guestRamOffset < ram.byteLength) {
       const availRam = ram.byteLength - pool.guestRamOffset;
@@ -2557,6 +2564,7 @@ export class WebGpuExecutor implements GpuExecutor {
           rawSize,
           size: alignedSize,
           allocatedSize: 0,
+          uniformTail: 0,
           flags,
           needsInitialUpload: !isVirtualOrPhysical && rawSize > 0,
           lastUploadOffset: 0,
@@ -6516,7 +6524,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           end: binding.offset + Math.max(rawSize, desiredSize),
         });
 
-        if ((binding.offset & 255) === 0 && desiredSize <= avail) {
+        if ((binding.offset & 255) === 0 && desiredSize <= avail + pool.uniformTail) {
           readOnlyBuffers.add(poolBuf);
           group0Entries.push({
             binding: req.binding,
