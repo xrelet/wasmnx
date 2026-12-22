@@ -121,6 +121,50 @@ void TestGuestMemoryAndAliasing() {
     VAddr heap_base = ctx->x[1];
     CHECK(heap_base == abi::kHeapRegionBase);
 
+    // svcMapPhysicalMemory fills the gaps of a partly mapped range and keeps existing pages
+    auto map_physical = [&](VAddr va, u64 size) {
+        ctx->x[0] = va;
+        ctx->x[1] = size;
+        kernel.DispatchSvc(ctx, 0x2C);
+        return ctx->x[0];
+    };
+    const VAddr phys = abi::kAliasRegionBase + 0x4000'0000ULL;
+    CHECK(map_physical(phys + 0x2000, 0x2000) == 0);
+    CHECK(mem.Write<u64>(phys + 0x2000, 0x1234));
+    CHECK(map_physical(phys, 0x6000) == 0);
+    CHECK(mem.ReadOr<u64>(phys + 0x2000) == 0x1234);
+    CHECK(mem.Write<u64>(phys, 1) && mem.Write<u64>(phys + 0x5000, 1));
+    CHECK(map_physical(phys, 0x6000) == 0);
+    CHECK(map_physical(heap_base, 0x1000) == svc_result::kInvalidMemoryRegion.raw);
+    // Thread stacks can be mapped from it like from the heap
+    const VAddr stack = abi::kStackRegionBase + 0x100000;
+    CHECK(mem.MapMemory(stack, phys + 0x2000, 0x1000).IsSuccess());
+    CHECK(mem.ReadOr<u64>(stack) == 0x1234);
+    CHECK(mem.UnmapMemory(stack, phys + 0x2000, 0x1000).IsSuccess());
+
+    // svcSetThreadActivity + svcGetThreadContext3
+    Handle worker_h = kInvalidHandle;
+    CHECK(kernel.CreateThread(abi::kCodeRegionBase + 0x100, 0x55, abi::kStackRegionBase + 0x20000, 44, 1, worker_h)
+              .IsSuccess());
+    const u32 worker_slot = 1;
+    auto thread_svc = [&](u32 svc, u64 x0, u64 x1) {
+        ctx->x[0] = x0;
+        ctx->x[1] = x1;
+        kernel.DispatchSvc(ctx, svc);
+        return ctx->x[0];
+    };
+    CHECK(thread_svc(0x33, heap_base, worker_h) == svc_result::kInvalidState.raw);
+    CHECK(thread_svc(0x32, main_h, 1) == svc_result::kBusy.raw);
+    CHECK(thread_svc(0x32, worker_h, 1) == 0);
+    CHECK(kernel.IsThreadPaused(worker_slot));
+    CHECK(thread_svc(0x32, worker_h, 1) == svc_result::kInvalidState.raw);
+    CHECK(thread_svc(0x33, heap_base, worker_h) == 0);
+    CHECK(mem.ReadOr<u64>(heap_base) == 0x55);
+    CHECK(mem.ReadOr<u64>(heap_base + 0xF8) == abi::kStackRegionBase + 0x20000);
+    CHECK(mem.ReadOr<u64>(heap_base + 0x100) == abi::kCodeRegionBase + 0x100);
+    CHECK(thread_svc(0x32, worker_h, 0) == 0);
+    CHECK(!kernel.IsThreadPaused(worker_slot));
+
     // Cross-page write & read at page boundary (heap_base + 0xFFC)
     const u64 magic = 0xDEADBEEFCAFEBABEULL;
     CHECK(mem.Write<u64>(heap_base + 0xFFC, magic));

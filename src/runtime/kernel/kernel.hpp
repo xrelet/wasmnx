@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/abi.hpp"
@@ -109,6 +110,12 @@ public:
     std::shared_ptr<KAutoObject> ResolveHandle(const abi::CpuContext* ctx, Handle handle) const;
 
     // SystemResourceSize from main.npdm META[+0x14] (exposed via SvcGetInfo(16))
+    // True while svcSetThreadActivity keeps the thread in this slot from running
+    bool IsThreadPaused(u32 slot) const;
+    // Context of the thread the last svcSetThreadActivity paused, once; null if it paused none
+    abi::CpuContext* TakePausingThread() { return std::exchange(pausing_ctx_, nullptr); }
+    static void WaitUntilStopped(abi::CpuContext* ctx);
+
     void SetSystemResourceSize(u64 size) { system_resource_size_ = size; }
     u64 SystemResourceSize() const { return system_resource_size_; }
 
@@ -155,6 +162,8 @@ private:
     void SvcOutputDebugString(abi::CpuContext* ctx);
     void SvcGetInfo(abi::CpuContext* ctx);
     void SvcMapPhysicalMemory(abi::CpuContext* ctx);
+    void SvcSetThreadActivity(abi::CpuContext* ctx);
+    void SvcGetThreadContext3(abi::CpuContext* ctx);
     void SvcUnmapPhysicalMemory(abi::CpuContext* ctx);
     void SvcWaitForAddress(abi::CpuContext* ctx);
     void SvcSignalToAddress(abi::CpuContext* ctx);
@@ -211,6 +220,7 @@ private:
     };
     LastFailedIpc last_failed_ipc_{};
     bool last_sync_was_close_ = false;
+    abi::CpuContext* pausing_ctx_ = nullptr;
 
     struct PendingBlobSvc {
         Handle session_handle = kInvalidHandle;

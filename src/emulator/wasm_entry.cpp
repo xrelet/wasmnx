@@ -1419,6 +1419,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_state(uint32_t idx) {
     if (!g_emu) return 3;
     auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
     if (!t) return 3;
+    // A paused thread must not be started or resumed, whatever it waits for
+    if (t->State() == wasmnx::runtime::ThreadState::Running && g_emu->Kernel().IsThreadPaused(t->Slot())) {
+        return static_cast<uint32_t>(wasmnx::runtime::ThreadState::Waiting);
+    }
     return static_cast<uint32_t>(t->State());
 }
 

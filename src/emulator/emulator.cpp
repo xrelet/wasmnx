@@ -1928,7 +1928,7 @@ void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
         kernel_.DispatchSvc(ctx, imm);
         return;
     }
-    std::lock_guard lock(svc_mutex_);
+    std::unique_lock lock(svc_mutex_);
     if (trace && (imm != 0x0b || count <= 300) && count <= 1200) {
         char buf[192];
         std::snprintf(buf, sizeof(buf), "[svc#%llu t=%u] id=0x%02x x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx pc=0x%llx",
@@ -1948,6 +1948,11 @@ void WasmNxEmulator::HandleSvc(abi::CpuContext* ctx, u32 imm) {
         return;
     }
     kernel_.DispatchSvc(ctx, imm);
+    if (auto* pausing = kernel_.TakePausingThread()) {
+        // The thread may be running on another core, and may need this lock to reach its next yield point.
+        lock.unlock();
+        kernel_.WaitUntilStopped(pausing);
+    }
 }
 
 i32 WasmNxEmulator::ResolvePc(VAddr pc) const {

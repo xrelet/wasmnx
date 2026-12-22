@@ -464,6 +464,42 @@ Result GuestMemory::MapPages(VAddr va, u64 size, MemoryState state, MemoryPermis
     return svc_result::kSuccess;
 }
 
+Result GuestMemory::MapPhysicalMemory(VAddr va, u64 size) {
+    std::lock_guard lock(mutex_);
+    if (!IsPageAligned(va)) return svc_result::kInvalidAddress;
+    if (size == 0 || !IsPageAligned(size)) return svc_result::kInvalidSize;
+    if (!IsValidVaRange(va, size)) return svc_result::kInvalidMemoryRegion;
+
+    if (!InRange(va, size, abi::kAliasRegionBase, abi::kAliasRegionSize)) return svc_result::kInvalidMemoryRegion;
+
+    struct Gap {
+        VAddr begin;
+        VAddr end;
+    };
+    std::vector<Gap> gaps;
+    const VAddr end = va + size;
+    for (VAddr cur = va; cur < end;) {
+        if (const MappedRegion* reg = FindRegionLocked(cur)) {
+            if (reg->state != MemoryState::Normal) return svc_result::kInvalidCurrentMemory;
+            cur = reg->base + reg->size;
+            continue;
+        }
+        const VAddr begin = cur;
+        while (cur < end && !FindRegionLocked(cur)) cur += abi::kPageSize;
+        gaps.push_back({begin, cur});
+    }
+
+    for (std::size_t i = 0; i < gaps.size(); ++i) {
+        const Result r = MapPages(gaps[i].begin, gaps[i].end - gaps[i].begin, MemoryState::Normal,
+                                  MemoryPermission::ReadWrite);
+        if (r.IsFailure()) {
+            for (std::size_t k = 0; k < i; ++k) UnmapPages(gaps[k].begin, gaps[k].end - gaps[k].begin);
+            return r;
+        }
+    }
+    return svc_result::kSuccess;
+}
+
 Result GuestMemory::MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pages,
                                      MemoryState state, MemoryPermission perm, MemoryAttribute attr,
                                      bool is_alias) {

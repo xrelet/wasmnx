@@ -54,6 +54,7 @@ export const CPU_CTX_OFFSETS = {
   EXCL_VAL_HI: 0x138,
   EXCL_STATE: 0x140,
   THREAD_ID: 0x144,
+  PAUSED: 0x388,
   DCZID: 0x148,
   V: 0x150,
   SIZE: 0x350,

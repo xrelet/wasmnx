@@ -21,6 +21,7 @@ if(EMSCRIPTEN)
     set_target_properties(wasmnx_emulator PROPERTIES
         SUFFIX ".mjs"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core_worker_post.js"
     )
     target_link_libraries(wasmnx_emulator PRIVATE wasmnx_emulator_lib)
     target_link_options(wasmnx_emulator PRIVATE

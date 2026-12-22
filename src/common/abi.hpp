@@ -108,7 +108,11 @@ static_assert(sizeof(CpuContext) == 0x350);
 // Per-thread runtime scratch area inside kCpuContextStride (0x350..0x3FF, outside CpuContext):
 //   0x350..0x37F: NEON VecHelper scratch slots (3 x v128: rd, rn, rm)
 //   0x380..0x383: Cooperative loop back-edge yield fuel counter (u32, PageTable mode)
+//   0x384..0x387: 1 while a core worker executes the thread, 0 while it is suspended (u32, atomic)
+//   0x388..0x38B: 1 while svcSetThreadActivity has the thread paused (u32, atomic)
 inline constexpr u32 kOffYieldFuel   = 0x380;
+inline constexpr u32 kOffExecuting   = 0x384;
+inline constexpr u32 kOffPaused      = 0x388;
 static_assert(kOffYieldFuel >= sizeof(CpuContext) && kOffYieldFuel + sizeof(u32) <= kCpuContextStride);
 
 // Halt reason codes

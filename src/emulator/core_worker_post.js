@@ -19,6 +19,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const MAX_TRACKED_THREADS = 256;
     const OFF_PC = 0x100;
     const OFF_HALT_REASON = 0x114;
+    const OFF_EXECUTING = 0x384;
+    const OFF_PAUSED = 0x388;
 
     // Attach shared PageTable view so Emscripten's js_write_pt_u64 mirrors PTE updates
     // atomically from this worker core too.
@@ -46,6 +48,15 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const writeHaltReason = (ctxBig, value) => {
       refreshViews();
       Atomics.store(cachedI32, (Number(ctxBig) + OFF_HALT_REASON) >>> 2, value | 0);
+    };
+    const setExecuting = (ctxBig, value) => {
+      refreshViews();
+      Atomics.store(cachedI32, (Number(ctxBig) + OFF_EXECUTING) >>> 2, value);
+    };
+    // Set by svcSetThreadActivity, which waits until the thread's executing flag is clear.
+    const isThreadPaused = (ctxBig) => {
+      refreshViews();
+      return Atomics.load(cachedI32, (Number(ctxBig) + OFF_PAUSED) >>> 2) !== 0;
     };
     const readPcBig = (ctxBig) => {
       refreshViews();
@@ -93,6 +104,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const ownedThreads = new Set();
     const threadIdxByCtx = new Map();
     const yieldWaiters = [];
+    const runQueue = [];
+    let resumeQueued = false;
     const pendingRpcs = new Map();
     const dynamicInstances = new Map();
     let dispatchTable = null;
@@ -126,27 +139,60 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       }
     };
 
-    const suspendWithPromise = (makePromise, ctxBig) => {
-      inWasmCount = Math.max(0, inWasmCount - 1);
-      updateBarrierAck();
-      return makePromise().then(() => {
-        if (isStopped()) {
-          if (ctxBig !== undefined) {
-            writeHaltReason(ctxBig, 1);
-          }
+    // Lets a suspended thread continue, or keeps it parked for as long as the guest has it paused.
+    const resumeThread = (ctxBig) => {
+      resumeQueued = false;
+      if (isStopped()) {
+        writeHaltReason(ctxBig, 1);
+      } else {
+        setExecuting(ctxBig, 1);
+        if (isThreadPaused(ctxBig)) {
+          setExecuting(ctxBig, 0);
+          const parked = new Promise((resolve) => {
+            parkedResolvers.set(findThreadIdx(ctxBig), resolve);
+            schedulePump();
+          }).then(() => resumeThread(ctxBig));
+          runNext();
+          return parked;
         }
-        inWasmCount += 1;
-        updateBarrierAck();
-      });
+      }
+      inWasmCount += 1;
+      updateBarrierAck();
+      return undefined;
     };
 
-    const sendRpc = (payload) => {
+    // Threads resume one at a time: each checks whether it is paused right before it runs, so none may
+    // pass that check while another thread of this core still has to run.
+    const runNext = () => {
+      if (resumeQueued || inWasmCount > 0 || runQueue.length === 0 || isPaused() || isBarrier()) return;
+      resumeQueued = true;
+      runQueue.shift().resolve();
+    };
+
+    const suspendWithPromise = (makePromise, ctxBig) => {
+      setExecuting(ctxBig, 0);
+      inWasmCount = Math.max(0, inWasmCount - 1);
+      updateBarrierAck();
+      const resumed = makePromise().then(() => resumeThread(ctxBig));
+      runNext();
+      return resumed;
+    };
+
+    const sendRpc = (payload, ctxBig) => {
       if (isStopped()) {
         return Promise.resolve();
       }
       const reqId = nextRpcId++;
       return new Promise((resolve) => {
-        pendingRpcs.set(reqId, resolve);
+        pendingRpcs.set(reqId, () => {
+          if (isStopped()) {
+            resolve();
+            return;
+          }
+          runQueue.push({ tIdx: findThreadIdx(ctxBig), resolve });
+          schedulePump();
+          runNext();
+        });
         port.postMessage({ ...payload, coreId, reqId });
       });
     };
@@ -175,6 +221,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     // Horizon switches to a woken thread at once when it outranks the running one. Returns true when
     // a wake since the last check made such a thread runnable on this core.
     const shouldPreempt = (ctxBig) => {
+      if (isThreadPaused(ctxBig)) return true;
       const seq = Atomics.load(ctrl, coreId);
       if (seq === seenWakeSeq) return false;
       seenWakeSeq = seq;
@@ -282,6 +329,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       parkedResolvers.clear();
       const yw = yieldWaiters.splice(0, yieldWaiters.length);
       for (let i = 0; i < yw.length; i += 1) yw[i].resolve();
+      const queued = runQueue.splice(0, runQueue.length);
+      for (let i = 0; i < queued.length; i += 1) queued[i].resolve();
       for (const [, resolve] of pendingRpcs) {
         resolve();
       }
@@ -298,6 +347,11 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
 
     const launchFiber = (tIdx, ctxBig, isMain) => {
       if (!promisingRun || isStopped()) return;
+      setExecuting(ctxBig, 1);
+      if (isThreadPaused(ctxBig)) {
+        setExecuting(ctxBig, 0);
+        return;
+      }
       ownedThreads.add(tIdx);
       threadIdxByCtx.set(ctxBig, tIdx);
       activeJspiTasks += 1;
@@ -351,12 +405,14 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           }
         })
         .finally(() => {
+          if (!disposed) setExecuting(ctxBig, 0);
           inWasmCount = Math.max(0, inWasmCount - 1);
           activeJspiTasks = Math.max(0, activeJspiTasks - 1);
           updateBarrierAck();
           if (isStopped() && activeJspiTasks === 0) {
             finalizeDisposal();
           } else if (!isStopped()) {
+            runNext();
             schedulePump();
           }
         });
@@ -437,23 +493,23 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       seenWakeSeq = Atomics.load(ctrl, coreId);
       mod._wasmnx_emu_poll_scheduler(0);
       // Woken threads first, then those that yielded, each in guest priority order.
-      const runnable = [];
+      const queuedBefore = runQueue.length;
       for (const [tIdx, resolve] of parkedResolvers) {
         if (mod._wasmnx_emu_thread_state(tIdx) === 1) {
           parkedResolvers.delete(tIdx);
           const tCtx = mod._wasmnx_emu_thread_ctx_ptr(tIdx);
           if (tCtx) writeHaltReason(tCtx, 0);
-          runnable.push({ tIdx, resolve });
+          runQueue.push({ tIdx, resolve });
         }
       }
-      if (yieldWaiters.length > 0) runnable.push(...yieldWaiters.splice(0, yieldWaiters.length));
-      const wokeAny = runnable.length > 0;
-      if (runnable.length > 1) {
-        for (const entry of runnable) entry.priority = threadPriority(entry.tIdx);
-        runnable.sort((a, b) => a.priority - b.priority);
+      if (yieldWaiters.length > 0) runQueue.push(...yieldWaiters.splice(0, yieldWaiters.length));
+      const wokeAny = runQueue.length > 0;
+      if (runQueue.length > 1 && runQueue.length !== queuedBefore) {
+        for (const entry of runQueue) entry.priority = threadPriority(entry.tIdx);
+        runQueue.sort((a, b) => a.priority - b.priority);
       }
       if (wokeAny) sliceStartMs = performance.now();
-      for (let i = 0; i < runnable.length; i += 1) runnable[i].resolve();
+      runNext();
 
       // If this core still has parked threads with finite timeouts (e.g. svcSleepThread(1ms)),
       // schedule a short 2 ms timer so sub-frame timers don't wait 16.6 ms for VSync.
@@ -488,6 +544,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           imm === 0x1b ||
           imm === 0x1c ||
           imm === 0x1d ||
+          imm === 0x32 ||
           imm === 0x35
         ) {
           wakeAllCores();
@@ -553,7 +610,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
                   hasBlob,
                   hasVideo,
                   checkUnload: hasDynUnload,
-                }),
+                }, ctxBig),
               ctxBig,
             ).then(() => maybePark());
           }
@@ -590,7 +647,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
                 op: hasReadback ? 'gpu-readback' : 'present',
                 hasReadback,
                 isPresent,
-              }),
+              }, ctxBig),
             ctxBig,
           ).then(() => {
             if (isStopped()) {

@@ -156,6 +156,8 @@ public:
     // Virtual mapping operations
     Result MapPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
                     MemoryAttribute attr = MemoryAttribute::None);
+    // svcMapPhysicalMemory: backs the unmapped parts of the range, keeping pages it mapped before.
+    Result MapPhysicalMemory(VAddr va, u64 size);
     Result MapDemandZeroPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
                               MemoryAttribute attr = MemoryAttribute::None);
     Result MapPhysicalPages(VAddr va, const std::vector<PAddr>& phys_pages,

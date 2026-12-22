@@ -1,8 +1,11 @@
 #include "runtime/kernel/kernel.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include "runtime/fs/storage.hpp"
 #include "runtime/host_helpers.hpp"
@@ -10,6 +13,10 @@
 namespace wasmnx::runtime {
 
 namespace {
+
+std::atomic_ref<u32> ThreadFlag(abi::CpuContext* ctx, u32 offset) {
+    return std::atomic_ref<u32>(*reinterpret_cast<u32*>(reinterpret_cast<u8*>(ctx) + offset));
+}
 
 u64 NsToTicks(i64 timeout_ns) {
     if (timeout_ns <= 0) return 0;
@@ -303,6 +310,8 @@ Result HorizonKernel::CreateThread(VAddr entry, u64 arg, VAddr stack_top, i32 pr
     // Initialize CpuContext in Memory 0
     if (auto* ctx = memory_.GetCpuContext(slot)) {
         std::memset(ctx, 0, sizeof(abi::CpuContext));
+        ThreadFlag(ctx, abi::kOffExecuting).store(0);
+        ThreadFlag(ctx, abi::kOffPaused).store(0);
         ctx->x[0] = arg;
         ctx->x[1] = out_handle;  // Main thread convention: X1 = main thread handle
         ctx->sp = stack_top;
@@ -383,6 +392,8 @@ const char* SvcShortName(u32 id) {
         case 0x29: return "GetInfo";
         case 0x2C: return "MapPhysicalMemory";
         case 0x2D: return "UnmapPhysicalMemory";
+        case 0x32: return "SetThreadActivity";
+        case 0x33: return "GetThreadContext3";
         case 0x34: return "WaitForAddress";
         case 0x35: return "SignalToAddress";
         default:   return "Unknown";
@@ -495,10 +506,8 @@ void HorizonKernel::DispatchSvc(abi::CpuContext* ctx, u32 svc_id) {
             break;
         case 0x2C: SvcMapPhysicalMemory(ctx); break;
         case 0x2D: SvcUnmapPhysicalMemory(ctx); break;
-        case 0x32:  // SetThreadActivity
-            ctx->x[0] = svc_result::kSuccess.raw;
-            ClearCallerRegs(ctx, 1);
-            break;
+        case 0x32: SvcSetThreadActivity(ctx); break;
+        case 0x33: SvcGetThreadContext3(ctx); break;
         case 0x34: SvcWaitForAddress(ctx); break;
         case 0x35: SvcSignalToAddress(ctx); break;
         case 0x36:  // SynchronizePreemptionState
@@ -1055,6 +1064,10 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
     }
 
     std::lock_guard lock(mutex_);
+    // Mark the condition variable as waited on before the mutex becomes free: a thread on another core
+    // may take it without a kernel call and skips the signal while *cv_key is still 0.
+    if (timeout_ns != 0) memory_.AtomicStoreU32(cv_key, 1u);
+
     // Step 1: Atomically release mutex_addr
     auto mit = mutex_waiters_.find(mutex_addr);
     if (mit != mutex_waiters_.end() && !mit->second.empty()) {
@@ -1100,7 +1113,6 @@ void HorizonKernel::SvcWaitProcessWideKeyAtomic(abi::CpuContext* ctx) {
         }
         self->SetState(ThreadState::Waiting);
         cv_waiters_[cv_key].push_back(self);
-        memory_.AtomicStoreU32(cv_key, 1u);
     }
     ctx->x[0] = svc_result::kSuccess.raw;
     ctx->halt_reason = static_cast<u32>(abi::HaltReason::Yield);
@@ -1890,10 +1902,93 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
     ClearCallerRegs(ctx, 2);
 }
 
+namespace {
+
+// Guest layout written by svcGetThreadContext3
+struct GuestThreadContext {
+    u64 r[29];
+    u64 fp;
+    u64 lr;
+    u64 sp;
+    u64 pc;
+    u32 pstate;
+    u32 padding;
+    u8 v[32][16];
+    u32 fpcr;
+    u32 fpsr;
+    u64 tpidr;
+};
+static_assert(sizeof(GuestThreadContext) == 0x320);
+
+}  // namespace
+
+bool HorizonKernel::IsThreadPaused(u32 slot) const {
+    auto* tctx = memory_.GetCpuContext(slot);
+    return tctx && ThreadFlag(tctx, abi::kOffPaused).load() != 0;
+}
+
+void HorizonKernel::SvcSetThreadActivity(abi::CpuContext* ctx) {
+    const auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, static_cast<Handle>(ctx->x[0])));
+    const u32 activity = static_cast<u32>(ctx->x[1]);
+    auto* tctx = t ? memory_.GetCpuContext(t->Slot()) : nullptr;
+
+    Result r = svc_result::kSuccess;
+    if (!tctx) {
+        r = svc_result::kInvalidHandle;
+    } else if (activity > 1) {
+        r = svc_result::kInvalidEnumValue;
+    } else if (tctx == ctx) {
+        r = svc_result::kBusy;
+    } else if (t->State() == ThreadState::Terminated ||
+               ThreadFlag(tctx, abi::kOffPaused).exchange(activity) == activity) {
+        r = svc_result::kInvalidState;
+    } else if (activity == 1) {
+        pausing_ctx_ = tctx;
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
+void HorizonKernel::WaitUntilStopped(abi::CpuContext* ctx) {
+    while (ThreadFlag(ctx, abi::kOffExecuting).load() != 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+}
+
+void HorizonKernel::SvcGetThreadContext3(abi::CpuContext* ctx) {
+    const VAddr out = ctx->x[0];
+    const auto t = std::dynamic_pointer_cast<KThread>(ResolveHandle(ctx, static_cast<Handle>(ctx->x[1])));
+    auto* tctx = t ? memory_.GetCpuContext(t->Slot()) : nullptr;
+
+    Result r = svc_result::kSuccess;
+    if (!tctx) {
+        r = svc_result::kInvalidHandle;
+    } else if (tctx == ctx) {
+        r = svc_result::kBusy;
+    } else if (!IsThreadPaused(t->Slot())) {
+        r = svc_result::kInvalidState;
+    } else {
+        GuestThreadContext gc{};
+        std::memcpy(gc.r, tctx->x, sizeof(gc.r));
+        gc.fp = tctx->x[29];
+        gc.lr = tctx->x[30];
+        gc.sp = tctx->sp;
+        gc.pc = tctx->pc;
+        gc.pstate = tctx->nzcv;
+        std::memcpy(gc.v, tctx->v, sizeof(gc.v));
+        gc.fpcr = tctx->fpcr;
+        gc.fpsr = tctx->fpsr;
+        gc.tpidr = tctx->tpidr_el0;
+        if (!memory_.WriteBytes(out, &gc, sizeof(gc))) r = svc_result::kInvalidPointer;
+    }
+    ctx->x[0] = r.raw;
+    ClearCallerRegs(ctx, 1);
+}
+
 void HorizonKernel::SvcMapPhysicalMemory(abi::CpuContext* ctx) {
     VAddr addr = ctx->x[0];
     u64 size = ctx->x[1];
-    Result r = memory_.MapPages(addr, size, MemoryState::Alias, MemoryPermission::ReadWrite);
+    Result r = memory_.MapPhysicalMemory(addr, size);
     ctx->x[0] = r.raw;
     ClearCallerRegs(ctx, 1);
 }

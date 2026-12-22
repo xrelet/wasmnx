@@ -7411,7 +7411,30 @@ export class EmulatorHost {
     if (useJspi && wa.Suspending) {
       const Suspending = wa.Suspending;
 
-      envImports.svc = new Suspending((ctxBig: bigint, imm: number) => {
+      // A thread the guest paused with svcSetThreadActivity stays parked until it is resumed.
+      const holdWhilePaused = (ctxBig: bigint): Promise<void> | undefined => {
+        if (
+          slot.stopRequested ||
+          slot.emuDisposed ||
+          getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.PAUSED, true) === 0
+        ) {
+          return undefined;
+        }
+        return new Promise<void>((resolve) => {
+          slot.parkedResolvers.set(this.#findThreadIdx(slot, ctxBig), resolve);
+        }).then(() => {
+          if (slot.stopRequested && !slot.emuDisposed) {
+            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          }
+          return holdWhilePaused(ctxBig);
+        });
+      };
+      const suspending = (handler: (ctxBig: bigint, arg: number) => Promise<void | undefined> | undefined) =>
+        new Suspending((ctxBig: bigint, arg: number) =>
+          handler(ctxBig, arg)?.then(() => holdWhilePaused(ctxBig)),
+        ) as unknown as WebAssembly.ImportValue;
+
+      envImports.svc = suspending((ctxBig, imm) => {
         (emu._wasmnx_host_svc as (c: bigint, i: number) => void)(ctxBig, imm);
         if (
           imm === 0x09 ||
@@ -7421,6 +7444,7 @@ export class EmulatorHost {
           imm === 0x1b ||
           imm === 0x1c ||
           imm === 0x1d ||
+          imm === 0x32 ||
           imm === 0x35
         ) {
           this.#scheduleSlotPump(slot);
@@ -7499,9 +7523,9 @@ export class EmulatorHost {
             .then(() => maybePark());
         }
         return maybePark();
-      }) as unknown as WebAssembly.ImportValue;
+      });
 
-      envImports.interpose = new Suspending((ctxBig: bigint, hookId: number) => {
+      envImports.interpose = suspending((ctxBig, hookId) => {
         const markStopOnResume = (): void => {
           if (slot.stopRequested && !slot.emuDisposed) {
             getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
@@ -7552,7 +7576,7 @@ export class EmulatorHost {
           return this.#yieldToBrowser(slot).then(markStopOnResume);
         }
         return undefined;
-      }) as unknown as WebAssembly.ImportValue;
+      });
     }
 
     return { envImports, useJspi, getDv };
