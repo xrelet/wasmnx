@@ -564,6 +564,19 @@ LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
         add_entry(fde.start_offset, fde.size, {});
     }
 
+    // 2b. C++ landing pads: only the unwinder jumps there, with a plain indirect branch or RET
+    std::unordered_map<u64, std::pair<u64, u64>> catch_ranges;
+    for (const auto& fde : mod.eh_fdes) {
+        const auto pads = loader::ReadLandingPads(mod.image, fde);
+        if (pads.empty()) continue;
+        const std::pair range{fde.start_offset, fde.start_offset + fde.size};
+        catch_ranges[fde.start_offset] = range;
+        for (const auto& pad : pads) {
+            add_entry(pad.offset, pad.size, {});
+            catch_ranges[pad.offset] = range;
+        }
+    }
+
     // 3. DT_INIT / DT_FINI / DT_INIT_ARRAY
     if (mod.init_offset != 0) add_entry(mod.init_offset, 0, {});
     if (mod.fini_offset != 0) add_entry(mod.fini_offset, 0, {});
@@ -793,6 +806,11 @@ LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
             fn.limit_offset = text_end;
         }
 
+        if (auto it = catch_ranges.find(fn.offset); it != catch_ranges.end()) {
+            fn.catch_begin = options.base_vaddr + it->second.first;
+            fn.catch_end = options.base_vaddr + it->second.second;
+        }
+
         if (auto hook = interpose.LookupOffset(fn.offset)) {
             fn.is_interposed = true;
             fn.hook_id = *hook;
@@ -940,7 +958,7 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
                     }
                 }
                 std::vector<VAddr> jt_targets;
-                AnalyzeJumpTable(mod, options.base_vaddr, fn.vaddr, func_limit_va,
+                AnalyzeJumpTable(mod, options.base_vaddr, fn.catch_begin ? fn.catch_begin : fn.vaddr, func_limit_va,
                                  lb.pc, lb.end_pc, bound, jt_targets);
                 for (VAddr t : jt_targets) {
                     enqueue_intra(t, std::nullopt);

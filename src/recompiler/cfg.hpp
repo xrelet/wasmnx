@@ -37,6 +37,11 @@ struct LiftedFunction {
     std::string export_name;     // Thin (ctx) -> () entry wrapper export (e.g. "f_0")
     std::string dispatch_export; // Direct multi-value (ctx,x0..x3,sp)->(x0..x3,sp) export ("mv_0")
 
+    // Guest range [catch_begin, catch_end) of the C++ function whose landing pads this code can resume
+    // at when a call unwinds (both 0 if it has none)
+    VAddr catch_begin = 0;
+    VAddr catch_end = 0;
+
     bool is_interposed = false;
     u32 hook_id = 0;
     u32 lifted_block_count = 0;  // Preserved after streaming emission releases `blocks`

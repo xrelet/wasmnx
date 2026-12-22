@@ -57,10 +57,34 @@ void TestNoreturnCallAtEndOfFunction() {
     CHECK(blocks(0x18) == 1);
 }
 
+// The unwinder resumes a function at its landing pads, so each needs an entry of its own.
+void TestLandingPadsAreEntries() {
+    auto mod = MakeModule({
+        Bl(4), kRet,  // 0x00: may throw
+        kNop, kRet,   // 0x08: landing pad
+        kRet, kNop,   // 0x10
+    });
+    const u64 lsda = mod.image.size();
+    // No pad base, no type table, ULEB128 call sites: [0, 4) -> 0x08, [4, 8) -> none
+    for (const u8 b : {0xFF, 0xFF, 0x01, 8, 0, 4, 8, 0, 4, 4, 0, 0}) mod.image.push_back(b);
+    mod.eh_fdes.push_back({0, 0x10, lsda});
+
+    recompiler::CfgOptions options;
+    options.base_vaddr = 0x8000000;
+    const auto lifted = recompiler::RecoverAndLiftCfg(mod, recompiler::InterposeTable{}, options);
+    CHECK(lifted.functions.size() == 3);
+    for (const u64 offset : {0x00, 0x08}) {
+        const auto& fn = lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr + offset)];
+        CHECK(fn.catch_begin == options.base_vaddr && fn.catch_end == options.base_vaddr + 0x10);
+    }
+    CHECK(lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr + 0x10)].catch_begin == 0);
+}
+
 }  // namespace
 
 int main() {
     TestNoreturnCallAtEndOfFunction();
+    TestLandingPadsAreEntries();
     std::puts("ALL CFG TESTS PASSED!");
     return 0;
 }

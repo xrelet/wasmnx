@@ -39,6 +39,13 @@ struct Relocation {
 struct EhFde {
     u64 start_offset = 0;  // Module-relative start offset
     u64 size = 0;          // Function size in bytes (0 if only known from .eh_frame_hdr table)
+    u64 lsda_offset = 0;   // Module-relative exception table (0 if the function catches nothing)
+};
+
+// Address the C++ unwinder resumes a function at to catch an exception or run cleanup code
+struct LandingPad {
+    u64 offset = 0;  // Module-relative offset
+    u64 size = 0;    // Bytes up to the end of the function
 };
 
 // Loaded and parsed module image (from NSO0, ELF64, or raw AArch64 code)
@@ -114,5 +121,8 @@ LoadedModule LoadRawCode(std::span<const u8> code, std::string name = "raw");
 
 // Pack a LoadedModule into a valid NSO0 binary (optionally LZ4-compressing segments).
 std::vector<u8> BuildNso(const LoadedModule& mod, bool compress = true);
+
+// Landing pads listed in the exception table of `fde` (may contain duplicates)
+std::vector<LandingPad> ReadLandingPads(std::span<const u8> image, const EhFde& fde);
 
 }  // namespace wasmnx::loader

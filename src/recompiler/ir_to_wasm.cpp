@@ -70,6 +70,7 @@ struct ModuleHelpers {
     u32 fn_pt_st32 = 0;
     u32 fn_pt_st64 = 0;
     u32 fn_pt_st128 = 0;
+    u32 fn_landing_pad = 0;
     u32 shard_begin = 0;
     u32 shard_end = 0;
 };
@@ -498,6 +499,24 @@ std::vector<u8> BuildCallFnTrampoline(u32 ty_mv_guest) {
 }
 
 // Build universal thin entry wrapper: run(ctx: i64) -> () dispatching via resolve_pc(ctx->pc)
+// Tail-calls the landing pad at ctx->pc, or returns the hot registers if there is no code for it
+std::vector<u8> BuildLandingPadHelper(u32 ty_mv_guest) {
+    FuncBuilder fb(kNumMvParams);
+    const u32 loc_slot = fb.AddLocal(ValType::I32);
+    for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+    fb.LocalGet(kParamCtx);
+    fb.I64Load(3, abi::kOffPc, kMemRam);
+    fb.Call(HostFn(HostImport::ResolvePc));
+    fb.LocalTee(loc_slot);
+    fb.If(BlockType::Empty);
+        for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
+        fb.LocalGet(loc_slot);
+        fb.ReturnCallIndirect(ty_mv_guest, 0);
+    fb.End();
+    fb.Return();
+    return fb.Finish();
+}
+
 std::vector<u8> BuildRunTrampoline(u32 ty_mv_guest) {
     FuncBuilder fb(1);  // param 0 = ctx
     const u32 r_x0 = fb.AddLocal(ValType::I64);
@@ -4831,6 +4850,19 @@ private:
                 JumpToBlock(it->second);
             PopEnd();
         }
+        if (fn_.catch_begin != 0) {
+            // The callee threw and this function catches it: continue at the landing pad
+            fb_.LocalGet(kParamCtx);
+            fb_.I64Load(3, abi::kOffPc, kMemRam);
+            fb_.I64ConstU(fn_.catch_begin);
+            fb_.I64Sub();
+            fb_.I64ConstU(fn_.catch_end - fn_.catch_begin);
+            fb_.I64LtU();
+            PushIf();
+                EmitPushCallArgs();
+                fb_.ReturnCall(helpers_.fn_landing_pad);
+            PopEnd();
+        }
         // Otherwise unwind back to caller / host dispatcher
         EmitReturnHotRegs();
     }
@@ -5352,14 +5384,15 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     helpers.fn_pt_st32    = helper_base + 11;
     helpers.fn_pt_st64    = helper_base + 12;
     helpers.fn_pt_st128   = helper_base + 13;
+    helpers.fn_landing_pad = helper_base + 14;
     helpers.shard_begin   = shard_begin;
     helpers.shard_end     = shard_end;
 
     // 4. Emit every guest multi-value function in [shard_begin, shard_end)
     // Oversized functions (> kSplitBlockThreshold blocks, > kSplitIrThreshold IR insts, or > 4 MiB WASM)
-    // are split into tail-called chunk functions placed immediately after the 14 internal helpers so
+    // are split into tail-called chunk functions placed immediately after the 15 internal helpers so
     // every single WASM function stays well under V8's 7,654,321-byte limit without shifting indices.
-    constexpr u32 kNumInternalHelpers = 14;
+    constexpr u32 kNumInternalHelpers = 15;
     constexpr u32 kSplitBlockThreshold = 1024;
     constexpr u32 kSplitIrThreshold = 12000;
     constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
@@ -5425,7 +5458,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
         }
     }
 
-    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 13)
+    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 14)
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiU64Helper());
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiS64Helper(helpers.fn_mulhi_u64));
     mod.AddFunction(ty_i32_r32,     BuildF16ToF32Helper());
@@ -5440,6 +5473,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(4));
     mod.AddFunction(ty_i64_i64_i64_v,  BuildPtWriteHelper(8));
     mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16));
+    mod.AddFunction(ty_mv_guest, BuildLandingPadHelper(ty_mv_guest));
 
     // 5b. Emit internal split-chunk and BR-dispatch helper functions at exact pre-assigned indices
     for (auto& ef : extra_funcs) {

@@ -179,25 +179,31 @@ bool ReadEncodedPointer(std::span<const u8> buf, u64& pos, u8 enc, u64 datarel_b
     return true;
 }
 
-// Parse CIE augmentation to find FDE pointer encoding
-u8 ParseCieFdeEncoding(std::span<const u8> image, u64 cie_start, u64 cie_end) {
+struct CieEncodings {
+    u8 fde = kDwEhPeAbsPtr;
+    u8 lsda = kDwEhPeOmit;
+};
+
+// Parse CIE augmentation to find the FDE and LSDA pointer encodings
+CieEncodings ParseCieEncodings(std::span<const u8> image, u64 cie_start, u64 cie_end) {
+    CieEncodings enc;
     u64 pos = cie_start;
     u32 len32 = 0;
-    if (!ReadLe<u32>(image, pos, len32)) return kDwEhPeAbsPtr;
+    if (!ReadLe<u32>(image, pos, len32)) return enc;
     pos += 4;
     if (len32 == 0xFFFFFFFFu) {
         pos += 8;
     }
     u32 cie_id = 0;
-    if (!ReadLe<u32>(image, pos, cie_id) || cie_id != 0) return kDwEhPeAbsPtr;
+    if (!ReadLe<u32>(image, pos, cie_id) || cie_id != 0) return enc;
     pos += 4;
-    if (pos >= cie_end) return kDwEhPeAbsPtr;
+    if (pos >= cie_end) return enc;
     const u8 version = image[pos++];
     const u64 aug_start = pos;
     while (pos < cie_end && image[pos] != 0) {
         ++pos;
     }
-    if (pos >= cie_end) return kDwEhPeAbsPtr;
+    if (pos >= cie_end) return enc;
     const std::string aug(reinterpret_cast<const char*>(image.data() + aug_start),
                           static_cast<size_t>(pos - aug_start));
     ++pos;  // skip null terminator
@@ -208,33 +214,33 @@ u8 ParseCieFdeEncoding(std::span<const u8> image, u64 cie_start, u64 cie_end) {
     u64 code_align = 0;
     i64 data_align = 0;
     u64 ret_reg = 0;
-    if (!ReadUleb128(image, pos, code_align)) return kDwEhPeAbsPtr;
-    if (!ReadSleb128(image, pos, data_align)) return kDwEhPeAbsPtr;
+    if (!ReadUleb128(image, pos, code_align)) return enc;
+    if (!ReadSleb128(image, pos, data_align)) return enc;
     if (version == 1) {
-        if (pos >= cie_end) return kDwEhPeAbsPtr;
+        if (pos >= cie_end) return enc;
         ++pos;
     } else {
-        if (!ReadUleb128(image, pos, ret_reg)) return kDwEhPeAbsPtr;
+        if (!ReadUleb128(image, pos, ret_reg)) return enc;
     }
 
     if (aug.empty() || aug[0] != 'z') {
-        return kDwEhPeAbsPtr;
+        return enc;
     }
     u64 aug_len = 0;
-    if (!ReadUleb128(image, pos, aug_len)) return kDwEhPeAbsPtr;
+    if (!ReadUleb128(image, pos, aug_len)) return enc;
     const u64 aug_data_end = std::min<u64>(cie_end, pos + aug_len);
 
     for (size_t i = 1; i < aug.size() && pos < aug_data_end; ++i) {
         const char ch = aug[i];
         if (ch == 'R') {
-            return image[pos++];
+            enc.fde = image[pos++];
         } else if (ch == 'L') {
-            ++pos;  // LSDA encoding
+            enc.lsda = image[pos++];
         } else if (ch == 'P') {
             const u8 pers_enc = image[pos++];
             u64 dummy = 0;
             if (!ReadEncodedPointer(image, pos, pers_enc, 0, dummy)) {
-                return kDwEhPeAbsPtr;
+                return enc;
             }
         } else if (ch == 'S') {
             // signal frame flag, no data
@@ -242,14 +248,14 @@ u8 ParseCieFdeEncoding(std::span<const u8> image, u64 cie_start, u64 cie_end) {
             break;
         }
     }
-    return kDwEhPeAbsPtr;
+    return enc;
 }
 
 void ParseEhFrameSection(std::span<const u8> image, u64 eh_frame_start, u64 eh_frame_end,
                          std::vector<EhFde>& out_fdes) {
     if (eh_frame_start >= image.size()) return;
     const u64 limit = std::min<u64>(image.size(), eh_frame_end);
-    std::unordered_map<u64, u8> cie_fde_enc;
+    std::unordered_map<u64, CieEncodings> cie_encodings;
 
     u64 pos = eh_frame_start;
     while (pos + 4 <= limit) {
@@ -273,24 +279,31 @@ void ParseEhFrameSection(std::span<const u8> image, u64 eh_frame_start, u64 eh_f
         pos += 4;
 
         if (cie_ptr == 0) {
-            cie_fde_enc[rec_start] = ParseCieFdeEncoding(image, rec_start, rec_end);
+            cie_encodings[rec_start] = ParseCieEncodings(image, rec_start, rec_end);
         } else {
             const u64 cie_start = cie_ptr_pos - cie_ptr;
-            u8 fde_enc = kDwEhPeAbsPtr;
-            auto it = cie_fde_enc.find(cie_start);
-            if (it != cie_fde_enc.end()) {
-                fde_enc = it->second;
+            CieEncodings enc;
+            auto it = cie_encodings.find(cie_start);
+            if (it != cie_encodings.end()) {
+                enc = it->second;
             } else if (cie_start < rec_start) {
-                fde_enc = ParseCieFdeEncoding(image, cie_start, rec_start);
-                cie_fde_enc[cie_start] = fde_enc;
+                enc = ParseCieEncodings(image, cie_start, rec_start);
+                cie_encodings[cie_start] = enc;
             }
 
             u64 pc_begin = 0;
             u64 pc_range = 0;
-            if (ReadEncodedPointer(image, pos, fde_enc, 0, pc_begin) &&
-                ReadEncodedPointer(image, pos, static_cast<u8>(fde_enc & 0x0Fu), 0, pc_range)) {
+            if (ReadEncodedPointer(image, pos, enc.fde, 0, pc_begin) &&
+                ReadEncodedPointer(image, pos, static_cast<u8>(enc.fde & 0x0Fu), 0, pc_range)) {
                 if (pc_range > 0) {
-                    out_fdes.push_back(EhFde{pc_begin, pc_range});
+                    u64 aug_len = 0;
+                    u64 lsda = 0;
+                    if (enc.lsda != kDwEhPeOmit && ReadUleb128(image, pos, aug_len) && aug_len > 0) {
+                        const u64 field = pos;
+                        // A null pointer is stored as 0 before the pc-relative base is added.
+                        if (!ReadEncodedPointer(image, pos, enc.lsda, 0, lsda) || lsda == field) lsda = 0;
+                    }
+                    out_fdes.push_back(EhFde{pc_begin, pc_range, lsda});
                 }
             }
         }
@@ -340,7 +353,7 @@ void ParseEhFrameHdr(std::span<const u8> image, u64 hdr_start, u64 hdr_end,
                         ReadLe<u32>(image, fde_addr + 4, cie_off) && cie_off != 0 &&
                         fde_addr + 4 >= cie_off) {
                         const u64 cie_start = (fde_addr + 4) - cie_off;
-                        const u8 fde_enc = ParseCieFdeEncoding(image, cie_start, fde_addr);
+                        const u8 fde_enc = ParseCieEncodings(image, cie_start, fde_addr).fde;
                         u64 p = fde_addr + 8;
                         u64 pc_b = 0;
                         u64 pc_r = 0;
@@ -1804,6 +1817,40 @@ std::vector<u8> BuildNso(const LoadedModule& mod, bool compress) {
 
     std::memcpy(out.data(), &hdr, sizeof(NsoHeader));
     return out;
+}
+
+std::vector<LandingPad> ReadLandingPads(std::span<const u8> image, const EhFde& fde) {
+    std::vector<LandingPad> pads;
+    if (fde.lsda_offset == 0 || fde.lsda_offset + 4 > image.size()) return pads;
+    u64 pos = fde.lsda_offset;
+
+    u64 pad_base = fde.start_offset;
+    const u8 pad_base_enc = image[pos++];
+    if (pad_base_enc != kDwEhPeOmit && !ReadEncodedPointer(image, pos, pad_base_enc, 0, pad_base)) return pads;
+    if (pos >= image.size()) return pads;
+    const u8 type_enc = image[pos++];
+    u64 skipped = 0;
+    if (type_enc != kDwEhPeOmit && !ReadUleb128(image, pos, skipped)) return pads;
+    if (pos >= image.size()) return pads;
+    const u8 call_site_enc = image[pos++] & 0x0Fu;
+    u64 table_size = 0;
+    if (!ReadUleb128(image, pos, table_size)) return pads;
+
+    const u64 fde_end = fde.start_offset + fde.size;
+    const u64 table_end = std::min<u64>(image.size(), pos + table_size);
+    while (pos < table_end) {
+        u64 start = 0, length = 0, pad = 0, action = 0;
+        if (!ReadEncodedPointer(image, pos, call_site_enc, 0, start) ||
+            !ReadEncodedPointer(image, pos, call_site_enc, 0, length) ||
+            !ReadEncodedPointer(image, pos, call_site_enc, 0, pad) || !ReadUleb128(image, pos, action)) {
+            break;
+        }
+        const u64 offset = pad_base + pad;
+        if (pad != 0 && offset > fde.start_offset && offset < fde_end) {
+            pads.push_back(LandingPad{offset, fde_end - offset});
+        }
+    }
+    return pads;
 }
 
 }  // namespace wasmnx::loader
