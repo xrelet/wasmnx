@@ -823,6 +823,10 @@ private:
     void MarkTextureDirty(NvnTextureInfo& tex);
     void RegisterTextureInPoolIndex(u32 pool_id, u32 tex_id);
     void UnregisterTextureFromPoolIndex(u32 pool_id, u32 tex_id);
+    // Binds triangle-list indices for a quad or triangle fan draw. index_va == 0 numbers the vertices
+    // from 0. Returns the index count.
+    u32 BindExpandedIndices(const GuestMemCallbacks& mem, GpuTopology topo, u32 count, VAddr index_va,
+                            u32 index_bytes);
     PAddr StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size, PAddr fallback_ram_offset,
                                    bool force_snapshot = false);
     void EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const ResolvedBuffer& res,
@@ -892,6 +896,11 @@ private:
     u64 timestamp_ns_ = 1000000ULL;
     u64 debug_id_counter_ = 1;
     u32 fast_clear_count_ = 0;
+
+    // Index ring for draws whose primitives host APIs lack (quads, triangle fans)
+    u32 expanded_index_pool_ = 0;
+    u64 expanded_index_size_ = 0;
+    u64 expanded_index_cursor_ = 0;
 
     u32 next_pool_id_ = 1;
     u32 next_tex_id_ = 1;

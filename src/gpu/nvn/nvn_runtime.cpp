@@ -1,6 +1,7 @@
 #include "gpu/nvn/nvn_runtime.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #ifdef WASMNX_HAS_YUZU_SHADER_WGSL
@@ -3555,6 +3556,56 @@ u8* NvnRuntime::AllocUploadStaging(size_t size) {
     return overflow.back().data();
 }
 
+u32 NvnRuntime::BindExpandedIndices(const GuestMemCallbacks& mem, GpuTopology topo, u32 count, VAddr index_va,
+                                    u32 index_bytes) {
+    const bool quads = topo == GpuTopology::Quads;
+    const u32 out_count = quads ? (count / 4u) * 6u : (count >= 3u ? (count - 2u) * 3u : 0u);
+    if (out_count == 0) return 0;
+
+    std::vector<u8> guest;
+    if (index_va != 0) {
+        guest.resize(static_cast<size_t>(count) * index_bytes);
+        mem.ReadBytes(index_va, guest.data(), guest.size());
+    }
+    auto vertex = [&](u32 i) {
+        u32 v = i;
+        if (index_va != 0) {
+            v = 0;
+            std::memcpy(&v, guest.data() + static_cast<size_t>(i) * index_bytes, index_bytes);
+        }
+        return v;
+    };
+    std::vector<u32> indices;
+    indices.reserve(out_count);
+    if (quads) {
+        for (u32 q = 0; q + 4u <= count; q += 4u) {
+            for (const u32 corner : {0u, 1u, 2u, 0u, 2u, 3u}) indices.push_back(vertex(q + corner));
+        }
+    } else {
+        for (u32 i = 1; i + 1u < count; ++i) {
+            for (const u32 corner : {0u, i, i + 1u}) indices.push_back(vertex(corner));
+        }
+    }
+
+    const u64 bytes = static_cast<u64>(out_count) * sizeof(u32);
+    if (bytes > expanded_index_size_) {
+        if (expanded_index_pool_ != 0) cmd_writer_.EmitDestroyBufferPool(expanded_index_pool_);
+        expanded_index_pool_ = next_pool_id_++;
+        expanded_index_size_ = std::max<u64>(std::bit_ceil(bytes), 4ULL << 20);
+        expanded_index_cursor_ = 0;
+        cmd_writer_.EmitCreateBufferPool(expanded_index_pool_, 0, ~0ULL, expanded_index_size_);
+    }
+    if (expanded_index_cursor_ + bytes > expanded_index_size_) expanded_index_cursor_ = 0;
+    const u64 offset = expanded_index_cursor_;
+    expanded_index_cursor_ += AlignUpU64(bytes, 16);
+    if (u8* dst = AllocUploadStaging(static_cast<size_t>(bytes))) {
+        std::memcpy(dst, indices.data(), static_cast<size_t>(bytes));
+        cmd_writer_.EmitUploadBufferData(expanded_index_pool_, offset, bytes, reinterpret_cast<uintptr_t>(dst));
+    }
+    cmd_writer_.EmitBindBuffer(GpuCmdOp::BindIndexBuffer, 0, 0, expanded_index_pool_, offset, bytes, 2);
+    return out_count;
+}
+
 PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr cpu_va, u64 size,
                                            PAddr fallback_ram_offset, bool force_snapshot) {
     if (cpu_va == 0 || size == 0) {
@@ -4351,6 +4402,13 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (st.rasterizer_discard || !st.render_enable || st.cull_mode == 3u) break;
                 FlushDirtyPoolsAndTextures(mem);
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
+                if (NeedsExpandedIndices(topo)) {
+                    if (const u32 n = BindExpandedIndices(mem, topo, cmd.u2, 0, 0)) {
+                        FlushGraphicsStateBeforeDraw(st, GpuTopology::TriangleList);
+                        cmd_writer_.EmitDrawElements(GpuTopology::TriangleList, 2, n, 0, cmd.u1, cmd.u3, cmd.u4);
+                    }
+                    break;
+                }
                 FlushGraphicsStateBeforeDraw(st, topo);
                 cmd_writer_.EmitDrawArrays(topo, cmd.u1, cmd.u2, cmd.u3, cmd.u4);
                 break;
@@ -4362,6 +4420,14 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (auto res = ResolveGpuAddress(cmd.a0)) {
                     const u32 elem_bytes = cmd.u1 == 0 ? 1u : (cmd.u1 == 1 ? 2u : 4u);
                     const u64 sz = std::min<u64>(static_cast<u64>(cmd.u2) * elem_bytes, res->max_size);
+                    if (NeedsExpandedIndices(topo) && res->cpu_va != 0) {
+                        const u32 count = static_cast<u32>(sz / elem_bytes);
+                        if (const u32 n = BindExpandedIndices(mem, topo, count, res->cpu_va, elem_bytes)) {
+                            FlushGraphicsStateBeforeDraw(st, GpuTopology::TriangleList);
+                            cmd_writer_.EmitDrawElements(GpuTopology::TriangleList, 2, n, 0, cmd.u3, cmd.u4, cmd.u5);
+                        }
+                        break;
+                    }
                     if (sz > 0) {
                         const u64 upload_sz = std::min<u64>(res->max_size, (sz + 3ULL) & ~3ULL);
                         EnsureBufferSliceUploaded(mem, *res, upload_sz);

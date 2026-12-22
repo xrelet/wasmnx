@@ -439,6 +439,10 @@ inline GpuTopology NvnPrimitiveToGpuTopology(i32 mode) {
     }
 }
 
+inline bool NeedsExpandedIndices(GpuTopology topo) {
+    return topo == GpuTopology::Quads || topo == GpuTopology::TriangleFan;
+}
+
 // NVN texture targets
 inline constexpr i32 kNvnTarget1D                 = 0;
 inline constexpr i32 kNvnTarget2D                 = 1;

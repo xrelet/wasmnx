@@ -2848,11 +2848,14 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     rt.PolygonStateSetPolygonOffsetEnables(mem, poly, static_cast<i32>(nvn_off::kPolyOffsetFillBit));
     rt.CommandBufferBindPolygonState(mem, cb, poly);
     rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    rt.CommandBufferDrawArrays(mem, cb, 7 /* quads */, 8, 8, 0, 1);
+    rt.CommandBufferDrawArrays(mem, cb, 6 /* triangle fan */, 0, 5, 0, 1);
     const u64 h = rt.CommandBufferEndRecording(mem, cb);
     mem.Write<u64>(sub_arr, h);
     rt.QueueSubmitCommands(mem, q, 1, sub_arr);
 
     std::vector<GpuCmdUploadTexture> uploads;
+    std::vector<GpuCmdDrawElements> expanded;
     std::vector<GpuCmdSetPipelineState> pipelines;
     const auto stream = rt.DrainCommands();
     for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
@@ -2863,8 +2866,21 @@ void TestNvnMipChainUploadAndPolygonOffset() {
             std::memcpy(&uploads.emplace_back(), stream.data() + off, sizeof(GpuCmdUploadTexture));
         } else if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::SetPipelineState) {
             std::memcpy(&pipelines.emplace_back(), stream.data() + off, sizeof(GpuCmdSetPipelineState));
+        } else if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::DrawElements) {
+            std::memcpy(&expanded.emplace_back(), stream.data() + off, sizeof(GpuCmdDrawElements));
         }
         off += hdr.byte_size;
+    }
+
+    // Quads and triangle fans become indexed triangle lists.
+    EXPECT_EQ(expanded.size(), size_t{2});
+    if (expanded.size() == 2) {
+        for (const auto& draw : expanded) {
+            EXPECT_EQ(draw.topology, static_cast<u32>(GpuTopology::TriangleList));
+        }
+        EXPECT_EQ(expanded[0].count, 12u);
+        EXPECT_EQ(expanded[0].base_vertex, 8u);
+        EXPECT_EQ(expanded[1].count, 9u);
     }
 
     EXPECT_EQ(uploads.size(), static_cast<size_t>(kLevels));
