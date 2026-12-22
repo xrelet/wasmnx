@@ -541,7 +541,8 @@ html.is-playing .error-toast {
   --tc-dpad: clamp(108px, 29vmin, 156px);
   --tc-btn: clamp(44px, 10.5vmin, 56px);
   --tc-gap: clamp(8px, 2.2vmin, 16px);
-  --tc-fill: rgba(28, 28, 28, 0.45);
+  /* 0.6 keeps white labels above 4.5:1 even over a white game scene. */
+  --tc-fill: rgba(28, 28, 28, 0.6);
   --tc-line: rgba(255, 255, 255, 0.4);
   --tc-glyph: rgba(255, 255, 255, 0.92);
   --tc-accent: #44e5d2;
