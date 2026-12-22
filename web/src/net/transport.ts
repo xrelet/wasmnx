@@ -17,6 +17,7 @@ export interface LdnTransportHandlers {
   onPeerUp(peer: LdnPeer): void;
   onPeerDown(peerId: string): void;
   onFrame(peerId: string, frame: Uint8Array): void;
+  onText?(peerId: string, text: string): void;
   onStatus?(status: LdnTransportStatus): void;
 }
 
@@ -27,6 +28,8 @@ export interface LdnTransport {
   start(handlers: LdnTransportHandlers): Promise<void>;
   // Returns false when the frame could not be queued (peer unknown or channel closed).
   send(peerId: string, frame: Uint8Array, reliable: boolean): boolean;
+  // Room chat, kept apart from game frames.
+  sendText(peerId: string, text: string): boolean;
   close(): void;
 }
 

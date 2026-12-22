@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { LdnBridgeSnapshot, LdnEmuSource } from './ldn_bridge.ts';
 import { ipToString } from './ldn_frame.ts';
+import { normalizeServerUrl, serverLabel } from './ldn_servers.ts';
 import { LdnSession, describeLdnError, type LdnTransportKind } from './ldn_session.ts';
+import { CHAT_MAX_TEXT, type RoomChatSnapshot } from './room_chat.ts';
 import { normalizeRoomCode, randomRoomCode } from './transport.ts';
+import { useLdnServers } from './useLdnServers.ts';
 import './ldn_room_panel.css';
 
 interface LdnRoomPanelProps {
   host: LdnEmuSource;
+  // Shown to the other players in the room.
+  playerName: string;
+  gameName: string | null;
 }
 
 const LDN_STATE_LABELS: Record<number, string> = {
@@ -19,31 +25,49 @@ const LDN_STATE_LABELS: Record<number, string> = {
   6: 'Local wireless error',
 };
 
-function readUrlRoom(): { room: string | null; kind: LdnTransportKind } {
-  if (typeof window === 'undefined') return { room: null, kind: 'webrtc' };
+interface Invite {
+  room: string | null;
+  kind: LdnTransportKind;
+  // Room server named by the link, or null for the built-in one.
+  server: string | null;
+}
+
+function readInvite(): Invite {
+  if (typeof window === 'undefined') return { room: null, kind: 'webrtc', server: null };
   const params = new URLSearchParams(window.location.search);
   const room = normalizeRoomCode(params.get('room') ?? '');
   const kind: LdnTransportKind = params.get('ldn') === 'tabs' ? 'broadcast-channel' : 'webrtc';
-  return { room, kind };
+  return { room, kind, server: normalizeServerUrl(params.get('server') ?? '') };
 }
 
-function inviteLink(room: string, kind: LdnTransportKind): string {
+function inviteLink({ room, kind, server }: LdnSession): string {
   const url = new URL(window.location.href);
   url.search = '';
   url.searchParams.set('room', room);
   if (kind === 'broadcast-channel') url.searchParams.set('ldn', 'tabs');
+  if (server) url.searchParams.set('server', server);
   return url.toString();
 }
 
-export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
-  const initial = useRef(readUrlRoom());
-  const [open, setOpen] = useState(false);
+const EMPTY_CHAT: RoomChatSnapshot = { profiles: new Map(), messages: [] };
+
+export function LdnRoomPanel({ host, playerName, gameName }: LdnRoomPanelProps) {
+  const initial = useRef(readInvite());
+  const servers = useLdnServers();
+  // A link's server is used for that room without adding it to the saved list.
+  const [invite, setInvite] = useState(initial.current.room ? initial.current : null);
+  const server = invite ? invite.server : servers.active;
+  const [open, setOpen] = useState(initial.current.room !== null);
   const [code, setCode] = useState(initial.current.room ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [session, setSession] = useState<LdnSession | null>(null);
   const [snap, setSnap] = useState<LdnBridgeSnapshot | null>(null);
+  const [chat, setChat] = useState<RoomChatSnapshot>(EMPTY_CHAT);
+  const [seen, setSeen] = useState(0);
+  const [draft, setDraft] = useState('');
+  const chatLog = useRef<HTMLOListElement | null>(null);
   const kind = initial.current.kind;
   const mounted = useRef(true);
 
@@ -64,7 +88,7 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
       setBusy(true);
       setError(null);
       try {
-        const next = await LdnSession.join({ room, kind, source: host });
+        const next = await LdnSession.join({ room, kind, source: host, server });
         if (!mounted.current) {
           next.leave();
           return;
@@ -77,37 +101,55 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
         setBusy(false);
       }
     },
-    [host, kind],
+    [host, kind, server],
   );
 
+  // Rooms between tabs stay on this device. Online ones wait for Join, below the IP address notice.
   useEffect(() => {
-    if (initial.current.room) void join(initial.current.room);
-  }, [join]);
+    if (initial.current.room && kind === 'broadcast-channel') void join(initial.current.room);
+  }, []);
 
   useEffect(() => {
     if (!session) {
       setSnap(null);
+      setChat(EMPTY_CHAT);
       return;
     }
     const unsubscribe = session.subscribe(setSnap);
+    const unsubscribeChat = session.chat.subscribe(setChat);
     const onUnload = () => session.leave();
     window.addEventListener('pagehide', onUnload);
     return () => {
       unsubscribe();
+      unsubscribeChat();
       window.removeEventListener('pagehide', onUnload);
       session.leave();
     };
   }, [session]);
 
+  useEffect(() => {
+    session?.chat.setProfile({ name: playerName, game: gameName });
+  }, [session, playerName, gameName]);
+
+  const lastMessage = chat.messages[chat.messages.length - 1]?.id ?? 0;
+  useEffect(() => {
+    if (!open) return;
+    setSeen(lastMessage);
+    chatLog.current?.scrollTo({ top: chatLog.current.scrollHeight });
+  }, [open, lastMessage]);
+  const unread = open ? 0 : chat.messages.filter((m) => m.id > seen && m.peerId !== null).length;
+
   const leave = useCallback(() => {
     session?.leave();
     setSession(null);
     setCopied(false);
+    setInvite(null);
+    setSeen(0);
   }, [session]);
 
   const copyInvite = useCallback(() => {
     if (!session) return;
-    void navigator.clipboard?.writeText(inviteLink(session.room, session.kind)).then(
+    void navigator.clipboard?.writeText(inviteLink(session)).then(
       () => setCopied(true),
       () => setCopied(false),
     );
@@ -120,13 +162,18 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
     <div class="ldn-room" data-state={session ? 'joined' : 'idle'}>
       <button
         type="button"
-        class="ldn-room-toggle"
+        class="status-seg"
         id="ldn-room-toggle"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
         Local play
         {session && <span class="ldn-room-badge" id="ldn-peer-count">{peerCount + 1}</span>}
+        {unread > 0 && (
+          <span class="ldn-room-badge is-unread" id="ldn-unread" aria-label={`${unread} unread messages`}>
+            {unread}
+          </span>
+        )}
       </button>
       {open && (
         <section class="ldn-room-panel" id="ldn-room-panel" aria-label="Local play room">
@@ -159,15 +206,40 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
                   Join
                 </button>
               </div>
-              <button
-                type="button"
-                class="ldn-room-button ldn-room-secondary"
-                id="ldn-room-create"
-                disabled={busy}
-                onClick={() => void join(randomRoomCode())}
-              >
-                Create a new room
-              </button>
+              {invite ? (
+                <button
+                  type="button"
+                  class="ldn-room-button ldn-room-secondary"
+                  onClick={() => {
+                    setInvite(null);
+                    setCode('');
+                  }}
+                >
+                  Use another room
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  class="ldn-room-button ldn-room-secondary"
+                  id="ldn-room-create"
+                  disabled={busy}
+                  onClick={() => void join(randomRoomCode())}
+                >
+                  Create a new room
+                </button>
+              )}
+              {kind === 'webrtc' && (
+                <>
+                  <p class="ldn-room-hint" id="ldn-room-server">
+                    Room server: <strong>{serverLabel(server)}</strong>
+                  </p>
+                  <p class="ldn-room-notice" id="ldn-room-notice">
+                    Local play and chat are peer to peer. Your IP address can be visible to everyone in
+                    the room and to the room server, along with your profile name and current game. Only
+                    join rooms with people you trust.
+                  </p>
+                </>
+              )}
             </form>
           ) : (
             <div class="ldn-room-joined">
@@ -189,12 +261,18 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
                     <code>{ipToString(snap.self.ip)}</code>
                   </li>
                 )}
-                {snap?.peers.map((peer) => (
-                  <li key={peer.id}>
-                    <span>Player</span>
-                    <code>{ipToString(peer.ip)}</code>
-                  </li>
-                ))}
+                {snap?.peers.map((peer) => {
+                  const profile = chat.profiles.get(peer.id);
+                  return (
+                    <li key={peer.id}>
+                      <span class="ldn-room-player">
+                        {profile?.name || 'Player'}
+                        {profile?.game && <small>{profile.game}</small>}
+                      </span>
+                      <code>{ipToString(peer.ip)}</code>
+                    </li>
+                  );
+                })}
               </ul>
               {peerCount === 0 && <p class="ldn-room-hint">Waiting for others to join this room.</p>}
               {snap && (snap.stats.framesIn > 0 || snap.stats.framesOut > 0) && (
@@ -202,6 +280,34 @@ export function LdnRoomPanel({ host }: LdnRoomPanelProps) {
                   Packets sent {snap.stats.framesOut}, received {snap.stats.framesIn}
                 </p>
               )}
+              <ol class="ldn-chat-log" id="ldn-chat-log" ref={chatLog} aria-label="Room chat" aria-live="polite">
+                {chat.messages.map((message) => (
+                  <li key={message.id} class={message.peerId === null ? 'is-self' : undefined}>
+                    <strong>{message.peerId === null ? 'You' : message.name || 'Player'}</strong> {message.text}
+                  </li>
+                ))}
+              </ol>
+              <form
+                class="ldn-room-row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (session.chat.say(draft)) setDraft('');
+                }}
+              >
+                <input
+                  id="ldn-chat-input"
+                  class="ldn-room-input ldn-chat-input"
+                  value={draft}
+                  maxLength={CHAT_MAX_TEXT}
+                  autoComplete="off"
+                  placeholder="Message the room"
+                  aria-label="Message the room"
+                  onInput={(event) => setDraft((event.target as HTMLInputElement).value)}
+                />
+                <button type="submit" class="ldn-room-button" id="ldn-chat-send" disabled={!draft.trim()}>
+                  Send
+                </button>
+              </form>
               <button type="button" class="ldn-room-button ldn-room-secondary" id="ldn-room-leave" onClick={leave}>
                 Leave room
               </button>

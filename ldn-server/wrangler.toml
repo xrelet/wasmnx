@@ -1,0 +1,15 @@
+name = "wasmnx-ldn"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "LDN_ROOM"
+class_name = "LdnRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LdnRoom"]
+
+# Only let these sites use the server (comma separated). Any site may use it when unset.
+# [vars]
+# ALLOWED_ORIGINS = "https://wasmnx.pages.dev"

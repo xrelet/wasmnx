@@ -38,6 +38,10 @@ Or run the frontend via Docker Compose (`127.0.0.1:5173` over self-signed HTTPS)
 docker compose up -d --build
 ```
 
+## Local play rooms
+
+Local wireless play connects browsers directly. A small room server introduces them; [ldn-server](ldn-server/README.md) has one you can host on Cloudflare Workers, Docker, or Node.js.
+
 ## License
 
 Licensed under `GPL-2.0-or-later`. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for vendored component licenses and credits.

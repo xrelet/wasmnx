@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact';
 import type { TelemetrySnapshot } from '../runtime/emulator_host';
 import { formatGpuStatusSummary } from '../gpu/adapter_label';
 import type { WorkspaceSection } from './ConsoleWorkspace';
@@ -10,6 +11,7 @@ export interface StatusBarProps {
   onToggleOperationMode: () => void;
   onOpenSection: (section: WorkspaceSection) => void;
   touchCapable: boolean;
+  localPlay?: ComponentChildren;
 }
 
 export function StatusBar({
@@ -19,6 +21,7 @@ export function StatusBar({
   onToggleOperationMode,
   onOpenSection,
   touchCapable,
+  localPlay,
 }: StatusBarProps) {
   const isDocked = telemetry.settings.resolved.operationMode === 'docked';
   const lowEndMode = telemetry.settings.resolved.lowEndMode;
@@ -87,6 +90,12 @@ export function StatusBar({
         >
           {fwStatusText}
         </button>
+        {localPlay && (
+          <>
+            <span class="status-div" aria-hidden="true" />
+            {localPlay}
+          </>
+        )}
         {lowEndMode && (
           <>
             <span class="status-div" aria-hidden="true" />

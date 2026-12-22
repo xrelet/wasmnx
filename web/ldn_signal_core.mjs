@@ -1,5 +1,6 @@
 // Room signaling for local wireless play (dependency free). Used by the Vite dev middleware
-// (in-memory store) and by the Cloudflare Pages Function in functions/ldn (R2 store).
+// (in-memory store), the Cloudflare Pages Function in functions/ldn (R2 store) and the
+// self-hosted room server in ldn-server.
 //
 // POST /ldn/signal {room, peer, out?: [{to, kind, data}], leave?: true}
 //   -> {you: {id, ip}, peers: [{id, ip}], inbox: [{from, kind, data}]}
@@ -139,6 +140,15 @@ export class MemoryRoomStore {
   async remove(room, version) {
     const entry = this.#rooms.get(room);
     if (entry && entry.version === version) this.#rooms.delete(room);
+  }
+
+  // Drops rooms whose players all stopped polling.
+  sweep(now = Date.now()) {
+    for (const [room, { state }] of this.#rooms) {
+      if (Object.values(state.peers).every((peer) => now - peer.seen > PEER_TTL_MS)) {
+        this.#rooms.delete(room);
+      }
+    }
   }
 
   get size() {

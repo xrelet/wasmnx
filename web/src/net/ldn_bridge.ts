@@ -5,6 +5,7 @@ import {
   isReliableFrameType,
   readFrameHeader,
 } from './ldn_frame.ts';
+import { RoomChat } from './room_chat.ts';
 import type { LdnPeer, LdnTransport, LdnTransportStatus } from './transport.ts';
 
 // Exports of an emulator instance (src/emulator/wasm_entry.cpp) that move LDN frames.
@@ -74,11 +75,13 @@ export class LdnBridge {
   #stats: LdnBridgeStats = { framesOut: 0, framesIn: 0, bytesOut: 0, bytesIn: 0, dropped: 0 };
   #lastLdnState = 0;
   #stopped = false;
+  readonly chat: RoomChat;
 
   constructor(source: LdnEmuSource, transport: LdnTransport, self: LdnPeer, options: LdnBridgeOptions = {}) {
     this.#source = source;
     this.#transport = transport;
     this.#self = self;
+    this.chat = new RoomChat((peerId, text) => transport.sendText(peerId, text));
     this.#pumpIntervalMs = options.pumpIntervalMs ?? 4;
     this.#maxFramesPerPump = options.maxFramesPerPump ?? 512;
   }
@@ -92,6 +95,7 @@ export class LdnBridge {
       onPeerUp: (peer) => {
         this.#peers.set(peer.id, peer);
         if (peer.ip) this.#peerByIp.set(peer.ip, peer.id);
+        this.chat.peerUp(peer);
         this.#emit();
       },
       onPeerDown: (peerId) => {
@@ -99,9 +103,11 @@ export class LdnBridge {
         this.#peers.delete(peerId);
         if (peer && this.#peerByIp.get(peer.ip) === peerId) this.#peerByIp.delete(peer.ip);
         if (peer && peer.ip) this.#attached?._wasmnx_emu_net_peer_lost(peer.ip);
+        this.chat.peerDown(peerId);
         this.#emit();
       },
       onFrame: (peerId, frame) => this.#deliver(peerId, frame),
+      onText: (peerId, text) => this.chat.receive(peerId, text),
       onStatus: (status) => {
         this.#transportStatus = status;
         this.#emit();

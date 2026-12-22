@@ -3,9 +3,9 @@ import type { LdnPeer, LdnTransport, LdnTransportHandlers } from './transport.ts
 
 // Full mesh of RTCPeerConnections, one per room member. The peer with the smaller id offers;
 // ICE runs non-trickle (gathering finishes before the SDP is posted), so each pair needs one
-// offer and one answer through the signaling server. Two pre-negotiated data channels:
+// offer and one answer through the signaling server. Three pre-negotiated data channels:
 // "ldn-ctl" (reliable, ordered) for LDN control frames and "ldn-udp" (unordered, no
-// retransmits) for game datagrams.
+// retransmits) for game datagrams, "chat" (reliable, text) for room chat.
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
@@ -13,6 +13,7 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 const CTL_CHANNEL_ID = 0;
 const UDP_CHANNEL_ID = 1;
+const CHAT_CHANNEL_ID = 2;
 const MAX_UNRELIABLE_BUFFERED = 256 * 1024;
 
 export interface WebRtcTransportOptions {
@@ -29,6 +30,7 @@ interface Link {
   pc: RTCPeerConnection;
   ctl: RTCDataChannel;
   udp: RTCDataChannel;
+  chat: RTCDataChannel;
   role: 'offerer' | 'answerer';
   generation: number;
   up: boolean;
@@ -132,6 +134,23 @@ export class WebRtcTransport implements LdnTransport {
     }
   }
 
+  sendText(peerId: string, text: string): boolean {
+    const link = this.#links.get(peerId);
+    if (!link || link.closed) return false;
+    if (link.chat.readyState !== 'open') {
+      // The channels open one after another; hold what is said until this one is ready.
+      if (link.chat.readyState !== 'connecting') return false;
+      link.chat.addEventListener('open', () => link.chat.send(text), { once: true });
+      return true;
+    }
+    try {
+      link.chat.send(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -141,7 +160,7 @@ export class WebRtcTransport implements LdnTransport {
   }
 
   #onSignalError(error: SignalingError): void {
-    if (!this.#self && this.#readyReject && (error.status === 409 || error.status === 503 || error.status === 400 || error.status === 404)) {
+    if (!this.#self && this.#readyReject) {
       this.#readyReject(error);
       this.#readyReject = null;
       this.#readyResolve = null;
@@ -189,6 +208,7 @@ export class WebRtcTransport implements LdnTransport {
       ordered: false,
       maxRetransmits: 0,
     });
+    const chat = pc.createDataChannel('chat', { negotiated: true, id: CHAT_CHANNEL_ID, ordered: true });
     ctl.binaryType = 'arraybuffer';
     udp.binaryType = 'arraybuffer';
     this.#generation += 1;
@@ -197,6 +217,7 @@ export class WebRtcTransport implements LdnTransport {
       pc,
       ctl,
       udp,
+      chat,
       role,
       generation: this.#generation,
       up: false,
@@ -215,6 +236,10 @@ export class WebRtcTransport implements LdnTransport {
     };
     ctl.onmessage = onData;
     udp.onmessage = onData;
+    chat.onmessage = (event: MessageEvent) => {
+      if (link.closed || typeof event.data !== 'string') return;
+      this.#handlers?.onText?.(peer.id, event.data);
+    };
     ctl.onopen = () => {
       if (link.closed || link.up) return;
       link.up = true;

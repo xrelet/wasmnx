@@ -1,0 +1,12 @@
+services:
+  ldn:
+    build:
+      context: ..
+      dockerfile: ldn-server/Dockerfile
+    ports:
+      - "${LDN_BIND:-127.0.0.1}:${LDN_PORT:-8787}:8787"
+    environment:
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      TURN_KEY_ID: ${TURN_KEY_ID:-}
+      TURN_KEY_API_TOKEN: ${TURN_KEY_API_TOKEN:-}
+    restart: unless-stopped

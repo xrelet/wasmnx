@@ -14,7 +14,8 @@ type ChannelFactory = (name: string) => ChannelLike;
 type BcMessage =
   | { t: 'hello'; id: string; ip: number; reply: boolean }
   | { t: 'bye'; id: string }
-  | { t: 'frame'; from: string; to: string; data: Uint8Array };
+  | { t: 'frame'; from: string; to: string; data: Uint8Array }
+  | { t: 'text'; from: string; to: string; text: string };
 
 export interface BroadcastChannelTransportOptions {
   channelFactory?: ChannelFactory;
@@ -74,6 +75,12 @@ export class BroadcastChannelTransport implements LdnTransport {
     return true;
   }
 
+  sendText(peerId: string, text: string): boolean {
+    if (!this.#channel || !this.#peers.has(peerId)) return false;
+    this.#post({ t: 'text', from: this.#self.id, to: peerId, text });
+    return true;
+  }
+
   close(): void {
     if (!this.#channel) return;
     this.#post({ t: 'bye', id: this.#self.id });
@@ -117,6 +124,11 @@ export class BroadcastChannelTransport implements LdnTransport {
         this.#handlers?.onFrame(message.from, message.data);
         return;
       }
+      case 'text':
+        if (message.to === this.#self.id && this.#peers.has(message.from)) {
+          this.#handlers?.onText?.(message.from, message.text);
+        }
+        return;
       default:
         return;
     }

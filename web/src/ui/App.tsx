@@ -340,6 +340,15 @@ export function App() {
             onToggleOperationMode={handleToggleOperationMode}
             onOpenSection={openSection}
             touchCapable={touchCapable}
+            localPlay={
+              flags.enabled.localPlay && (
+                <LdnRoomPanel
+                  host={host}
+                  playerName={telemetry.settings.resolved.nickname}
+                  gameName={telemetry.processes.gameAlive ? telemetry.processes.foregroundName : null}
+                />
+              )
+            }
           />
         </main>
 
@@ -436,8 +445,6 @@ export function App() {
         onRetry={retryTabLock}
         onTakeover={takeoverTabLock}
       />
-
-      {flags.enabled.localPlay && <LdnRoomPanel host={host} />}
     </div>
   );
 }

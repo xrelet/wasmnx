@@ -1,36 +1,9 @@
 .ldn-room {
-  position: fixed;
-  right: 16px;
-  bottom: 52px;
-  z-index: 45;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
+  position: relative;
   font-family: var(--font-sans);
   color: var(--text-primary);
 }
 
-.ldn-room-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 0 14px;
-  border: 1px solid var(--border-control);
-  border-radius: 18px;
-  background: var(--bg-control);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.ldn-room-toggle:hover {
-  background: var(--bg-control-hover);
-}
-
-.ldn-room-toggle:focus-visible,
 .ldn-room-button:focus-visible,
 .ldn-room-input:focus-visible {
   outline: 2px solid var(--hz-cyan);
@@ -49,8 +22,13 @@
 }
 
 .ldn-room-panel {
-  order: -1;
-  width: min(320px, calc(100vw - 32px));
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 12px);
+  z-index: 45;
+  width: 320px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
   padding: 14px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -167,14 +145,111 @@
   color: var(--status-err);
 }
 
-/* The status bar wraps to two lines on phones. */
-@media (max-width: 640px) {
-  .ldn-room {
-    bottom: 80px;
-  }
+.ldn-room-notice {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--status-warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--status-warn-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
-/* The room stays joined in play mode; only its controls step aside. */
-html.is-playing .ldn-room {
-  display: none;
+.ldn-room-badge.is-unread {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+}
+
+.ldn-room-player {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ldn-room-player small {
+  color: var(--text-secondary);
+}
+
+.ldn-chat-log {
+  margin: 0;
+  padding: 8px;
+  height: 140px;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ldn-chat-log .is-self strong {
+  color: var(--text-secondary);
+}
+
+.ldn-chat-input,
+.ldn-server-input {
+  font-family: inherit;
+  font-size: 14px;
+  letter-spacing: normal;
+}
+
+.ldn-server-list {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ldn-server-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ldn-server-list label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.ldn-server-list input {
+  accent-color: var(--accent);
+}
+
+.ldn-server-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ldn-server-status.is-ok {
+  color: var(--status-ok);
+}
+
+.ldn-server-status.is-failed {
+  color: var(--status-err);
+}
+
+.ldn-server-add {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .ldn-room-panel {
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: 88px;
+    width: auto;
+    max-height: calc(100vh - 110px);
+  }
 }
