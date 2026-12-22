@@ -1421,11 +1421,18 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_state(uint32_t idx) {
     return static_cast<uint32_t>(t->State());
 }
 
-EMSCRIPTEN_KEEPALIVE int32_t wasmnx_emu_thread_ideal_core(uint32_t idx) {
+EMSCRIPTEN_KEEPALIVE int32_t wasmnx_emu_thread_host_core(uint32_t idx) {
     if (!g_emu) return 0;
     auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
     if (!t) return 0;
-    return t->IdealCore();
+    return t->HostCore();
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t wasmnx_emu_thread_priority(uint32_t idx) {
+    if (!g_emu) return 63;
+    auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);
+    if (!t) return 63;
+    return t->Priority();
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_worker_core_id(uint32_t core_id) {

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -337,7 +338,6 @@ public:
           tls_va_(tls_va),
           priority_(priority),
           ideal_core_(ideal_core),
-          current_core_(ideal_core >= 0 ? ideal_core : 0),
           affinity_mask_(affinity_mask) {}
 
     u32 Slot() const { return slot_; }
@@ -356,8 +356,13 @@ public:
     i32 IdealCore() const { return ideal_core_.load(std::memory_order_relaxed); }
     void SetIdealCore(i32 c) { ideal_core_.store(c, std::memory_order_relaxed); }
 
-    i32 CurrentCore() const { return current_core_.load(std::memory_order_relaxed); }
-    void SetCurrentCore(i32 c) { current_core_.store(c, std::memory_order_relaxed); }
+    // Core the thread is scheduled on. Threads pinned with an affinity mask alone have no ideal core.
+    i32 HostCore() const {
+        const i32 ideal = IdealCore();
+        const u64 mask = AffinityMask();
+        if (ideal >= 0 && ideal < 64 && (mask == 0 || ((mask >> ideal) & 1) != 0)) return ideal;
+        return mask != 0 ? static_cast<i32>(std::countr_zero(mask)) : 0;
+    }
 
     u64 AffinityMask() const { return affinity_mask_.load(std::memory_order_relaxed); }
     void SetAffinityMask(u64 m) { affinity_mask_.store(m, std::memory_order_relaxed); }
@@ -404,7 +409,6 @@ private:
     Handle self_handle_ = kInvalidHandle;
     std::atomic<i32> priority_{44};
     std::atomic<i32> ideal_core_{0};
-    std::atomic<i32> current_core_{0};
     std::atomic<u64> affinity_mask_{0x7};
     std::atomic<ThreadState> state_{ThreadState::Initialized};
     std::atomic<bool> sync_cancelled_{false};

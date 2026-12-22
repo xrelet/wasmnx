@@ -74,12 +74,32 @@ void TestMultiCoreConcurrencyStress() {
     }
 
     {
+        // A thread pinned by affinity mask alone runs on, and reports, a core from its mask
+        std::shared_ptr<KThread> pinned;
+        Handle pinned_handle = kInvalidHandle;
+        CHECK(kernel.CreateThread(0x08001000ULL, 0, abi::kStackRegionBase + 0x80000ULL, 44, 0,
+                                  pinned_handle, &pinned).IsSuccess());
+        pinned->SetState(ThreadState::Running);
+        abi::CpuContext* ctx = mem.GetCpuContext(pinned->Slot());
+        for (const auto& [mask, core] : std::vector<std::pair<u64, u64>>{{4, 2}, {2, 1}, {6, 1}}) {
+            ctx->x[0] = pinned_handle;
+            ctx->x[1] = static_cast<u32>(-1);
+            ctx->x[2] = mask;
+            emu.HandleSvc(ctx, 0x0F);
+            CHECK(ctx->x[0] == 0);
+            emu.HandleSvc(ctx, 0x10);
+            CHECK(ctx->x[0] == core);
+        }
+        pinned->SetState(ThreadState::Terminated);
+    }
+
+    {
         std::vector<std::thread> threads;
         for (int t = 0; t < kNumWorkers; ++t) {
             threads.emplace_back([&, t]() {
                 HorizonKernel::SetCurrentWorkerCoreId(static_cast<u32>(t % 3));
                 abi::CpuContext* ctx = th_ctxs[static_cast<std::size_t>(t)];
-                // Verify SvcGetCurrentProcessorNumber reflects worker core ID
+                // SvcGetCurrentProcessorNumber reports the guest core of the calling thread
                 emu.HandleSvc(ctx, 0x10);
                 CHECK(ctx->x[0] == static_cast<u64>(t % 3));
 

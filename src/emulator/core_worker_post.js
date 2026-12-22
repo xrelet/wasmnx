@@ -87,8 +87,11 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     let sliceCheckCounter = 0;
     let nextRpcId = 1;
 
+    const LOWEST_PRIORITY = 63;
+    let seenWakeSeq = 0;
     const parkedResolvers = new Map();
     const ownedThreads = new Set();
+    const threadIdxByCtx = new Map();
     const yieldWaiters = [];
     const pendingRpcs = new Map();
     const dynamicInstances = new Map();
@@ -156,25 +159,37 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
               resolve();
               return;
             }
+            yieldWaiters.push({ tIdx: findThreadIdx(ctxBig), resolve });
             if (isPaused() || isBarrier()) {
-              yieldWaiters.push(resolve);
               armWakeWatcher();
-              return;
+            } else {
+              schedulePump();
             }
-            let done = false;
-            const resume = () => {
-              if (done) return;
-              done = true;
-              const idx = yieldWaiters.indexOf(resume);
-              if (idx >= 0) yieldWaiters.splice(idx, 1);
-              sliceStartMs = performance.now();
-              resolve();
-            };
-            yieldWaiters.push(resume);
-            scheduleMacrotask(resume);
           }),
         ctxBig,
       );
+    };
+
+    const threadPriority = (tIdx) => (tIdx >= 0 ? mod._wasmnx_emu_thread_priority(tIdx) : LOWEST_PRIORITY);
+
+    // Horizon switches to a woken thread at once when it outranks the running one. Returns true when
+    // a wake since the last check made such a thread runnable on this core.
+    const shouldPreempt = (ctxBig) => {
+      const seq = Atomics.load(ctrl, coreId);
+      if (seq === seenWakeSeq) return false;
+      seenWakeSeq = seq;
+      if (parkedResolvers.size === 0) return false;
+      const current = threadPriority(findThreadIdx(ctxBig));
+      let polled = false;
+      for (const tIdx of parkedResolvers.keys()) {
+        if (threadPriority(tIdx) >= current) continue;
+        if (!polled) {
+          polled = true;
+          mod._wasmnx_emu_poll_scheduler(0);
+        }
+        if (mod._wasmnx_emu_thread_state(tIdx) === 1) return true;
+      }
+      return false;
     };
 
     const shouldYieldSlice = () => {
@@ -185,6 +200,8 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     };
 
     const findThreadIdx = (ctxBig) => {
+      const known = threadIdxByCtx.get(ctxBig);
+      if (known !== undefined) return known;
       const count = mod._wasmnx_emu_thread_count();
       for (let i = 0; i < count; i += 1) {
         if (mod._wasmnx_emu_thread_ctx_ptr(i) === ctxBig) {
@@ -198,12 +215,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       if (tIdx === 0) return 0;
       const existing = Atomics.load(ctrl, CTRL_THREAD_OWNER_BASE + tIdx);
       if (existing >= 0) return existing;
-      const ideal =
-        typeof mod._wasmnx_emu_thread_ideal_core === 'function'
-          ? mod._wasmnx_emu_thread_ideal_core(tIdx)
-          : 0;
-      const mapped = ideal >= 0 ? ideal : tIdx % 3;
-      return mapped % workerCount;
+      return mod._wasmnx_emu_thread_host_core(tIdx) % workerCount;
     };
 
     const formatError = (err) => {
@@ -269,7 +281,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       }
       parkedResolvers.clear();
       const yw = yieldWaiters.splice(0, yieldWaiters.length);
-      for (let i = 0; i < yw.length; i += 1) yw[i]();
+      for (let i = 0; i < yw.length; i += 1) yw[i].resolve();
       for (const [, resolve] of pendingRpcs) {
         resolve();
       }
@@ -287,6 +299,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const launchFiber = (tIdx, ctxBig, isMain) => {
       if (!promisingRun || isStopped()) return;
       ownedThreads.add(tIdx);
+      threadIdxByCtx.set(ctxBig, tIdx);
       activeJspiTasks += 1;
       inWasmCount += 1;
       updateBarrierAck();
@@ -407,12 +420,6 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
         return;
       }
 
-      // Release any fibers parked on pause/barrier
-      if (yieldWaiters.length > 0) {
-        const yw = yieldWaiters.splice(0, yieldWaiters.length);
-        for (let i = 0; i < yw.length; i += 1) yw[i]();
-      }
-
       const count = Math.min(MAX_TRACKED_THREADS, mod._wasmnx_emu_thread_count());
       for (let i = 0; i < count; i += 1) {
         if (ownedThreads.has(i)) continue;
@@ -427,17 +434,26 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
         }
       }
 
+      seenWakeSeq = Atomics.load(ctrl, coreId);
       mod._wasmnx_emu_poll_scheduler(0);
-      let wokeAny = false;
-      for (const [tIdx, resolve] of Array.from(parkedResolvers.entries())) {
+      // Woken threads first, then those that yielded, each in guest priority order.
+      const runnable = [];
+      for (const [tIdx, resolve] of parkedResolvers) {
         if (mod._wasmnx_emu_thread_state(tIdx) === 1) {
           parkedResolvers.delete(tIdx);
           const tCtx = mod._wasmnx_emu_thread_ctx_ptr(tIdx);
           if (tCtx) writeHaltReason(tCtx, 0);
-          resolve();
-          wokeAny = true;
+          runnable.push({ tIdx, resolve });
         }
       }
+      if (yieldWaiters.length > 0) runnable.push(...yieldWaiters.splice(0, yieldWaiters.length));
+      const wokeAny = runnable.length > 0;
+      if (runnable.length > 1) {
+        for (const entry of runnable) entry.priority = threadPriority(entry.tIdx);
+        runnable.sort((a, b) => a.priority - b.priority);
+      }
+      if (wokeAny) sliceStartMs = performance.now();
+      for (let i = 0; i < runnable.length; i += 1) runnable[i].resolve();
 
       // If this core still has parked threads with finite timeouts (e.g. svcSleepThread(1ms)),
       // schedule a short 2 ms timer so sub-frame timers don't wait 16.6 ms for VSync.
@@ -504,7 +520,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
               ctxBig,
             );
           }
-          if (shouldYieldSlice()) {
+          if (shouldYieldSlice() || shouldPreempt(ctxBig)) {
             return yieldLocal(ctxBig);
           }
           return undefined;
@@ -552,7 +568,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
             writeHaltReason(ctxBig, 1);
             return undefined;
           }
-          if (isPaused() || isBarrier() || performance.now() - sliceStartMs >= 8) {
+          if (isPaused() || isBarrier() || performance.now() - sliceStartMs >= 8 || shouldPreempt(ctxBig)) {
             return yieldLocal(ctxBig);
           }
           return undefined;
@@ -587,7 +603,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
             return undefined;
           });
         }
-        if (shouldYieldSlice()) {
+        if (shouldYieldSlice() || shouldPreempt(ctxBig)) {
           return yieldLocal(ctxBig);
         }
         return undefined;

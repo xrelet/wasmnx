@@ -629,7 +629,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_thread_count(): number;
   _wasmnx_emu_thread_ctx_ptr(idx: number): bigint;
   _wasmnx_emu_thread_state(idx: number): number;
-  _wasmnx_emu_thread_ideal_core?(idx: number): number;
+  _wasmnx_emu_thread_host_core?(idx: number): number;
   _wasmnx_emu_set_worker_core_id?(coreId: number): void;
   _wasmnx_emu_net_set_enabled?(enabled: number): void;
   _wasmnx_emu_spawn_core_worker?(coreId: number): bigint;

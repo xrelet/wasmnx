@@ -715,12 +715,9 @@ void HorizonKernel::SvcSetThreadCoreMask(abi::CpuContext* ctx) {
 }
 
 void HorizonKernel::SvcGetCurrentProcessorNumber(abi::CpuContext* ctx) {
-    if (HasCurrentWorkerCoreId()) {
-        ctx->x[0] = static_cast<u64>(CurrentWorkerCoreId() % 3u);
-    } else {
-        auto t = CurrentThread(ctx);
-        ctx->x[0] = t ? static_cast<u64>(static_cast<u32>(t->CurrentCore())) : 0ULL;
-    }
+    // The guest core, even when fewer host workers run it: titles index per-core pools with this.
+    auto t = CurrentThread(ctx);
+    ctx->x[0] = t ? static_cast<u64>(static_cast<u32>(t->HostCore())) : 0ULL;
     ClearCallerRegs(ctx, 1);
 }
 
@@ -1264,8 +1261,12 @@ void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {
     if (it != cv_waiters_.end()) {
         auto& q = it->second;
         while (!q.empty() && (count < 0 || count > 0)) {
-            auto t = q.front();
-            q.erase(q.begin());
+            // Highest priority waiter first; equal priorities keep their arrival order.
+            auto best = std::min_element(q.begin(), q.end(), [](const auto& a, const auto& b) {
+                return a->Priority() < b->Priority();
+            });
+            auto t = *best;
+            q.erase(best);
             VAddr maddr = t->WaitingMutexAddr();
             t->SetWaitingCondVarAddr(0);
             t->SetHasWaitDeadline(false);
