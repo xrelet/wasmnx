@@ -1982,10 +1982,10 @@ body {
 }
 
 .compat-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 14px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -2053,6 +2053,90 @@ body {
   background: var(--status-err-bg);
   border-color: var(--status-err-border);
   color: var(--status-err);
+}
+
+.compat-status.is-muted {
+  background: var(--bg-control);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.compat-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.compat-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-ground);
+}
+
+.compat-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.compat-group-head::-webkit-details-marker {
+  display: none;
+}
+
+.compat-group[open] > .compat-group-head {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.compat-group-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* Disclosure chevron: points right when collapsed, down when open. */
+.compat-group-title::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--text-secondary);
+  border-bottom: 2px solid var(--text-secondary);
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+.compat-group[open] .compat-group-title::before {
+  transform: rotate(45deg);
+}
+
+.compat-group-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.compat-group-count.is-ok {
+  color: var(--status-ok);
+}
+
+.compat-group-count.is-warn {
+  color: var(--status-warn);
+}
+
+.compat-group-count.is-err {
+  color: var(--status-err);
+}
+
+.compat-group .compat-list {
+  border: 0;
+  border-radius: 0;
 }
 
 .compat-callout {
@@ -2329,9 +2413,7 @@ body {
   }
 
   .compat-row {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
+    gap: 4px 10px;
   }
 
   .compat-primary-row,

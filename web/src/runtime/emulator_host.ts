@@ -15,13 +15,9 @@ import {
   isLikelyTitleKeysText,
   type VaultSummary,
 } from './key_vault';
-import {
-  CPU_CTX_OFFSETS,
-  parseNsoHeader,
-  probeWasm64SharedMemory,
-  probeWasmJspi,
-  probeWasmSimd,
-} from './memory_layout';
+import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
+import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
+import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
 import {
   MultiCoreSlotCoordinator,
   computeMultiCoreWorkerCount,
@@ -250,6 +246,8 @@ export interface PlatformCapabilities {
   jspi: boolean;
   opfs: boolean;
   audioWorklet: boolean;
+  wasmFeatures: readonly WasmFeatureResult[];
+  platform: PlatformFeatureReport;
 }
 
 export interface LogEntry {
@@ -797,10 +795,6 @@ function formatGameSubtitle(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-function hasWasmJspi(): boolean {
-  return probeWasmJspi();
-}
-
 function probeWebGl2Support(): boolean {
   if (typeof document === 'undefined') {
     return false;
@@ -835,16 +829,22 @@ export function detectPlatformCapabilities(): PlatformCapabilities {
   const hasAudioWorklet =
     typeof AudioContext !== 'undefined' && typeof AudioWorkletNode !== 'undefined';
 
+  const wasmFeatures = probeWasmFeatures();
+  const wasmSupported = (id: WasmFeatureResult['id']): boolean =>
+    wasmFeatures.some((f) => f.id === id && f.supported);
+
   return {
     webgpu: hasGpu,
     webgl2: hasWebGl2,
-    wasm64: probeWasm64SharedMemory(),
+    wasm64: wasmSupported('memory64'),
     sharedArrayBuffer: hasSab,
     crossOriginIsolated: isolated,
-    wasmSimd: probeWasmSimd(),
-    jspi: hasWasmJspi(),
+    wasmSimd: wasmSupported('simd128'),
+    jspi: wasmSupported('jspi'),
     opfs: hasOpfs,
     audioWorklet: hasAudioWorklet,
+    wasmFeatures,
+    platform: probePlatformFeatures(),
   };
 }
 
