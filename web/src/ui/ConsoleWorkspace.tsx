@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
-import { lookupTitleCompat, type CompatStatus } from '../runtime/compat_db';
+import {
+  COMPAT_META,
+  WEBGL2_COMPAT_DESCRIPTION,
+  isWebgl2Compatible,
+  lookupTitleCompat,
+  type CompatStatus,
+} from '../runtime/compat_db';
 import { featureFlags } from '../runtime/feature_flags';
 import {
   SYSTEM_APPLETS,
@@ -225,6 +231,45 @@ function CompatBadgeIcon({ status }: { status: CompatStatus }) {
         stroke-linecap="round"
       />
     </svg>
+  );
+}
+
+// The empty title keeps the tile's own native tooltip from covering the badge tooltip.
+function CompatBadge({ kind, description }: { kind: CompatStatus | 'webgl2'; description: string }) {
+  return (
+    <span
+      class={`sys-vgc-compat is-${kind}`}
+      role="img"
+      aria-label={description}
+      data-tooltip={description}
+      title=""
+    >
+      <CompatBadgeIcon status={kind === 'webgl2' ? 'playable' : kind} />
+    </span>
+  );
+}
+
+function CompatLegend() {
+  return (
+    <details class="compat-legend" id="compat-legend">
+      <summary class="compat-legend-head">What the badges mean</summary>
+      <ul class="compat-legend-list">
+        {Object.values(COMPAT_META).map(({ status, description }) => (
+          <li key={status}>
+            <span class={`sys-vgc-compat is-${status}`} aria-hidden="true">
+              <CompatBadgeIcon status={status} />
+            </span>
+            {description}
+          </li>
+        ))}
+        <li>
+          <span class="sys-vgc-compat is-webgl2" aria-hidden="true">
+            <CompatBadgeIcon status="playable" />
+          </span>
+          {WEBGL2_COMPAT_DESCRIPTION}
+        </li>
+      </ul>
+    </details>
   );
 }
 
@@ -706,6 +751,7 @@ export function ConsoleWorkspace({
                 <div class="sys-empty">No titles match "{searchQuery}".</div>
               ) : (
                 <>
+                  <CompatLegend />
                   <div class="sys-vgc-grid" role="list" aria-label="Game list ordered by recently played">
                     {showHomeTitleCard && (
                       <button
@@ -729,6 +775,11 @@ export function ConsoleWorkspace({
                       >
                         <div class="sys-vgc-art">
                           <HomeMenuCoverArt />
+                          {isWebgl2Compatible('0100000000001000') && (
+                            <span class="sys-vgc-badges">
+                              <CompatBadge kind="webgl2" description={WEBGL2_COMPAT_DESCRIPTION} />
+                            </span>
+                          )}
                           {vault.firmwareDisplayVersion && (
                             <span class="sys-vgc-ver">{vault.firmwareDisplayVersion}</span>
                           )}
@@ -745,6 +796,7 @@ export function ConsoleWorkspace({
                     {filteredTitles.map((record: VgcTitleRecord) => {
                       const playedLabel = formatRelativePlayed(record.lastPlayedMs);
                       const compat = lookupTitleCompat(record.titleId);
+                      const webgl2 = isWebgl2Compatible(record.titleId);
                       const verLabel = record.displayVersion
                         ? /^[0-9]/.test(record.displayVersion)
                           ? `v${record.displayVersion}`
@@ -793,13 +845,14 @@ export function ConsoleWorkspace({
                                 {getTitleMonogram(record.name, record.titleId)}
                               </span>
                             )}
-                            {compat && (
-                              <span
-                                class={`sys-vgc-compat is-${compat.status}`}
-                                title={compat.description}
-                                aria-label={compat.description}
-                              >
-                                <CompatBadgeIcon status={compat.status} />
+                            {(compat || webgl2) && (
+                              <span class="sys-vgc-badges">
+                                {webgl2 && (
+                                  <CompatBadge kind="webgl2" description={WEBGL2_COMPAT_DESCRIPTION} />
+                                )}
+                                {compat && (
+                                  <CompatBadge kind={compat.status} description={compat.description} />
+                                )}
                               </span>
                             )}
                             {verLabel && <span class="sys-vgc-ver">{verLabel}</span>}

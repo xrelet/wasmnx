@@ -3704,10 +3704,16 @@ html.is-playing .error-toast {
   font-weight: 600;
 }
 
-.sys-vgc-compat {
+.sys-vgc-badges {
   position: absolute;
   top: 7px;
   right: 7px;
+  display: flex;
+  gap: 5px;
+}
+
+.sys-vgc-compat {
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   border-radius: 50%;
@@ -3731,6 +3737,79 @@ html.is-playing .error-toast {
 .sys-vgc-compat.is-broken {
   background: #d12c39;
   color: #ffffff;
+}
+
+.sys-vgc-compat.is-webgl2 {
+  background: #087ea4;
+  color: #ffffff;
+}
+
+/* Anchored to the badge row so the text stays inside the cover art. */
+.sys-vgc-compat[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  width: max-content;
+  max-width: 138px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 110ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.sys-vgc-compat[data-tooltip]:hover::after {
+  opacity: 1;
+}
+
+.compat-legend {
+  display: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-control);
+  font-size: 13px;
+}
+
+.compat-legend-head {
+  min-height: 44px;
+  padding: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.compat-legend-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 2px 12px 12px;
+  list-style: none;
+  color: var(--text-secondary);
+}
+
+.compat-legend-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Badge tooltips need a pointer that can hover, so touch screens get the legend. */
+@media (hover: none), (max-width: 639px) {
+  .compat-legend {
+    display: block;
+  }
+
+  .sys-vgc-compat[data-tooltip]::after {
+    content: none;
+  }
 }
 
 .sys-vgc-info {

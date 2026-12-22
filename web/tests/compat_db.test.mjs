@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { lookupTitleCompat } from '../src/runtime/compat_db.ts';
+import { isWebgl2Compatible, lookupTitleCompat } from '../src/runtime/compat_db.ts';
 
 test('lookupTitleCompat classifies playable, glitches, broken, and untested title IDs', () => {
   for (const tid of [
@@ -12,6 +12,7 @@ test('lookupTitleCompat classifies playable, glitches, broken, and untested titl
     '01002b30028f6000',
     '010003F003A34000',
     '0100187003A36000',
+    '010042D022AEA000',
   ]) {
     const entry = lookupTitleCompat(tid);
     assert.ok(entry, `expected playable entry for ${tid}`);
@@ -19,7 +20,6 @@ test('lookupTitleCompat classifies playable, glitches, broken, and untested titl
   }
 
   for (const tid of [
-    '010042D022AEA000',
     '0100C2500FC20000',
     '0100F43008C44000',
   ]) {
@@ -32,4 +32,12 @@ test('lookupTitleCompat classifies playable, glitches, broken, and untested titl
   assert.equal(lookupTitleCompat('0100DEADBEEF0000'), null);
   assert.equal(lookupTitleCompat(''), null);
   assert.equal(lookupTitleCompat(null), null);
+});
+
+test('isWebgl2Compatible matches listed title IDs in any notation', () => {
+  assert.equal(isWebgl2Compatible('01009AA000FAA000'), true);
+  assert.equal(isWebgl2Compatible('0x01002b30028f6000'), true);
+  assert.equal(isWebgl2Compatible('0100152000022000'), false);
+  assert.equal(isWebgl2Compatible(''), false);
+  assert.equal(isWebgl2Compatible(null), false);
 });
