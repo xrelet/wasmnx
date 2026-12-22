@@ -1,7 +1,7 @@
 import { normalizeRoomCode } from '../net/transport.ts';
 
 // Features in development. Each one stays off until it is turned on in the Experimental section,
-// which is hidden until it is unlocked from the About page.
+// which is hidden until it is enabled at the bottom of the About page.
 export type FeatureFlag = 'localPlay';
 
 export const FEATURE_FLAGS: readonly FeatureFlag[] = ['localPlay'];

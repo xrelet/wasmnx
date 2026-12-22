@@ -83,10 +83,6 @@ const SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
   { id: 'experimental', label: 'Experimental' },
 ];
 
-// Quick presses on the version in About that reveal the Experimental section.
-const UNLOCK_PRESSES = 5;
-const UNLOCK_PRESS_GAP_MS = 1500;
-
 export function getTitleMonogram(name: string, titleId: string): string {
   const words = name
     .replace(/[^A-Za-z0-9\s]/g, ' ')
@@ -445,14 +441,7 @@ export function ConsoleWorkspace({
   })();
 
   const flags = useFeatureFlags();
-  const versionPresses = useRef({ count: 0, lastMs: 0 });
-  const handleVersionPress = (): void => {
-    const now = performance.now();
-    const presses = versionPresses.current;
-    presses.count = now - presses.lastMs <= UNLOCK_PRESS_GAP_MS ? presses.count + 1 : 1;
-    presses.lastMs = now;
-    if (presses.count < UNLOCK_PRESSES) return;
-    presses.count = 0;
+  const openExperimental = (): void => {
     featureFlags.unlock();
     onSelectSection('experimental');
   };
@@ -2013,15 +2002,9 @@ export function ConsoleWorkspace({
                 <div class="sys-form">
                   <div class="sys-field-row">
                     <span class="sys-field-label">Version</span>
-                    <button
-                      type="button"
-                      class="about-version mono-val"
-                      id="btn-about-version"
-                      title={BUILD_VERSION_TITLE}
-                      onClick={handleVersionPress}
-                    >
+                    <span class="mono-val" title={BUILD_VERSION_TITLE}>
                       {BUILD_VERSION_LABEL}
-                    </button>
+                    </span>
                   </div>
                   <div class="sys-field-row">
                     <span class="sys-field-label">Graphics</span>
@@ -2149,6 +2132,17 @@ export function ConsoleWorkspace({
                   .
                 </p>
               </div>
+
+              {!flags.unlocked && (
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-enable-experimental"
+                  onClick={openExperimental}
+                >
+                  Enable Experimental Options
+                </button>
+              )}
             </div>
           )}
         </div>
