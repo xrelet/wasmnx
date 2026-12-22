@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { isWebgl2Compatible, lookupTitleCompat } from '../src/runtime/compat_db.ts';
+import { isWebgl2Compatible, lookupCompatBadge, lookupTitleCompat } from '../src/runtime/compat_db.ts';
 
 test('lookupTitleCompat classifies playable, glitches, broken, and untested title IDs', () => {
   for (const tid of [
@@ -40,4 +40,12 @@ test('isWebgl2Compatible matches listed title IDs in any notation', () => {
   assert.equal(isWebgl2Compatible('0100152000022000'), false);
   assert.equal(isWebgl2Compatible(''), false);
   assert.equal(isWebgl2Compatible(null), false);
+});
+
+test('lookupCompatBadge gives each title a single badge', () => {
+  assert.equal(lookupCompatBadge('01002B30028F6000'), 'webgl2');
+  assert.equal(lookupCompatBadge('0100A55003B5C000'), 'playable');
+  assert.equal(lookupCompatBadge('0100152000022000'), 'glitches');
+  assert.equal(lookupCompatBadge('0100C2500FC20000'), 'broken');
+  assert.equal(lookupCompatBadge('0100DEADBEEF0000'), null);
 });

@@ -24,8 +24,8 @@ WasmNX as a combined distribution is licensed under the GNU General Public Licen
 - **yuzu** (`GPL-2.0-or-later`)
 - **Ryujinx** (`MIT`):
   - <https://github.com/alula/Ryujinx>
-  - <https://archive.org/details/git.ryujinx.app_bundles_20260216> (Archived mirror of <https://git.ryujinx.app/projects/Ryubing>)
-  - <https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z>
+  - <https://git.ryujinx.app/projects/Ryubing>
+  - <https://github.com/KKiiya/Ryujinx-OpenPak>
 - **Atmosphere** (`ISC` / `MIT` / `GPL-2.0`)
 - **SwitchBrew**
 - **JKSV** (`MIT`)

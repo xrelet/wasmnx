@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import { DEFAULT_KEY_BINDINGS, formatPressedButtons } from '../input/hid_driver';
+import { LdnServerSettings } from '../net/LdnServerSettings';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
-  COMPAT_META,
-  WEBGL2_COMPAT_DESCRIPTION,
-  isWebgl2Compatible,
-  lookupTitleCompat,
-  type CompatStatus,
+  COMPAT_BADGES,
+  lookupCompatBadge,
+  type CompatBadge as CompatBadgeKind,
 } from '../runtime/compat_db';
 import { featureFlags } from '../runtime/feature_flags';
 import {
@@ -195,8 +194,8 @@ export interface ConsoleWorkspaceProps {
   onResetSettings: () => void;
 }
 
-function CompatBadgeIcon({ status }: { status: CompatStatus }) {
-  if (status === 'playable') {
+function CompatBadgeIcon({ kind }: { kind: CompatBadgeKind }) {
+  if (kind === 'playable' || kind === 'webgl2') {
     return (
       <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <path
@@ -209,7 +208,7 @@ function CompatBadgeIcon({ status }: { status: CompatStatus }) {
       </svg>
     );
   }
-  if (status === 'glitches') {
+  if (kind === 'glitches') {
     return (
       <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <path
@@ -235,7 +234,8 @@ function CompatBadgeIcon({ status }: { status: CompatStatus }) {
 }
 
 // The empty title keeps the tile's own native tooltip from covering the badge tooltip.
-function CompatBadge({ kind, description }: { kind: CompatStatus | 'webgl2'; description: string }) {
+function CompatBadge({ kind }: { kind: CompatBadgeKind }) {
+  const description = COMPAT_BADGES[kind];
   return (
     <span
       class={`sys-vgc-compat is-${kind}`}
@@ -244,7 +244,7 @@ function CompatBadge({ kind, description }: { kind: CompatStatus | 'webgl2'; des
       data-tooltip={description}
       title=""
     >
-      <CompatBadgeIcon status={kind === 'webgl2' ? 'playable' : kind} />
+      <CompatBadgeIcon kind={kind} />
     </span>
   );
 }
@@ -254,20 +254,14 @@ function CompatLegend() {
     <details class="compat-legend" id="compat-legend">
       <summary class="compat-legend-head">What the badges mean</summary>
       <ul class="compat-legend-list">
-        {Object.values(COMPAT_META).map(({ status, description }) => (
-          <li key={status}>
-            <span class={`sys-vgc-compat is-${status}`} aria-hidden="true">
-              <CompatBadgeIcon status={status} />
+        {(Object.keys(COMPAT_BADGES) as CompatBadgeKind[]).map((kind) => (
+          <li key={kind}>
+            <span class={`sys-vgc-compat is-${kind}`} aria-hidden="true">
+              <CompatBadgeIcon kind={kind} />
             </span>
-            {description}
+            {COMPAT_BADGES[kind]}
           </li>
         ))}
-        <li>
-          <span class="sys-vgc-compat is-webgl2" aria-hidden="true">
-            <CompatBadgeIcon status="playable" />
-          </span>
-          {WEBGL2_COMPAT_DESCRIPTION}
-        </li>
       </ul>
     </details>
   );
@@ -397,7 +391,10 @@ export function ConsoleWorkspace({
   const bootActive = bootProgress.active;
   const lowEndMode = settings.resolved.lowEndMode;
   const hasAnyKeys = vault.keysPersisted || vault.titleKeyCount > 0;
-  const canLaunchApplets = !lowEndMode && vault.keysPersisted && vault.firmwarePersisted;
+  const canLaunchApplets = vault.keysPersisted && vault.firmwarePersisted;
+  const homeBadge = lookupCompatBadge('0100000000001000');
+  // Low-End mode leaves out only the Home Menu.
+  const applets = lowEndMode ? SYSTEM_APPLETS.filter((a) => a.id !== 'qlaunch') : SYSTEM_APPLETS;
   const canRemount = library.hasSavedFolderHandle && !library.mountedFolderName;
   const isMounted = Boolean(library.mountedFolderName);
   const pressedButtons = formatPressedButtons(hid.buttons);
@@ -775,9 +772,9 @@ export function ConsoleWorkspace({
                       >
                         <div class="sys-vgc-art">
                           <HomeMenuCoverArt />
-                          {isWebgl2Compatible('0100000000001000') && (
+                          {homeBadge && (
                             <span class="sys-vgc-badges">
-                              <CompatBadge kind="webgl2" description={WEBGL2_COMPAT_DESCRIPTION} />
+                              <CompatBadge kind={homeBadge} />
                             </span>
                           )}
                           {vault.firmwareDisplayVersion && (
@@ -795,8 +792,7 @@ export function ConsoleWorkspace({
 
                     {filteredTitles.map((record: VgcTitleRecord) => {
                       const playedLabel = formatRelativePlayed(record.lastPlayedMs);
-                      const compat = lookupTitleCompat(record.titleId);
-                      const webgl2 = isWebgl2Compatible(record.titleId);
+                      const badge = lookupCompatBadge(record.titleId);
                       const verLabel = record.displayVersion
                         ? /^[0-9]/.test(record.displayVersion)
                           ? `v${record.displayVersion}`
@@ -825,9 +821,9 @@ export function ConsoleWorkspace({
                           class={`sys-vgc-tile ${record.status === 'ejected' ? 'is-ejected' : ''}`.trim()}
                           data-title-id={record.titleId}
                           data-status={record.status}
-                          data-compat={compat?.status}
+                          data-compat={badge ?? undefined}
                           disabled={record.status !== 'inserted' || bootActive}
-                          title={compat ? `${baseTitle} (${compat.description})` : baseTitle}
+                          title={badge ? `${baseTitle} (${COMPAT_BADGES[badge]})` : baseTitle}
                           onClick={() => {
                             closeIfModal();
                             onBootVgcTitle(record.titleId);
@@ -845,14 +841,9 @@ export function ConsoleWorkspace({
                                 {getTitleMonogram(record.name, record.titleId)}
                               </span>
                             )}
-                            {(compat || webgl2) && (
+                            {badge && (
                               <span class="sys-vgc-badges">
-                                {webgl2 && (
-                                  <CompatBadge kind="webgl2" description={WEBGL2_COMPAT_DESCRIPTION} />
-                                )}
-                                {compat && (
-                                  <CompatBadge kind={compat.status} description={compat.description} />
-                                )}
+                                <CompatBadge kind={badge} />
                               </span>
                             )}
                             {verLabel && <span class="sys-vgc-ver">{verLabel}</span>}
@@ -1357,33 +1348,27 @@ export function ConsoleWorkspace({
                   <div>
                     <h3 class="sys-heading">System Applets</h3>
                     <p class="sys-meta">
-                      {lowEndMode
-                        ? 'Disabled while Low-End Device Mode is active'
-                        : canLaunchApplets
-                          ? 'Ready'
-                          : 'Requires prod.keys and Firmware 23.6.0'}
+                      {canLaunchApplets ? 'Ready' : 'Requires prod.keys and Firmware 23.6.0'}
                     </p>
                   </div>
                 </div>
-                {!lowEndMode && (
-                  <div class="applet-grid">
-                    {SYSTEM_APPLETS.map((applet) => (
-                      <button
-                        key={applet.id}
-                        type="button"
-                        class="applet-btn"
-                        disabled={!canLaunchApplets || bootActive}
-                        onClick={() => {
-                          closeIfModal();
-                          onBootApplet(applet.programId, applet.label);
-                        }}
-                      >
-                        <span class="applet-btn-label">{applet.label}</span>
-                        <span class="applet-btn-id">{applet.shortName}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <div class="applet-grid">
+                  {applets.map((applet) => (
+                    <button
+                      key={applet.id}
+                      type="button"
+                      class="applet-btn"
+                      disabled={!canLaunchApplets || bootActive}
+                      onClick={() => {
+                        closeIfModal();
+                        onBootApplet(applet.programId, applet.label);
+                      }}
+                    >
+                      <span class="applet-btn-label">{applet.label}</span>
+                      <span class="applet-btn-id">{applet.shortName}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -1977,7 +1962,7 @@ export function ConsoleWorkspace({
                     <div class="sys-toggle-copy">
                       <span class="sys-field-label">Local Wireless Play</span>
                       <span class="sys-field-desc">
-                        Adds a Local play button for sharing a room with friends in other browsers. Applies the next time a game starts.
+                        Adds a Local play button to the status bar for sharing a room with friends in other browsers. Applies the next time a game starts.
                       </span>
                     </div>
                     <input
@@ -1994,6 +1979,7 @@ export function ConsoleWorkspace({
                   </label>
                 </div>
               </div>
+              {flags.enabled.localPlay && <LdnServerSettings />}
             </div>
           )}
 
@@ -2171,14 +2157,14 @@ export function ConsoleWorkspace({
                     <IconExternalLink size={16} />
                   </a>
                   <a
-                    href="https://archive.org/details/git.ryujinx.app_bundles_20260216"
+                    href="https://git.ryujinx.app/projects/Ryubing"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="about-link-row"
                     id="link-about-ryujinx-ryubing"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">Ryujinx (Ryubing mirror)</span>
+                      <span class="about-link-title">Ryujinx (Ryubing)</span>
                       <span class="about-link-url mono-val">
                         https://git.ryujinx.app/projects/Ryubing
                       </span>
@@ -2186,16 +2172,16 @@ export function ConsoleWorkspace({
                     <IconExternalLink size={16} />
                   </a>
                   <a
-                    href="https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z"
+                    href="https://github.com/KKiiya/Ryujinx-OpenPak"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="about-link-row"
-                    id="link-about-ryujinx-nextendo"
+                    id="link-about-ryujinx-openpak"
                   >
                     <div class="about-link-copy">
-                      <span class="about-link-title">Ryujinx (Nextendo archive)</span>
+                      <span class="about-link-title">Ryujinx (OpenPak)</span>
                       <span class="about-link-url mono-val">
-                        https://archive.org/details/ryujinx-nextendo.-2026.12.08.7z
+                        https://github.com/KKiiya/Ryujinx-OpenPak
                       </span>
                     </div>
                     <IconExternalLink size={16} />

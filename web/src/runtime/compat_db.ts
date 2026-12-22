@@ -2,13 +2,14 @@ import { COMPAT_LIST, WEBGL2_COMPAT_LIST } from './compat_list.js';
 
 export type CompatStatus = keyof typeof COMPAT_LIST;
 
+// What the library badge shows. `webgl2` is a playable title that also runs on the WebGL2 backend.
+export type CompatBadge = CompatStatus | 'webgl2';
+
 export interface CompatEntry {
   readonly status: CompatStatus;
   readonly label: string;
   readonly description: string;
 }
-
-export const WEBGL2_COMPAT_DESCRIPTION = 'Also works with the WebGL2 backend';
 
 export const COMPAT_META: Readonly<Record<CompatStatus, CompatEntry>> = {
   playable: {
@@ -26,6 +27,13 @@ export const COMPAT_META: Readonly<Record<CompatStatus, CompatEntry>> = {
     label: 'Broken',
     description: 'Broken or does not reach gameplay',
   },
+};
+
+export const COMPAT_BADGES: Readonly<Record<CompatBadge, string>> = {
+  webgl2: 'Playable with WebGPU and WebGL2',
+  playable: 'Playable with WebGPU',
+  glitches: COMPAT_META.glitches.description,
+  broken: COMPAT_META.broken.description,
 };
 
 function normalizeTitleId(titleId: string): string {
@@ -49,4 +57,10 @@ export function lookupTitleCompat(titleId: string | null | undefined): CompatEnt
 
 export function isWebgl2Compatible(titleId: string | null | undefined): boolean {
   return Boolean(titleId) && WEBGL2_TITLE_IDS.has(normalizeTitleId(titleId as string));
+}
+
+export function lookupCompatBadge(titleId: string | null | undefined): CompatBadge | null {
+  const status = lookupTitleCompat(titleId)?.status ?? null;
+  if (status === 'glitches' || status === 'broken') return status;
+  return isWebgl2Compatible(titleId) ? 'webgl2' : status;
 }
