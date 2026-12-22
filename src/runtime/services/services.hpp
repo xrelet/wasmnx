@@ -82,6 +82,28 @@ static_assert(sizeof(HostPadState) == 0x20);
 inline constexpr std::size_t kHostPadPlayers = 8;
 using HostPadStates = std::array<HostPadState, kHostPadPlayers>;
 
+// Newest motion sample of player 1, written by the page. web/src/input/motion.ts mirrors this layout.
+struct HostMotionState {
+    std::array<f32, 3> acceleration{0.0f, 0.0f, -1.0f};  // g
+    std::array<f32, 3> angular_velocity{};               // turns per second
+    std::array<f32, 3> angle{};                          // turns
+    std::array<f32, 9> direction{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    f32 delta_seconds = 0.0f;
+    f32 reserved = 0.0f;
+};
+static_assert(sizeof(HostMotionState) == 0x50);
+
+// One side's vibration. web/src/input/rumble.ts reads two of these, left first.
+struct HidVibrationValue {
+    f32 amplitude_low = 0.0f;
+    f32 frequency_low = 160.0f;
+    f32 amplitude_high = 0.0f;
+    f32 frequency_high = 320.0f;
+
+    f32 Strength() const { return amplitude_low + amplitude_high; }
+};
+static_assert(sizeof(HidVibrationValue) == 0x10);
+
 // In-memory virtual filesystem (used for SaveData and SD card)
 struct VirtualFileSystem {
     std::mutex mutex;
@@ -740,6 +762,12 @@ public:
     std::shared_ptr<KSharedMemory> HidSharedMemory() const { return hid_shmem_; }
     void SetPadInput(u32 controller_index, const HidPadInput& input);
     void PublishPadStates(const HostPadStates& states);
+    void PublishMotion(const HostMotionState& state);
+    bool IsMotionAtRest() const;
+    void SetVibration(u32 device_handle, const HidVibrationValue& value);
+    HidVibrationValue Vibration(u32 device_handle) const;
+    // The strongest vibration per side since the last call, so short pulses are not missed.
+    std::array<HidVibrationValue, 2> TakeVibration();
     void SetTouchInput(bool active, u32 x, u32 y);
     void SyncHidConnectionForOperationMode();
     bool IsNpadConnected(u32 npad_index) const;
@@ -891,6 +919,17 @@ private:
 
     std::shared_ptr<KSharedMemory> hid_shmem_;
     std::array<u64, 10> hid_sample_counters_{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    std::array<u64, 10> hid_six_axis_counters_{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    HostMotionState hid_motion_{};
+    u32 hid_motion_frames_ = 0;  // Pad updates to wait before the sensors count as unused
+    void AppendMotionLocked();
+    struct HidVibrationSlot {
+        HidVibrationValue current{};
+        HidVibrationValue peak{};
+        bool has_peak = false;
+    };
+    std::array<HidVibrationSlot, 2> hid_vibration_{};
+    mutable std::mutex hid_vibration_mutex_;
     u64 hid_touch_sample_counter_ = 1;
     bool hid_touch_prev_active_ = false;
     u32 hid_touch_start_x_ = 0;

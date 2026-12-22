@@ -240,7 +240,7 @@ test('a controller that never answers is reported as failed and closed', async (
   for (let i = 0; i < 100 && manager.list()[0]?.status !== 'failed'; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.deepEqual(manager.list(), [{ kind: 'pro', status: 'failed', player: -1 }]);
+  assert.deepEqual(manager.list(), [{ kind: 'pro', status: 'failed', player: -1, battery: -1, charging: false }]);
   assert.equal(silent.opened, false);
   assert.ok(changes >= 2);
   manager.setActive(false);

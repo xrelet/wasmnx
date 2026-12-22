@@ -5303,6 +5303,56 @@ void TestFriendList() {
     DefaultFriendList().Set({});
 }
 
+static void TestMotionAndVibration() {
+    std::printf("[TEST] Motion samples and vibration...\n");
+    GuestMemory mem(64ULL * 1024 * 1024);
+    HorizonKernel kernel(mem, 0x0100000000010000ULL);
+    HorizonServices services(kernel, ServiceProfile::Application);
+    auto shmem = services.HidSharedMemory();
+    const auto read = [&]<typename V>(u64 off, V) {
+        V value{};
+        std::memcpy(&value, mem.RamData() + shmem->PhysicalPages()[off >> 12] + (off & 0xFFF), sizeof(value));
+        return value;
+    };
+    constexpr u64 kHandheld = 0x9A00 + 8 * 0x5000 + 0x1758 + 0x708;
+    const auto newest = [&] { return kHandheld + 0x20 + read(kHandheld + 0x10, u64{}) * 0x68; };
+
+    HostMotionState motion{};
+    motion.acceleration = {0.5f, 0.0f, -0.75f};
+    motion.angular_velocity = {0.25f, 0.0f, -1.0f};
+    motion.delta_seconds = 0.005f;
+    for (u32 i = 0; i < 20; ++i) services.PublishMotion(motion);
+    u64 entry = newest();
+    const u64 sample = read(entry + 0x10, u64{});
+    CHECK(read(entry, u64{}) == sample * 2);
+    CHECK(read(entry + 0x08, u64{}) / 1000 == 4999 || read(entry + 0x08, u64{}) / 1000 == 5000);
+    CHECK(read(entry + 0x18, f32{}) == 0.5f && read(entry + 0x20, f32{}) == -0.75f);
+    CHECK(read(entry + 0x24, f32{}) == 0.25f && read(entry + 0x2C, f32{}) == -1.0f);
+    CHECK(read(entry + 0x3C, f32{}) == 1.0f);
+    CHECK(read(entry + 0x60, u32{}) == 1u);
+    CHECK(!services.IsMotionAtRest());
+
+    // Without new samples the sensor settles and keeps reporting.
+    for (u32 i = 0; i < 31; ++i) services.PublishPadStates({});
+    entry = newest();
+    CHECK(read(entry + 0x10, u64{}) == sample + 1);
+    CHECK(read(entry + 0x24, f32{}) == 0.0f);
+    CHECK(services.IsMotionAtRest());
+
+    constexpr u32 kLeft = 0x00002001u;  // handheld
+    constexpr u32 kRight = 0x00010003u;
+    services.SetVibration(kLeft, {0.8f, 100.0f, 0.0f, 320.0f});
+    services.SetVibration(kLeft, {0.0f, 160.0f, 0.0f, 320.0f});
+    services.SetVibration(kRight, {0.0f, 160.0f, 0.5f, 400.0f});
+    services.SetVibration(0x00000303u, {1.0f, 160.0f, 1.0f, 320.0f});  // Another player
+    auto taken = services.TakeVibration();
+    CHECK(taken[0].amplitude_low == 0.8f && taken[0].frequency_low == 100.0f);
+    CHECK(taken[1].amplitude_high == 0.5f);
+    taken = services.TakeVibration();
+    CHECK(taken[0].Strength() == 0.0f && taken[1].amplitude_high == 0.5f);
+    CHECK(services.Vibration(kRight).frequency_high == 400.0f);
+}
+
 static void TestGuestMemoryGrows() {
     std::printf("[TEST] Guest memory grows on demand...\n");
 #if defined(__GLIBC__)
@@ -5438,6 +5488,7 @@ void TestPadStatePublishing() {
 int main() {
     TestGuestMemoryAndAliasing();
     TestGuestMemoryGrows();
+    TestMotionAndVibration();
     TestHostHelpers();
     TestKernelAndServices();
     TestCryptoVectors();

@@ -111,6 +111,12 @@ export interface ControllerSettings {
   readonly dpadMovesStick: boolean;
   /** The gamepad to read when several are connected. null picks the first. */
   readonly preferredGamepad: PreferredGamepad | null;
+  /** Vibration strength from 0 to 1. */
+  readonly rumble: number;
+  /** Motion sensors of Nintendo controllers. */
+  readonly controllerMotion: boolean;
+  /** Motion sensors of this phone or tablet. */
+  readonly deviceMotion: boolean;
 }
 
 export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
@@ -120,6 +126,9 @@ export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
   deadzone: DEFAULT_DEADZONE,
   dpadMovesStick: true,
   preferredGamepad: null,
+  rumble: 1,
+  controllerMotion: true,
+  deviceMotion: false,
 };
 
 /** Puts a key into a slot of an input. A key drives one input, so it leaves its previous one. */
@@ -237,6 +246,12 @@ export function parseControllerSettings(raw: unknown): ControllerSettings {
       isRecord(preferred) && typeof preferred.id === 'string' && typeof preferred.index === 'number'
         ? { id: preferred.id, index: preferred.index }
         : null,
+    rumble:
+      typeof raw.rumble === 'number' && raw.rumble >= 0 && raw.rumble <= 1
+        ? raw.rumble
+        : DEFAULT_CONTROLLER_SETTINGS.rumble,
+    controllerMotion: raw.controllerMotion !== false,
+    deviceMotion: raw.deviceMotion === true,
   };
 }
 

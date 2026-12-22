@@ -19,6 +19,8 @@ import {
 import { selectGamepad, type HidDriver } from '../input/hid_driver';
 import { PAD_FLAG_HOME, PadWord, STICK_MAX } from '../input/pad_state';
 import type { ControllerInfo } from '../input/switch_hid';
+import { canRumble } from '../input/rumble';
+import { MotionCard, RumbleCard } from './ControllerSensors';
 import { IconClose } from './Icons';
 
 const SOURCE_META: Record<InputSource, { label: string; description: string }> = {
@@ -101,6 +103,7 @@ function InputPreview({ driver }: { driver: HidDriver }) {
       raf = requestAnimationFrame(draw);
       // The host reads gamepads only a few times a second while no guest runs.
       driver.poll();
+      driver.updateRumble(performance.now());
       let changed = false;
       for (let i = 0; i < shown.length; i += 1) {
         if (shown[i] !== merged[i]) {
@@ -151,7 +154,7 @@ function InputPreview({ driver }: { driver: HidDriver }) {
 function controllerStatusText({ status, player }: ControllerInfo): string {
   if (status === 'connecting') return 'Connecting';
   if (status === 'ready') {
-    return player === 0 ? 'Connected' : `Player ${player + 1}. Games only read player 1 for now.`;
+    return player === 0 ? 'Connected.' : `Player ${player + 1}. Games only read player 1 for now.`;
   }
   const linux = /Linux/.test(navigator.platform) && !/Android/.test(navigator.userAgent);
   return `Could not connect. Close other apps that use it, then connect it again.${
@@ -159,14 +162,32 @@ function controllerStatusText({ status, player }: ControllerInfo): string {
   }`;
 }
 
-function WebHidCard({ driver }: { driver: HidDriver }) {
-  const { webHid } = driver;
+const BATTERY_LABELS = ['empty', 'low', 'medium', 'high', 'full'] as const;
+
+function batteryText({ battery, charging }: ControllerInfo): string {
+  const label = BATTERY_LABELS[battery];
+  if (!label) return '';
+  return charging ? ` Battery ${label}, charging.` : ` Battery ${label}.`;
+}
+
+function useWebHidControllers({ webHid }: HidDriver): ControllerInfo[] {
   const [controllers, setControllers] = useState(() => webHid.list());
-  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     setControllers(webHid.list());
     return webHid.subscribe(() => setControllers(webHid.list()));
   }, [webHid]);
+  return controllers;
+}
+
+function WebHidCard({
+  driver,
+  controllers,
+}: {
+  driver: HidDriver;
+  controllers: readonly ControllerInfo[];
+}) {
+  const { webHid } = driver;
+  const [error, setError] = useState<string | null>(null);
 
   if (!webHid.supported) {
     return (
@@ -212,7 +233,10 @@ function WebHidCard({ driver }: { driver: HidDriver }) {
             <span class="sys-field-label">
               {controller.kind ? KIND_LABELS[controller.kind] : 'Controller'}
             </span>
-            <span class="sys-field-desc">{controllerStatusText(controller)}</span>
+            <span class="sys-field-desc">
+              {controllerStatusText(controller)}
+              {controller.status === 'ready' && batteryText(controller)}
+            </span>
           </li>
         ))}
       </ul>
@@ -228,6 +252,7 @@ export interface ControllerSettingsProps {
 export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsProps) {
   const settings = useControllerSettings(driver);
   const gamepads = useGamepads();
+  const controllers = useWebHidControllers(driver);
   const [table, setTable] = useState<BindingDevice>('keyboard');
   const [capture, setCapture] = useState<Capture | null>(null);
   const [notice, setNotice] = useState('');
@@ -396,7 +421,7 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
         <p class="sys-note">Press something to test it. Games get no input while this page is open.</p>
       </div>
 
-      {source === 'webhid' && <WebHidCard driver={driver} />}
+      {source === 'webhid' && <WebHidCard driver={driver} controllers={controllers} />}
 
       <div class="sys-card">
         <h3 class="sys-heading">Options</h3>
@@ -478,6 +503,19 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
           )}
         </div>
       </div>
+
+      <MotionCard driver={driver} settings={settings} />
+      {source !== 'keyboard' && (
+        <RumbleCard
+          driver={driver}
+          settings={settings}
+          available={
+            source === 'webhid'
+              ? controllers.some((controller) => controller.status === 'ready')
+              : canRumble(activePad)
+          }
+        />
+      )}
 
       {shownTable && (
         <div class="sys-card" id="ctl-bindings">

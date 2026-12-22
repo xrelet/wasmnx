@@ -8,34 +8,47 @@ import {
   PadState,
   PadWord,
 } from './pad_state.ts';
+import type { MotionInput } from './motion.ts';
+import { encodeRumble, type RumbleOutput } from './rumble.ts';
 import {
+  batteryLevel,
   COMMAND_DEVICE_INFO,
+  COMMAND_MOTION_SENSORS,
   COMMAND_PLAYER_LIGHTS,
   COMMAND_READ_FLASH,
   COMMAND_SET_REPORT_MODE,
+  COMMAND_VIBRATION,
   chooseCalibration,
   commandReport,
   DEFAULT_CALIBRATION,
+  FLASH_FACTORY_MOTION,
   FLASH_FACTORY_STICKS,
   FLASH_REPLY_DATA,
+  FLASH_USER_MOTION,
   FLASH_USER_STICKS,
   flashReadArgs,
   INPUT_BYTES,
   isAcknowledged,
+  isCharging,
   isReplyTo,
   kindFromInfo,
   kindFromProduct,
   LEFT_BUTTONS,
+  MOTION_REPORT_BYTES,
+  MOTION_SAMPLES,
   NINTENDO_VENDOR_ID,
+  parseMotionCalibration,
   playerLights,
   PRODUCT_CHARGING_GRIP,
   PRODUCT_JOYCON_L,
   PRODUCT_JOYCON_R,
   PRODUCT_PRO_CONTROLLER,
+  readMotion,
   REPLY_DATA,
   REPORT_COMMAND,
   REPORT_FULL,
   REPORT_REPLY,
+  REPORT_RUMBLE,
   REPORT_USB_COMMAND,
   REPORT_USB_REPLY,
   type ControllerKind,
@@ -96,7 +109,13 @@ export interface ControllerInfo {
   readonly status: ControllerStatus;
   /** Player index, or -1 while the controller is being set up. */
   readonly player: number;
+  /** From 0 (empty) to 4 (full), or -1 until the first report. */
+  readonly battery: number;
+  readonly charging: boolean;
 }
+
+/** Motion samples are 5 ms apart. The measured report interval corrects for the connection. */
+const REPORT_SECONDS = 0.015;
 
 interface PendingReply {
   readonly reportId: number;
@@ -110,9 +129,16 @@ class SwitchController {
   status: ControllerStatus = 'connecting';
   kind: ControllerKind | null;
   player = -1;
+  battery = -1;
+  charging = false;
   #owner: SwitchHidManager;
   #left: StickCalibration = Int32Array.from(DEFAULT_CALIBRATION);
   #right: StickCalibration = Int32Array.from(DEFAULT_CALIBRATION);
+  #motion = parseMotionCalibration(null, null);
+  #sample = new Float64Array(6);
+  #reportSeconds = REPORT_SECONDS;
+  #lastReport = 0;
+  #sendingRumble = false;
   #base = 0;
   #counter = 0;
   #pending: PendingReply | null = null;
@@ -172,13 +198,31 @@ class SwitchController {
     const user = await this.#readFlash(FLASH_USER_STICKS.address, FLASH_USER_STICKS.size);
     this.#left = chooseCalibration('left', user, factory);
     this.#right = chooseCalibration('right', user, factory);
+    this.#motion = parseMotionCalibration(
+      await this.#readFlash(FLASH_USER_MOTION.address, FLASH_USER_MOTION.size),
+      await this.#readFlash(FLASH_FACTORY_MOTION.address, FLASH_FACTORY_MOTION.size),
+    );
 
     if (this.#closed) return;
     this.player = this.#owner.assignPlayer(this);
     await this.#command(COMMAND_PLAYER_LIGHTS, [playerLights(this.player)]);
+    await this.#command(COMMAND_MOTION_SENSORS, [1]);
+    await this.#command(COMMAND_VIBRATION, [1]);
     if (!(await this.#command(COMMAND_SET_REPORT_MODE, [REPORT_FULL]))) {
       throw new Error('controller did not switch to full reports');
     }
+  }
+
+  /** Returns false while the previous vibration is still on its way. */
+  rumble(encoded: Uint8Array): boolean {
+    if (this.#sendingRumble) return false;
+    this.#sendingRumble = true;
+    this.#counter = (this.#counter + 1) & 0x0f;
+    const done = (): void => {
+      this.#sendingRumble = false;
+    };
+    this.device.sendReport(REPORT_RUMBLE, Uint8Array.of(this.#counter, ...encoded)).then(done, done);
+    return true;
   }
 
   async #readFlash(address: number, size: number): Promise<Uint8Array | null> {
@@ -248,7 +292,33 @@ class SwitchController {
         : PAD_FLAG_CONNECTED;
     }
     owner.pads.commit(this.player, true);
+    if (reportId === REPORT_FULL && data.byteLength >= MOTION_REPORT_BYTES) {
+      this.#readSensors(data, event.timeStamp);
+    }
+    const battery = batteryLevel(data);
+    const charging = isCharging(data);
+    if (battery !== this.battery || charging !== this.charging) {
+      this.battery = battery;
+      this.charging = charging;
+      owner.notify();
+    }
   };
+
+  #readSensors(data: DataView, timeStamp: number): void {
+    const interval = (timeStamp - this.#lastReport) / 1000;
+    this.#lastReport = timeStamp;
+    if (interval > 0 && interval < 0.1) {
+      this.#reportSeconds += (interval - this.#reportSeconds) * 0.02;
+    }
+    const { motion } = this.#owner;
+    if (!motion || !this.#owner.providesMotion(this)) return;
+    const out = this.#sample;
+    const seconds = this.#reportSeconds / MOTION_SAMPLES;
+    for (let i = MOTION_SAMPLES - 1; i >= 0; i -= 1) {
+      readMotion(data, i, this.kind!, this.#motion, out);
+      motion.add('controller', out[0]!, out[1]!, out[2]!, out[3]!, out[4]!, out[5]!, seconds);
+    }
+  }
 
   #checkReply(pending: PendingReply, reportId: number, data: DataView): void {
     if (reportId !== pending.reportId) return;
@@ -260,16 +330,20 @@ class SwitchController {
   }
 }
 
-export class SwitchHidManager {
+export class SwitchHidManager implements RumbleOutput {
   readonly pads: PadState;
+  readonly motion: MotionInput | null;
   deadzone = 0;
+  motionEnabled = true;
+  #rumble = new Uint8Array(8);
   #hid: HidApi | null;
   #controllers: SwitchController[] = [];
   #active = false;
   #listeners = new Set<() => void>();
 
-  constructor(pads: PadState, hid: HidApi | null) {
+  constructor(pads: PadState, hid: HidApi | null, motion: MotionInput | null = null) {
     this.pads = pads;
+    this.motion = motion;
     this.#hid = hid;
   }
 
@@ -282,7 +356,34 @@ export class SwitchHidManager {
   }
 
   list(): ControllerInfo[] {
-    return this.#controllers.map(({ kind, status, player }) => ({ kind, status, player }));
+    return this.#controllers.map(({ kind, status, player, battery, charging }) => ({
+      kind,
+      status,
+      player,
+      battery,
+      charging,
+    }));
+  }
+
+  /** Games get one set of sensors for player 1. Of a pair, that is the right Joy-Con. */
+  providesMotion(controller: SwitchController): boolean {
+    if (!this.motionEnabled || controller.player !== 0) return false;
+    if (controller.kind !== 'left') return true;
+    return !this.#controllers.some(
+      (other) => other.kind === 'right' && other.player === 0 && other.status === 'ready',
+    );
+  }
+
+  /** Vibrates the controllers of player 1. */
+  play(values: Float32Array): boolean {
+    encodeRumble(this.#rumble, 0, values, 0);
+    encodeRumble(this.#rumble, 4, values, 1);
+    let sent = true;
+    for (const controller of this.#controllers) {
+      if (controller.player !== 0 || controller.status !== 'ready') continue;
+      sent = controller.rumble(this.#rumble) && sent;
+    }
+    return sent;
   }
 
   subscribe(listener: () => void): () => void {

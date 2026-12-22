@@ -23,6 +23,8 @@ namespace {
 
 std::unique_ptr<wasmnx::emulator::WasmNxEmulator> g_emu;
 wasmnx::runtime::HostPadStates g_pad_states{};
+wasmnx::runtime::HostMotionState g_motion_state{};
+std::array<wasmnx::runtime::HidVibrationValue, 2> g_vibration{};
 wasmnx::emulator::TrampolineModule g_trampolines;
 std::string g_trampolines_json;
 std::array<std::vector<wasmnx::u8>, 2> g_last_gpu_streams;
@@ -1502,6 +1504,19 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_pad_states_ptr() {
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_publish_pads() {
     if (g_emu) g_emu->Services().PublishPadStates(g_pad_states);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_motion_state_ptr() {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_motion_state));
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_publish_motion() {
+    if (g_emu) g_emu->Services().PublishMotion(g_motion_state);
+}
+
+EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_take_vibration() {
+    if (g_emu) g_vibration = g_emu->Services().TakeVibration();
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_vibration.data()));
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_touch_input(uint32_t active, uint32_t x, uint32_t y) {

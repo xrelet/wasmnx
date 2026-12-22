@@ -2310,6 +2310,60 @@ html.is-playing .error-toast {
   color: var(--bg-ground);
 }
 
+.ctl-motion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 16px 32px;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-ground);
+}
+
+.ctl-motion:not([data-active]) {
+  opacity: 0.5;
+}
+
+.ctl-motion-stage {
+  display: grid;
+  place-items: center;
+  width: 200px;
+  height: 150px;
+  perspective: 600px;
+}
+
+.ctl-motion-camera {
+  transform: rotateX(-35deg);
+  transform-style: preserve-3d;
+}
+
+.ctl-motion-box {
+  width: 130px;
+  height: 80px;
+  border: 2px solid var(--border-control);
+  border-top: 8px solid var(--hz-cyan-text);
+  border-radius: 18px;
+  background: var(--bg-control);
+}
+
+.ctl-motion-values {
+  border-spacing: 10px 4px;
+  font-size: 12.5px;
+}
+
+.ctl-motion-values th {
+  font-weight: 600;
+  text-align: left;
+}
+
+.ctl-motion-values thead th,
+.ctl-motion-values .mono-val {
+  min-width: 6ch;
+  text-align: right;
+}
+
 .ctl-gamepad-select {
   max-width: min(100%, 340px);
 }

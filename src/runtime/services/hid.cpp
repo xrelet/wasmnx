@@ -337,6 +337,27 @@ void AppendNpadSample(KSharedMemory& shmem, u32 idx, bool connected, HidNpadComm
     }
 }
 
+// Writes one motion sample to every sensor ring the slot's style reads.
+void AppendSixAxisSample(KSharedMemory& shmem, u32 idx, bool connected, HidSixAxisSensorState state) {
+    state.attributes = connected ? 1u : 0u;
+    const u64 rings = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride + kNpadSixAxisBaseOff;
+    const u32 first = idx == 8u ? 1u : 0u;  // Handheld, JoyDual left, JoyDual right or FullKey
+    const u32 last = idx == 8u ? 3u : 0u;
+    for (u32 ring = first; ring <= last; ++ring) {
+        AppendLifoSample(shmem, rings + ring * sizeof(HidSixAxisRingLifo), state.sampling_number, &state,
+                         sizeof(state));
+    }
+}
+
+// Player 1's vibration device, or nothing for the other players.
+// The handle holds the controller style, the npad id and the side, one byte each.
+std::optional<std::size_t> VibrationSide(u32 handle) {
+    const u32 npad_id = (handle >> 8) & 0xFFu;
+    const u32 side = (handle >> 16) & 0xFFu;
+    if ((npad_id != 0u && npad_id != 0x20u) || side > 1u) return std::nullopt;
+    return side;
+}
+
 // The console reports a deflected stick as direction buttons too.
 u64 StickDirectionButtons(i32 x, i32 y, u32 first_bit) {
     constexpr i32 kThreshold = 0x4000;
@@ -382,25 +403,6 @@ void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
     }
     shmem.WriteHost(base, &ch, sizeof(ch));
     shmem.WriteHost(base + kNpadTailMetaOff, &meta, sizeof(meta));
-
-    // Update SixAxisSensor connected attribute
-    {
-        HidRingLifoHeader sa_hdr{};
-        sa_hdr.buffer_count = 17;
-        sa_hdr.tail = 0;
-        sa_hdr.count = 1;
-        for (std::size_t s = 0; s < 6; ++s) {
-            const u64 off = base + kNpadSixAxisBaseOff + static_cast<u64>(s) * sizeof(HidSixAxisRingLifo);
-            HidAtomicSixAxisState sa{};
-            sa.sampling_number = 2;
-            sa.state.sampling_number = 1;
-            if (connected && ((idx < 8u && s == 0) || (idx == 8u && (s == 1 || s == 2 || s == 3)))) {
-                sa.state.attributes = 1u;  // IsConnected
-            }
-            shmem.WriteHost(off + sizeof(HidRingLifoHeader), &sa, sizeof(sa));
-            shmem.WriteHost(off, &sa_hdr, sizeof(sa_hdr));
-        }
-    }
 
     if (!write_ring_sample) return;
 
@@ -613,9 +615,7 @@ public:
             case 128: // SetNpadHandheldActivationMode
             case 132: // EnableUnintendedHomeButtonInputProtection
             case 134: // SetNpadAnalogStickUseCenterClamp
-            case 201: // SendVibrationValue
             case 204: // PermitVibration
-            case 206: // SendVibrationValues
             case 209: // BeginPermitVibrationSession
             case 210: // EndPermitVibrationSession
             case 300: // ActivateConsoleSixAxisSensor
@@ -691,13 +691,45 @@ public:
                 ctx.resp.Push<u32>(ctx.req.ReadArgOr<u32>(0));
                 return svc_result::kSuccess;
             }
-            case 200: {  // GetVibrationDeviceInfo -> VibrationDeviceInfo (8 bytes: device_type=1, position=0)
-                ctx.resp.Push<u32>(1);  // LinearResonantActuator
-                ctx.resp.Push<u32>(0);  // None/Left
+            case 68: {  // IsSixAxisSensorFusionEnabled
+                ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
             }
-            case 202: {  // GetActualVibrationValue -> 16 bytes zero
-                ctx.resp.PushZero(16);
+            case 80: {  // GetGyroscopeZeroDriftMode
+                ctx.resp.Push<u32>(1);  // Standard
+                return svc_result::kSuccess;
+            }
+            case 82: {  // IsSixAxisSensorAtRest
+                ctx.resp.Push<u8>(services_.IsMotionAtRest() ? 1 : 0);
+                return svc_result::kSuccess;
+            }
+            case 200: {  // GetVibrationDeviceInfo -> VibrationDeviceInfo (type, position)
+                const u32 side = (ctx.req.ReadArgOr<u32>(0, 0) >> 16) & 0xFFu;
+                ctx.resp.Push<u32>(1);                           // LinearResonantActuator
+                ctx.resp.Push<u32>(side <= 1u ? side + 1u : 0u);  // Left, Right or None
+                return svc_result::kSuccess;
+            }
+            case 201: {  // SendVibrationValue(VibrationDeviceHandle, VibrationValue, u64 aruid)
+                services_.SetVibration(ctx.req.ReadArgOr<u32>(0, 0),
+                                       ctx.req.ReadArgOr<HidVibrationValue>(4, HidVibrationValue{}));
+                return svc_result::kSuccess;
+            }
+            case 202: {  // GetActualVibrationValue(VibrationDeviceHandle, u64 aruid) -> VibrationValue
+                ctx.resp.Push<HidVibrationValue>(services_.Vibration(ctx.req.ReadArgOr<u32>(0, 0)));
+                return svc_result::kSuccess;
+            }
+            case 206: {  // SendVibrationValues(InPointer handles, InPointer values)
+                const std::vector<u8> handles = ctx.ReadInPointer(0);
+                const std::vector<u8> values = ctx.ReadInPointer(1);
+                const std::size_t count = std::min(handles.size() / sizeof(u32),
+                                                   values.size() / sizeof(HidVibrationValue));
+                for (std::size_t i = 0; i < count; ++i) {
+                    u32 handle = 0;
+                    HidVibrationValue value{};
+                    std::memcpy(&handle, handles.data() + i * sizeof(handle), sizeof(handle));
+                    std::memcpy(&value, values.data() + i * sizeof(value), sizeof(value));
+                    services_.SetVibration(handle, value);
+                }
                 return svc_result::kSuccess;
             }
             case 203: {  // CreateActiveVibrationDeviceList
@@ -1089,6 +1121,85 @@ void HorizonServices::PublishPadStates(const HostPadStates& states) {
     const HidPadInput input{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y};
     SetPadInput(0, input);
     SetPadInput(8, input);
+
+    // Sensors keep reporting while nothing moves them, or when the controller has none.
+    std::lock_guard lock(hid_mutex_);
+    if (!hid_shmem_) return;
+    if (hid_motion_frames_ > 0) {
+        --hid_motion_frames_;
+        return;
+    }
+    hid_motion_.angular_velocity.fill(0.0f);
+    hid_motion_.delta_seconds = 1.0f / 60.0f;
+    AppendMotionLocked();
+}
+
+void HorizonServices::PublishMotion(const HostMotionState& state) {
+    constexpr u32 kKeepFrames = 30;
+    std::lock_guard lock(hid_mutex_);
+    if (!hid_shmem_) return;
+    hid_motion_ = state;
+    hid_motion_frames_ = kKeepFrames;
+    AppendMotionLocked();
+}
+
+void HorizonServices::AppendMotionLocked() {
+    HidSixAxisSensorState state{};
+    state.delta_time = static_cast<u64>(static_cast<f64>(hid_motion_.delta_seconds) * 1e9);
+    std::copy(hid_motion_.acceleration.begin(), hid_motion_.acceleration.end(), state.acceleration);
+    std::copy(hid_motion_.angular_velocity.begin(), hid_motion_.angular_velocity.end(), state.angular_velocity);
+    std::copy(hid_motion_.angle.begin(), hid_motion_.angle.end(), state.angle);
+    std::copy(hid_motion_.direction.begin(), hid_motion_.direction.end(), state.direction);
+    for (const u32 idx : {0u, 8u}) {
+        state.sampling_number = ++hid_six_axis_counters_[idx];
+        AppendSixAxisSample(*hid_shmem_, idx, npad_connected_[idx], state);
+    }
+}
+
+bool HorizonServices::IsMotionAtRest() const {
+    constexpr f32 kRestTurnsPerSecond = 0.01f;
+    std::lock_guard lock(hid_mutex_);
+    const auto& speed = hid_motion_.angular_velocity;
+    return std::all_of(speed.begin(), speed.end(),
+                       [](f32 v) { return v < kRestTurnsPerSecond && v > -kRestTurnsPerSecond; });
+}
+
+void HorizonServices::SetVibration(u32 device_handle, const HidVibrationValue& value) {
+    const auto side = VibrationSide(device_handle);
+    if (!side) return;
+    std::lock_guard lock(hid_vibration_mutex_);
+    HidVibrationSlot& slot = hid_vibration_[*side];
+    slot.current = value;
+    if (!slot.has_peak || value.Strength() > slot.peak.Strength()) slot.peak = value;
+    slot.has_peak = true;
+}
+
+HidVibrationValue HorizonServices::Vibration(u32 device_handle) const {
+    const auto side = VibrationSide(device_handle);
+    if (!side) return {};
+    std::lock_guard lock(hid_vibration_mutex_);
+    return hid_vibration_[*side].current;
+}
+
+std::array<HidVibrationValue, 2> HorizonServices::TakeVibration() {
+    std::array<HidVibrationValue, 2> out{};
+    bool active = false;
+    {
+        std::lock_guard lock(hid_vibration_mutex_);
+        for (std::size_t side = 0; side < out.size(); ++side) {
+            HidVibrationSlot& slot = hid_vibration_[side];
+            out[side] = slot.has_peak ? slot.peak : slot.current;
+            slot.has_peak = false;
+            active = active || out[side].Strength() > 0.0f;
+        }
+    }
+    if (!active) return out;
+    const f32 volume = std::clamp(SnapshotSystemSettings().vibration_master_volume, 0.0f, 1.0f);
+    for (HidVibrationValue& value : out) {
+        value.amplitude_low *= volume;
+        value.amplitude_high *= volume;
+    }
+    return out;
 }
 
 void HorizonServices::SetTouchInput(bool active, u32 x, u32 y) {

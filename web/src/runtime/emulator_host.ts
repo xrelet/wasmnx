@@ -3,8 +3,7 @@ import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_e
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { controllerSettings } from '../input/controller_settings';
-import { HidDriver, type HidInputSnapshot, type VirtualPadState } from '../input/hid_driver';
-import type { PadTarget } from '../input/pad_state';
+import { HidDriver, type HidInputSnapshot, type InputTarget, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import type { LdnNetExports } from '../net/ldn_bridge';
 import type { RoomFriend } from '../net/LdnRoomPanel';
@@ -645,6 +644,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_audio_buffered?(frames: number): void;
   _wasmnx_emu_pad_states_ptr(): bigint;
   _wasmnx_emu_publish_pads(): void;
+  _wasmnx_emu_motion_state_ptr(): bigint;
+  _wasmnx_emu_publish_motion(): void;
+  _wasmnx_emu_take_vibration(): bigint;
   _wasmnx_emu_set_touch_input?(active: number, x: number, y: number): void;
 
   _wasmnx_host_svc: WebAssembly.ImportValue;
@@ -739,7 +741,7 @@ interface GuestProcessSlot {
   bcnOutPtr: number;
   bcnOutCap: number;
   emu: WasmNxEmulatorModule;
-  padTarget: PadTarget;
+  padTarget: InputTarget;
   ptMem: WebAssembly.Memory;
   dispatchTable: WebAssembly.Table | null;
   envImports: WebAssembly.ModuleImports | null;
@@ -6123,6 +6125,9 @@ export class EmulatorHost {
         memory: emu.wasmMemory,
         ptr: Number(emu._wasmnx_emu_pad_states_ptr()),
         publish: emu._wasmnx_emu_publish_pads,
+        motionPtr: Number(emu._wasmnx_emu_motion_state_ptr()),
+        publishMotion: emu._wasmnx_emu_publish_motion,
+        takeVibration: emu._wasmnx_emu_take_vibration,
       },
       ptMem,
       dispatchTable: null,
@@ -8679,6 +8684,7 @@ export class EmulatorHost {
         const guestActive = this.#runMode === 'guest' && !this.#paused;
         this.#hid.bindTarget(guestActive ? (this.#getInputTargetSlot()?.padTarget ?? null) : null);
         this.#hid.poll();
+        this.#hid.updateRumble(now);
         if (this.#hid.homePressed) {
           if (this.#gamepadHomeDownAtMs === null) {
             this.#gamepadHomeDownAtMs = now;

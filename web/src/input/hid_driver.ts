@@ -8,6 +8,8 @@ import {
   type ControllerSettings,
   type PreferredGamepad,
 } from './controller_settings.ts';
+import { DeviceMotionSource } from './device_motion.ts';
+import { MotionInput, type MotionTarget } from './motion.ts';
 import {
   PAD_FLAG_CONNECTED,
   PAD_FLAG_HOME,
@@ -17,7 +19,21 @@ import {
   STICK_MAX,
   type PadTarget,
 } from './pad_state.ts';
+import {
+  canRumble,
+  playGamepadRumble,
+  RumblePlayer,
+  VIBRATION_WORDS,
+  type RumbleOutput,
+  type RumbleTest,
+} from './rumble.ts';
 import { browserHid, SwitchHidManager, type HidApi } from './switch_hid.ts';
+
+/** The guest that has input: where its pad state and sensors go and where its vibration comes from. */
+export interface InputTarget extends PadTarget, MotionTarget {
+  /** Address of the guest's vibration values. Reading them clears the strongest pulse so far. */
+  takeVibration?(): bigint | number;
+}
 
 export const HidButton = {
   A: 1 << 0,
@@ -118,6 +134,8 @@ const SCROLL_KEYS = new Set(['Space', 'PageUp', 'PageDown', 'End']);
 
 export class HidDriver {
   readonly pads = new PadState();
+  readonly motion = new MotionInput();
+  readonly deviceMotion = new DeviceMotionSource(this.motion);
   readonly webHid: SwitchHidManager;
   #settings: ControllerSettingsStore;
   #unsubSettings: (() => void) | null = null;
@@ -126,15 +144,20 @@ export class HidDriver {
   #pressedKeys = new Set<string>();
   #attached = false;
   #paused = false;
-  #target: PadTarget | null = null;
+  #target: InputTarget | null = null;
   #gamepadName: string | null = null;
+  #gamepad: Gamepad | null = null;
+  #rumble = new RumblePlayer();
+  #gamepadRumble: RumbleOutput = {
+    play: (values) => this.#gamepad === null || playGamepadRumble(this.#gamepad, values),
+  };
 
   constructor(
     settings = new ControllerSettingsStore(null),
     hid: HidApi | null = browserHid(),
   ) {
     this.#settings = settings;
-    this.webHid = new SwitchHidManager(this.pads, hid);
+    this.webHid = new SwitchHidManager(this.pads, hid, this.motion);
     this.#compile(settings.get());
   }
 
@@ -191,6 +214,7 @@ export class HidDriver {
     this.#unsubSettings?.();
     this.#unsubSettings = null;
     this.webHid.setActive(false);
+    this.deviceMotion.stop();
     this.bindTarget(null);
     this.#onBlur();
   }
@@ -211,10 +235,38 @@ export class HidDriver {
   }
 
   /** Sends input to this guest from now on. Cheap to call every frame with the same target. */
-  bindTarget(target: PadTarget | null): void {
+  bindTarget(target: InputTarget | null): void {
     this.#target = target;
-    this.pads.bind(this.#paused ? null : target);
+    const active = this.#paused ? null : target;
+    this.pads.bind(active);
+    this.motion.bind(active);
   }
+
+  /** Whether the controller in use can vibrate. */
+  get canRumble(): boolean {
+    return this.webHid.connected || canRumble(this.#gamepad);
+  }
+
+  startRumbleTest(test: RumbleTest): void {
+    this.#rumble.startTest(test, performance.now());
+  }
+
+  /** Passes the guest's vibration, or a running test, on to the controller. Called every frame. */
+  updateRumble(now: number): void {
+    this.#rumble.update(now, this.#rumbleOutput(), this.#readVibration);
+  }
+
+  #rumbleOutput(): RumbleOutput | null {
+    if (this.webHid.connected) return this.webHid;
+    return this.#gamepad ? this.#gamepadRumble : null;
+  }
+
+  #readVibration = (): Float32Array | null => {
+    const target = this.#target;
+    if (this.#paused || !target?.takeVibration) return null;
+    const ptr = Number(target.takeVibration());
+    return new Float32Array(target.memory.buffer, ptr, VIBRATION_WORDS);
+  };
 
   /** While paused the state keeps updating for the settings preview, but the guest sees no input. */
   setGuestInputPaused(paused: boolean): void {
@@ -241,6 +293,7 @@ export class HidDriver {
       return;
     }
     this.#gamepadName = pad.id;
+    this.#gamepad = pad;
     const { buttons, axes } = pad;
     const masks = this.#gamepadMasks;
     const count = Math.min(buttons.length, masks.length);
@@ -289,6 +342,8 @@ export class HidDriver {
     this.#keyMasks = compileKeys(settings.keys);
     this.#gamepadMasks = compileGamepad(settings.gamepad);
     this.webHid.deadzone = settings.deadzone;
+    this.webHid.motionEnabled = settings.controllerMotion;
+    this.#rumble.strength = settings.rumble;
   }
 
   #apply(settings: ControllerSettings): void {
@@ -299,6 +354,8 @@ export class HidDriver {
       this.#releaseGamepad();
     }
     this.webHid.setActive(settings.source === 'webhid');
+    if (settings.deviceMotion) this.deviceMotion.enable();
+    else this.deviceMotion.stop();
   }
 
   #setKey(code: string, pressed: boolean): void {
@@ -329,6 +386,7 @@ export class HidDriver {
 
   #releaseGamepad(): void {
     this.#gamepadName = null;
+    this.#gamepad = null;
     this.pads.clearLane(0, PadLane.Pad);
     this.pads.commit(0, false);
   }

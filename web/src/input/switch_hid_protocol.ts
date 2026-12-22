@@ -2,6 +2,7 @@
 // passes separately.
 
 import { PadWord, STICK_MAX } from './pad_state.ts';
+import { NEUTRAL_RUMBLE } from './rumble.ts';
 
 export const NINTENDO_VENDOR_ID = 0x057e;
 export const PRODUCT_JOYCON_L = 0x2006;
@@ -10,6 +11,7 @@ export const PRODUCT_PRO_CONTROLLER = 0x2009;
 export const PRODUCT_CHARGING_GRIP = 0x200e;
 
 export const REPORT_COMMAND = 0x01;
+export const REPORT_RUMBLE = 0x10;
 export const REPORT_REPLY = 0x21;
 export const REPORT_FULL = 0x30;
 export const REPORT_USB_COMMAND = 0x80;
@@ -19,6 +21,8 @@ export const COMMAND_DEVICE_INFO = 0x02;
 export const COMMAND_SET_REPORT_MODE = 0x03;
 export const COMMAND_READ_FLASH = 0x10;
 export const COMMAND_PLAYER_LIGHTS = 0x30;
+export const COMMAND_MOTION_SENSORS = 0x40;
+export const COMMAND_VIBRATION = 0x48;
 
 /** Bytes from the timer to the end of the right stick. */
 export const INPUT_BYTES = 11;
@@ -187,8 +191,79 @@ export function isAcknowledged(data: DataView): boolean {
   return (data.getUint8(REPLY_ACK) & 0x80) !== 0;
 }
 
-// Encodes no vibration for both motors.
-const NEUTRAL_RUMBLE = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40] as const;
+/** Battery level from 0 (empty) to 4 (full). */
+export function batteryLevel(data: DataView): number {
+  return Math.min(4, data.getUint8(1) >> 5);
+}
+
+export function isCharging(data: DataView): boolean {
+  return (data.getUint8(1) & 0x10) !== 0;
+}
+
+export const FLASH_FACTORY_MOTION = { address: 0x6020, size: 24 } as const;
+export const FLASH_USER_MOTION = { address: 0x8026, size: 20 } as const;
+
+/** Gyro offset, acceleration scale (to g) and gyro scale (to turns per second), x, y and z each. */
+export type MotionCalibration = Float64Array;
+
+const MOTION_AT = 12;
+const MOTION_SAMPLE_BYTES = 12;
+export const MOTION_SAMPLES = 3;
+export const MOTION_REPORT_BYTES = MOTION_AT + MOTION_SAMPLES * MOTION_SAMPLE_BYTES;
+const DEFAULT_ACCEL_SCALE = 1 / 4096;
+const DEFAULT_GYRO_SCALE = 1 / 14.2842 / 360;
+
+/** Zero offsets come from the user's calibration if there is one, the scales from the factory's. */
+export function parseMotionCalibration(
+  user: Uint8Array | null,
+  factory: Uint8Array | null,
+): MotionCalibration {
+  const out = new Float64Array(9);
+  out.fill(DEFAULT_ACCEL_SCALE, 3, 6);
+  out.fill(DEFAULT_GYRO_SCALE, 6, 9);
+  if (!factory || factory.length < FLASH_FACTORY_MOTION.size) return out;
+  const word = (data: Uint8Array, index: number): number =>
+    ((data[index * 2]! | (data[index * 2 + 1]! << 8)) << 16) >> 16;
+  // Both blocks hold accelerometer offsets and scales, then the same for the gyro.
+  const offsets = hasUserMagic(user, 0) ? user.subarray(2) : factory;
+  for (let axis = 0; axis < 3; axis += 1) {
+    const accel = word(factory, 3 + axis) - word(offsets, axis);
+    const gyro = word(factory, 9 + axis) - word(offsets, 6 + axis);
+    if (accel <= 0 || gyro <= 0) continue;
+    out[axis] = word(offsets, 6 + axis);
+    out[3 + axis] = 4 / accel;
+    out[6 + axis] = 936 / 360 / gyro;
+  }
+  return out;
+}
+
+/**
+ * Reads one of the motion samples of a full report into console axes: acceleration, then rotation
+ * speed. Sample 0 is the newest.
+ */
+export function readMotion(
+  data: DataView,
+  sample: number,
+  kind: ControllerKind,
+  cal: MotionCalibration,
+  out: Float64Array,
+): void {
+  const at = MOTION_AT + sample * MOTION_SAMPLE_BYTES;
+  const ax = data.getInt16(at, true) * cal[3]!;
+  const ay = data.getInt16(at + 2, true) * cal[4]!;
+  const az = data.getInt16(at + 4, true) * cal[5]!;
+  const gx = (data.getInt16(at + 6, true) - cal[0]!) * cal[6]!;
+  const gy = (data.getInt16(at + 8, true) - cal[1]!) * cal[7]!;
+  const gz = (data.getInt16(at + 10, true) - cal[2]!) * cal[8]!;
+  // The sensor's x points away from the player. Its y and z are flipped in a right Joy-Con.
+  const flip = kind === 'right' ? -1 : 1;
+  out[0] = ay * flip;
+  out[1] = -ax;
+  out[2] = -az * flip;
+  out[3] = -gy * flip;
+  out[4] = gx;
+  out[5] = gz * flip;
+}
 
 export function commandReport(
   counter: number,
