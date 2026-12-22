@@ -237,7 +237,7 @@ export const GPU_CMD_SIZES = {
   SetRenderTargets: 96,
   SetViewport: 32,
   SetScissor: 24,
-  SetPipelineState: 72,
+  SetPipelineState: 88,
   SetVertexFormatHeader: 16,
   BindBuffer: 40,
   BindTextureSampler: 24,
@@ -336,6 +336,9 @@ export const GPU_CMD_OFFSETS = {
     blendDstA: 0x3c,
     blendOpA: 0x40,
     colorWriteMask: 0x44,
+    depthBias: 0x48,
+    depthBiasSlope: 0x4c,
+    depthBiasClamp: 0x50,
   },
   SetVertexFormat: { attribCount: 0x08, streamCount: 0x0c, data: 0x10 },
   BindBuffer: { stage: 0x08, slot: 0x0c, poolId: 0x10, extra: 0x14, offset: 0x18, size: 0x20 },
@@ -1234,6 +1237,9 @@ export class GpuCmdStreamBuilder {
     blendDstA?: number;
     blendOpA?: number;
     colorWriteMask?: number;
+    depthBias?: number;
+    depthBiasSlope?: number;
+    depthBiasClamp?: number;
     flags?: number;
   }): this {
     const base = this.#beginPacket(
@@ -1258,6 +1264,9 @@ export class GpuCmdStreamBuilder {
     this.#view.setUint32(base + o.blendDstA, params.blendDstA ?? 0, true);
     this.#view.setUint32(base + o.blendOpA, params.blendOpA ?? 0, true);
     this.#view.setUint32(base + o.colorWriteMask, params.colorWriteMask ?? 0xf, true);
+    this.#view.setFloat32(base + o.depthBias, params.depthBias ?? 0, true);
+    this.#view.setFloat32(base + o.depthBiasSlope, params.depthBiasSlope ?? 0, true);
+    this.#view.setFloat32(base + o.depthBiasClamp, params.depthBiasClamp ?? 0, true);
     return this;
   }
 

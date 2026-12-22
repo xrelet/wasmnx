@@ -686,6 +686,7 @@ inline constexpr u64 kPolyCullFace   = 0;
 inline constexpr u64 kPolyFrontFace  = 1;
 inline constexpr u64 kPolyMode       = 2;
 inline constexpr u64 kPolyOffsetEn   = 3;
+inline constexpr u32 kPolyOffsetFillBit = 4;
 
 inline constexpr u64 kMsFlags        = 0;
 inline constexpr u64 kMsCovMod       = 2;

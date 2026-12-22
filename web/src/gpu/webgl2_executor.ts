@@ -309,6 +309,9 @@ interface PipelineStateSnapshot {
   blendOpA: number;
   colorWriteMask: number;
   perRtWriteMask: boolean;
+  depthBias: number;
+  depthBiasSlope: number;
+  depthBiasClamp: number;
 }
 
 interface RenderTargetState {
@@ -971,6 +974,9 @@ export class WebGl2Executor implements GpuExecutor {
     blendOpA: 0,
     colorWriteMask: 0xf,
     perRtWriteMask: false,
+    depthBias: 0,
+    depthBiasSlope: 0,
+    depthBiasClamp: 0,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -1355,6 +1361,9 @@ export class WebGl2Executor implements GpuExecutor {
         blendOpA: 0,
         colorWriteMask: 0xf,
         perRtWriteMask: false,
+        depthBias: 0,
+        depthBiasSlope: 0,
+        depthBiasClamp: 0,
       },
       lastPresentedTexId: 0,
       lastPresentedFlipY: false,
@@ -3304,6 +3313,9 @@ export class WebGl2Executor implements GpuExecutor {
           blendOpA: view.getUint32(base + o.blendOpA, true),
           colorWriteMask: view.getUint32(base + o.colorWriteMask, true),
           perRtWriteMask: (pkt.flags & GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK) !== 0,
+          depthBias: view.getFloat32(base + o.depthBias, true),
+          depthBiasSlope: view.getFloat32(base + o.depthBiasSlope, true),
+          depthBiasClamp: view.getFloat32(base + o.depthBiasClamp, true),
         };
         return;
       }
@@ -4754,6 +4766,12 @@ export class WebGl2Executor implements GpuExecutor {
       gl.disable(gl.DEPTH_TEST);
     }
     gl.depthMask(ps.depthTest !== 0 && ps.depthWrite !== 0 && fbo.hasDepth);
+    if (ps.depthBias !== 0 || ps.depthBiasSlope !== 0) {
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(ps.depthBiasSlope, ps.depthBias);
+    } else {
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
 
     // Blend
     if (ps.blendEnable !== 0) {

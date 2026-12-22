@@ -301,7 +301,12 @@ struct GpuCmdSetPipelineState {
     u32 blend_dst_a;
     u32 blend_op_a;
     u32 color_write_mask;
+    f32 depth_bias;        // constant term, in units of the smallest resolvable depth step
+    f32 depth_bias_slope;
+    f32 depth_bias_clamp;  // 0=unclamped
+    u32 reserved;
 };
+static_assert(sizeof(GpuCmdSetPipelineState) == 88);
 
 struct GpuCmdBindBuffer {
     GpuCmdHeader hdr;

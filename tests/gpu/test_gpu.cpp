@@ -2783,6 +2783,110 @@ void TestNvnClearTextureBlendColorAndSwizzleAliases() {
     EXPECT_EQ(swizzle_copies, 1u);
 }
 
+void TestNvnMipChainUploadAndPolygonOffset() {
+    std::cout << "[TEST] NVN mip chain upload and polygon offset...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    const VAddr storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr tb = kRamBase + 0x3000;
+    const VAddr tex = kRamBase + 0x3100;
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr tpool = kRamBase + 0x4600;
+    const VAddr spool = kRamBase + 0x4700;
+    const VAddr poly = kRamBase + 0x4800;
+    const VAddr ctrl = kRamBase + 0x5000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    constexpr u32 kLevels = 7;
+    constexpr u64 kTexOffset = 0x40000;
+    rt.TextureBuilderSetDefaults(mem, tb);
+    rt.TextureBuilderSetDevice(mem, tb, dev);
+    rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, tb, 64, 64);
+    rt.TextureBuilderSetLevels(mem, tb, kLevels);
+    rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+    rt.TextureBuilderSetStorage(mem, tb, pool, kTexOffset);
+    EXPECT_EQ(rt.TextureInitialize(mem, tex, tb), 1);
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, tpool, pool, 0x10000, 16), 1);
+    EXPECT_EQ(rt.SamplerPoolInitialize(mem, spool, pool, 0x12000, 16), 1);
+    rt.TexturePoolRegisterTexture(mem, tpool, 1, tex, 0);
+    for (u32 i = 0; i < 0x8000; i += 4) mem.Write<u32>(storage + kTexOffset + i, 0xFF00FF00u + i);
+
+    rt.DrainCommands();
+    rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+    rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferSetTexturePool(mem, cb, tpool);
+    rt.CommandBufferSetSamplerPool(mem, cb, spool);
+    rt.CommandBufferBindTexture(mem, cb, kNvnStageFragment, 0, rt.DeviceGetTextureHandle(1, 0));
+    rt.PolygonStateSetDefaults(mem, poly);
+    rt.CommandBufferSetPolygonOffsetClamp(mem, cb, 1.5f, 64.0f, 0.25f);
+    rt.CommandBufferBindPolygonState(mem, cb, poly);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    rt.PolygonStateSetPolygonOffsetEnables(mem, poly, static_cast<i32>(nvn_off::kPolyOffsetFillBit));
+    rt.CommandBufferBindPolygonState(mem, cb, poly);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
+    const u64 h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, h);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+
+    std::vector<GpuCmdUploadTexture> uploads;
+    std::vector<GpuCmdSetPipelineState> pipelines;
+    const auto stream = rt.DrainCommands();
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::UploadTexture) {
+            std::memcpy(&uploads.emplace_back(), stream.data() + off, sizeof(GpuCmdUploadTexture));
+        } else if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::SetPipelineState) {
+            std::memcpy(&pipelines.emplace_back(), stream.data() + off, sizeof(GpuCmdSetPipelineState));
+        }
+        off += hdr.byte_size;
+    }
+
+    EXPECT_EQ(uploads.size(), static_cast<size_t>(kLevels));
+    if (uploads.size() == kLevels) {
+        for (u32 i = 0; i < kLevels; ++i) EXPECT_EQ(uploads[i].mip_level, kLevels - 1 - i);
+        const auto& base = uploads.back();
+        EXPECT_TRUE(base.byte_size >= 64u * 64u * 4u);
+        // Levels are packed back to back, largest first.
+        for (u32 i = 1; i < kLevels; ++i) {
+            EXPECT_EQ(uploads[i].guest_ram_offset + uploads[i].byte_size, uploads[i - 1].guest_ram_offset);
+        }
+    }
+
+    EXPECT_EQ(pipelines.size(), size_t{2});
+    if (pipelines.size() == 2) {
+        // The offset only applies once the polygon state enables it for filled polygons.
+        EXPECT_TRUE(pipelines[0].depth_bias == 0.0f && pipelines[0].depth_bias_slope == 0.0f);
+        EXPECT_TRUE(pipelines[1].depth_bias == 64.0f && pipelines[1].depth_bias_slope == 1.5f &&
+                    pipelines[1].depth_bias_clamp == 0.25f);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2802,6 +2906,7 @@ int main(int argc, char** argv) {
     TestGlesClientStreamsAndFlipY();
     TestNvnDrawSuppressionStates();
     TestNvnClearTextureBlendColorAndSwizzleAliases();
+    TestNvnMipChainUploadAndPolygonOffset();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

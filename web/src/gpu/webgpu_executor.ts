@@ -1089,6 +1089,9 @@ interface PipelineStateSnapshot {
   blendOpA: number;
   colorWriteMask: number;
   perRtWriteMask: boolean;
+  depthBias: number;
+  depthBiasSlope: number;
+  depthBiasClamp: number;
 }
 
 interface RenderTargetState {
@@ -1607,6 +1610,9 @@ export class WebGpuExecutor implements GpuExecutor {
     blendOpA: 0,
     colorWriteMask: 0xf,
     perRtWriteMask: false,
+    depthBias: 0,
+    depthBiasSlope: 0,
+    depthBiasClamp: 0,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -2080,6 +2086,9 @@ export class WebGpuExecutor implements GpuExecutor {
         blendOpA: 0,
         colorWriteMask: 0xf,
         perRtWriteMask: false,
+        depthBias: 0,
+        depthBiasSlope: 0,
+        depthBiasClamp: 0,
       },
       pendingColorClears: new Map(),
       pendingDepthClear: null,
@@ -3570,6 +3579,9 @@ export class WebGpuExecutor implements GpuExecutor {
           blendOpA: view.getUint32(base + o.blendOpA, true),
           colorWriteMask: view.getUint32(base + o.colorWriteMask, true),
           perRtWriteMask: (pkt.flags & GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK) !== 0,
+          depthBias: view.getFloat32(base + o.depthBias, true),
+          depthBiasSlope: view.getFloat32(base + o.depthBiasSlope, true),
+          depthBiasClamp: view.getFloat32(base + o.depthBiasClamp, true),
         };
         return;
       }
@@ -5269,6 +5281,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       ps.depthTest,
       ps.depthWrite,
       ps.depthFunc,
+      ps.depthBias,
+      ps.depthBiasSlope,
+      ps.depthBiasClamp,
       ps.blendEnable,
       blendSrcRgb,
       blendDstRgb,
@@ -5764,6 +5779,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         depthWriteEnabled: ps.depthTest !== 0 && ps.depthWrite !== 0,
         depthCompare: ps.depthTest !== 0 ? mapCompareFunc(ps.depthFunc) : 'always',
       };
+      // WebGPU only accepts a depth bias on triangle topologies.
+      if (webgpuTopo === 'triangle-list' || webgpuTopo === 'triangle-strip') {
+        desc.depthStencil.depthBias = Math.round(ps.depthBias);
+        desc.depthStencil.depthBiasSlopeScale = ps.depthBiasSlope;
+        desc.depthStencil.depthBiasClamp = ps.depthBiasClamp;
+      }
     }
 
     // A synchronous compile stalls the GPU process for every draw queued behind it, which is

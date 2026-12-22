@@ -500,7 +500,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnCommandBufferSetAlphaRef");
     NVN_NOOP("nvnCommandBufferSetLineWidth");
     NVN_NOOP("nvnCommandBufferSetPointSize");
-    NVN_NOOP("nvnCommandBufferSetPolygonOffsetClamp");
+    NVN_FN("nvnCommandBufferSetPolygonOffsetClamp", CommandBufferSetPolygonOffsetClamp);
     NVN_NOOP("nvnCommandBufferSetDepthBounds");
     NVN_NOOP("nvnCommandBufferSetStencilRef");
     NVN_NOOP("nvnCommandBufferSetStencilValueMask");

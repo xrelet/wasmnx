@@ -3177,6 +3177,18 @@ void NvnRuntime::CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr 
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units,
+                                                    f32 clamp) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::SetPolygonOffset;
+    c.f0 = factor;
+    c.f1 = units;
+    c.f2 = clamp;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording || (depth_mask == 0 && stencil_mask == 0)) return;
@@ -3772,6 +3784,17 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
             const u64 layer_stride = (tex.layer_size > 0)
                 ? static_cast<u64>(tex.layer_size)
                 : (tex.storage_size / upload_layers);
+            const NvnFormatInfo& tex_fmt = GetNvnFormatInfo(tex.nvn_format);
+            // Mip chains are only laid out for block-linear 1D/2D/cube storage. 3D volumes would need
+            // per-slice addressing as well.
+            const u32 upload_levels =
+                (tex.is_pitch || tex.nvn_target == kNvnTarget3D) ? 1u : std::max(1u, tex.levels);
+            BlockLinearSizeInfo mips;
+            if (upload_levels > 1) {
+                mips = CalculateBlockLinearSize(
+                    tex.width, tex.height, 1, upload_levels, 1, tex_fmt.block_width, tex_fmt.block_height,
+                    std::max(1u, tex_fmt.bytes_per_block), 1u << tex.gob_y_log2, 1, 1u << tex.tile_x);
+            }
             for (u32 layer = 0; layer < upload_layers; ++layer) {
                 const u64 src_layer_off = static_cast<u64>(tex.view_min_layer + layer) * layer_stride;
                 if (src_layer_off >= tex.storage_size) {
@@ -3786,14 +3809,21 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
                     /*force_snapshot*/ !tex.initial_pool_upload && layer_bytes <= (1ULL << 20));
                 GpuCmdUploadTexture pkt{};
                 pkt.tex_id = tid;
-                pkt.mip_level = 0;
                 pkt.array_layer = layer;
                 pkt.is_block_linear = tex.is_pitch ? 0u : 1u;
                 pkt.gob_height_log2 = tex.gob_y_log2;
                 pkt.row_stride = tex.stride;
-                pkt.guest_ram_offset = resolved_off;
-                pkt.byte_size = layer_bytes;
-                cmd_writer_.EmitUploadTexture(pkt);
+                // Smallest level first: the host then widens its sampling view once per texture.
+                for (u32 level = upload_levels; level-- > 0;) {
+                    const u64 level_off = mips.GetMipOffset(level);
+                    if (level_off >= layer_bytes) continue;
+                    pkt.mip_level = level;
+                    pkt.guest_ram_offset = resolved_off + level_off;
+                    pkt.byte_size = upload_levels > 1
+                                        ? std::min<u64>(mips.GetLevelSize(level), layer_bytes - level_off)
+                                        : layer_bytes;
+                    cmd_writer_.EmitUploadTexture(pkt);
+                }
             }
             if (hashed) {
                 tex.last_upload_hash = content_hash;
@@ -3852,6 +3882,11 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology top
         p.blend_dst_a = st.blend_dst_a;
         p.blend_op_a = st.blend_op_a;
         p.color_write_mask = st.color_write_mask;
+        if (st.polygon_offset_fill) {
+            p.depth_bias_slope = st.polygon_offset_factor;
+            p.depth_bias = st.polygon_offset_units;
+            p.depth_bias_clamp = st.polygon_offset_clamp;
+        }
         cmd_writer_.EmitSetPipelineState(p, kGpuPipelineFlagPerRtWriteMask);
         st.pipeline_dirty = false;
         st.last_topology = static_cast<u32>(topo);
@@ -3953,9 +3988,20 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 const u32 ff = (cmd.u0 >> 8) & 0xFFu;  // NVN: 0=CW, 1=CCW
                 st.cull_mode = cull <= 3u ? cull : 2u;
                 st.front_face_ccw = (ff != 0);
+                st.polygon_offset_fill = ((cmd.u0 >> 24) & nvn_off::kPolyOffsetFillBit) != 0;
                 st.pipeline_dirty = true;
                 break;
             }
+            case RecordedOp::SetPolygonOffset:
+                if (st.polygon_offset_factor == cmd.f0 && st.polygon_offset_units == cmd.f1 &&
+                    st.polygon_offset_clamp == cmd.f2) {
+                    break;
+                }
+                st.polygon_offset_factor = cmd.f0;
+                st.polygon_offset_units = cmd.f1;
+                st.polygon_offset_clamp = cmd.f2;
+                st.pipeline_dirty = st.pipeline_dirty || st.polygon_offset_fill;
+                break;
             case RecordedOp::BindMultisampleState:
                 break;
             case RecordedOp::BindVertexAttribState: {

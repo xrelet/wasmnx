@@ -74,6 +74,7 @@ enum class RecordedOp : u16 {
     PopDebugGroup,
     ClearTexture,
     SetBlendColor,
+    SetPolygonOffset,
 };
 
 struct RecordedCommand {
@@ -310,6 +311,8 @@ struct NvnQueueState {
     u32 cs_id = 0;
     u32 cull_mode = 0;
     bool front_face_ccw = true;  // NVN default: CCW
+    bool polygon_offset_fill = false;
+    f32 polygon_offset_factor = 0.0f, polygon_offset_units = 0.0f, polygon_offset_clamp = 0.0f;
     u32 depth_test = 0;
     u32 depth_write = 1;
     u32 depth_func = 1;  // 0-based gpu_cmd: LESS
@@ -689,6 +692,7 @@ public:
     void CommandBufferClearTexturei(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
     void CommandBufferClearTextureui(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
     void CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr color);
+    void CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units, f32 clamp);
     void CommandBufferDrawArrays(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 first, i32 count, i32 base_inst, i32 inst_count);
     void CommandBufferDrawElements(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 type, i32 count, u64 index_buf, i32 base_vtx, i32 base_inst, i32 inst_count);
     void CommandBufferDispatchCompute(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 gx, i32 gy, i32 gz);
