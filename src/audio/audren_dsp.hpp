@@ -44,8 +44,12 @@ public:
     // Status describes completed frames. Malformed updates leave the last
     // valid graph, playback cursors and output packet untouched.
     [[nodiscard]] Result RequestUpdateAudioRenderer(std::span<const u8> input, std::span<u8> output);
-    // Render one 5 ms frame. The ring overload drops a whole frame and returns
-    // InsufficientBuffer on overflow, while the guest audio clock keeps running.
+    // Writes the status of the last valid update, for replying to a rejected one.
+    void WriteStatus(std::span<u8> output) const;
+    // Render one 5 ms frame. A failure silences only the voice or effect that
+    // caused it: the frame is still valid and every other voice has advanced.
+    // The ring overload drops a whole frame and returns InsufficientBuffer on
+    // overflow, while the guest audio clock keeps running.
     [[nodiscard]] Result RenderFrame(StereoFrame& output);
     [[nodiscard]] Result RenderFrame(SharedAudioRing& ring);
 

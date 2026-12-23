@@ -1,11 +1,13 @@
 #include "runtime/services/services.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <vector>
 
 #ifdef WASMNX_HAS_AUDIO_DSP
@@ -637,43 +639,17 @@ private:
         if (dsp_) {
             std::vector<u8> dsp_out(dsp_->OutputSize(), 0);
             const Result upd_r = dsp_->RequestUpdateAudioRenderer(input, dsp_out);
-            if (upd_r.IsSuccess()) {
-                bool is_started = false;
-                {
-                    std::lock_guard lock(mixer_->Mutex());
-                    is_started = pace_->started;
-                }
-                if (is_started) {
-                    audio::StereoFrame frame{};
-                    if (dsp_->RenderFrame(frame).IsSuccess()) {
-                        // AudioRendererDsp always renders 240 frames at 48 kHz (OutputRate).
-                        mixer_->OnRendererProduced(*pace_, frame.data(),
-                                                   audio::FrameSamples, kOutputSampleRate,
-                                                   resample_phase_, resample_prev_l_, resample_prev_r_,
-                                                   services_);
-                    }
-                    elapsed_frames_++;
-                    ConsumeFrameAndPaceEvent(cfg_.sample_count);
-                }
-                if (auto_buf) {
-                    ctx.WriteOutAutoBuffer(dsp_out.data(), dsp_out.size(), 0);
-                } else {
-                    ctx.WriteOutBuffer(dsp_out.data(), dsp_out.size(), 0);
-                }
-                return svc_result::kSuccess;
-            } else if (!dsp_update_err_logged_) {
-                dsp_update_err_logged_ = true;
-                UpdateDataHeaderRaw dbg_hdr{};
-                std::memcpy(&dbg_hdr, input.data(), sizeof(dbg_hdr));
-                char msg[224];
-                std::snprintf(msg, sizeof(msg),
-                              "[audren] DSP update failed rev=0x%08x err=0x%x in=%zu hdr(tot=%u beh=%u mp=%u vr=%u v=%u eff=%u mix=%u sink=%u perf=%u spl=%u)",
-                              cfg_.revision, upd_r.raw, input.size(), dbg_hdr.total_size,
-                              dbg_hdr.behaviour_size, dbg_hdr.memory_pools_size,
-                              dbg_hdr.voice_resources_size, dbg_hdr.voices_size,
-                              dbg_hdr.effects_size, dbg_hdr.mixes_size, dbg_hdr.sinks_size,
-                              dbg_hdr.perf_buffer_size, dbg_hdr.splitter_size);
-                ctx.kernel.AppendLog(msg);
+            if (upd_r.IsFailure() && std::has_single_bit(++dsp_rejected_updates_)) {
+                LogRejectedUpdate(ctx, input, upd_r);
+            }
+            dsp_in_use_ = dsp_in_use_ || upd_r.IsSuccess();
+            if (dsp_in_use_ && upd_r.IsFailure()) {
+                // Streams go permanently out of step if the game sees any other
+                // playback counters, so keep reporting and playing the DSP's own.
+                dsp_->WriteStatus(dsp_out);
+            }
+            if (dsp_in_use_) {
+                return FinishDspUpdate(ctx, auto_buf, dsp_out);
             }
         }
 #endif
@@ -872,6 +848,51 @@ private:
         return svc_result::kSuccess;
     }
 
+#ifdef WASMNX_HAS_AUDIO_DSP
+    Result FinishDspUpdate(IpcContext& ctx, bool auto_buf, std::span<const u8> dsp_out) {
+        bool is_started = false;
+        {
+            std::lock_guard lock(mixer_->Mutex());
+            is_started = pace_->started;
+        }
+        if (is_started) {
+            audio::StereoFrame frame{};
+            const Result render_r = dsp_->RenderFrame(frame);
+            if (render_r.IsFailure() && std::has_single_bit(++dsp_failed_frames_)) {
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "[audren] DSP frame incomplete err=0x%x (%u so far)",
+                              render_r.raw, dsp_failed_frames_);
+                ctx.kernel.AppendLog(msg);
+            }
+            // AudioRendererDsp always renders 240 frames at 48 kHz (OutputRate).
+            mixer_->OnRendererProduced(*pace_, frame.data(),
+                                       audio::FrameSamples, kOutputSampleRate,
+                                       resample_phase_, resample_prev_l_, resample_prev_r_,
+                                       services_);
+            elapsed_frames_++;
+            ConsumeFrameAndPaceEvent(cfg_.sample_count);
+        }
+        if (auto_buf) {
+            ctx.WriteOutAutoBuffer(dsp_out.data(), dsp_out.size(), 0);
+        } else {
+            ctx.WriteOutBuffer(dsp_out.data(), dsp_out.size(), 0);
+        }
+        return svc_result::kSuccess;
+    }
+
+    void LogRejectedUpdate(IpcContext& ctx, std::span<const u8> input, Result result) const {
+        UpdateDataHeaderRaw h{};
+        std::memcpy(&h, input.data(), sizeof(h));
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "[audren] DSP update failed rev=0x%08x err=0x%x (%u so far) in=%zu hdr(tot=%u beh=%u mp=%u vr=%u v=%u eff=%u mix=%u sink=%u perf=%u spl=%u)",
+                      cfg_.revision, result.raw, dsp_rejected_updates_, input.size(), h.total_size,
+                      h.behaviour_size, h.memory_pools_size, h.voice_resources_size, h.voices_size,
+                      h.effects_size, h.mixes_size, h.sinks_size, h.perf_buffer_size, h.splitter_size);
+        ctx.kernel.AppendLog(msg);
+    }
+#endif
+
     void ConsumeFrameAndPaceEvent(u32 rendered_frames) {
         std::lock_guard lock(mixer_->Mutex());
         pace_->credit_frames = std::max(0.0, pace_->credit_frames - static_cast<f64>(rendered_frames));
@@ -896,7 +917,9 @@ private:
     std::vector<VoicePlaybackState> voice_states_;
 #ifdef WASMNX_HAS_AUDIO_DSP
     bool dsp_init_attempted_ = false;
-    bool dsp_update_err_logged_ = false;
+    bool dsp_in_use_ = false;  // the DSP has accepted an update from this game
+    u32 dsp_rejected_updates_ = 0;
+    u32 dsp_failed_frames_ = 0;
     std::unique_ptr<audio::AudioRendererDsp> dsp_;
 #endif
 };

@@ -453,6 +453,58 @@ void InvalidPackets() {
     CHECK(Read<u32>(f.output, 0x40) == 3);
 }
 
+void EarlyRoutes() {
+    // An effect and a voice may refer to a submix the game has not set up yet.
+    Fixture f(12, 2, 1, 1);
+    f.Constant(8192);
+    f.Constant(16384, 1).mix = 1;
+    f.mixes[1].used = 0;
+    f.effects[0].type = EffectType::Delay;
+    f.effects[0].enabled = 1;
+    f.effects[0].mix = 1;
+    f.Update();
+    Near(f.Render()[0], 0.25);
+    f.Update();
+    CHECK(f.Status().played_samples == 240);
+}
+
+void RejectedUpdateKeepsStream() {
+    Fixture f;
+    std::array<i16, 240> chunk;
+    for (u32 i = 0; i < 4; ++i) {
+        chunk.fill(static_cast<i16>(4096 * (i + 1)));
+        f.memory.Put(Base + i * sizeof(chunk), chunk);
+    }
+    auto& v = f.Source(0, Format::PcmInt16, Base, sizeof(chunk), 240);
+    v.wave_count = 2;
+    for (u32 i = 1; i < 4; ++i) {
+        v.waves[i] = v.waves[0];
+        v.waves[i].address = Base + i * sizeof(chunk);
+    }
+    f.Update();
+    // The packet that submits the third chunk is rejected as a whole.
+    v.is_new = 0;
+    v.waves[0].sent = v.waves[1].sent = 1;
+    v.wave_count = 3;
+    v.pitch = 0;
+    CHECK(f.dsp.RequestUpdateAudioRenderer(f.Input(), f.output) == InvalidUpdate);
+    f.dsp.WriteStatus(f.output);
+    CHECK(f.Status().consumed == 0);
+    Near(f.Render()[0], 0.125);
+    f.dsp.WriteStatus(f.output);
+    CHECK(f.Status().consumed == 1);
+    // The game marks that chunk as sent, and it still plays in order.
+    v.pitch = 1;
+    v.waves[2].sent = 1;
+    v.wave_index = 1;
+    f.Update();
+    for (u32 i = 1; i < 4; ++i) {
+        Near(f.Render()[0], 0.125 * (i + 1));
+        f.Update();
+        CHECK(f.Status().consumed == i + 1);
+    }
+}
+
 void GuestMemoryFailures() {
     Fixture f;
     f.Constant(4096);
@@ -648,6 +700,10 @@ int main() {
     AuxAndCapture();
     std::puts("InvalidPackets");
     InvalidPackets();
+    std::puts("EarlyRoutes");
+    EarlyRoutes();
+    std::puts("RejectedUpdateKeepsStream");
+    RejectedUpdateKeepsStream();
     std::puts("GuestMemoryFailures");
     GuestMemoryFailures();
     std::puts("RingWrap");

@@ -10,18 +10,16 @@ Result Graph::Sort() {
     std::vector<std::vector<u32>> edges(mixes.size());
     std::vector<u32> incoming(mixes.size());
     const auto active = [&](u32 id) { return id < mixes.size() && mixes[id].param.used; };
-    for (const auto& dest : destinations) {
-        if (dest.mix != wire::NoMix && !active(dest.mix)) return InvalidUpdate;
-    }
+    // A route into an unused mix is silent: that mix has no buffers to add to.
     const auto route = [&](u32 source, u32 mix, u32 splitter) {
         auto connect = [&](u32 target) {
-            if (source != wire::NoMix) {
+            if (source != wire::NoMix && active(target)) {
                 edges[source].push_back(target);
                 ++incoming[target];
             }
         };
         if (mix != wire::NoMix) {
-            if (!active(mix)) return false;
+            if (mix >= mixes.size()) return false;
             connect(mix);
         } else if (splitter != wire::NoSplitter) {
             if (splitter >= splitters.size()) return false;
@@ -64,6 +62,10 @@ u32 AudioRendererDsp::OutputSize() const {
 
 Result AudioRendererDsp::RequestUpdateAudioRenderer(std::span<const u8> input, std::span<u8> output) {
     return state_ ? state_->Update(input, output) : InvalidUpdate;
+}
+
+void AudioRendererDsp::WriteStatus(std::span<u8> output) const {
+    if (state_ && output.size() >= OutputSize()) state_->WriteStatus(output.first(OutputSize()));
 }
 
 Result AudioRendererDsp::RenderFrame(StereoFrame& output) {

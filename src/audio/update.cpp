@@ -147,16 +147,21 @@ Result UpdateVoice(VoiceState& voice, wire::Voice& p, const Filters& filters, Gr
     auto& cursor = voice.cursor;
     // A client may submit more data in the same update that acknowledges an
     // already drained queue. Walk in FIFO order and skip its stale sent slots.
+    // A sent slot behind a pending one cannot have drained: its packet was
+    // rejected, so queue it now.
+    bool pending = false;
     for (u32 distance = 0; distance < wire::WaveCount; ++distance) {
         const u32 i = (p.wave_index + distance) % wire::WaveCount;
         auto& wave = p.waves[i];
         if (cursor.valid & (1u << i)) {
             // The DSP owns a submitted slot until it is consumed or flushed.
             wave = voice.param.waves[i];
+            pending = true;
         } else {
             if (distance >= p.wave_count) continue;
             if (wave.sent > 1) return InvalidUpdate;
-            if (wave.sent) continue;
+            if (wave.sent && !pending) continue;
+            pending = true;
             if (!cursor.valid) cursor.index = i;
             cursor.valid |= 1u << i;
         }
@@ -449,8 +454,9 @@ Result AudioRendererDsp::State::Update(Bytes input, std::span<u8> output) {
         wire::Effect p{};
         if (!effect_reader.Read(p)) return InvalidUpdate;
         auto& effect = next.effects[i];
-        result = ParseEffect(p, next, config.revision, effect);
-        if (result.IsFailure()) return result;
+        // Games may set an effect up before its mix or buffers are ready. That
+        // only silences the effect, so voices in the same packet still apply.
+        if (ParseEffect(p, next, config.revision, effect).IsFailure()) effect = {};
         if (std::holds_alternative<std::monostate>(effect.data)) continue;
         next.mixes[effect.mix].effects.push_back(i);
         line_samples += u64{effect.delay_samples} * effect.channels;
