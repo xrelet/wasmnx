@@ -32,7 +32,6 @@ export interface InspectorDrawerProps {
   onSendDevNsos: () => void;
   onExportDiagnostics: () => string;
   onClearLogs: () => void;
-  onOpenCompatGate: () => void;
 }
 
 export function InspectorDrawer({
@@ -46,7 +45,6 @@ export function InspectorDrawer({
   onSendDevNsos,
   onExportDiagnostics,
   onClearLogs,
-  onOpenCompatGate,
 }: InspectorDrawerProps) {
   const [logFilter, setLogFilter] = useState<LogFilter>('ALL');
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'logged'>('idle');
@@ -290,32 +288,6 @@ export function InspectorDrawer({
             <span class="panel-summary">
               {gpuBackend === 'webgl2' ? 'NVN to WebGL2 Executor' : 'NVN to WebGPU Executor'}
             </span>
-          </div>
-
-          <div class="gpu-backend-bar">
-            <div class="gpu-backend-info">
-              <span class="gpu-backend-label">Active Backend</span>
-              <span
-                class={`gpu-backend-value ${
-                  gpuBackend === 'webgl2' ? 'is-warn' : gpu.initialized ? 'is-ok' : ''
-                }`.trim()}
-              >
-                {backendDisplayName}
-              </span>
-              {gpuBackend === 'webgl2' && (
-                <p class="gpu-backend-note">
-                  Limited to simpler 2D games. Switch to WebGPU for 3D and compute shaders.
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              class="btn-inline"
-              id="btn-gpu-switch-backend"
-              onClick={onOpenCompatGate}
-            >
-              Switch Backend / Compatibility Check
-            </button>
           </div>
 
           <dl class="kv-grid" id="gpu-stats-grid">

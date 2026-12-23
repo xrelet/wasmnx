@@ -404,7 +404,6 @@ export function App() {
 
         {drawerOpen && (
           <InspectorDrawer
-            onOpenCompatGate={gpu.openCompatGate}
             activeTab={activeTab}
             onSelectTab={setActiveTab}
             telemetry={telemetry}
