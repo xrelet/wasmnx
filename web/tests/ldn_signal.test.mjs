@@ -8,6 +8,7 @@ import {
   ROOM_PEER_LIMIT,
   applySignal,
   handleSignal,
+  signalDurableRoom,
   resolveIceServers,
 } from '../ldn_signal_core.mjs';
 import { HttpSignalingClient } from '../src/net/signaling_client.ts';
@@ -142,4 +143,22 @@ test('HttpSignalingClient polls, delivers messages and leaves', async () => {
   b.stop();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(store.size, 0);
+});
+
+test('durable rooms are kept apart and share one object per room', async () => {
+  const rooms = new Map();
+  const namespace = {
+    idFromName: (name) => name,
+    get(id) {
+      if (!rooms.has(id)) rooms.set(id, new MemoryRoomStore());
+      return { signal: (body) => handleSignal(rooms.get(id), body) };
+    },
+  };
+  await signalDurableRoom(namespace, { room: 'kart42', peer: 'peer-aaaaaaaa' });
+  const same = await signalDurableRoom(namespace, { room: 'KART42', peer: 'peer-bbbbbbbb' });
+  const other = await signalDurableRoom(namespace, { room: 'SPLAT1', peer: 'peer-cccccccc' });
+  assert.equal(same.body.peers.length, 2);
+  assert.equal(other.body.peers.length, 1);
+  assert.deepEqual([...rooms.keys()], ['KART42', 'SPLAT1']);
+  assert.equal((await signalDurableRoom(namespace, { room: '!' })).status, 400);
 });

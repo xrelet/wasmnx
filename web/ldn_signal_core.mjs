@@ -1,6 +1,5 @@
-// Room signaling for local wireless play (dependency free). Used by the Vite dev middleware
-// (in-memory store), the Cloudflare Pages Function in functions/ldn (R2 store) and the
-// self-hosted room server in ldn-server.
+// Room signaling for local wireless play (dependency free). Used by the Vite dev server, the
+// Cloudflare Pages Function in functions/ldn and the room server in ldn-server.
 //
 // POST /ldn/signal {room, peer, out?: [{to, kind, data}], leave?: true}
 //   -> {you: {id, ip}, peers: [{id, ip}], inbox: [{from, kind, data}]}
@@ -156,37 +155,6 @@ export class MemoryRoomStore {
   }
 }
 
-// R2 bucket store. Writes are conditional on the etag read before, so two peers polling the
-// same room at once cannot drop each other's messages.
-export class R2RoomStore {
-  #bucket;
-
-  constructor(bucket) {
-    this.#bucket = bucket;
-  }
-
-  #key(room) {
-    return `ldn-rooms/${room}.json`;
-  }
-
-  async get(room) {
-    const obj = await this.#bucket.get(this.#key(room));
-    if (!obj) return { state: null, version: null };
-    return { state: await obj.json(), version: obj.etag };
-  }
-
-  async put(room, state, version) {
-    const options = { httpMetadata: { contentType: 'application/json' } };
-    if (version) options.onlyIf = { etagMatches: version };
-    const result = await this.#bucket.put(this.#key(room), JSON.stringify(state), options);
-    return result !== null;
-  }
-
-  async remove(room) {
-    await this.#bucket.delete(this.#key(room));
-  }
-}
-
 export async function handleSignal(store, body, now = Date.now()) {
   let req;
   try {
@@ -208,6 +176,16 @@ export async function handleSignal(store, body, now = Date.now()) {
     }
   }
   return { status: 503, body: { error: 'busy' } };
+}
+
+// Runs a request in the Durable Object that owns its room (LdnRoom in ldn-server/worker.mjs).
+export async function signalDurableRoom(namespace, body) {
+  try {
+    const { room } = parseSignalRequest(body);
+    return await namespace.get(namespace.idFromName(room)).signal(body);
+  } catch (err) {
+    return errorReply(err);
+  }
 }
 
 function errorReply(err) {
