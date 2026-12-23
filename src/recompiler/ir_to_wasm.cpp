@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -18,6 +22,8 @@
 #include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/terminal.h"
 #include "dynarmic/ir/type.h"
+#include "recompiler/reg_flow.hpp"
+#include "recompiler/structure.hpp"
 
 namespace wasmnx::recompiler {
 
@@ -75,6 +81,7 @@ struct ModuleHelpers {
     u32 fn_pt_st64 = 0;
     u32 fn_pt_st128 = 0;
     u32 fn_landing_pad = 0;
+    u32 fn_yield = 0;
     u32 shard_begin = 0;
     u32 shard_end = 0;
 };
@@ -555,6 +562,29 @@ std::vector<u8> BuildRunTrampoline(u32 ty_mv_guest) {
     return fb.Finish();
 }
 
+// (ctx, x0..x3, sp) -> halt_reason: refills the yield counter that ran out and calls the yield hook
+std::vector<u8> BuildYieldHelper() {
+    FuncBuilder fb(kNumMvParams);
+    fb.LocalGet(kParamCtx);
+    fb.I32ConstU(kMaxYieldFuel);
+    fb.I32Store(2, abi::kOffYieldFuel, kMemRam);
+    // svcGetThreadContext3 reads the registers of a thread paused here
+    for (u32 r = 0; r < 4; ++r) {
+        fb.LocalGet(kParamCtx);
+        fb.LocalGet(kParamX0 + r);
+        fb.I64Store(3, abi::kOffX + r * 8, kMemRam);
+    }
+    fb.LocalGet(kParamCtx);
+    fb.LocalGet(kParamSp);
+    fb.I64Store(3, abi::kOffSp, kMemRam);
+    fb.LocalGet(kParamCtx);
+    fb.I32ConstU(interpose::kCooperativeYieldHookId);
+    fb.Call(static_cast<u32>(HostImport::Interpose));
+    fb.LocalGet(kParamCtx);
+    fb.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
+    return fb.Finish();
+}
+
 struct SplitBlockLoc {
     u32 chunk_idx = 0;
     u32 local_idx = 0;
@@ -592,9 +622,12 @@ public:
           chunk_ctx_(chunk_ctx),
           my_chunk_idx_(my_chunk_idx),
           inline_pt_fastpath_(inline_pt_fastpath),
+          optimize_(opts.run_optimizations),
           fb_(chunk_ctx ? (kNumMvParams + 1) : kNumMvParams) {
+        reg_local_.fill(kNoLocal);
+        for (u32 r = 0; r < 4; ++r) reg_local_[r] = kParamX0 + r;
+        reg_local_[kRegSp] = kParamSp;
         loc_blk_idx_   = chunk_ctx ? kNumMvParams : fb_.AddLocal(ValType::I32);
-        loc_check_bit_ = fb_.AddLocal(ValType::I32);
         loc_tmp32_a_   = fb_.AddLocal(ValType::I32);
         loc_tmp32_b_   = fb_.AddLocal(ValType::I32);
         loc_tmp32_c_   = fb_.AddLocal(ValType::I32);
@@ -612,88 +645,213 @@ public:
     }
 
     std::vector<u8> Emit() {
-        if (chunk_ctx_) {
-            const auto& my_blocks = chunk_ctx_->chunks[my_chunk_idx_];
-            const u32 num_local = static_cast<u32>(my_blocks.size());
-            if (num_local == 0) {
-                EmitReturnHotRegs();
-                return fb_.Finish();
-            }
-
-            fb_.Loop();  // $dispatch
-            for (u32 i = 0; i < num_local; ++i) {
-                fb_.Block();
-            }
-            fb_.LocalGet(loc_blk_idx_);
-            std::vector<u32> targets(num_local);
-            for (u32 i = 0; i < num_local; ++i) targets[i] = i;
-            fb_.BrTable(targets, 0);
-
-            for (u32 i = 0; i < num_local; ++i) {
-                fb_.End();
-                base_dispatch_depth_ = (num_local - 1) - i;
-                extra_depth_ = 0;
-                EmitBlock(fn_.blocks[my_blocks[i]]);
-            }
-
-            fb_.End();  // Close loop $dispatch
+        if (fn_.blocks.empty() || (chunk_ctx_ && chunk_ctx_->chunks[my_chunk_idx_].empty())) {
             EmitReturnHotRegs();
             return fb_.Finish();
         }
+        BuildLayout();
 
-        const u32 num_blocks = static_cast<u32>(fn_.blocks.size());
-        if (num_blocks == 0) {
-            EmitReturnHotRegs();
-            return fb_.Finish();
+        // Exits branch to code that is shared at the end of the function
+        fb_.Block();  // $return
+        labels_.push_back(kReturnLabel);
+        if (fn_.catch_begin != 0) {
+            fb_.Block();  // $unwind
+            labels_.push_back(kUnwindLabel);
         }
 
-        // Pre-sort (pc, blk_idx) pairs for intra-function BR binary search dispatch
-        u32 br_block_count = 0;
-        sorted_blocks_.reserve(num_blocks);
-        for (u32 i = 0; i < num_blocks; ++i) {
-            sorted_blocks_.emplace_back(fn_.blocks[i].pc, i);
-            if (fn_.blocks[i].is_br) ++br_block_count;
+        size_t next_scope = 0;
+        const u32 num_positions = static_cast<u32>(layout_.order.size());
+        for (cur_layout_pos_ = 0; cur_layout_pos_ < num_positions; ++cur_layout_pos_) {
+            const u32 pos = cur_layout_pos_;
+            CloseScopes(pos);
+            for (; next_scope < layout_.scopes.size() && layout_.scopes[next_scope].begin == pos; ++next_scope) {
+                const auto& scope = layout_.scopes[next_scope];
+                if (scope.is_loop) {
+                    EmitPreload(flow_[scope.target].preload);
+                    fb_.Loop();
+                } else {
+                    fb_.Block();
+                }
+                labels_.push_back(scope.target);
+                open_scopes_.push_back(scope.end);
+            }
+            const u32 node = layout_.order[pos];
+            cur_node_ = node;
+            if (node < fn_.blocks.size()) {
+                EmitBlock(node);
+            } else if (node == flat_br_node_) {
+                EmitInlineBrDispatch();
+            } else {
+                EmitDispatcher(node);
+            }
         }
-        std::sort(sorted_blocks_.begin(), sorted_blocks_.end());
+        CloseScopes(num_positions);
+        fb_.Unreachable();
 
-        // Share a single intra-function BR dispatch block when multiple BR sites exist,
-        // avoiding O(num_br * num_blocks) bytecode blowup in multi-switch / VM functions.
-        use_shared_br_block_ = (br_block_count > 1 && num_blocks > 1);
-        shared_br_slot_ = num_blocks;
-        const u32 dispatch_slots = use_shared_br_block_ ? (num_blocks + 1) : num_blocks;
-
-        // Use structured (loop $dispatch (block $b_{M-1} ... (block $b_0 br_table) ...))
-        // Even for M == 1, the loop cleanly supports self-loops!
-        fb_.Loop();  // $dispatch
-        for (u32 i = 0; i < dispatch_slots; ++i) {
-            fb_.Block();
+        if (fn_.catch_begin != 0) {
+            fb_.End();  // $unwind
+            labels_.pop_back();
+            EmitLandingPadCheck();
         }
-        fb_.LocalGet(loc_blk_idx_);
-        std::vector<u32> targets(dispatch_slots);
-        for (u32 i = 0; i < dispatch_slots; ++i) targets[i] = i;
-        fb_.BrTable(targets, 0);
-
-        for (u32 i = 0; i < num_blocks; ++i) {
-            fb_.End();  // Close block $b_i -> execution for block i lands here!
-            // From here, $dispatch is at depth (dispatch_slots - 1 - i)
-            base_dispatch_depth_ = (dispatch_slots - 1) - i;
-            extra_depth_ = 0;
-
-            EmitBlock(fn_.blocks[i]);
-        }
-
-        if (use_shared_br_block_) {
-            fb_.End();  // Close shared BR dispatch slot
-            base_dispatch_depth_ = 0;
-            extra_depth_ = 0;
-            in_shared_br_dispatch_ = true;
-            EmitInlineBrDispatch();
-            in_shared_br_dispatch_ = false;
-        }
-
-        fb_.End();  // Close loop $dispatch
+        fb_.End();  // $return
+        labels_.pop_back();
         EmitReturnHotRegs();
         return fb_.Finish();
+    }
+
+private:
+    static constexpr u32 kNoLocal = ~0u - 1;
+    static constexpr u32 kNoNode = ~0u;
+    static constexpr u32 kReturnLabel = ~0u - 1;
+    static constexpr u32 kUnwindLabel = ~0u - 2;
+    static constexpr u32 kNoReg = 64;
+
+    // ---- Control flow ----
+
+    void BuildLayout() {
+        const u32 num_blocks = static_cast<u32>(fn_.blocks.size());
+        if (!chunk_ctx_ && optimize_ && !HasUnknownBranchTargets()) {
+            std::vector<BlockExits> exits(num_blocks);
+            std::vector<std::vector<u32>> succ(num_blocks);
+            std::vector<u8> explicit_jumps(num_blocks, 0);
+            for (u32 b = 0; b < num_blocks; ++b) {
+                exits[b] = GetBlockExits(fn_, b);
+                succ[b] = exits[b].succ;
+                explicit_jumps[b] = !fn_.blocks[b].br_targets.empty();
+            }
+            layout_ = BuildControlLayout(std::move(succ), explicit_jumps);
+            flow_ = AnalyzeRegFlow(fn_, exits, layout_, opts_.memory_mode == abi::MemoryMode::PageTable);
+            return;
+        }
+
+        // Any block may follow any other: a loop around a br_table on the index of the next block
+        is_flat_ = true;
+        layout_.num_blocks = num_blocks;
+        const u32 dispatcher = num_blocks;
+        layout_.order.push_back(dispatcher);
+        bool has_br = false;
+        if (chunk_ctx_) {
+            const auto& mine = chunk_ctx_->chunks[my_chunk_idx_];
+            layout_.order.insert(layout_.order.end(), mine.begin(), mine.end());
+        } else {
+            sorted_blocks_.reserve(num_blocks);
+            for (u32 b = 0; b < num_blocks; ++b) {
+                layout_.order.push_back(b);
+                sorted_blocks_.emplace_back(fn_.blocks[b].pc, b);
+                has_br |= fn_.blocks[b].is_br;
+            }
+            std::sort(sorted_blocks_.begin(), sorted_blocks_.end());
+        }
+        if (has_br) {
+            flat_br_node_ = num_blocks + 1;
+            layout_.order.push_back(flat_br_node_);
+        }
+        const u32 end = static_cast<u32>(layout_.order.size());
+        layout_.position.assign(num_blocks + 2, ControlLayout::kNone);
+        layout_.routers.assign(num_blocks, {dispatcher});
+        layout_.scopes.push_back({0, end, dispatcher, true});
+        for (u32 pos = end; pos-- > 0;) {
+            layout_.position[layout_.order[pos]] = pos;
+            if (pos > 0) layout_.scopes.push_back({0, pos, layout_.order[pos], false});
+        }
+        flow_.assign(num_blocks + 2, BlockFlow{});
+    }
+
+    // A pointer that was loaded or passed in points at a function: relocations and address constants make
+    // function entries of everything in .text that they refer to. An address computed from a jump table can
+    // point at any block.
+    bool HasUnknownBranchTargets() const {
+        RegSet pointers = 0;
+        const std::function<bool(const IRValue&)> is_pointer = [&](const IRValue& v) {
+            if (v.IsImmediate()) return false;
+            const IRInst* inst = v.GetInstRecursive();
+            switch (inst->GetOpcode()) {
+            case IROp::A64ReadMemory64:
+                return true;
+            case IROp::A64GetX:
+                pointers |= RegBit(GetRegAccess(*inst).reg);
+                return true;
+            case IROp::ConditionalSelect64:
+                return is_pointer(inst->GetArg(1)) && is_pointer(inst->GetArg(2));
+            default:
+                return false;
+            }
+        };
+        for (const auto& lb : fn_.blocks) {
+            if (!lb.is_br || !lb.br_targets.empty()) continue;
+            for (const auto& inst : *lb.ir_block) {
+                if (inst.GetOpcode() == IROp::A64SetPC && !is_pointer(inst.GetArg(0))) return true;
+            }
+        }
+        // Follow the registers through the whole function
+        for (RegSet checked = 0; checked != pointers;) {
+            const RegSet added = pointers & ~checked;
+            checked = pointers;
+            for (const auto& lb : fn_.blocks) {
+                for (const auto& inst : *lb.ir_block) {
+                    const RegAccess access = GetRegAccess(inst);
+                    if (access.kind != RegAccess::Kind::Write || !(added & RegBit(access.reg))) continue;
+                    if (inst.GetOpcode() != IROp::A64SetX || !is_pointer(inst.GetArg(1))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void CloseScopes(u32 pos) {
+        while (!open_scopes_.empty() && open_scopes_.back() == pos) {
+            fb_.End();
+            open_scopes_.pop_back();
+            labels_.pop_back();
+        }
+    }
+
+    u32 LabelDepth(u32 label) const {
+        for (size_t i = labels_.size(); i-- > 0;) {
+            if (labels_[i] == label) return static_cast<u32>(labels_.size() - 1 - i) + extra_depth_;
+        }
+        std::abort();  // The layout has a scope for every branch
+    }
+
+    void EmitReturn() { fb_.Br(LabelDepth(kReturnLabel)); }
+
+    // Branches to the block chosen by loc_blk_idx_
+    void EmitDispatcher(u32 node) {
+        if (is_flat_) {
+            std::vector<u32> targets;
+            for (u32 pos = 1; pos < layout_.order.size(); ++pos) {
+                if (layout_.order[pos] < fn_.blocks.size()) targets.push_back(LabelDepth(layout_.order[pos]));
+            }
+            fb_.LocalGet(loc_blk_idx_);
+            fb_.BrTable(targets, targets[0]);
+            return;
+        }
+        std::vector<u32> targets;
+        for (u32 b = 0; b < fn_.blocks.size(); ++b) {
+            const auto& routers = layout_.routers[b];
+            if (std::find(routers.begin(), routers.end(), node) != routers.end()) targets.push_back(b);
+        }
+        for (size_t i = 0; i + 1 < targets.size(); ++i) {
+            fb_.LocalGet(loc_blk_idx_);
+            fb_.I32ConstU(targets[i]);
+            fb_.I32Eq();
+            fb_.BrIf(LabelDepth(layout_.Route(node, targets[i])));
+        }
+        fb_.Br(LabelDepth(layout_.Route(node, targets.back())));
+    }
+
+    // Shared end of a function that catches exceptions: a call came back to another address than the next
+    void EmitLandingPadCheck() {
+        fb_.LocalGet(kParamCtx);
+        fb_.I64Load(3, abi::kOffPc, kMemRam);
+        fb_.I64ConstU(fn_.catch_begin);
+        fb_.I64Sub();
+        fb_.I64ConstU(fn_.catch_end - fn_.catch_begin);
+        fb_.I64LtU();
+        PushIf();
+            EmitPushCallArgs();
+            fb_.ReturnCall(helpers_.fn_landing_pad);
+        PopEnd();
     }
 
 private:
@@ -752,31 +910,82 @@ private:
     const SplitChunkContext* chunk_ctx_ = nullptr;
     u32 my_chunk_idx_ = 0;
     bool inline_pt_fastpath_ = false;
+    bool optimize_ = true;
     FuncBuilder fb_;
 
     u32 loc_blk_idx_ = 0;
-    u32 loc_check_bit_ = 0;
     u32 loc_tmp32_a_ = 0, loc_tmp32_b_ = 0, loc_tmp32_c_ = 0;
     u32 loc_tmp64_a_ = 0, loc_tmp64_b_ = 0, loc_tmp64_c_ = 0, loc_tmp64_d_ = 0;
     u32 loc_tmpf32_a_ = 0, loc_tmpf32_b_ = 0;
     u32 loc_tmpf64_a_ = 0, loc_tmpf64_b_ = 0;
     u32 loc_tmpv128_a_ = 0, loc_tmpv128_b_ = 0, loc_tmpv128_c_ = 0;
 
-    // Reusable per-block SSA local pools
-    std::vector<u32> pool_i32_, pool_i64_, pool_v128_;
-    u32 used_i32_ = 0, used_i64_ = 0, used_v128_ = 0;
-    std::unordered_map<const IRInst*, u32> inst_local_;
-    std::unordered_map<const IRInst*, std::vector<IRValue>> vector_tables_;
-
+    // Control flow
+    ControlLayout layout_;
+    std::vector<BlockFlow> flow_;      // Per node of layout_
+    bool is_flat_ = false;
+    u32 flat_br_node_ = kNoNode;       // Flat layout: finds the block at ctx->pc after a BR
+    u32 cur_node_ = 0;
+    u32 cur_layout_pos_ = 0;
+    std::vector<u32> labels_;          // Node or k*Label that each open scope continues at
+    std::vector<u32> open_scopes_;     // Ends of the open layout scopes
     std::vector<std::pair<VAddr, u32>> sorted_blocks_;
-    bool use_shared_br_block_ = false;
-    bool in_shared_br_dispatch_ = false;
     VAddr current_block_pc_ = 0;
-    u32 shared_br_slot_ = 0;
-    u32 base_dispatch_depth_ = 0;
-    u32 extra_depth_ = 0;
+    u32 extra_depth_ = 0;              // Scopes opened since the block started
+    bool in_jump_table_ = false;       // The yield check for a jump table is in front of the search
 
-    u32 CurDispatchDepth() const { return base_dispatch_depth_ + extra_depth_; }
+    // ---- Values ----
+
+    // How one instruction of the current block gets its value to its users
+    struct InstInfo {
+        u32 users = 0;                 // Times that the code of this block evaluates it
+        u32 results_used = 0;          // Instructions other than pseudo-operations that have it as argument
+        u32 last_use = 0;              // Position of the last evaluation
+        u32 eval_at = 0;               // Position of the only evaluation, if there is one
+        u32 local = kNoLocal;
+        u32 reg = kNoReg;              // Guest register that still holds the value
+        bool in_context = false;       // ... in its context slot and not in reg_local_
+        bool skipped = false;          // Nobody needs it
+        bool folded = false;           // Emitted where it is used
+        bool pseudo_used = false;      // A pseudo-operation of it is used
+        bool whole = false;            // Vector register read: a user needs more than the lowest lane
+        bool keep = false;             // Register access: read again from reg_local_ later
+        bool store = false;            // Register write: needed in the context
+        bool cached = false;           // Register read: reg_local_ holds the value
+        u32 flags = 0;                 // Index into flag_states_ before the instruction
+    };
+
+    // Where NZCV comes from at a point of the current block
+    struct FlagState {
+        enum class Kind : u8 { Context, Bits, Compare, Select };
+        Kind kind = Kind::Context;
+        IRValue bits;                  // Not Context: the value given to A64SetNZCV
+        IRInst* compare = nullptr;     // Compare, Select: instruction whose operands decide a condition
+        IRCond select_cond = IRCond::AL;  // Select: `compare` counts if this holds in state `before` ...
+        u32 before = 0;
+        u32 otherwise = 0;             // ... and these flags if not
+        u32 depth = 0;
+    };
+
+    std::vector<InstInfo> infos_;      // By position in the block, which is also the name of the instruction
+    std::vector<IRInst*> insts_;
+    std::vector<FlagState> flag_states_;
+    IRValue check_bit_;
+    u32 end_flags_ = 0;                // Flag state at the end of the block
+    u32 cur_pos_ = 0;
+    std::array<u32, 64> reg_local_{};
+    RegSet cached_regs_ = 0;           // Registers whose current value is in reg_local_
+    std::array<std::vector<u32>, 64> reg_values_;  // Instructions with InstInfo::reg set to the register
+    RegSet reg_values_used_ = 0;
+    u32 loc_zero_v128_ = kNoLocal;
+
+    // Locals of the current block by type, with the position of their last use
+    struct PoolLocal {
+        u32 local = 0;
+        u32 last_use = 0;
+    };
+    std::array<std::vector<PoolLocal>, 3> pools_;
+    std::unordered_map<const IRInst*, std::vector<IRValue>> vector_tables_;
 
     // Structured control flow helpers that keep extra_depth_ exact
     void PushIf(BlockType bt = BlockType::Empty) { fb_.If(bt); ++extra_depth_; }
@@ -803,53 +1012,63 @@ private:
         fb_.I32Const(0);
         fb_.I32LeS();
         PushIf();
-            fb_.LocalGet(kParamCtx);
-            fb_.I32ConstU(kMaxYieldFuel);
-            fb_.I32Store(2, abi::kOffYieldFuel, kMemRam);
-            EmitSpillHotRegs();  // svcGetThreadContext3 reads the registers of a thread paused here
-            fb_.LocalGet(kParamCtx);
-            fb_.I32ConstU(interpose::kCooperativeYieldHookId);
-            fb_.Call(HostFn(HostImport::Interpose));
-            fb_.LocalGet(kParamCtx);
-            fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
-            PushIf();
-                EmitReturnHotRegs();
-            PopEnd();
+            EmitPushCallArgs();
+            fb_.Call(helpers_.fn_yield);
+            fb_.BrIf(LabelDepth(kReturnLabel));
         PopEnd();
     }
 
-    void JumpToBlock(u32 global_blk_idx) {
-        if (!in_shared_br_dispatch_ && fn_.blocks[global_blk_idx].pc <= current_block_pc_) {
-            EmitCooperativeYieldCheck();
-        }
-        if (chunk_ctx_) {
-            const auto& loc = chunk_ctx_->block_loc[global_blk_idx];
-            if (loc.chunk_idx == my_chunk_idx_) {
-                fb_.I32ConstU(loc.local_idx);
-                fb_.LocalSet(loc_blk_idx_);
-                fb_.Br(CurDispatchDepth());
-            } else {
-                EmitPushCallArgs();
-                fb_.I32ConstU(loc.local_idx);
-                fb_.ReturnCall(chunk_ctx_->chunk_wasm_idx[loc.chunk_idx]);
-            }
-        } else {
-            fb_.I32ConstU(global_blk_idx);
-            fb_.LocalSet(loc_blk_idx_);
-            fb_.Br(CurDispatchDepth());
-        }
+    bool JumpYields(u32 global_blk_idx) const {
+        return opts_.memory_mode == abi::MemoryMode::PageTable && cur_node_ != flat_br_node_ && !in_jump_table_ &&
+               fn_.blocks[global_blk_idx].pc <= current_block_pc_;
     }
 
+    // True if a jump to the block is a single `br`
+    bool IsPlainJump(u32 global_blk_idx) const {
+        return !is_flat_ && !JumpYields(global_blk_idx) && layout_.Route(cur_node_, global_blk_idx) == global_blk_idx;
+    }
+
+    // True if a jump to the block, at the end of the current one, needs no branch
+    bool IsNextBlock(u32 global_blk_idx) const {
+        return !is_flat_ && layout_.position[layout_.Route(cur_node_, global_blk_idx)] == cur_layout_pos_ + 1;
+    }
+
+    // `last` says that the jump is the end of the current block, so that the next one needs no branch
+    void JumpToBlock(u32 global_blk_idx, bool last = false) {
+        if (JumpYields(global_blk_idx)) {
+            EmitCooperativeYieldCheck();
+        }
+        if (chunk_ctx_ && chunk_ctx_->block_loc[global_blk_idx].chunk_idx != my_chunk_idx_) {
+            const auto& loc = chunk_ctx_->block_loc[global_blk_idx];
+            EmitPushCallArgs();
+            fb_.I32ConstU(loc.local_idx);
+            fb_.ReturnCall(chunk_ctx_->chunk_wasm_idx[loc.chunk_idx]);
+            return;
+        }
+        const u32 next = layout_.Route(cur_node_, global_blk_idx);
+        if (next != global_blk_idx) {
+            fb_.I32ConstU(is_flat_ ? layout_.position[global_blk_idx] - 1 : global_blk_idx);
+            fb_.LocalSet(loc_blk_idx_);
+        }
+        if (last && IsNextBlock(global_blk_idx)) return;
+        fb_.Br(LabelDepth(next));
+    }
+
+    void EmitTailCallToPc() {
+        EmitPushCallArgs();
+        fb_.LocalGet(kParamCtx);
+        fb_.I64Load(3, abi::kOffPc, kMemRam);
+        fb_.Call(HostFn(HostImport::ResolvePc));
+        fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
+    }
+
+    // Flat layout: BR to any block of this function, or else to another function
     void EmitInlineBrDispatch() {
         fb_.LocalGet(kParamCtx);
         fb_.I64Load(3, abi::kOffPc, kMemRam);
         fb_.LocalSet(loc_tmp64_a_);
-
-        if (in_shared_br_dispatch_) {
-            EmitCooperativeYieldCheck();
-        }
-
         if (sorted_blocks_.size() > 1) {
+            EmitCooperativeYieldCheck();
             fb_.LocalGet(loc_tmp64_a_);
             fb_.I64ConstU(sorted_blocks_.front().first);
             fb_.I64GeU();
@@ -861,29 +1080,52 @@ private:
                 EmitBrIntraDispatch(0, sorted_blocks_.size());
             PopEnd();
         }
-
-        EmitPushCallArgs();
-        fb_.LocalGet(loc_tmp64_a_);
-        fb_.Call(HostFn(HostImport::ResolvePc));
-        fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
+        EmitTailCallToPc();
     }
 
-    u32 AllocPoolLocal(ValType ty) {
-        auto alloc = [&](std::vector<u32>& pool, u32& used) -> u32 {
-            if (used < pool.size()) {
-                return pool[used++];
-            }
-            const u32 idx = fb_.AddLocal(ty);
-            pool.push_back(idx);
-            ++used;
-            return idx;
-        };
-        switch (ty) {
-        case ValType::I32:  return alloc(pool_i32_, used_i32_);
-        case ValType::I64:  return alloc(pool_i64_, used_i64_);
-        case ValType::V128: return alloc(pool_v128_, used_v128_);
-        default:            return fb_.AddLocal(ty);
+    // Structured layout: BR through a jump table, or a tail call
+    void EmitStructuredBr(const LiftedBlock& lb) {
+        if (lb.br_targets.empty()) {
+            // A virtual call to this function itself can loop without any other yield check
+            if (fn_.blocks.size() > 1) EmitCooperativeYieldCheck();
+            EmitTailCallToPc();
+            return;
         }
+        sorted_blocks_.clear();
+        for (VAddr target : lb.br_targets) {
+            const auto it = fn_.pc_to_block.find(target);
+            if (it != fn_.pc_to_block.end()) sorted_blocks_.emplace_back(target, it->second);
+        }
+        EmitCooperativeYieldCheck();
+        fb_.LocalGet(kParamCtx);
+        fb_.I64Load(3, abi::kOffPc, kMemRam);
+        fb_.LocalSet(loc_tmp64_a_);
+        in_jump_table_ = true;
+        EmitBrIntraDispatch(0, sorted_blocks_.size());
+        in_jump_table_ = false;
+        EmitTailCallToPc();
+    }
+
+    static size_t PoolIndex(ValType ty) {
+        switch (ty) {
+        case ValType::I64:  return 1;
+        case ValType::V128: return 2;
+        default:            return 0;
+        }
+    }
+
+    // A local that keeps its value until `last_use`
+    u32 AllocPoolLocal(ValType ty, u32 last_use) {
+        last_use = std::max(last_use, cur_pos_);
+        auto& pool = pools_[PoolIndex(ty)];
+        for (auto& entry : pool) {
+            if (entry.last_use >= cur_pos_) continue;
+            entry.last_use = last_use;
+            return entry.local;
+        }
+        // Positions start at 1, so that the locals of the block before are all free
+        pool.push_back({fb_.AddLocal(ty), last_use});
+        return pool.back().local;
     }
 
     static ValType IrTypeToWasm(IRType t) {
@@ -903,13 +1145,53 @@ private:
         }
     }
 
+    InstInfo& Info(const IRInst* inst) { return infos_[inst->GetName()]; }
+
+    // Local for the result of an instruction, or kOnStack if it is emitted right where it is used
     u32 GetOrAllocLocal(const IRInst* inst) {
-        auto it = inst_local_.find(inst);
-        if (it != inst_local_.end()) return it->second;
-        const u32 loc = AllocPoolLocal(IrTypeToWasm(inst->GetType()));
-        inst_local_[inst] = loc;
-        return loc;
+        InstInfo& info = Info(inst);
+        if (info.folded) return FuncBuilder::kOnStack;
+        if (info.local == kNoLocal) info.local = AllocPoolLocal(IrTypeToWasm(inst->GetType()), info.last_use);
+        return info.local;
     }
+
+    u32 RegLocal(u32 reg) {
+        if (reg_local_[reg] == kNoLocal) reg_local_[reg] = fb_.AddLocal(reg < kRegV0 ? ValType::I64 : ValType::V128);
+        return reg_local_[reg];
+    }
+
+    void EmitZeroV128() {
+        if (loc_zero_v128_ == kNoLocal) loc_zero_v128_ = fb_.AddLocal(ValType::V128);  // Never written
+        fb_.LocalGet(loc_zero_v128_);
+    }
+
+    // Pushes the value of an instruction in its own type
+    void EmitInstValue(IRInst* inst) {
+        const InstInfo& info = Info(inst);
+        if (info.folded) {
+            EmitInst(*inst);
+            return;
+        }
+        if (info.reg == kNoReg) {
+            fb_.LocalGet(GetOrAllocLocal(inst));
+            return;
+        }
+        if (!info.in_context) {
+            fb_.LocalGet(RegLocal(info.reg));
+            if (inst->GetOpcode() == IROp::A64GetW) fb_.I32WrapI64();
+            return;
+        }
+        fb_.LocalGet(kParamCtx);
+        switch (inst->GetOpcode()) {
+        case IROp::A64GetW: fb_.I32Load(2, abi::kOffX + info.reg * 8, kMemRam); break;
+        case IROp::A64GetX: fb_.I64Load(3, abi::kOffX + info.reg * 8, kMemRam); break;
+        case IROp::A64GetS: fb_.SimdMem(SimdOp::V128Load32Zero, 2, VecOffset(info.reg), kMemRam); break;
+        case IROp::A64GetD: fb_.SimdMem(SimdOp::V128Load64Zero, 3, VecOffset(info.reg), kMemRam); break;
+        default:            fb_.SimdMem(SimdOp::V128Load, 4, VecOffset(info.reg), kMemRam); break;
+        }
+    }
+
+    static u64 VecOffset(u32 reg) { return abi::kOffV + (reg - kRegV0) * 16; }
 
     void EmitValI32(const IRValue& v) {
         if (v.IsImmediate()) {
@@ -924,8 +1206,8 @@ private:
             }
             return;
         }
-        const IRInst* inst = v.GetInstRecursive();
-        fb_.LocalGet(GetOrAllocLocal(inst));
+        IRInst* inst = v.GetInstRecursive();
+        EmitInstValue(inst);
         if (inst->GetType() == IRType::U64) {
             fb_.I32WrapI64();
         }
@@ -936,8 +1218,8 @@ private:
             fb_.I64ConstU(v.GetImmediateAsU64());
             return;
         }
-        const IRInst* inst = v.GetInstRecursive();
-        fb_.LocalGet(GetOrAllocLocal(inst));
+        IRInst* inst = v.GetInstRecursive();
+        EmitInstValue(inst);
         if (inst->GetType() != IRType::U64) {
             fb_.I64ExtendI32U();
         }
@@ -945,21 +1227,570 @@ private:
 
     void EmitValV128(const IRValue& v) {
         if (v.IsImmediate()) {
-            fb_.V128ConstZero();
+            EmitZeroV128();
             return;
         }
-        const IRInst* inst = v.GetInstRecursive();
-        fb_.LocalGet(GetOrAllocLocal(inst));
+        EmitInstValue(v.GetInstRecursive());
     }
 
-    // Emit NZCV condition test from ctx->nzcv; pushes i32 (0 or 1)
-    void EmitCondCheck(IRCond cond) {
-        if (cond == IRCond::AL || cond == IRCond::NV) {
-            fb_.I32Const(1);
+    // The vector whose lowest 32 or 64 bits are the value, or nullptr
+    static IRInst* LowestLaneOf(const IRValue& v, IROp get_element) {
+        if (v.IsImmediate()) return nullptr;
+        IRInst* inst = v.GetInstRecursive();
+        if (inst->GetOpcode() != get_element || inst->GetArg(1).GetU8() != 0 || inst->GetArg(0).IsImmediate()) return nullptr;
+        return inst->GetArg(0).GetInstRecursive();
+    }
+
+    void EmitValF32(const IRValue& v) {
+        IRInst* vec = LowestLaneOf(v, IROp::VectorGetElement32);
+        if (vec == nullptr || !Info(v.GetInstRecursive()).folded) {
+            EmitValI32(v);
+            fb_.F32ReinterpretI32();
+        } else if (Info(vec).in_context) {
+            fb_.LocalGet(kParamCtx);
+            fb_.F32Load(2, VecOffset(Info(vec).reg), kMemRam);
+        } else {
+            EmitInstValue(vec);
+            fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
+        }
+    }
+
+    void EmitValF64(const IRValue& v) {
+        IRInst* vec = LowestLaneOf(v, IROp::VectorGetElement64);
+        if (vec == nullptr || !Info(v.GetInstRecursive()).folded) {
+            EmitValI64(v);
+            fb_.F64ReinterpretI64();
+        } else if (Info(vec).in_context) {
+            fb_.LocalGet(kParamCtx);
+            fb_.F64Load(3, VecOffset(Info(vec).reg), kMemRam);
+        } else {
+            EmitInstValue(vec);
+            fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
+        }
+    }
+
+    // ---- Guest registers ----
+
+    void EmitRegLoad(u32 reg) {
+        fb_.LocalGet(kParamCtx);
+        if (reg < kRegV0) {
+            fb_.I64Load(3, abi::kOffX + reg * 8, kMemRam);
+        } else {
+            fb_.SimdMem(SimdOp::V128Load, 4, VecOffset(reg), kMemRam);
+        }
+        fb_.LocalSet(RegLocal(reg));
+    }
+
+    void EmitPreload(RegSet regs) {
+        for (; regs != 0; regs &= regs - 1) EmitRegLoad(static_cast<u32>(std::countr_zero(regs)));
+    }
+
+    // Copies the old value of a register that is about to change for the instructions that still need it
+    void SaveOldValue(u32 reg) {
+        for (u32 pos : reg_values_[reg]) {
+            InstInfo& info = infos_[pos];
+            if (info.last_use > cur_pos_) {
+                IRInst* inst = insts_[pos];
+                const u32 copy = AllocPoolLocal(IrTypeToWasm(inst->GetType()), info.last_use);
+                EmitInstValue(inst);
+                fb_.LocalSet(copy);
+                info.local = copy;
+                info.reg = kNoReg;
+                info.in_context = false;
+            }
+            // The others are read one last time by the write itself, or not at all any more
+        }
+        reg_values_[reg].clear();
+        reg_values_used_ &= ~RegBit(reg);
+    }
+
+    void SaveOldValues() {
+        for (RegSet regs = reg_values_used_; regs != 0; regs &= regs - 1) {
+            SaveOldValue(static_cast<u32>(std::countr_zero(regs)));
+        }
+    }
+
+    void EmitRegRead(IRInst& inst, u32 reg) {
+        const u32 pos = inst.GetName();
+        InstInfo& info = infos_[pos];
+        const bool is_scalar = inst.GetOpcode() == IROp::A64GetS || inst.GetOpcode() == IROp::A64GetD;
+        if (!optimize_) {
+            info.reg = reg;
+            info.in_context = !(cached_regs_ & RegBit(reg));
+            EmitInstValue(&inst);
+            info.reg = kNoReg;
+            info.in_context = false;
+            fb_.LocalSet(GetOrAllocLocal(&inst));
             return;
         }
-        fb_.LocalGet(kParamCtx);
-        fb_.I32Load(2, abi::kOffNzcv, kMemRam);
+        if (!(cached_regs_ & RegBit(reg)) && (info.keep || (info.users > 1 && !(is_scalar && info.whole)))) {
+            EmitRegLoad(reg);
+            cached_regs_ |= RegBit(reg);
+        }
+        const bool cached = (cached_regs_ & RegBit(reg)) != 0;
+        if (cached && is_scalar && info.whole) {
+            // The rest of the register is not part of the value
+            fb_.LocalGet(RegLocal(reg));
+            EmitZeroUpper(inst.GetOpcode() == IROp::A64GetS);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            return;
+        }
+        if (!cached && info.users > 1) {
+            info.reg = reg;
+            info.in_context = true;
+            EmitInstValue(&inst);
+            info.reg = kNoReg;
+            info.in_context = false;
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            return;
+        }
+        info.reg = reg;
+        info.in_context = !cached;
+        reg_values_[reg].push_back(pos);
+        reg_values_used_ |= RegBit(reg);
+    }
+
+    // Shifts and rotates by a constant whose carry is not needed
+    bool EmitPlainShift(IRInst& inst) {
+        const IRValue amount = inst.GetArg(1);
+        if (!amount.IsImmediate() || Info(&inst).pseudo_used) return false;
+        const u32 n = amount.GetU8();
+        const bool is_64 = inst.GetType() == IRType::U64;
+        const u32 bits = is_64 ? 64 : 32;
+        const IROp op = inst.GetOpcode();
+        const bool is_rotate = op == IROp::RotateRight32;
+        const bool is_arithmetic = op == IROp::ArithmeticShiftRight32 || op == IROp::ArithmeticShiftRight64;
+        if (n >= bits && !is_rotate && !is_arithmetic) {
+            is_64 ? fb_.I64Const(0) : fb_.I32Const(0);
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            return true;
+        }
+        const u32 count = is_rotate ? n % bits : std::min(n, bits - 1);
+        is_64 ? EmitValI64(inst.GetArg(0)) : EmitValI32(inst.GetArg(0));
+        if (count != 0) {
+            is_64 ? fb_.I64ConstU(count) : fb_.I32ConstU(count);
+            switch (op) {
+            case IROp::LogicalShiftLeft32:     fb_.I32Shl(); break;
+            case IROp::LogicalShiftLeft64:     fb_.I64Shl(); break;
+            case IROp::LogicalShiftRight32:    fb_.I32ShrU(); break;
+            case IROp::LogicalShiftRight64:    fb_.I64ShrU(); break;
+            case IROp::ArithmeticShiftRight32: fb_.I32ShrS(); break;
+            case IROp::ArithmeticShiftRight64: fb_.I64ShrS(); break;
+            default:                           fb_.I32Rotr(); break;
+            }
+        }
+        fb_.LocalSet(GetOrAllocLocal(&inst));
+        return true;
+    }
+
+    // ADD and SUB whose flags are not needed
+    bool EmitPlainAddSub(IRInst& inst) {
+        if (!IsPlainAddSub(inst) || Info(&inst).pseudo_used) return false;
+        const IRValue a = inst.GetArg(0), b = inst.GetArg(1);
+        switch (inst.GetOpcode()) {
+        case IROp::Add32: EmitValI32(a); EmitValI32(b); fb_.I32Add(); break;
+        case IROp::Add64: EmitValI64(a); EmitValI64(b); fb_.I64Add(); break;
+        case IROp::Sub32: EmitValI32(a); EmitValI32(b); fb_.I32Sub(); break;
+        default:          EmitValI64(a); EmitValI64(b); fb_.I64Sub(); break;
+        }
+        fb_.LocalSet(GetOrAllocLocal(&inst));
+        return true;
+    }
+
+    static bool IsFloatResult(const IRValue& v) {
+        if (v.IsImmediate()) return false;
+        switch (v.GetInstRecursive()->GetOpcode()) {
+        case IROp::FPAbs32: case IROp::FPAbs64: case IROp::FPNeg32: case IROp::FPNeg64:
+        case IROp::FPAdd32: case IROp::FPAdd64: case IROp::FPSub32: case IROp::FPSub64:
+        case IROp::FPMul32: case IROp::FPMul64: case IROp::FPDiv32: case IROp::FPDiv64:
+        case IROp::FPMax32: case IROp::FPMax64: case IROp::FPMin32: case IROp::FPMin64:
+        case IROp::FPSqrt32: case IROp::FPSqrt64: case IROp::FPMulAdd32: case IROp::FPMulAdd64:
+        case IROp::FPMulSub32: case IROp::FPMulSub64: case IROp::FPSingleToDouble: case IROp::FPDoubleToSingle:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Replaces the lowest lane of the zero vector on the stack with a 32-bit or 64-bit value
+    void EmitLowLane(const IRValue& v) {
+        IRInst* extend = v.IsImmediate() ? nullptr : v.GetInstRecursive();
+        if (extend != nullptr && extend->GetOpcode() == IROp::ZeroExtendWordToLong && Info(extend).folded) {
+            const IRValue word = extend->GetArg(0);
+            if (IsFloatResult(word)) {
+                EmitValF32(word);
+                fb_.SimdLane(SimdOp::F32x4ReplaceLane, 0);
+            } else {
+                EmitValI32(word);
+                fb_.SimdLane(SimdOp::I32x4ReplaceLane, 0);
+            }
+        } else if (IsFloatResult(v)) {
+            EmitValF64(v);
+            fb_.SimdLane(SimdOp::F64x2ReplaceLane, 0);
+        } else {
+            EmitValI64(v);
+            fb_.SimdLane(SimdOp::I64x2ReplaceLane, 0);
+        }
+    }
+
+    // Pushes the lower 32 bits of a value as i64
+    void EmitZeroExtended(const IRValue& v) {
+        if (v.IsImmediate()) {
+            fb_.I64ConstU(static_cast<u32>(v.GetImmediateAsU64()));
+            return;
+        }
+        EmitValI32(v);
+        fb_.I64ExtendI32U();
+    }
+
+    // Clears all but the lowest 32 or 64 bits of the vector on the stack
+    void EmitZeroUpper(bool keep_32) {
+        if (keep_32) {
+            fb_.V128ConstU64(0xFFFFFFFFULL, 0);
+            fb_.Simd(SimdOp::V128And);
+        } else {
+            fb_.I64Const(0);
+            fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1);
+        }
+    }
+
+    template <typename EmitValue>
+    void EmitRegWrite(IRInst& inst, u32 reg, EmitValue emit_value) {
+        const InstInfo& info = Info(&inst);
+        SaveOldValue(reg);
+        if (info.store) fb_.LocalGet(kParamCtx);
+        emit_value();
+        if (info.store && info.keep) {
+            fb_.LocalTee(RegLocal(reg));
+        } else if (info.keep) {
+            fb_.LocalSet(RegLocal(reg));
+        }
+        if (info.store && reg < kRegV0) {
+            fb_.I64Store(3, abi::kOffX + reg * 8, kMemRam);
+        } else if (info.store) {
+            fb_.SimdMem(SimdOp::V128Store, 4, VecOffset(reg), kMemRam);
+        }
+        if (info.keep) {
+            cached_regs_ |= RegBit(reg);
+        } else {
+            cached_regs_ &= ~RegBit(reg);
+        }
+    }
+
+    // True if all bits above the lowest `bits` of the vector are known to be 0
+    static bool HasZeroUpper(const IRValue& v, u32 bits) {
+        if (v.IsImmediate()) return true;
+        const IRInst* inst = v.GetInstRecursive();
+        switch (inst->GetOpcode()) {
+        case IROp::ZeroVector:
+        case IROp::A64GetS:
+            return true;
+        case IROp::VectorZeroUpper:
+        case IROp::A64GetD:
+            return bits >= 64;
+        case IROp::ZeroExtendLongToQuad: {
+            const IRValue low = inst->GetArg(0);
+            return bits >= 64 || (!low.IsImmediate() && low.GetInstRecursive()->GetOpcode() == IROp::ZeroExtendWordToLong);
+        }
+        default:
+            return false;
+        }
+    }
+
+    // ---- Conditions ----
+
+    static bool IsAlways(IRCond cond) { return cond == IRCond::AL || cond == IRCond::NV; }
+    static IRCond Invert(IRCond cond) { return static_cast<IRCond>(static_cast<u32>(cond) ^ 1u); }
+
+    static bool FlagsSatisfy(u32 nzcv, IRCond cond) {
+        const bool n = (nzcv >> 31) & 1, z = (nzcv >> 30) & 1, c = (nzcv >> 29) & 1, v = (nzcv >> 28) & 1;
+        switch (cond) {
+        case IRCond::EQ: return z;
+        case IRCond::NE: return !z;
+        case IRCond::CS: return c;
+        case IRCond::CC: return !c;
+        case IRCond::MI: return n;
+        case IRCond::PL: return !n;
+        case IRCond::VS: return v;
+        case IRCond::VC: return !v;
+        case IRCond::HI: return c && !z;
+        case IRCond::LS: return !c || z;
+        case IRCond::GE: return n == v;
+        case IRCond::LT: return n != v;
+        case IRCond::GT: return !z && n == v;
+        case IRCond::LE: return z || n != v;
+        default:         return true;
+        }
+    }
+
+    // The instruction whose operands decide the conditions of a value given to A64SetNZCV, or nullptr
+    static IRInst* CompareOf(const IRValue& nzcv) {
+        if (nzcv.IsImmediate()) return nullptr;
+        IRInst* inst = nzcv.GetInstRecursive();
+        if (inst->GetOpcode() == IROp::FPCompare32 || inst->GetOpcode() == IROp::FPCompare64) return inst;
+        if (inst->GetOpcode() != IROp::GetNZCVFromOp || inst->GetArg(0).IsImmediate()) return nullptr;
+        inst = inst->GetArg(0).GetInst();
+        const auto carry_is = [&](bool value) {
+            const IRValue carry = inst->GetArg(2);
+            return carry.IsImmediate() && carry.GetU1() == value;
+        };
+        switch (inst->GetOpcode()) {
+        case IROp::Sub32:
+        case IROp::Sub64:
+            return carry_is(true) ? inst : nullptr;
+        case IROp::Add32:
+        case IROp::Add64:
+            return carry_is(false) ? inst : nullptr;
+        case IROp::And32:
+        case IROp::And64:
+        case IROp::AndNot32:
+        case IROp::AndNot64:
+            return inst;
+        default:
+            return nullptr;
+        }
+    }
+
+    // CMN with a positive constant k sets the same flags as CMP with -k
+    static std::optional<u64> NegatedAddend(const IRInst& add) {
+        const IRValue addend = add.GetArg(1);
+        if (!addend.IsImmediate()) return std::nullopt;
+        const u64 k = addend.GetImmediateAsU64();
+        const u64 limit = add.GetOpcode() == IROp::Add32 ? 1ULL << 31 : 1ULL << 63;
+        if (k == 0 || k >= limit) return std::nullopt;
+        return ~k + 1;
+    }
+
+    static bool CanCompare(const IRInst& compare, IRCond cond) {
+        const bool overflow_only = cond == IRCond::VS || cond == IRCond::VC;
+        switch (compare.GetOpcode()) {
+        case IROp::Sub32:
+        case IROp::Sub64:
+            return !overflow_only;
+        case IROp::Add32:
+        case IROp::Add64:
+            if (overflow_only) return false;
+            return static_cast<u32>(cond) <= static_cast<u32>(IRCond::PL) || NegatedAddend(compare).has_value();
+        default:
+            return true;
+        }
+    }
+
+    // Whether a condition can be decided without the bits of NZCV
+    bool CanFuse(u32 state, IRCond cond) const {
+        const FlagState& flags = flag_states_[state];
+        if (IsAlways(cond)) return true;
+        switch (flags.kind) {
+        case FlagState::Kind::Compare:
+            return CanCompare(*flags.compare, cond);
+        case FlagState::Kind::Select:
+            return CanCompare(*flags.compare, cond) && CanFuse(flags.before, flags.select_cond);
+        default:
+            return false;
+        }
+    }
+
+    // Pushes 1 if the condition holds in a state that CanFuse() accepted, else 0
+    void EmitFusedCond(u32 state, IRCond cond) {
+        const FlagState& flags = flag_states_[state];
+        if (IsAlways(cond)) {
+            fb_.I32Const(1);
+        } else if (flags.kind == FlagState::Kind::Compare) {
+            EmitCompare(*flags.compare, cond);
+        } else if (FlagsSatisfy(flags.otherwise, cond)) {
+            EmitFusedCond(flags.before, Invert(flags.select_cond));
+            EmitCompare(*flags.compare, cond);
+            fb_.I32Or();
+        } else {
+            EmitFusedCond(flags.before, flags.select_cond);
+            EmitCompare(*flags.compare, cond);
+            fb_.I32And();
+        }
+    }
+
+    void EmitCompare(IRInst& compare, IRCond cond) {
+        switch (compare.GetOpcode()) {
+        case IROp::FPCompare32:
+        case IROp::FPCompare64:
+            EmitFloatCompare(compare, cond);
+            break;
+        case IROp::And32:
+        case IROp::And64:
+        case IROp::AndNot32:
+        case IROp::AndNot64:
+            EmitLogicalCompare(compare, cond);
+            break;
+        default:
+            EmitIntCompare(compare, cond);
+            break;
+        }
+    }
+
+    // A comparison with NaN is unordered: N=0 Z=0 C=1 V=1
+    void EmitFloatCompare(IRInst& compare, IRCond cond) {
+        const bool is_64 = compare.GetOpcode() == IROp::FPCompare64;
+        const IRValue a = compare.GetArg(0), b = compare.GetArg(1);
+        const auto push = [&](const IRValue& v) { is_64 ? EmitValF64(v) : EmitValF32(v); };
+        const auto eq = [&] { is_64 ? fb_.F64Eq() : fb_.F32Eq(); };
+        if (cond == IRCond::VS || cond == IRCond::VC) {
+            push(a); push(a); eq();
+            push(b); push(b); eq();
+            fb_.I32And();
+            if (cond == IRCond::VS) fb_.I32Eqz();
+            return;
+        }
+        push(a);
+        push(b);
+        switch (cond) {
+        case IRCond::EQ: eq(); break;
+        case IRCond::NE: is_64 ? fb_.F64Ne() : fb_.F32Ne(); break;
+        case IRCond::CC:
+        case IRCond::MI: is_64 ? fb_.F64Lt() : fb_.F32Lt(); break;
+        case IRCond::CS:
+        case IRCond::PL: is_64 ? fb_.F64Lt() : fb_.F32Lt(); fb_.I32Eqz(); break;
+        case IRCond::LS: is_64 ? fb_.F64Le() : fb_.F32Le(); break;
+        case IRCond::HI: is_64 ? fb_.F64Le() : fb_.F32Le(); fb_.I32Eqz(); break;
+        case IRCond::GE: is_64 ? fb_.F64Ge() : fb_.F32Ge(); break;
+        case IRCond::LT: is_64 ? fb_.F64Ge() : fb_.F32Ge(); fb_.I32Eqz(); break;
+        case IRCond::GT: is_64 ? fb_.F64Gt() : fb_.F32Gt(); break;
+        default:         is_64 ? fb_.F64Gt() : fb_.F32Gt(); fb_.I32Eqz(); break;  // LE
+        }
+    }
+
+    // Pushes the result of an ADDS, SUBS, ANDS or BICS
+    void EmitCompareResult(IRInst& compare) {
+        if (Info(&compare).results_used > 0) {
+            EmitInstValue(&compare);
+            return;
+        }
+        const IRValue a = compare.GetArg(0), b = compare.GetArg(1);
+        switch (compare.GetOpcode()) {
+        case IROp::Sub32:    EmitValI32(a); EmitValI32(b); fb_.I32Sub(); break;
+        case IROp::Sub64:    EmitValI64(a); EmitValI64(b); fb_.I64Sub(); break;
+        case IROp::Add32:    EmitValI32(a); EmitValI32(b); fb_.I32Add(); break;
+        case IROp::Add64:    EmitValI64(a); EmitValI64(b); fb_.I64Add(); break;
+        case IROp::And32:    EmitValI32(a); EmitValI32(b); fb_.I32And(); break;
+        case IROp::And64:    EmitValI64(a); EmitValI64(b); fb_.I64And(); break;
+        case IROp::AndNot32: EmitValI32(a); EmitValI32(b); fb_.I32Const(-1); fb_.I32Xor(); fb_.I32And(); break;
+        default:             EmitValI64(a); EmitValI64(b); fb_.I64Const(-1); fb_.I64Xor(); fb_.I64And(); break;
+        }
+    }
+
+    static bool IsCompare64(const IRInst& compare) {
+        switch (compare.GetOpcode()) {
+        case IROp::Sub64:
+        case IROp::Add64:
+        case IROp::And64:
+        case IROp::AndNot64:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // EQ, NE, MI and PL: the result against 0
+    void EmitResultCompare(IRInst& compare, IRCond cond) {
+        const bool is_64 = IsCompare64(compare);
+        EmitCompareResult(compare);
+        if (cond == IRCond::EQ) {
+            is_64 ? fb_.I64Eqz() : fb_.I32Eqz();
+            return;
+        }
+        is_64 ? fb_.I64Const(0) : fb_.I32Const(0);
+        switch (cond) {
+        case IRCond::NE: is_64 ? fb_.I64Ne() : fb_.I32Ne(); break;
+        case IRCond::MI: is_64 ? fb_.I64LtS() : fb_.I32LtS(); break;
+        default:         is_64 ? fb_.I64GeS() : fb_.I32GeS(); break;  // PL
+        }
+    }
+
+    // ANDS and BICS clear C and V
+    void EmitLogicalCompare(IRInst& compare, IRCond cond) {
+        const bool is_64 = IsCompare64(compare);
+        switch (cond) {
+        case IRCond::EQ:
+        case IRCond::NE:
+        case IRCond::MI:
+        case IRCond::PL:
+            EmitResultCompare(compare, cond);
+            break;
+        case IRCond::GE:
+            EmitResultCompare(compare, IRCond::PL);
+            break;
+        case IRCond::LT:
+            EmitResultCompare(compare, IRCond::MI);
+            break;
+        case IRCond::GT:
+            EmitCompareResult(compare);
+            is_64 ? fb_.I64Const(0) : fb_.I32Const(0);
+            is_64 ? fb_.I64GtS() : fb_.I32GtS();
+            break;
+        case IRCond::LE:
+            EmitCompareResult(compare);
+            is_64 ? fb_.I64Const(0) : fb_.I32Const(0);
+            is_64 ? fb_.I64LeS() : fb_.I32LeS();
+            break;
+        default:
+            fb_.I32Const(FlagsSatisfy(0, cond) ? 1 : 0);
+            break;
+        }
+    }
+
+    void EmitIntCompare(IRInst& compare, IRCond cond) {
+        const bool is_64 = IsCompare64(compare);
+        const bool is_add = compare.GetOpcode() == IROp::Add32 || compare.GetOpcode() == IROp::Add64;
+        const bool is_equality = cond == IRCond::EQ || cond == IRCond::NE;
+        if (cond == IRCond::MI || cond == IRCond::PL ||
+            (is_equality && (is_add || Info(&compare).results_used > 0))) {
+            EmitResultCompare(compare, cond);
+            return;
+        }
+        const IRValue a = compare.GetArg(0);
+        const std::optional<u64> negated = is_add ? NegatedAddend(compare) : std::nullopt;
+        if (is_add && !negated.has_value()) {
+            // C: the sum wrapped around
+            EmitCompareResult(compare);
+            is_64 ? EmitValI64(a) : EmitValI32(a);
+            if (cond == IRCond::CS) {
+                is_64 ? fb_.I64LtU() : fb_.I32LtU();
+            } else {
+                is_64 ? fb_.I64GeU() : fb_.I32GeU();
+            }
+            return;
+        }
+        if (is_64) {
+            EmitValI64(a);
+            negated ? fb_.I64ConstU(*negated) : EmitValI64(compare.GetArg(1));
+        } else {
+            EmitValI32(a);
+            negated ? fb_.I32ConstU(static_cast<u32>(*negated)) : EmitValI32(compare.GetArg(1));
+        }
+        switch (cond) {
+        case IRCond::EQ: is_64 ? fb_.I64Eq() : fb_.I32Eq(); break;
+        case IRCond::NE: is_64 ? fb_.I64Ne() : fb_.I32Ne(); break;
+        case IRCond::CS: is_64 ? fb_.I64GeU() : fb_.I32GeU(); break;
+        case IRCond::CC: is_64 ? fb_.I64LtU() : fb_.I32LtU(); break;
+        case IRCond::HI: is_64 ? fb_.I64GtU() : fb_.I32GtU(); break;
+        case IRCond::LS: is_64 ? fb_.I64LeU() : fb_.I32LeU(); break;
+        case IRCond::GE: is_64 ? fb_.I64GeS() : fb_.I32GeS(); break;
+        case IRCond::LT: is_64 ? fb_.I64LtS() : fb_.I32LtS(); break;
+        case IRCond::GT: is_64 ? fb_.I64GtS() : fb_.I32GtS(); break;
+        default:         is_64 ? fb_.I64LeS() : fb_.I32LeS(); break;  // LE
+        }
+    }
+
+    // Pushes 1 if the condition holds with the flags in `state`, else 0
+    void EmitCond(u32 state, IRCond cond) {
+        if (CanFuse(state, cond)) {
+            EmitFusedCond(state, cond);
+            return;
+        }
+        if (flag_states_[state].kind == FlagState::Kind::Context) {
+            fb_.LocalGet(kParamCtx);
+            fb_.I32Load(2, abi::kOffNzcv, kMemRam);
+        } else {
+            EmitValI32(flag_states_[state].bits);
+        }
         fb_.LocalSet(loc_tmp32_a_);
 
         switch (cond) {
@@ -1025,10 +1856,16 @@ private:
         }
     }
 
+    // The pseudo-operation of an instruction that yields its flags, carry or upper half, if anything uses it
+    IRInst* UsedPseudo(IRInst& inst, IROp op) {
+        IRInst* pseudo = inst.GetAssociatedPseudoOperation(op);
+        return pseudo != nullptr && Info(pseudo).users > 0 ? pseudo : nullptr;
+    }
+
     // Store NZ flags (C=0, V=0) for 32-bit or 64-bit result into associated GetNZCVFromOp/GetNZFromOp pseudo-ops
     void EmitLogicalFlags32(IRInst& inst, u32 res_loc) {
-        IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-        IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
+        IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+        IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
         if (!nzcv_inst && !nz_inst) return;
 
         // flags = (res & 0x80000000) | ((res == 0) << 30)
@@ -1046,8 +1883,8 @@ private:
     }
 
     void EmitLogicalFlags64(IRInst& inst, u32 res_loc) {
-        IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-        IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
+        IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+        IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
         if (!nzcv_inst && !nz_inst) return;
 
         // N = (res >> 32) & 0x80000000; Z = (res == 0) << 30
@@ -1474,32 +2311,412 @@ private:
         return s;
     }
 
-    void EmitBlock(const LiftedBlock& lb) {
-        current_block_pc_ = lb.pc;
-        used_i32_ = 0;
-        used_i64_ = 0;
-        used_v128_ = 0;
-        inst_local_.clear();
-        vector_tables_.clear();
+    // ---- Blocks ----
 
-        if (stats_) stats_->total_blocks++;
+    static bool IsPseudo(IROp op) {
+        switch (op) {
+        case IROp::GetCarryFromOp:
+        case IROp::GetOverflowFromOp:
+        case IROp::GetGEFromOp:
+        case IROp::GetNZCVFromOp:
+        case IROp::GetNZFromOp:
+        case IROp::GetUpperFromOp:
+        case IROp::GetLowerFromOp:
+            return true;
+        default:
+            return false;
+        }
+    }
 
+    static bool HasPseudo(IRInst& inst) {
+        for (IROp op : {IROp::GetCarryFromOp, IROp::GetOverflowFromOp, IROp::GetNZCVFromOp, IROp::GetNZFromOp,
+                        IROp::GetUpperFromOp, IROp::GetLowerFromOp}) {
+            if (inst.GetAssociatedPseudoOperation(op) != nullptr) return true;
+        }
+        return false;
+    }
+
+    // Instructions that EmitInst() turns into one expression, which evaluates each operand once and uses no
+    // temporary locals. With a single user they are emitted in place of the operand.
+    static bool IsFoldable(const IRInst& inst) {
+        switch (inst.GetOpcode()) {
+        case IROp::A64GetCNTFRQ: case IROp::A64GetCTR: case IROp::GetCFlagFromNZCV:
+        case IROp::NZCVFromPackedFlags: case IROp::Pack2x32To1x64: case IROp::Pack2x64To1x128:
+        case IROp::LeastSignificantWord: case IROp::LeastSignificantHalf: case IROp::LeastSignificantByte:
+        case IROp::MostSignificantBit: case IROp::IsZero32: case IROp::IsZero64: case IROp::TestBit:
+        case IROp::LogicalShiftLeftMasked32: case IROp::LogicalShiftLeftMasked64:
+        case IROp::LogicalShiftRightMasked32: case IROp::LogicalShiftRightMasked64:
+        case IROp::ArithmeticShiftRightMasked32: case IROp::ArithmeticShiftRightMasked64:
+        case IROp::RotateRightMasked32: case IROp::RotateRightMasked64: case IROp::RotateRight64:
+        case IROp::Mul32: case IROp::Mul64: case IROp::SignExtendByteToWord:
+        case IROp::SignExtendHalfToWord: case IROp::SignExtendByteToLong: case IROp::SignExtendHalfToLong:
+        case IROp::SignExtendWordToLong: case IROp::ZeroExtendByteToWord: case IROp::ZeroExtendHalfToWord:
+        case IROp::ZeroExtendByteToLong: case IROp::ZeroExtendHalfToLong: case IROp::ZeroExtendWordToLong:
+        case IROp::ZeroExtendLongToQuad: case IROp::CountLeadingZeros32: case IROp::CountLeadingZeros64:
+        case IROp::ExtractRegister32: case IROp::ExtractRegister64: case IROp::ReplicateBit32:
+        case IROp::ReplicateBit64: case IROp::SignedSaturatedAdd8: case IROp::SignedSaturatedAdd16:
+        case IROp::SignedSaturatedSub8: case IROp::SignedSaturatedSub16: case IROp::UnsignedSaturatedAdd8:
+        case IROp::UnsignedSaturatedAdd16: case IROp::UnsignedSaturatedSub8:
+        case IROp::UnsignedSaturatedSub16: case IROp::FPAbs16: case IROp::FPAbs32: case IROp::FPAbs64:
+        case IROp::FPNeg16: case IROp::FPNeg32: case IROp::FPNeg64: case IROp::FPAdd32:
+        case IROp::FPSub32: case IROp::FPMul32: case IROp::FPDiv32: case IROp::FPMax32:
+        case IROp::FPMin32: case IROp::FPAdd64: case IROp::FPSub64: case IROp::FPMul64:
+        case IROp::FPDiv64: case IROp::FPMax64: case IROp::FPMin64: case IROp::FPSqrt32:
+        case IROp::FPSqrt64: case IROp::FPMulAdd32: case IROp::FPMulSub32: case IROp::FPMulAdd64:
+        case IROp::FPMulSub64: case IROp::FPMulX64: case IROp::FPSingleToDouble:
+        case IROp::FPDoubleToSingle: case IROp::FPFixedS16ToSingle: case IROp::FPFixedU16ToSingle:
+        case IROp::FPFixedS32ToSingle: case IROp::FPFixedU32ToSingle: case IROp::FPFixedS64ToSingle:
+        case IROp::FPFixedU64ToSingle: case IROp::FPFixedS16ToDouble: case IROp::FPFixedU16ToDouble:
+        case IROp::FPFixedS32ToDouble: case IROp::FPFixedU32ToDouble: case IROp::FPFixedS64ToDouble:
+        case IROp::FPFixedU64ToDouble: case IROp::FPRecipStepFused32: case IROp::FPRecipStepFused64:
+        case IROp::FPRSqrtStepFused32: case IROp::FPRSqrtStepFused64: case IROp::ZeroVector:
+        case IROp::VectorZeroUpper: case IROp::VectorGetElement8: case IROp::VectorGetElement16:
+        case IROp::VectorGetElement32: case IROp::VectorGetElement64: case IROp::VectorSetElement8:
+        case IROp::VectorSetElement16: case IROp::VectorSetElement32: case IROp::VectorSetElement64:
+        case IROp::VectorBroadcast8: case IROp::VectorBroadcast16: case IROp::VectorBroadcast32:
+        case IROp::VectorBroadcast64: case IROp::VectorBroadcastLower8: case IROp::VectorBroadcastLower16:
+        case IROp::VectorBroadcastLower32: case IROp::VectorAnd: case IROp::VectorAndNot:
+        case IROp::VectorOr: case IROp::VectorEor: case IROp::VectorNot: case IROp::VectorAdd8:
+        case IROp::VectorAdd16: case IROp::VectorAdd32: case IROp::VectorAdd64: case IROp::VectorSub8:
+        case IROp::VectorSub16: case IROp::VectorSub32: case IROp::VectorSub64: case IROp::VectorAbs8:
+        case IROp::VectorAbs16: case IROp::VectorAbs32: case IROp::VectorAbs64:
+        case IROp::VectorMultiply16: case IROp::VectorMultiply32: case IROp::VectorMultiply64:
+        case IROp::VectorEqual8: case IROp::VectorEqual16: case IROp::VectorEqual32:
+        case IROp::VectorEqual64: case IROp::VectorGreaterS8: case IROp::VectorGreaterS16:
+        case IROp::VectorGreaterS32: case IROp::VectorGreaterS64: case IROp::VectorMaxS8:
+        case IROp::VectorMaxS16: case IROp::VectorMaxS32: case IROp::VectorMaxU8: case IROp::VectorMaxU16:
+        case IROp::VectorMaxU32: case IROp::VectorMinS8: case IROp::VectorMinS16: case IROp::VectorMinS32:
+        case IROp::VectorMinU8: case IROp::VectorMinU16: case IROp::VectorMinU32:
+        case IROp::VectorLogicalShiftLeft8: case IROp::VectorLogicalShiftLeft16:
+        case IROp::VectorLogicalShiftLeft32: case IROp::VectorLogicalShiftLeft64:
+        case IROp::VectorLogicalShiftRight8: case IROp::VectorLogicalShiftRight16:
+        case IROp::VectorLogicalShiftRight32: case IROp::VectorLogicalShiftRight64:
+        case IROp::VectorArithmeticShiftRight8: case IROp::VectorArithmeticShiftRight16:
+        case IROp::VectorArithmeticShiftRight32: case IROp::VectorArithmeticShiftRight64:
+        case IROp::VectorSignExtend8: case IROp::VectorSignExtend16: case IROp::VectorSignExtend32:
+        case IROp::VectorSignExtend64: case IROp::VectorZeroExtend8: case IROp::VectorZeroExtend16:
+        case IROp::VectorZeroExtend32: case IROp::VectorZeroExtend64: case IROp::VectorNarrow16:
+        case IROp::VectorNarrow32: case IROp::VectorNarrow64: case IROp::VectorSignedSaturatedAdd8:
+        case IROp::VectorSignedSaturatedAdd16: case IROp::VectorSignedSaturatedSub8:
+        case IROp::VectorSignedSaturatedSub16: case IROp::VectorUnsignedSaturatedAdd8:
+        case IROp::VectorUnsignedSaturatedAdd16: case IROp::VectorUnsignedSaturatedSub8:
+        case IROp::VectorUnsignedSaturatedSub16: case IROp::VectorSignedSaturatedNarrowToSigned16:
+        case IROp::VectorSignedSaturatedNarrowToSigned32:
+        case IROp::VectorSignedSaturatedNarrowToUnsigned16:
+        case IROp::VectorSignedSaturatedNarrowToUnsigned32: case IROp::VectorUnsignedSaturatedNarrow16:
+        case IROp::VectorUnsignedSaturatedNarrow32:
+        case IROp::VectorSignedSaturatedDoublingMultiplyHighRounding16:
+        case IROp::VectorSignedSaturatedAbs8: case IROp::VectorSignedSaturatedAbs16:
+        case IROp::VectorSignedSaturatedAbs32: case IROp::VectorSignedSaturatedNeg8:
+        case IROp::VectorSignedSaturatedNeg16: case IROp::VectorInterleaveLower8:
+        case IROp::VectorInterleaveLower16: case IROp::VectorInterleaveLower32:
+        case IROp::VectorInterleaveLower64: case IROp::VectorInterleaveUpper8:
+        case IROp::VectorInterleaveUpper16: case IROp::VectorInterleaveUpper32:
+        case IROp::VectorInterleaveUpper64: case IROp::VectorDeinterleaveEven8:
+        case IROp::VectorDeinterleaveEven16: case IROp::VectorDeinterleaveEven32:
+        case IROp::VectorDeinterleaveEven64: case IROp::VectorDeinterleaveOdd8:
+        case IROp::VectorDeinterleaveOdd16: case IROp::VectorDeinterleaveOdd32:
+        case IROp::VectorDeinterleaveOdd64: case IROp::VectorDeinterleaveEvenLower8:
+        case IROp::VectorDeinterleaveEvenLower16: case IROp::VectorDeinterleaveEvenLower32:
+        case IROp::VectorDeinterleaveOddLower8: case IROp::VectorDeinterleaveOddLower16:
+        case IROp::VectorDeinterleaveOddLower32: case IROp::VectorTranspose8:
+        case IROp::VectorTranspose16: case IROp::VectorTranspose32: case IROp::VectorTranspose64:
+        case IROp::VectorExtract: case IROp::VectorExtractLower: case IROp::VectorPopulationCount:
+        case IROp::VectorPairedAddSignedWiden8: case IROp::VectorPairedAddUnsignedWiden8:
+        case IROp::VectorPairedAddSignedWiden16: case IROp::VectorPairedAddUnsignedWiden16:
+        case IROp::VectorRoundingHalvingAddU8: case IROp::VectorRoundingHalvingAddU16:
+        case IROp::FPVectorAbs32: case IROp::FPVectorAbs64: case IROp::FPVectorNeg32:
+        case IROp::FPVectorNeg64: case IROp::FPVectorSqrt32: case IROp::FPVectorSqrt64:
+        case IROp::FPVectorAdd32: case IROp::FPVectorAdd64: case IROp::FPVectorSub32:
+        case IROp::FPVectorSub64: case IROp::FPVectorMul32: case IROp::FPVectorMul64:
+        case IROp::FPVectorDiv32: case IROp::FPVectorDiv64: case IROp::FPVectorEqual32:
+        case IROp::FPVectorEqual64: case IROp::FPVectorGreater32: case IROp::FPVectorGreater64:
+        case IROp::FPVectorGreaterEqual32: case IROp::FPVectorGreaterEqual64: case IROp::FPVectorMax32:
+        case IROp::FPVectorMax64: case IROp::FPVectorMin32: case IROp::FPVectorMin64:
+        case IROp::FPVectorMulAdd32: case IROp::FPVectorMulAdd64: case IROp::FPVectorFromSignedFixed32:
+        case IROp::FPVectorFromUnsignedFixed32: case IROp::FPVectorToSignedFixed32:
+        case IROp::FPVectorToUnsignedFixed32: case IROp::FPVectorRoundInt32:
+        case IROp::FPVectorRoundInt64: case IROp::FPVectorRecipStepFused32:
+        case IROp::FPVectorRecipStepFused64: case IROp::FPVectorRSqrtStepFused32:
+        case IROp::FPVectorRSqrtStepFused64: case IROp::And32: case IROp::And64: case IROp::AndNot32:
+        case IROp::AndNot64: case IROp::Or32: case IROp::Or64: case IROp::Eor32: case IROp::Eor64:
+        case IROp::Not32: case IROp::Not64:
+            return true;
+        case IROp::LogicalShiftLeft32:
+        case IROp::LogicalShiftLeft64:
+        case IROp::LogicalShiftRight32:
+        case IROp::LogicalShiftRight64:
+        case IROp::ArithmeticShiftRight32:
+        case IROp::ArithmeticShiftRight64:
+        case IROp::RotateRight32:
+            return inst.GetArg(1).IsImmediate();
+        case IROp::Add32:
+        case IROp::Add64:
+        case IROp::Sub32:
+        case IROp::Sub64:
+            return IsPlainAddSub(inst);
+        default:
+            return false;
+        }
+    }
+
+    // ADD without carry in, or SUB without borrow
+    static bool IsPlainAddSub(const IRInst& inst) {
+        const IRValue carry = inst.GetArg(2);
+        const bool is_sub = inst.GetOpcode() == IROp::Sub32 || inst.GetOpcode() == IROp::Sub64;
+        return carry.IsImmediate() && carry.GetU1() == is_sub;
+    }
+
+    void Use(const IRValue& v, u32 pos) {
+        if (v.IsImmediate()) return;
+        InstInfo& info = Info(v.GetInstRecursive());
+        ++info.users;
+        info.last_use = std::max(info.last_use, pos);
+        info.eval_at = pos;
+    }
+
+    void UseCompareOperands(IRInst& compare, IRCond cond, u32 pos) {
+        if (Info(&compare).results_used > 0) Use(IRValue{&compare}, pos);
+        for (size_t i = 0; i < 2; ++i) {
+            // An unordered check looks at both operands twice
+            Use(compare.GetArg(i), pos);
+            if (cond == IRCond::VS || cond == IRCond::VC) Use(compare.GetArg(i), pos);
+        }
+    }
+
+    // Records what EmitCond() evaluates at `pos`
+    void UseCond(u32 state, IRCond cond, u32 pos) {
+        if (IsAlways(cond)) return;
+        const FlagState& flags = flag_states_[state];
+        if (!CanFuse(state, cond)) {
+            if (flags.kind != FlagState::Kind::Context) Use(flags.bits, pos);
+            return;
+        }
+        UseCompareOperands(*flags.compare, cond, pos);
+        if (flags.kind == FlagState::Kind::Select) UseCond(flags.before, flags.select_cond, pos);
+    }
+
+    // Flags after A64SetNZCV(nzcv)
+    u32 AddFlagState(const IRValue& nzcv, u32 before) {
+        constexpr u32 kMaxDepth = 3;
+        FlagState flags;
+        flags.kind = FlagState::Kind::Bits;
+        flags.bits = nzcv;
+        if (IRInst* compare = optimize_ ? CompareOf(nzcv) : nullptr) {
+            flags.kind = FlagState::Kind::Compare;
+            flags.compare = compare;
+        } else if (optimize_ && !nzcv.IsImmediate() &&
+                   nzcv.GetInstRecursive()->GetOpcode() == IROp::ConditionalSelectNZCV) {
+            // CCMP
+            IRInst* select = nzcv.GetInstRecursive();
+            const u32 select_state = Info(select).flags;
+            const IRValue otherwise = select->GetArg(2);
+            compare = CompareOf(select->GetArg(1));
+            if (compare != nullptr && select_state == before && !otherwise.IsImmediate() &&
+                otherwise.GetInstRecursive()->GetOpcode() == IROp::NZCVFromPackedFlags &&
+                otherwise.GetInstRecursive()->GetArg(0).IsImmediate() &&
+                flag_states_[before].kind != FlagState::Kind::Context && flag_states_[before].depth < kMaxDepth) {
+                flags.kind = FlagState::Kind::Select;
+                flags.compare = compare;
+                flags.select_cond = select->GetArg(0).GetCond();
+                flags.before = before;
+                flags.otherwise = otherwise.GetInstRecursive()->GetArg(0).GetU32();
+                flags.depth = flag_states_[before].depth + 1;
+            }
+        }
+        flag_states_.push_back(flags);
+        return static_cast<u32>(flag_states_.size()) - 1;
+    }
+
+    // Finds out where every value of the block is needed, before any of it is emitted
+    void AnalyzeBlock(const LiftedBlock& lb, const BlockFlow& flow) {
+        insts_.assign(1, nullptr);
         for (IRInst& inst : *lb.ir_block) {
-            if (stats_) stats_->total_ir_insts++;
-            EmitInst(inst);
+            inst.SetName(static_cast<unsigned>(insts_.size()));
+            insts_.push_back(&inst);
+        }
+        const u32 end = static_cast<u32>(insts_.size());  // Position of the terminal
+        infos_.assign(end, InstInfo{});
+
+        flag_states_.assign(1, FlagState{});
+        u32 flags = 0;
+        RegSet cached = flow.cached_in | kParamRegs;
+        for (u32 pos = 1; pos < end; ++pos) {
+            IRInst& inst = *insts_[pos];
+            InstInfo& info = infos_[pos];
+            info.flags = flags;
+            const RegAccess access = GetRegAccess(inst);
+            if (access.kind == RegAccess::Kind::Clobber) {
+                cached = kParamRegs;
+            } else if (access.kind != RegAccess::Kind::None) {
+                info.cached = optimize_ && (cached & RegBit(access.reg)) != 0;
+                cached |= RegBit(access.reg);
+            }
+            if (inst.GetOpcode() == IROp::A64SetNZCV) {
+                flags = AddFlagState(inst.GetArg(0), flags);
+            } else if (inst.GetOpcode() == IROp::A64SetNZCVRaw) {
+                flag_states_.push_back(FlagState{});
+                flags = static_cast<u32>(flag_states_.size()) - 1;
+            }
+            if (IsPseudo(inst.GetOpcode())) continue;
+            for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                const IRValue arg = inst.GetArg(i);
+                if (!arg.IsImmediate()) ++Info(arg.GetInstRecursive()).results_used;
+            }
         }
 
+        check_bit_ = IRValue{};
+        end_flags_ = flags;
+        const auto terminal = lb.ir_block->GetTerminal();
+        const bool falls_out = lb.is_svc || lb.is_isb_or_fpcr || lb.has_push_rsb;
+        if (const auto* branch = std::get_if<Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::If>>(&terminal);
+            branch != nullptr && !falls_out) {
+            UseCond(flags, (*branch)->if_, end);
+        }
+        bool needs_check_bit =
+            std::holds_alternative<Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckBit>>(terminal);
+
+        RegSet live = flow.live_out | kParamRegs;
+        RegSet observed = flow.observed_out;
+        bool flags_needed = flow.flags_live_out;
+        for (u32 pos = end; pos-- > 1;) {
+            IRInst& inst = *insts_[pos];
+            InstInfo& info = infos_[pos];
+            const IROp op = inst.GetOpcode();
+            const RegAccess access = GetRegAccess(inst);
+            const RegSet bit = access.kind == RegAccess::Kind::None ? 0 : RegBit(access.reg);
+            bool needs_load = false;
+
+            if (IsPseudo(op)) {
+                if (info.users > 0 && !inst.GetArg(0).IsImmediate()) Info(inst.GetArg(0).GetInst()).pseudo_used = true;
+                continue;
+            }
+            switch (op) {
+            case IROp::A64SetCheckBit:
+                info.skipped = true;
+                if (needs_check_bit) {
+                    check_bit_ = inst.GetArg(0);
+                    Use(check_bit_, end);
+                    needs_check_bit = false;
+                }
+                continue;
+            case IROp::A64SetNZCV:
+                info.skipped = !flags_needed;
+                if (flags_needed) Use(inst.GetArg(0), pos);
+                flags_needed = false;
+                continue;
+            case IROp::A64SetNZCVRaw:
+                flags_needed = false;
+                break;
+            case IROp::A64GetNZCVRaw:
+            case IROp::A64GetCFlag:
+                flags_needed |= info.users > 0;
+                break;
+            default:
+                break;
+            }
+            switch (access.kind) {
+            case RegAccess::Kind::Clobber:
+                live = kParamRegs;
+                observed = kAllRegs;
+                break;
+            case RegAccess::Kind::Write:
+                info.keep = (live & bit) != 0 && (optimize_ || (bit & kParamRegs));
+                info.store = ((observed | (optimize_ ? 0 : bit)) & bit & ~kParamRegs) != 0;
+                live &= ~bit;
+                observed &= ~bit;
+                live |= bit & kParamRegs;
+                info.skipped = !info.keep && !info.store;
+                break;
+            case RegAccess::Kind::Read:
+                // Even if this block does not use the value, later ones expect it in the local
+                if (info.users == 0 && (info.cached || !(live & bit))) break;
+                needs_load = info.users == 0;
+                info.keep = optimize_ && (live & bit) != 0;
+                live |= bit;
+                if (!info.cached) observed |= bit;
+                break;
+            case RegAccess::Kind::None:
+                break;
+            }
+
+            const bool has_pseudo = HasPseudo(inst);
+            // A load that something used to depend on stays, in case it orders others or faults
+            const bool has_effect = inst.MayHaveSideEffects() || (inst.IsMemoryRead() && inst.HasUses());
+            if (info.users == 0 && !info.pseudo_used && !has_effect && !needs_load) info.skipped = true;
+            if (info.skipped) continue;
+
+            info.folded = optimize_ && info.users == 1 && !has_pseudo && IsFoldable(inst);
+            const u32 eval = info.folded ? info.eval_at : pos;
+            switch (op) {
+            case IROp::ConditionalSelect32:
+            case IROp::ConditionalSelect64:
+            case IROp::ConditionalSelectNZCV:
+                UseCond(info.flags, inst.GetArg(0).GetCond(), pos);
+                break;
+            default:
+                break;
+            }
+            if (op == IROp::VectorTable) {
+                // The lookup reads the table straight from the operands
+                for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                    if (inst.GetArg(i).IsImmediate() || inst.GetArg(i).IsEmpty()) continue;
+                    Use(inst.GetArg(i), info.last_use);
+                    Use(inst.GetArg(i), info.last_use);
+                    Info(inst.GetArg(i).GetInstRecursive()).whole = true;
+                }
+                continue;
+            }
+            for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                const IRValue arg = inst.GetArg(i);
+                Use(arg, eval);
+                if (!arg.IsImmediate() && !ReadsLowestLane(inst)) Info(arg.GetInstRecursive()).whole = true;
+            }
+        }
+    }
+
+    // True if only the lowest 32 bits, or 64 for a read of a D register, of the vector operand matter
+    static bool ReadsLowestLane(const IRInst& inst) {
+        const IRValue vec = inst.GetArg(0);
+        switch (inst.GetOpcode()) {
+        case IROp::VectorGetElement32:
+            return inst.GetArg(1).GetU8() == 0;
+        case IROp::VectorGetElement64:
+            return inst.GetArg(1).GetU8() == 0 && !vec.IsImmediate() &&
+                   vec.GetInstRecursive()->GetOpcode() == IROp::A64GetD;
+        default:
+            return false;
+        }
+    }
+
+    void EmitBlock(u32 block) {
+        const LiftedBlock& lb = fn_.blocks[block];
+        const BlockFlow& flow = flow_[block];
+        current_block_pc_ = lb.pc;
+        cur_pos_ = 1;
+        for (auto& pool : pools_) {
+            for (auto& entry : pool) entry.last_use = 0;
+        }
+        for (RegSet regs = reg_values_used_; regs != 0; regs &= regs - 1) reg_values_[std::countr_zero(regs)].clear();
+        reg_values_used_ = 0;
+        cached_regs_ = flow.cached_in | kParamRegs;
+        vector_tables_.clear();
+
+        if (stats_) {
+            stats_->total_blocks++;
+            stats_->total_ir_insts += lb.ir_block->size();
+        }
+
+        AnalyzeBlock(lb, flow);
+        for (cur_pos_ = 1; cur_pos_ < insts_.size(); ++cur_pos_) {
+            const InstInfo& info = infos_[cur_pos_];
+            if (!info.skipped && !info.folded) EmitInst(*insts_[cur_pos_]);
+        }
         EmitBlockTerminal(lb);
     }
 
     void EmitInst(IRInst& inst) {
         const IROp op = inst.GetOpcode();
-
-        // Skip dead non-side-effecting instructions
-        if (!inst.HasUses() && !inst.MayHaveSideEffects() && !inst.HasAssociatedPseudoOperation() &&
-            op != IROp::VectorTable) {
-            return;
-        }
 
         switch (op) {
         case IROp::Void:
@@ -1531,8 +2748,6 @@ private:
         // A64 Context Getters / Setters
         // =====================================================================
         case IROp::A64SetCheckBit:
-            EmitValI32(inst.GetArg(0));
-            fb_.LocalSet(loc_check_bit_);
             break;
 
         case IROp::A64GetCFlag:
@@ -1565,124 +2780,50 @@ private:
             fb_.I32Store(2, abi::kOffNzcv, kMemRam);
             break;
 
-        case IROp::A64GetW: {
-            const u32 r = static_cast<u32>(Dynarmic::A64::RegNumber(inst.GetArg(0).GetA64RegRef()));
-            if (r == 31) {
-                fb_.I32Const(0);
-            } else if (r < 4) {
-                fb_.LocalGet(kParamX0 + r);
-                fb_.I32WrapI64();
+        case IROp::A64GetW:
+        case IROp::A64GetX:
+        case IROp::A64GetS:
+        case IROp::A64GetD:
+        case IROp::A64GetQ:
+        case IROp::A64GetSP: {
+            const RegAccess access = GetRegAccess(inst);
+            if (access.kind == RegAccess::Kind::Read) {
+                EmitRegRead(inst, access.reg);
             } else {
-                fb_.LocalGet(kParamCtx);
-                fb_.I32Load(2, abi::kOffX + r * 8, kMemRam);
-            }
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        }
-
-        case IROp::A64GetX: {
-            const u32 r = static_cast<u32>(Dynarmic::A64::RegNumber(inst.GetArg(0).GetA64RegRef()));
-            if (r == 31) {
-                fb_.I64Const(0);
-            } else if (r < 4) {
-                fb_.LocalGet(kParamX0 + r);
-            } else {
-                fb_.LocalGet(kParamCtx);
-                fb_.I64Load(3, abi::kOffX + r * 8, kMemRam);
-            }
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        }
-
-        case IROp::A64SetW: {
-            const u32 r = static_cast<u32>(Dynarmic::A64::RegNumber(inst.GetArg(0).GetA64RegRef()));
-            if (r < 4) {
-                EmitValI32(inst.GetArg(1));
-                fb_.I64ExtendI32U();
-                fb_.LocalSet(kParamX0 + r);
-            } else if (r < 31) {
-                // Writing W zero-extends to 64 bits in X[r]
-                fb_.LocalGet(kParamCtx);
-                EmitValI32(inst.GetArg(1));
-                fb_.I64ExtendI32U();
-                fb_.I64Store(3, abi::kOffX + r * 8, kMemRam);
+                op == IROp::A64GetW ? fb_.I32Const(0) : fb_.I64Const(0);
+                fb_.LocalSet(GetOrAllocLocal(&inst));
             }
             break;
         }
 
+        case IROp::A64SetW:  // Writing W zero-extends to 64 bits in X[r]
         case IROp::A64SetX: {
-            const u32 r = static_cast<u32>(Dynarmic::A64::RegNumber(inst.GetArg(0).GetA64RegRef()));
-            if (r < 4) {
-                EmitValI64(inst.GetArg(1));
-                fb_.LocalSet(kParamX0 + r);
-            } else if (r < 31) {
-                fb_.LocalGet(kParamCtx);
-                EmitValI64(inst.GetArg(1));
-                fb_.I64Store(3, abi::kOffX + r * 8, kMemRam);
+            const RegAccess access = GetRegAccess(inst);
+            if (access.kind == RegAccess::Kind::Write) {
+                EmitRegWrite(inst, access.reg, [&] {
+                    if (op == IROp::A64SetX) {
+                        EmitValI64(inst.GetArg(1));
+                    } else {
+                        EmitZeroExtended(inst.GetArg(1));
+                    }
+                });
             }
             break;
         }
 
-        case IROp::A64GetS: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            fb_.SimdMem(SimdOp::V128Load32Zero, 2, abi::kOffV + v * 16, kMemRam);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        }
-
-        case IROp::A64GetD: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            fb_.SimdMem(SimdOp::V128Load64Zero, 3, abi::kOffV + v * 16, kMemRam);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        }
-
-        case IROp::A64GetQ: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            fb_.SimdMem(SimdOp::V128Load, 4, abi::kOffV + v * 16, kMemRam);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        }
-
-        case IROp::A64SetS: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            EmitValV128(inst.GetArg(1));
-            fb_.V128ConstU64(0xFFFFFFFFULL, 0);
-            fb_.Simd(SimdOp::V128And);
-            fb_.SimdMem(SimdOp::V128Store, 4, abi::kOffV + v * 16, kMemRam);
-            break;
-        }
-
-        case IROp::A64SetD: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            EmitValV128(inst.GetArg(1));
-            fb_.I64Const(0);
-            fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1);
-            fb_.SimdMem(SimdOp::V128Store, 4, abi::kOffV + v * 16, kMemRam);
-            break;
-        }
-
-        case IROp::A64SetQ: {
-            const u32 v = static_cast<u32>(Dynarmic::A64::VecNumber(inst.GetArg(0).GetA64VecRef()));
-            fb_.LocalGet(kParamCtx);
-            EmitValV128(inst.GetArg(1));
-            fb_.SimdMem(SimdOp::V128Store, 4, abi::kOffV + v * 16, kMemRam);
-            break;
-        }
-
-        case IROp::A64GetSP:
-            fb_.LocalGet(kParamSp);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
+        case IROp::A64SetS:
+        case IROp::A64SetD:
+        case IROp::A64SetQ:
+            EmitRegWrite(inst, GetRegAccess(inst).reg, [&] {
+                const IRValue value = inst.GetArg(1);
+                EmitValV128(value);
+                if (op == IROp::A64SetS && !HasZeroUpper(value, 32)) EmitZeroUpper(true);
+                if (op == IROp::A64SetD && !HasZeroUpper(value, 64)) EmitZeroUpper(false);
+            });
             break;
 
         case IROp::A64SetSP:
-            EmitValI64(inst.GetArg(0));
-            fb_.LocalSet(kParamSp);
+            EmitRegWrite(inst, kRegSp, [&] { EmitValI64(inst.GetArg(0)); });
             break;
 
         case IROp::A64GetFPCR:
@@ -1716,6 +2857,8 @@ private:
             break;
 
         case IROp::A64CallSupervisor:
+            SaveOldValues();
+            cached_regs_ = kParamRegs;
             EmitSpillHotRegs();
             fb_.LocalGet(kParamCtx);
             EmitValI32(inst.GetArg(0));
@@ -1724,6 +2867,8 @@ private:
             break;
 
         case IROp::A64ExceptionRaised:
+            SaveOldValues();
+            cached_regs_ = kParamRegs;
             EmitSpillHotRegs();
             fb_.LocalGet(kParamCtx);
             EmitValI64(inst.GetArg(0));  // pc
@@ -1884,7 +3029,7 @@ private:
             break;
 
         case IROp::Pack2x64To1x128:
-            fb_.V128ConstZero();
+            EmitZeroV128();
             EmitValI64(inst.GetArg(0)); fb_.SimdLane(SimdOp::I64x2ReplaceLane, 0);
             EmitValI64(inst.GetArg(1)); fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1);
             fb_.LocalSet(GetOrAllocLocal(&inst));
@@ -1913,7 +3058,7 @@ private:
             fb_.LocalSet(loc_tmp64_a_);
             fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(32); fb_.I64ShrU(); fb_.I32WrapI64();
             fb_.LocalSet(GetOrAllocLocal(&inst));
-            if (auto* carry_inst = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+            if (auto* carry_inst = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                 fb_.LocalGet(loc_tmp64_a_); fb_.I32WrapI64();
                 fb_.I32Const(31); fb_.I32ShrU();
                 fb_.LocalSet(GetOrAllocLocal(carry_inst));
@@ -1952,7 +3097,7 @@ private:
         case IROp::ConditionalSelectNZCV:
             EmitValI32(inst.GetArg(1));
             EmitValI32(inst.GetArg(2));
-            EmitCondCheck(inst.GetArg(0).GetCond());
+            EmitCond(Info(&inst).flags, inst.GetArg(0).GetCond());
             fb_.Select();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
@@ -1960,7 +3105,7 @@ private:
         case IROp::ConditionalSelect64:
             EmitValI64(inst.GetArg(1));
             EmitValI64(inst.GetArg(2));
-            EmitCondCheck(inst.GetArg(0).GetCond());
+            EmitCond(Info(&inst).flags, inst.GetArg(0).GetCond());
             fb_.Select();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
@@ -2002,6 +3147,7 @@ private:
             break;
 
         case IROp::LogicalShiftLeft32: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             if (sh.IsImmediate()) {
@@ -2014,7 +3160,7 @@ private:
                     fb_.LocalGet(loc_tmp32_a_); fb_.I32ConstU(s); fb_.I32Shl();
                 }
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     if (s == 0) {
                         EmitValI32(inst.GetArg(2));
                     } else if (s <= 32) {
@@ -2031,7 +3177,7 @@ private:
                 fb_.LocalGet(loc_tmp32_b_); fb_.I32Const(32); fb_.I32GeU();
                 fb_.Select();
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     fb_.LocalGet(loc_tmp32_b_); fb_.I32Eqz();
                     PushIf(BlockType::I32);
                         EmitValI32(inst.GetArg(2));
@@ -2051,6 +3197,7 @@ private:
         }
 
         case IROp::LogicalShiftLeft64: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI64(inst.GetArg(0));
             if (sh.IsImmediate()) {
@@ -2073,6 +3220,7 @@ private:
         }
 
         case IROp::LogicalShiftRight32: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             if (sh.IsImmediate()) {
@@ -2085,7 +3233,7 @@ private:
                     fb_.LocalGet(loc_tmp32_a_); fb_.I32ConstU(s); fb_.I32ShrU();
                 }
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     if (s == 0) {
                         EmitValI32(inst.GetArg(2));
                     } else if (s <= 32) {
@@ -2102,7 +3250,7 @@ private:
                 fb_.LocalGet(loc_tmp32_b_); fb_.I32Const(32); fb_.I32GeU();
                 fb_.Select();
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     fb_.LocalGet(loc_tmp32_b_); fb_.I32Eqz();
                     PushIf(BlockType::I32);
                         EmitValI32(inst.GetArg(2));
@@ -2122,6 +3270,7 @@ private:
         }
 
         case IROp::LogicalShiftRight64: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI64(inst.GetArg(0));
             if (sh.IsImmediate()) {
@@ -2144,6 +3293,7 @@ private:
         }
 
         case IROp::ArithmeticShiftRight32: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             if (sh.IsImmediate()) {
@@ -2154,7 +3304,7 @@ private:
                     fb_.I32ConstU(clamped); fb_.I32ShrS();
                 }
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     if (s == 0) {
                         EmitValI32(inst.GetArg(2));
                     } else {
@@ -2170,7 +3320,7 @@ private:
                 fb_.LocalGet(loc_tmp32_b_); fb_.I32Const(32); fb_.I32GeU();
                 fb_.Select();
                 fb_.LocalSet(GetOrAllocLocal(&inst));
-                if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+                if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                     fb_.LocalGet(loc_tmp32_b_); fb_.I32Eqz();
                     PushIf(BlockType::I32);
                         EmitValI32(inst.GetArg(2));
@@ -2189,6 +3339,7 @@ private:
         }
 
         case IROp::ArithmeticShiftRight64: {
+            if (EmitPlainShift(inst)) break;
             const IRValue sh = inst.GetArg(1);
             EmitValI64(inst.GetArg(0));
             if (sh.IsImmediate()) {
@@ -2209,12 +3360,13 @@ private:
         }
 
         case IROp::RotateRight32: {
+            if (EmitPlainShift(inst)) break;
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             EmitValI32(inst.GetArg(1)); fb_.LocalSet(loc_tmp32_b_);
             fb_.LocalGet(loc_tmp32_a_); fb_.LocalGet(loc_tmp32_b_); fb_.I32Rotr();
             const u32 dst = GetOrAllocLocal(&inst);
             fb_.LocalSet(dst);
-            if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+            if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                 fb_.LocalGet(loc_tmp32_b_); fb_.I32Eqz();
                 PushIf(BlockType::I32);
                     EmitValI32(inst.GetArg(2));
@@ -2239,7 +3391,7 @@ private:
             EmitValI32(inst.GetArg(1)); fb_.I32Const(31); fb_.I32Shl();
             fb_.I32Or();
             fb_.LocalSet(GetOrAllocLocal(&inst));
-            if (auto* ci = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp)) {
+            if (auto* ci = UsedPseudo(inst, IROp::GetCarryFromOp)) {
                 fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(1); fb_.I32And();
                 fb_.LocalSet(GetOrAllocLocal(ci));
             }
@@ -2250,6 +3402,7 @@ private:
         // Core ALU: Add / Sub / Mul / Div + Exact NZCV / Carry / Overflow
         // =====================================================================
         case IROp::Add32: {
+            if (EmitPlainAddSub(inst)) break;
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             EmitValI32(inst.GetArg(1)); fb_.LocalSet(loc_tmp32_b_);
             EmitValI32(inst.GetArg(2)); fb_.LocalSet(loc_tmp32_c_);
@@ -2263,10 +3416,10 @@ private:
             fb_.I32WrapI64();
             fb_.LocalSet(dst);
 
-            IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-            IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
-            IRInst* c_inst    = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp);
-            IRInst* v_inst    = inst.GetAssociatedPseudoOperation(IROp::GetOverflowFromOp);
+            IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+            IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
+            IRInst* c_inst    = UsedPseudo(inst, IROp::GetCarryFromOp);
+            IRInst* v_inst    = UsedPseudo(inst, IROp::GetOverflowFromOp);
 
             if (c_inst) {
                 fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(32); fb_.I64ShrU(); fb_.I32WrapI64();
@@ -2303,6 +3456,7 @@ private:
         }
 
         case IROp::Add64: {
+            if (EmitPlainAddSub(inst)) break;
             EmitValI64(inst.GetArg(0)); fb_.LocalSet(loc_tmp64_a_);
             EmitValI64(inst.GetArg(1)); fb_.LocalSet(loc_tmp64_b_);
             EmitValI32(inst.GetArg(2)); fb_.I64ExtendI32U(); fb_.LocalSet(loc_tmp64_c_);
@@ -2314,10 +3468,10 @@ private:
             fb_.LocalGet(loc_tmp64_c_); fb_.I64Add();
             fb_.LocalSet(dst);
 
-            IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-            IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
-            IRInst* c_inst    = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp);
-            IRInst* v_inst    = inst.GetAssociatedPseudoOperation(IROp::GetOverflowFromOp);
+            IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+            IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
+            IRInst* c_inst    = UsedPseudo(inst, IROp::GetCarryFromOp);
+            IRInst* v_inst    = UsedPseudo(inst, IROp::GetOverflowFromOp);
 
             auto emit_carry64 = [&]() {
                 // (s1 <u a) | (res <u s1)
@@ -2349,6 +3503,7 @@ private:
         }
 
         case IROp::Sub32: {
+            if (EmitPlainAddSub(inst)) break;
             // ARM SubWithCarry(a, b, c_in) = a + (~b) + c_in
             EmitValI32(inst.GetArg(0)); fb_.LocalSet(loc_tmp32_a_);
             EmitValI32(inst.GetArg(1)); fb_.LocalSet(loc_tmp32_b_);
@@ -2362,10 +3517,10 @@ private:
             fb_.I32WrapI64();
             fb_.LocalSet(dst);
 
-            IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-            IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
-            IRInst* c_inst    = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp);
-            IRInst* v_inst    = inst.GetAssociatedPseudoOperation(IROp::GetOverflowFromOp);
+            IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+            IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
+            IRInst* c_inst    = UsedPseudo(inst, IROp::GetCarryFromOp);
+            IRInst* v_inst    = UsedPseudo(inst, IROp::GetOverflowFromOp);
 
             if (c_inst) {
                 fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(32); fb_.I64ShrU(); fb_.I32WrapI64();
@@ -2398,6 +3553,7 @@ private:
         }
 
         case IROp::Sub64: {
+            if (EmitPlainAddSub(inst)) break;
             // ARM SubWithCarry64(a, b, c_in) = a + (~b) + c_in
             EmitValI64(inst.GetArg(0)); fb_.LocalSet(loc_tmp64_a_);
             EmitValI64(inst.GetArg(1)); fb_.LocalSet(loc_tmp64_b_);
@@ -2413,10 +3569,10 @@ private:
             fb_.I64Add();
             fb_.LocalSet(dst);
 
-            IRInst* nzcv_inst = inst.GetAssociatedPseudoOperation(IROp::GetNZCVFromOp);
-            IRInst* nz_inst   = inst.GetAssociatedPseudoOperation(IROp::GetNZFromOp);
-            IRInst* c_inst    = inst.GetAssociatedPseudoOperation(IROp::GetCarryFromOp);
-            IRInst* v_inst    = inst.GetAssociatedPseudoOperation(IROp::GetOverflowFromOp);
+            IRInst* nzcv_inst = UsedPseudo(inst, IROp::GetNZCVFromOp);
+            IRInst* nz_inst   = UsedPseudo(inst, IROp::GetNZFromOp);
+            IRInst* c_inst    = UsedPseudo(inst, IROp::GetCarryFromOp);
+            IRInst* v_inst    = UsedPseudo(inst, IROp::GetOverflowFromOp);
 
             auto emit_carry64 = [&]() {
                 fb_.LocalGet(loc_tmp64_d_); fb_.LocalGet(loc_tmp64_a_); fb_.I64LtU();
@@ -2622,9 +3778,8 @@ private:
         case IROp::ZeroExtendWordToLong:
             EmitValI32(inst.GetArg(0)); fb_.I64ExtendI32U(); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::ZeroExtendLongToQuad:
-            fb_.V128ConstZero();
-            EmitValI64(inst.GetArg(0));
-            fb_.SimdLane(SimdOp::I64x2ReplaceLane, 0);
+            EmitZeroV128();
+            EmitLowLane(inst.GetArg(0));
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
@@ -2647,7 +3802,7 @@ private:
 
         case IROp::ByteReverseDual:
             // Fast 1-instruction SIMD byte-swap on low 64 bits!
-            fb_.V128ConstZero();
+            EmitZeroV128();
             EmitValI64(inst.GetArg(0));
             fb_.SimdLane(SimdOp::I64x2ReplaceLane, 0);
             fb_.LocalTee(loc_tmpv128_a_);
@@ -2894,8 +4049,8 @@ private:
         case IROp::FPDiv32:
         case IROp::FPMax32:
         case IROp::FPMin32:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32();
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32();
+            EmitValF32(inst.GetArg(0));
+            EmitValF32(inst.GetArg(1));
             if (op == IROp::FPAdd32)      fb_.F32Add();
             else if (op == IROp::FPSub32) fb_.F32Sub();
             else if (op == IROp::FPMul32) fb_.F32Mul();
@@ -2912,8 +4067,8 @@ private:
         case IROp::FPDiv64:
         case IROp::FPMax64:
         case IROp::FPMin64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64();
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64();
+            EmitValF64(inst.GetArg(0));
+            EmitValF64(inst.GetArg(1));
             if (op == IROp::FPAdd64)      fb_.F64Add();
             else if (op == IROp::FPSub64) fb_.F64Sub();
             else if (op == IROp::FPMul64) fb_.F64Mul();
@@ -2926,8 +4081,8 @@ private:
 
         case IROp::FPMaxNumeric32:
         case IROp::FPMinNumeric32:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_a_);
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_b_);
+            EmitValF32(inst.GetArg(0)); fb_.LocalSet(loc_tmpf32_a_);
+            EmitValF32(inst.GetArg(1)); fb_.LocalSet(loc_tmpf32_b_);
             // If b != b (NaN) -> a; else if a != a (NaN) -> b; else max/min(a, b)
             fb_.LocalGet(loc_tmpf32_a_);
             fb_.LocalGet(loc_tmpf32_b_);
@@ -2943,8 +4098,8 @@ private:
 
         case IROp::FPMaxNumeric64:
         case IROp::FPMinNumeric64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.LocalSet(loc_tmpf64_a_);
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64(); fb_.LocalSet(loc_tmpf64_b_);
+            EmitValF64(inst.GetArg(0)); fb_.LocalSet(loc_tmpf64_a_);
+            EmitValF64(inst.GetArg(1)); fb_.LocalSet(loc_tmpf64_b_);
             fb_.LocalGet(loc_tmpf64_a_);
             fb_.LocalGet(loc_tmpf64_b_);
             fb_.LocalGet(loc_tmpf64_a_); fb_.LocalGet(loc_tmpf64_b_);
@@ -2958,21 +4113,21 @@ private:
             break;
 
         case IROp::FPSqrt32:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.F32Sqrt(); fb_.I32ReinterpretF32();
+            EmitValF32(inst.GetArg(0)); fb_.F32Sqrt(); fb_.I32ReinterpretF32();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
         case IROp::FPSqrt64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.F64Sqrt(); fb_.I64ReinterpretF64();
+            EmitValF64(inst.GetArg(0)); fb_.F64Sqrt(); fb_.I64ReinterpretF64();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
         case IROp::FPMulAdd32:
         case IROp::FPMulSub32:
             // arg0 = addend, arg1 = op1, arg2 = op2; relaxed_madd(op1, op2, addend) = op1*op2 + addend
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValI32(inst.GetArg(2)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(1)); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(2)); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(0)); fb_.Simd(SimdOp::F32x4Splat);
             fb_.Simd(op == IROp::FPMulAdd32 ? SimdOp::F32x4RelaxedMadd : SimdOp::F32x4RelaxedNmadd);
             fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
             fb_.I32ReinterpretF32();
@@ -2981,9 +4136,9 @@ private:
 
         case IROp::FPMulAdd64:
         case IROp::FPMulSub64:
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValI64(inst.GetArg(2)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(1)); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(2)); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(0)); fb_.Simd(SimdOp::F64x2Splat);
             fb_.Simd(op == IROp::FPMulAdd64 ? SimdOp::F64x2RelaxedMadd : SimdOp::F64x2RelaxedNmadd);
             fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
             fb_.I64ReinterpretF64();
@@ -3003,8 +4158,8 @@ private:
             break;
 
         case IROp::FPMulX32:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_a_);
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_b_);
+            EmitValF32(inst.GetArg(0)); fb_.LocalSet(loc_tmpf32_a_);
+            EmitValF32(inst.GetArg(1)); fb_.LocalSet(loc_tmpf32_b_);
             // FMULX: 0 * Inf = +-2.0 (with XORed sign), else a * b
             // Check if neither input is NaN AND a * b is NaN (meaning 0 * Inf)
             fb_.LocalGet(loc_tmpf32_a_); fb_.LocalGet(loc_tmpf32_a_); fb_.F32Eq();
@@ -3029,8 +4184,8 @@ private:
             break;
 
         case IROp::FPMulX64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64();
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64();
+            EmitValF64(inst.GetArg(0));
+            EmitValF64(inst.GetArg(1));
             fb_.F64Mul();
             fb_.I64ReinterpretF64();
             fb_.LocalSet(GetOrAllocLocal(&inst));
@@ -3038,8 +4193,8 @@ private:
 
         case IROp::FPCompare32:
             // ARMv8 FCMP NZCV: eq=0x60000000, lt=0x80000000, gt=0x20000000, unordered=0x30000000
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_a_);
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_b_);
+            EmitValF32(inst.GetArg(0)); fb_.LocalSet(loc_tmpf32_a_);
+            EmitValF32(inst.GetArg(1)); fb_.LocalSet(loc_tmpf32_b_);
             fb_.I32ConstU(0x60000000u);
             fb_.I32ConstU(0x80000000u);
             fb_.I32ConstU(0x20000000u);
@@ -3054,8 +4209,8 @@ private:
             break;
 
         case IROp::FPCompare64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.LocalSet(loc_tmpf64_a_);
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64(); fb_.LocalSet(loc_tmpf64_b_);
+            EmitValF64(inst.GetArg(0)); fb_.LocalSet(loc_tmpf64_a_);
+            EmitValF64(inst.GetArg(1)); fb_.LocalSet(loc_tmpf64_b_);
             fb_.I32ConstU(0x60000000u);
             fb_.I32ConstU(0x80000000u);
             fb_.I32ConstU(0x20000000u);
@@ -3070,14 +4225,14 @@ private:
             break;
 
         case IROp::FPRoundInt32:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.LocalSet(loc_tmpf32_a_);
+            EmitValF32(inst.GetArg(0)); fb_.LocalSet(loc_tmpf32_a_);
             EmitScalarFloatRound(false, inst.GetArg(1).GetU8(), loc_tmpf32_a_);
             fb_.I32ReinterpretF32();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
         case IROp::FPRoundInt64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.LocalSet(loc_tmpf64_a_);
+            EmitValF64(inst.GetArg(0)); fb_.LocalSet(loc_tmpf64_a_);
             EmitScalarFloatRound(true, inst.GetArg(1).GetU8(), loc_tmpf64_a_);
             fb_.I64ReinterpretF64();
             fb_.LocalSet(GetOrAllocLocal(&inst));
@@ -3093,12 +4248,12 @@ private:
 
         // Float <-> Float conversions
         case IROp::FPSingleToDouble:
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.F64PromoteF32(); fb_.I64ReinterpretF64();
+            EmitValF32(inst.GetArg(0)); fb_.F64PromoteF32(); fb_.I64ReinterpretF64();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
         case IROp::FPDoubleToSingle:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.F32DemoteF64(); fb_.I32ReinterpretF32();
+            EmitValF64(inst.GetArg(0)); fb_.F32DemoteF64(); fb_.I32ReinterpretF32();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
@@ -3119,7 +4274,7 @@ private:
             break;
 
         case IROp::FPDoubleToHalf:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.F32DemoteF64(); fb_.I32ReinterpretF32();
+            EmitValF64(inst.GetArg(0)); fb_.F32DemoteF64(); fb_.I32ReinterpretF32();
             fb_.Call(helpers_.fn_f32_to_f16);
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
@@ -3149,7 +4304,7 @@ private:
             const u8 rmode = inst.GetArg(2).GetU8();
 
             if (is_f64) {
-                EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64();
+                EmitValF64(inst.GetArg(0));
                 if (fbits > 0) {
                     fb_.F64Const(std::ldexp(1.0, static_cast<int>(fbits)));
                     fb_.F64Mul();
@@ -3160,7 +4315,7 @@ private:
                 if (is_f16) {
                     EmitValI32(inst.GetArg(0)); fb_.Call(helpers_.fn_f16_to_f32); fb_.F32ReinterpretI32();
                 } else {
-                    EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32();
+                    EmitValF32(inst.GetArg(0));
                 }
                 if (fbits > 0) {
                     fb_.F32Const(std::ldexp(1.0f, static_cast<int>(fbits)));
@@ -3258,8 +4413,8 @@ private:
             break;
         case IROp::FPRecipStepFused32:
             // 2.0 - a * b
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(0)); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(1)); fb_.Simd(SimdOp::F32x4Splat);
             fb_.F32Const(2.0f); fb_.Simd(SimdOp::F32x4Splat);
             fb_.Simd(SimdOp::F32x4RelaxedNmadd);
             fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
@@ -3267,8 +4422,8 @@ private:
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
         case IROp::FPRecipStepFused64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(0)); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(1)); fb_.Simd(SimdOp::F64x2Splat);
             fb_.F64Const(2.0); fb_.Simd(SimdOp::F64x2Splat);
             fb_.Simd(SimdOp::F64x2RelaxedNmadd);
             fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
@@ -3283,8 +4438,8 @@ private:
             break;
         case IROp::FPRSqrtStepFused32:
             // (3.0 - a * b) * 0.5
-            EmitValI32(inst.GetArg(0)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValI32(inst.GetArg(1)); fb_.F32ReinterpretI32(); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(0)); fb_.Simd(SimdOp::F32x4Splat);
+            EmitValF32(inst.GetArg(1)); fb_.Simd(SimdOp::F32x4Splat);
             fb_.F32Const(3.0f); fb_.Simd(SimdOp::F32x4Splat);
             fb_.Simd(SimdOp::F32x4RelaxedNmadd);
             fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
@@ -3293,8 +4448,8 @@ private:
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
         case IROp::FPRSqrtStepFused64:
-            EmitValI64(inst.GetArg(0)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValI64(inst.GetArg(1)); fb_.F64ReinterpretI64(); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(0)); fb_.Simd(SimdOp::F64x2Splat);
+            EmitValF64(inst.GetArg(1)); fb_.Simd(SimdOp::F64x2Splat);
             fb_.F64Const(3.0); fb_.Simd(SimdOp::F64x2Splat);
             fb_.Simd(SimdOp::F64x2RelaxedNmadd);
             fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
@@ -3313,7 +4468,7 @@ private:
         // NEON SIMD128 Integer & Permute Operations (Native WASM v128!)
         // =====================================================================
         case IROp::ZeroVector:
-            fb_.V128ConstZero();
+            EmitZeroV128();
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
@@ -3542,7 +4697,7 @@ private:
                                  op == IROp::VectorArithmeticShiftRight32 || op == IROp::VectorArithmeticShiftRight64);
             const u8 s = inst.GetArg(1).GetU8();
             if (!is_asr && s >= width) {
-                fb_.V128ConstZero();
+                EmitZeroV128();
             } else {
                 const u8 eff_s = is_asr ? std::min<u8>(s, static_cast<u8>(width - 1)) : s;
                 EmitValV128(inst.GetArg(0));
@@ -3588,7 +4743,7 @@ private:
             const u32 lanes = 128 / width;
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
-            fb_.V128ConstZero(); fb_.LocalSet(loc_tmpv128_c_);
+            EmitZeroV128(); fb_.LocalSet(loc_tmpv128_c_);
 
             for (u32 l = 0; l < lanes; ++l) {
                 // shift amount is signed 8-bit integer in lowest byte of lane l
@@ -3671,17 +4826,17 @@ private:
         case IROp::VectorZeroExtend64: EmitValV128(inst.GetArg(0)); fb_.I64Const(0); fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
 
         case IROp::VectorNarrow16:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero();
+            EmitValV128(inst.GetArg(0)); EmitZeroV128();
             fb_.I8x16Shuffle({0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16});
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
         case IROp::VectorNarrow32:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero();
+            EmitValV128(inst.GetArg(0)); EmitZeroV128();
             fb_.I8x16Shuffle({0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16});
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
         case IROp::VectorNarrow64:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero();
+            EmitValV128(inst.GetArg(0)); EmitZeroV128();
             fb_.I8x16Shuffle({0, 1, 2, 3, 8, 9, 10, 11, 16, 16, 16, 16, 16, 16, 16, 16});
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
@@ -3744,7 +4899,7 @@ private:
             const bool is_sub = (op == IROp::VectorSignedSaturatedSub64);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
                 fb_.LocalGet(loc_tmpv128_b_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_b_);
@@ -3771,7 +4926,7 @@ private:
             const bool is_sub = (op == IROp::VectorUnsignedSaturatedSub64);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
                 fb_.LocalGet(loc_tmpv128_b_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_b_);
@@ -3794,14 +4949,14 @@ private:
         }
 
         case IROp::VectorSignedSaturatedNarrowToSigned16:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I8x16NarrowI16x8S);
+            EmitValV128(inst.GetArg(0)); EmitZeroV128(); fb_.Simd(SimdOp::I8x16NarrowI16x8S);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToSigned32:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I16x8NarrowI32x4S);
+            EmitValV128(inst.GetArg(0)); EmitZeroV128(); fb_.Simd(SimdOp::I16x8NarrowI32x4S);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToSigned64: {
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
                 fb_.I64Const(0x7FFFFFFFLL);
@@ -3820,14 +4975,14 @@ private:
             break;
         }
         case IROp::VectorSignedSaturatedNarrowToUnsigned16:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I8x16NarrowI16x8U);
+            EmitValV128(inst.GetArg(0)); EmitZeroV128(); fb_.Simd(SimdOp::I8x16NarrowI16x8U);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToUnsigned32:
-            EmitValV128(inst.GetArg(0)); fb_.V128ConstZero(); fb_.Simd(SimdOp::I16x8NarrowI32x4U);
+            EmitValV128(inst.GetArg(0)); EmitZeroV128(); fb_.Simd(SimdOp::I16x8NarrowI32x4U);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNarrowToUnsigned64: {
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
                 fb_.I64Const(0);
@@ -3849,7 +5004,7 @@ private:
             EmitValV128(inst.GetArg(0));
             fb_.I32Const(0xFF); fb_.Simd(SimdOp::I16x8Splat);
             fb_.Simd(SimdOp::I16x8MinU);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             fb_.I8x16Shuffle({0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16});
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
@@ -3857,13 +5012,13 @@ private:
             EmitValV128(inst.GetArg(0));
             fb_.I32Const(0xFFFF); fb_.Simd(SimdOp::I32x4Splat);
             fb_.Simd(SimdOp::I32x4MinU);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             fb_.I8x16Shuffle({0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16});
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
         case IROp::VectorUnsignedSaturatedNarrow64: {
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l); fb_.LocalSet(loc_tmp64_a_);
                 fb_.I64ConstU(0xFFFFFFFFULL);
@@ -3934,7 +5089,7 @@ private:
             const i64 max_e = (esize == 64) ? INT64_MAX : ((1LL << (esize - 1)) - 1);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < lanes; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_);
                 if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneS, l); fb_.I64ExtendI32S(); }
@@ -4017,7 +5172,7 @@ private:
             const u64 umax_e = (esize == 64) ? UINT64_MAX : ((1ULL << esize) - 1ULL);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < lanes; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_);
                 if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneU, l); fb_.I64ExtendI32U(); }
@@ -4086,7 +5241,7 @@ private:
             const u64 umax_e = (esize == 64) ? UINT64_MAX : ((1ULL << esize) - 1ULL);
             const u8 shift = inst.GetArg(1).GetU8();
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < lanes; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_);
                 if (esize == 8)       { fb_.SimdLane(SimdOp::I8x16ExtractLaneS, l); fb_.I64ExtendI32S(); }
@@ -4141,10 +5296,10 @@ private:
             fb_.Simd(SimdOp::I32x4Abs); fb_.LocalSet(GetOrAllocLocal(&inst)); break;
 
         case IROp::VectorSignedSaturatedNeg8:
-            fb_.V128ConstZero(); EmitValV128(inst.GetArg(0)); fb_.Simd(SimdOp::I8x16SubSatS);
+            EmitZeroV128(); EmitValV128(inst.GetArg(0)); fb_.Simd(SimdOp::I8x16SubSatS);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNeg16:
-            fb_.V128ConstZero(); EmitValV128(inst.GetArg(0)); fb_.Simd(SimdOp::I16x8SubSatS);
+            EmitZeroV128(); EmitValV128(inst.GetArg(0)); fb_.Simd(SimdOp::I16x8SubSatS);
             fb_.LocalSet(GetOrAllocLocal(&inst)); break;
         case IROp::VectorSignedSaturatedNeg32:
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
@@ -4273,7 +5428,7 @@ private:
                             : (op == IROp::VectorCountLeadingZeros16) ? 16 : 32;
             const u32 lanes = 128 / width;
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero(); fb_.LocalSet(loc_tmpv128_b_);
+            EmitZeroV128(); fb_.LocalSet(loc_tmpv128_b_);
             for (u32 l = 0; l < lanes; ++l) {
                 fb_.LocalGet(loc_tmpv128_b_);
                 fb_.LocalGet(loc_tmpv128_a_);
@@ -4347,7 +5502,7 @@ private:
         case IROp::VectorReduceAdd64: {
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
             if (op == IROp::VectorReduceAdd64) {
-                fb_.V128ConstZero();
+                EmitZeroV128();
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, 0);
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, 1);
                 fb_.I64Add();
@@ -4359,7 +5514,7 @@ private:
                                  : (width == 16) ? SimdOp::I16x8ExtractLaneU : SimdOp::I32x4ExtractLane;
                 const SimdOp rep = (width == 8) ? SimdOp::I8x16ReplaceLane
                                  : (width == 16) ? SimdOp::I16x8ReplaceLane : SimdOp::I32x4ReplaceLane;
-                fb_.V128ConstZero();
+                EmitZeroV128();
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(ext, 0);
                 for (u32 l = 1; l < lanes; ++l) {
                     fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(ext, static_cast<u8>(l));
@@ -4618,7 +5773,7 @@ private:
             const u8 fbits = inst.GetArg(1).GetU8();
             const bool is_s = (op == IROp::FPVectorFromSignedFixed64);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I64x2ExtractLane, l);
                 if (is_s) fb_.F64ConvertI64S(); else fb_.F64ConvertI64U();
@@ -4660,7 +5815,7 @@ private:
             const u8 rmode = inst.GetArg(2).GetU8();
             const bool is_s = (op == IROp::FPVectorToSignedFixed64);
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::F64x2ExtractLane, l);
                 if (fbits > 0) {
@@ -4710,7 +5865,7 @@ private:
                 ? FpHelperOp::F32RecipEstimate
                 : FpHelperOp::F32RSqrtEstimate;
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 4; ++l) {
                 fb_.LocalGet(kParamCtx);
                 fb_.I32ConstU(static_cast<u32>(fp_op));
@@ -4731,7 +5886,7 @@ private:
                 ? FpHelperOp::F64RecipEstimate
                 : FpHelperOp::F64RSqrtEstimate;
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 2; ++l) {
                 fb_.LocalGet(kParamCtx);
                 fb_.I32ConstU(static_cast<u32>(fp_op));
@@ -4783,7 +5938,7 @@ private:
 
         case IROp::FPVectorFromHalf32:
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 4; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I16x8ExtractLaneU, l);
                 fb_.Call(helpers_.fn_f16_to_f32);
@@ -4794,7 +5949,7 @@ private:
 
         case IROp::FPVectorToHalf32:
             EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
-            fb_.V128ConstZero();
+            EmitZeroV128();
             for (u8 l = 0; l < 4; ++l) {
                 fb_.LocalGet(loc_tmpv128_a_); fb_.SimdLane(SimdOp::I32x4ExtractLane, l);
                 fb_.Call(helpers_.fn_f32_to_f16);
@@ -4841,36 +5996,22 @@ private:
         // Check halt_reason == 0 atomically so cross-core stop requests take effect immediately
         fb_.LocalGet(kParamCtx);
         fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
-        PushIf();
-            EmitReturnHotRegs();
-        PopEnd();
+        fb_.BrIf(LabelDepth(kReturnLabel));
 
-        auto it = fn_.pc_to_block.find(expected_ret_pc);
-        if (it != fn_.pc_to_block.end()) {
-            // If ctx->pc == expected_ret_pc, resume directly at the continuation block!
-            fb_.LocalGet(kParamCtx);
-            fb_.I64Load(3, abi::kOffPc, kMemRam);
-            fb_.I64ConstU(expected_ret_pc);
-            fb_.I64Eq();
-            PushIf();
-                JumpToBlock(it->second);
-            PopEnd();
+        // Another address than the expected one: the callee threw, so either this function catches it, or
+        // it unwinds to its caller
+        const u32 unwind = LabelDepth(fn_.catch_begin != 0 ? kUnwindLabel : kReturnLabel);
+        const auto it = fn_.pc_to_block.find(expected_ret_pc);
+        if (it == fn_.pc_to_block.end()) {
+            fb_.Br(unwind);
+            return;
         }
-        if (fn_.catch_begin != 0) {
-            // The callee threw and this function catches it: continue at the landing pad
-            fb_.LocalGet(kParamCtx);
-            fb_.I64Load(3, abi::kOffPc, kMemRam);
-            fb_.I64ConstU(fn_.catch_begin);
-            fb_.I64Sub();
-            fb_.I64ConstU(fn_.catch_end - fn_.catch_begin);
-            fb_.I64LtU();
-            PushIf();
-                EmitPushCallArgs();
-                fb_.ReturnCall(helpers_.fn_landing_pad);
-            PopEnd();
-        }
-        // Otherwise unwind back to caller / host dispatcher
-        EmitReturnHotRegs();
+        fb_.LocalGet(kParamCtx);
+        fb_.I64Load(3, abi::kOffPc, kMemRam);
+        fb_.I64ConstU(expected_ret_pc);
+        fb_.I64Ne();
+        fb_.BrIf(unwind);
+        JumpToBlock(it->second, true);
     }
 
     void EmitBlockTerminal(const LiftedBlock& lb) {
@@ -4879,18 +6020,78 @@ private:
             return;
         }
         if (lb.is_isb_or_fpcr) {
-            auto it = fn_.pc_to_block.find(lb.end_pc);
+            const auto it = fn_.pc_to_block.find(lb.end_pc);
             if (it != fn_.pc_to_block.end()) {
-                JumpToBlock(it->second);
+                JumpToBlock(it->second, true);
             } else {
-                EmitReturnHotRegs();
+                EmitReturn();
             }
             return;
         }
-        EmitTerminal(lb.ir_block->GetTerminal(), lb);
+        EmitTerminal(lb.ir_block->GetTerminal(), lb, true);
     }
 
-    void EmitTerminal(const Dynarmic::IR::Terminal& term, const LiftedBlock& lb) {
+    // The block of this function that a terminal continues at, or kNoNode
+    u32 LinkedBlock(const Dynarmic::IR::Terminal& term) const {
+        std::optional<VAddr> target;
+        if (const auto* link = std::get_if<Dynarmic::IR::Term::LinkBlock>(&term)) {
+            target = Dynarmic::A64::LocationDescriptor{link->next}.PC();
+        } else if (const auto* fast = std::get_if<Dynarmic::IR::Term::LinkBlockFast>(&term)) {
+            target = Dynarmic::A64::LocationDescriptor{fast->next}.PC();
+        }
+        if (!target.has_value()) return kNoNode;
+        const auto it = fn_.pc_to_block.find(*target);
+        return it == fn_.pc_to_block.end() ? kNoNode : it->second;
+    }
+
+    // `emit_cond(inverted)` pushes the condition or its opposite
+    template <typename EmitCondition>
+    void EmitTwoWayBranch(const Dynarmic::IR::Terminal& then_term, const Dynarmic::IR::Terminal& else_term,
+                          const LiftedBlock& lb, EmitCondition emit_cond) {
+        const u32 then_block = LinkedBlock(then_term);
+        const u32 else_block = LinkedBlock(else_term);
+        const bool then_is_plain = then_block != kNoNode && IsPlainJump(then_block);
+        const bool else_is_plain = else_block != kNoNode && IsPlainJump(else_block);
+        const bool then_is_next = then_block != kNoNode && IsNextBlock(then_block);
+        if (then_block != kNoNode && then_block == else_block) {
+            EmitTerminal(else_term, lb, true);
+            return;
+        }
+        if (then_block != kNoNode && else_block != kNoNode && then_is_next && IsNextBlock(else_block)) {
+            // Both go to the dispatcher that follows
+            if (!JumpYields(then_block) && !JumpYields(else_block)) {
+                fb_.I32ConstU(then_block);
+                fb_.I32ConstU(else_block);
+                emit_cond(false);
+                fb_.Select();
+                fb_.LocalSet(loc_blk_idx_);
+                return;
+            }
+            emit_cond(false);
+            PushIf();
+                JumpToBlock(then_block, true);
+            PushElse();
+                JumpToBlock(else_block, true);
+            PopEnd();
+            return;
+        }
+        // One arm is a conditional branch or an `if`, the other one follows
+        const bool invert = then_is_next || (else_is_plain && !then_is_plain && !IsNextBlock(else_block));
+        const auto& branch_term = invert ? else_term : then_term;
+        const auto& next_term = invert ? then_term : else_term;
+        emit_cond(invert);
+        if (invert ? else_is_plain : then_is_plain) {
+            fb_.BrIf(LabelDepth(invert ? else_block : then_block));
+        } else {
+            PushIf();
+                EmitTerminal(branch_term, lb, false);
+            PopEnd();
+        }
+        EmitTerminal(next_term, lb, true);
+    }
+
+    // `last` says that nothing of the block comes after it
+    void EmitTerminal(const Dynarmic::IR::Terminal& term, const LiftedBlock& lb, bool last) {
         std::visit(
             [&](const auto& t) {
                 using T = std::decay_t<decltype(t)>;
@@ -4920,7 +6121,7 @@ private:
                         // Intra-function branch or inter-function multi-value tail call
                         auto blk_it = fn_.pc_to_block.find(target);
                         if (blk_it != fn_.pc_to_block.end()) {
-                            JumpToBlock(blk_it->second);
+                            JumpToBlock(blk_it->second, last);
                         } else {
                             if (target <= lb.pc) {
                                 EmitCooperativeYieldCheck();
@@ -4954,32 +6155,24 @@ private:
                         EmitPopCallResults();
                         EmitContinueAfterCallOrSvc(lb.rsb_return_pc);
                     } else {
-                        // BR reg -> check intra-function blocks first (switch jump tables!),
-                        // then fall back to inter-function multi-value tail call via resolve_pc
-                        if (chunk_ctx_) {
-                            if (chunk_ctx_->has_br_dispatch) {
-                                EmitPushCallArgs();
-                                fb_.ReturnCall(chunk_ctx_->br_dispatch_wasm_idx);
-                            } else {
-                                EmitPushCallArgs();
-                                fb_.LocalGet(kParamCtx);
-                                fb_.I64Load(3, abi::kOffPc, kMemRam);
-                                fb_.Call(HostFn(HostImport::ResolvePc));
-                                fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
-                            }
-                        } else if (use_shared_br_block_) {
-                            fb_.I32ConstU(shared_br_slot_);
-                            fb_.LocalSet(loc_blk_idx_);
-                            fb_.Br(CurDispatchDepth());
+                        // BR reg -> another block (switch jump tables), or an inter-function multi-value
+                        // tail call via resolve_pc
+                        if (chunk_ctx_ && chunk_ctx_->has_br_dispatch) {
+                            EmitPushCallArgs();
+                            fb_.ReturnCall(chunk_ctx_->br_dispatch_wasm_idx);
+                        } else if (chunk_ctx_) {
+                            EmitTailCallToPc();
+                        } else if (is_flat_) {
+                            fb_.Br(LabelDepth(flat_br_node_));
                         } else {
-                            EmitInlineBrDispatch();
+                            EmitStructuredBr(lb);
                         }
                     }
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::PopRSBHint>) {
                     // RET: ctx->pc is already set to X30 (or Rn); return hot regs to caller!
-                    EmitReturnHotRegs();
+                    EmitReturn();
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::ReturnToDispatch>) {
-                    EmitReturnHotRegs();
+                    EmitReturn();
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::Interpret>) {
                     const VAddr next_pc = Dynarmic::A64::LocationDescriptor{t.next}.PC();
                     EmitSpillHotRegs();
@@ -4987,33 +6180,24 @@ private:
                     fb_.I64ConstU(next_pc);
                     fb_.Call(HostFn(HostImport::FallbackBlock));
                     EmitReloadHotRegs();
-                    EmitReturnHotRegs();
+                    EmitReturn();
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::If>>) {
-                    EmitCondCheck(t->if_);
-                    PushIf();
-                        EmitTerminal(t->then_, lb);
-                    PushElse();
-                        EmitTerminal(t->else_, lb);
-                    PopEnd();
+                    EmitTwoWayBranch(t->then_, t->else_, lb, [&](bool inverted) {
+                        EmitCond(end_flags_, inverted ? Invert(t->if_) : t->if_);
+                    });
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckBit>>) {
-                    fb_.LocalGet(loc_check_bit_);
-                    PushIf();
-                        EmitTerminal(t->then_, lb);
-                    PushElse();
-                        EmitTerminal(t->else_, lb);
-                    PopEnd();
+                    EmitTwoWayBranch(t->then_, t->else_, lb, [&](bool inverted) {
+                        EmitValI32(check_bit_);
+                        if (inverted) fb_.I32Eqz();
+                    });
                 } else if constexpr (std::is_same_v<T, Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckHalt>>) {
                     fb_.LocalGet(kParamCtx);
                     fb_.AtomicMem(AtomicOp::I32AtomicLoad, 2, abi::kOffHaltReason, kMemRam);
-                    fb_.I32Eqz();
-                    PushIf();
-                        EmitTerminal(t->else_, lb);
-                    PushElse();
-                        EmitReturnHotRegs();
-                    PopEnd();
+                    fb_.BrIf(LabelDepth(kReturnLabel));
+                    EmitTerminal(t->else_, lb, last);
                 } else {
                     // Invalid terminal
-                    EmitReturnHotRegs();
+                    EmitReturn();
                 }
             },
             term);
@@ -5336,6 +6520,8 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     const u32 ty_i64_i64_r64 = mod.AddType({{ValType::I64, ValType::I64}, {ValType::I64}});
     const u32 ty_i64_i64_r32 = mod.AddType({{ValType::I64, ValType::I64}, {ValType::I32}});
     const u32 ty_i64_i64_i64_v = mod.AddType({{ValType::I64, ValType::I64, ValType::I64}, {}});
+    const u32 ty_mv_r32      = mod.AddType({
+        {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64}, {ValType::I32}});
     const u32 ty_i32_r32     = mod.AddType({{ValType::I32}, {ValType::I32}});
 
     // 2. Import all 18 HostImport functions in EXACT abi::HostImport order (0..17)
@@ -5393,14 +6579,15 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     helpers.fn_pt_st64    = helper_base + 12;
     helpers.fn_pt_st128   = helper_base + 13;
     helpers.fn_landing_pad = helper_base + 14;
+    helpers.fn_yield       = helper_base + 15;
     helpers.shard_begin   = shard_begin;
     helpers.shard_end     = shard_end;
 
     // 4. Emit every guest multi-value function in [shard_begin, shard_end)
     // Oversized functions (> kSplitBlockThreshold blocks, > kSplitIrThreshold IR insts, or > 4 MiB WASM)
-    // are split into tail-called chunk functions placed immediately after the 15 internal helpers so
+    // are split into tail-called chunk functions placed immediately after the 16 internal helpers so
     // every single WASM function stays well under V8's 7,654,321-byte limit without shifting indices.
-    constexpr u32 kNumInternalHelpers = 15;
+    constexpr u32 kNumInternalHelpers = 16;
     constexpr u32 kSplitBlockThreshold = 1024;
     constexpr u32 kSplitIrThreshold = 12000;
     constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
@@ -5467,7 +6654,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
         }
     }
 
-    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 14)
+    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 15)
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiU64Helper());
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiS64Helper(helpers.fn_mulhi_u64));
     mod.AddFunction(ty_i32_r32,     BuildF16ToF32Helper());
@@ -5483,6 +6670,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.AddFunction(ty_i64_i64_i64_v,  BuildPtWriteHelper(8));
     mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16));
     mod.AddFunction(ty_mv_guest, BuildLandingPadHelper(ty_mv_guest));
+    mod.AddFunction(ty_mv_r32,   BuildYieldHelper());
 
     // 5b. Emit internal split-chunk and BR-dispatch helper functions at exact pre-assigned indices
     for (auto& ef : extra_funcs) {

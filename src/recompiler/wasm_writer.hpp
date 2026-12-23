@@ -63,6 +63,8 @@ public:
     std::vector<u8> Take() { return std::move(buf_); }
 
     void EmitByte(u8 b) { buf_.push_back(b); }
+    void SetByte(size_t pos, u8 b) { buf_[pos] = b; }
+    void PopByte() { buf_.pop_back(); }
     void EmitBytes(std::span<const u8> bytes) { buf_.insert(buf_.end(), bytes.begin(), bytes.end()); }
     void EmitBytes(const u8* ptr, size_t n) { buf_.insert(buf_.end(), ptr, ptr + n); }
 
@@ -435,8 +437,23 @@ public:
     }
 
     // Locals & Globals
-    void LocalGet(u32 idx) { code_.EmitByte(0x20); code_.EmitU32Leb(idx); }
-    void LocalSet(u32 idx) { code_.EmitByte(0x21); code_.EmitU32Leb(idx); }
+    // LocalSet(kOnStack) leaves the value on the stack for the instruction that comes next
+    static constexpr u32 kOnStack = ~0u;
+    void LocalGet(u32 idx) {
+        if (idx == last_set_local_ && code_.Size() == last_set_end_) {
+            code_.SetByte(last_set_begin_, 0x22);  // set, get -> tee
+            last_set_local_ = kOnStack;
+            return;
+        }
+        code_.EmitByte(0x20); code_.EmitU32Leb(idx);
+    }
+    void LocalSet(u32 idx) {
+        if (idx == kOnStack) return;
+        last_set_begin_ = code_.Size();
+        last_set_local_ = idx;
+        code_.EmitByte(0x21); code_.EmitU32Leb(idx);
+        last_set_end_ = code_.Size();
+    }
     void LocalTee(u32 idx) { code_.EmitByte(0x22); code_.EmitU32Leb(idx); }
     void GlobalGet(u32 idx) { code_.EmitByte(0x23); code_.EmitU32Leb(idx); }
     void GlobalSet(u32 idx) { code_.EmitByte(0x24); code_.EmitU32Leb(idx); }
@@ -622,10 +639,11 @@ public:
     void F64ConvertI64S()    { code_.EmitByte(0xB9); }
     void F64ConvertI64U()    { code_.EmitByte(0xBA); }
     void F64PromoteF32()     { code_.EmitByte(0xBB); }
-    void I32ReinterpretF32() { code_.EmitByte(0xBC); }
-    void I64ReinterpretF64() { code_.EmitByte(0xBD); }
-    void F32ReinterpretI32() { code_.EmitByte(0xBE); }
-    void F64ReinterpretI64() { code_.EmitByte(0xBF); }
+    // A reinterpretation right after its inverse cancels both
+    void I32ReinterpretF32() { EmitReinterpret(0xBC, 0xBE); }
+    void I64ReinterpretF64() { EmitReinterpret(0xBD, 0xBF); }
+    void F32ReinterpretI32() { EmitReinterpret(0xBE, 0xBC); }
+    void F64ReinterpretI64() { EmitReinterpret(0xBF, 0xBD); }
 
     // Sign-extension ops
     void I32Extend8S()  { code_.EmitByte(0xC0); }
@@ -692,9 +710,25 @@ public:
     }
 
 private:
+    void EmitReinterpret(u8 opcode, u8 inverse) {
+        if (last_reinterpret_ == inverse && code_.Size() == last_reinterpret_end_) {
+            code_.PopByte();
+            last_reinterpret_ = 0;
+            return;
+        }
+        code_.EmitByte(opcode);
+        last_reinterpret_ = opcode;
+        last_reinterpret_end_ = code_.Size();
+    }
+
+    u8 last_reinterpret_ = 0;
+    size_t last_reinterpret_end_ = 0;
     u32 next_local_ = 0;
     std::vector<ValType> locals_;
     ByteBuf code_;
+    size_t last_set_begin_ = 0;
+    size_t last_set_end_ = 0;      // 0 before the first LocalSet
+    u32 last_set_local_ = kOnStack;
 };
 
 // Complete WebAssembly binary module builder
