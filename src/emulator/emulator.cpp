@@ -744,32 +744,6 @@ bool WasmNxEmulator::LoadFirmwareAppletStorage(u64 program_id,
     return true;
 }
 
-std::vector<firmware::FirmwareAppletInfo> WasmNxEmulator::ListFirmwareApplets() const {
-    if (!firmware_) return {};
-    return firmware_->Applets();
-}
-
-bool WasmNxEmulator::ExtractFirmwareAppletNsos(
-    u64 program_id,
-    std::vector<std::pair<std::string, std::vector<u8>>>& out_nsos) {
-    out_nsos.clear();
-    if (!firmware_) {
-        last_error_ = "Firmware ZIP is not loaded";
-        return false;
-    }
-    firmware::FirmwareAppletPackage applet;
-    if (!firmware_->LoadApplet(program_id, keys_, applet)) {
-        last_error_ = "Failed to extract firmware applet: " + firmware_->LastError();
-        return false;
-    }
-    u64 ignored_heap_sz = 0;
-    for (size_t i = 0; i < applet.nsos.size() && i < applet.raw_nsos.size(); ++i) {
-        PatchFirmwareAppletMainNso(program_id, applet.nsos[i], applet.raw_nsos[i].second, ignored_heap_sz);
-    }
-    out_nsos = std::move(applet.raw_nsos);
-    return !out_nsos.empty();
-}
-
 bool WasmNxEmulator::RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
                                    std::string_view display_version, std::span<const u8> icon_jpeg) {
     return RegisterVgcTitle(title_id, 0x70000u, true, name, author, display_version, {}, icon_jpeg);

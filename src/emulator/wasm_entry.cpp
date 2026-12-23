@@ -43,8 +43,6 @@ std::vector<wasmnx::u8> g_last_caller_interactive_in_data;
 wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
 std::vector<wasmnx::u8> g_wound_state;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
-std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
-std::string g_firmware_applets_json;
 std::string g_firmware_manifest_json;
 std::string g_fatal_error_json;
 std::string g_firmware_display_title;
@@ -180,8 +178,6 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     g_last_caller_interactive_in_data = {};
     g_pending_applet_req = {};
     g_pending_completion_out_data = {};
-    g_extracted_applet_nsos = {};
-    g_firmware_applets_json = {};
     g_firmware_manifest_json = {};
     g_fatal_error_json = {};
     g_firmware_display_title = {};
@@ -904,58 +900,6 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pop_caller_interactive_in_data_size() {
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_pop_caller_interactive_in_data_ptr() {
     return g_last_caller_interactive_in_data.data();
-}
-
-EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_applets_json() {
-    g_firmware_applets_json = "[";
-    if (g_emu) {
-        auto applets = g_emu->ListFirmwareApplets();
-        for (size_t i = 0; i < applets.size(); ++i) {
-            if (i > 0) g_firmware_applets_json.push_back(',');
-            char pid_hex[24];
-            std::snprintf(pid_hex, sizeof(pid_hex), "%016llx",
-                          static_cast<unsigned long long>(applets[i].program_id));
-            g_firmware_applets_json += "{\"program_id\":\"";
-            g_firmware_applets_json += pid_hex;
-            g_firmware_applets_json += "\",\"name\":\"";
-            g_firmware_applets_json += EscapeJsonString(applets[i].name);
-            g_firmware_applets_json += "\"}";
-        }
-    }
-    g_firmware_applets_json.push_back(']');
-    return g_firmware_applets_json.c_str();
-}
-
-EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_extract_applet_nsos(uint64_t program_id) {
-    g_last_exception.clear();
-    g_extracted_applet_nsos.clear();
-    if (!g_emu || program_id == 0) return 0;
-    try {
-        if (!g_emu->ExtractFirmwareAppletNsos(program_id, g_extracted_applet_nsos)) {
-            return 0;
-        }
-        return static_cast<uint32_t>(g_extracted_applet_nsos.size());
-    } catch (const std::exception& e) {
-        RecordException("wasmnx_emu_extract_applet_nsos", e);
-        return 0;
-    } catch (...) {
-        RecordUnknownException("wasmnx_emu_extract_applet_nsos");
-        return 0;
-    }
-}
-
-EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_extracted_applet_nso_name(uint32_t idx) {
-    return idx < g_extracted_applet_nsos.size() ? g_extracted_applet_nsos[idx].first.c_str() : "";
-}
-
-EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_extracted_applet_nso_ptr(uint32_t idx) {
-    return idx < g_extracted_applet_nsos.size() ? g_extracted_applet_nsos[idx].second.data() : nullptr;
-}
-
-EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_extracted_applet_nso_size(uint32_t idx) {
-    return idx < g_extracted_applet_nsos.size()
-               ? static_cast<uint32_t>(g_extracted_applet_nsos[idx].second.size())
-               : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_lle_library_applets_available(int available) {

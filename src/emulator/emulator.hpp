@@ -111,12 +111,6 @@ public:
                                    std::shared_ptr<runtime::fs::IStorage> zip_storage,
                                    std::string_view prod_keys_text);
 
-    // List indexed firmware applets and extract raw NSO binaries from the already-loaded firmware
-    // without reloading or replacing the active guest process (used for background AOT pre-translation).
-    std::vector<firmware::FirmwareAppletInfo> ListFirmwareApplets() const;
-    bool ExtractFirmwareAppletNsos(u64 program_id,
-                                   std::vector<std::pair<std::string, std::vector<u8>>>& out_nsos);
-
     // Register installed titles in ns:am2 for Home Menu (qlaunch) display.
     bool RegisterTitle(u64 title_id, std::string_view name, std::string_view author,
                        std::string_view display_version, std::span<const u8> icon_jpeg = {});

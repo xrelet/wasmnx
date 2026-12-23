@@ -118,26 +118,6 @@ export class AotCache {
     return this.#backend;
   }
 
-  async has(moduleId: string, recompilerVersion: string): Promise<boolean> {
-    await this.init();
-    const cacheKey = makeAotCacheKey(moduleId, recompilerVersion);
-
-    if (this.#backend === 'opfs' && this.#opfsDir) {
-      // The metadata is written last, so it only exists for complete entries.
-      return this.#opfsDir.getFileHandle(`${cacheKey}.json`).then(() => true, () => false);
-    }
-
-    if (this.#backend === 'indexeddb' && this.#db) {
-      return new Promise((resolve, reject) => {
-        const req = this.#db!.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).count(cacheKey);
-        req.onsuccess = () => resolve(req.result > 0);
-        req.onerror = () => reject(req.error);
-      });
-    }
-
-    return this.#memoryStore.has(cacheKey);
-  }
-
   async get(buildIdHex: string, recompilerVersion: string): Promise<AotCacheLookup | null> {
     await this.init();
     const cacheKey = makeAotCacheKey(buildIdHex, recompilerVersion);

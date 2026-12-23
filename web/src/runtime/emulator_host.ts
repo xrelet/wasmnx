@@ -11,8 +11,6 @@ import type { RoomFriend } from '../net/LdnRoomPanel';
 import { featureFlags } from './feature_flags';
 import {
   AotCache,
-  aotModuleId,
-  getCodegenTarget,
   type AotCacheEntryMeta,
   type AotStorageBackend,
 } from './aot_cache';
@@ -25,7 +23,7 @@ import {
   type VaultSummary,
 } from './key_vault';
 import { FrameClock, PresentPacer } from './frame_clock';
-import { CODE_REGION_BASE, CPU_CTX_OFFSETS, nextModuleBase, parseNsoHeader } from './memory_layout';
+import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
 import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
 import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
 import {
@@ -226,18 +224,6 @@ const HORIZON_APPLET_ID_MAP: Readonly<Record<number, { programId: bigint; label:
   0x37: { programId: 0x0100000000001010n, label: 'Login & Share' },
   0x66: { programId: 0x0100000000001048n, label: 'GameShare' },
 };
-
-const SKIP_PREWARM_APPLET_IDS = new Set<string>([
-  '0100000000001000',
-  '010000000000100a',
-  '010000000000100b',
-  '010000000000100f',
-  '0100000000001010',
-  '0100000000001011',
-  '0100000000001042',
-  '0100000000001043',
-  '0100000000001048',
-]);
 
 export interface LibrarySnapshot {
   mountedFolderName: string | null;
@@ -563,11 +549,6 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_settings_json?(jsonPtr: bigint): number;
   _wasmnx_emu_settings_dirty?(): number;
   _wasmnx_emu_get_settings_json?(): bigint;
-  _wasmnx_emu_firmware_applets_json?(): bigint;
-  _wasmnx_emu_extract_applet_nsos?(programId: bigint): number;
-  _wasmnx_emu_extracted_applet_nso_name?(idx: number): bigint;
-  _wasmnx_emu_extracted_applet_nso_ptr?(idx: number): bigint;
-  _wasmnx_emu_extracted_applet_nso_size?(idx: number): number;
   _wasmnx_emu_push_applet_in_data?(ptr: bigint, len: number): void;
   _wasmnx_emu_clear_applet_in_data?(): void;
   _wasmnx_emu_pop_applet_out_data_size?(): number;
@@ -1068,8 +1049,6 @@ export class EmulatorHost {
 
   #workerPool: Worker[] = [];
   #activeWorkerAbortFns = new Set<() => void>();
-  #prewarmWorker: Worker | null = null;
-  #prewarmGen = 0;
 
   #slots = new Map<ProcessSlotId, GuestProcessSlot>();
   #roomFriends: readonly RoomFriend[] = [];
@@ -6118,140 +6097,6 @@ export class EmulatorHost {
     }
   }
 
-  #stopBackgroundPrewarm(): void {
-    this.#prewarmGen += 1;
-    if (this.#prewarmWorker) {
-      this.#prewarmWorker.terminate();
-      this.#prewarmWorker = null;
-    }
-  }
-
-  async #startBackgroundAppletPrewarm(sourceSlot: GuestProcessSlot): Promise<void> {
-    const emu = sourceSlot.emu;
-    if (
-      typeof emu._wasmnx_emu_firmware_applets_json !== 'function' ||
-      typeof emu._wasmnx_emu_extract_applet_nsos !== 'function' ||
-      typeof emu._wasmnx_emu_extracted_applet_nso_name !== 'function' ||
-      typeof emu._wasmnx_emu_extracted_applet_nso_ptr !== 'function' ||
-      typeof emu._wasmnx_emu_extracted_applet_nso_size !== 'function'
-    ) {
-      return;
-    }
-
-    const gen = ++this.#prewarmGen;
-    const rawJsonPtr = Number(emu._wasmnx_emu_firmware_applets_json());
-    if (rawJsonPtr === 0) return;
-
-    let appletList: Array<{ program_id: string; name: string }> = [];
-    try {
-      appletList = JSON.parse(emu.UTF8ToString(rawJsonPtr)) as Array<{
-        program_id: string;
-        name: string;
-      }>;
-    } catch {
-      return;
-    }
-
-    // Prioritize interactive library/overlay applets first
-    const priorityOrder = [
-      '010000000000100c',
-      '0100000000001013',
-      '0100000000001008',
-      '0100000000001009',
-      '0100000000001007',
-      '0100000000001003',
-      '010000000000100d',
-      '0100000000001005',
-    ];
-    appletList.sort((a, b) => {
-      const pa = priorityOrder.indexOf(a.program_id.toLowerCase());
-      const pb = priorityOrder.indexOf(b.program_id.toLowerCase());
-      if (pa >= 0 && pb >= 0) return pa - pb;
-      if (pa >= 0) return -1;
-      if (pb >= 0) return 1;
-      return a.program_id.localeCompare(b.program_id);
-    });
-
-    interface PrewarmItem {
-      label: string;
-      baseVaHex: string;
-      rawCopy: ArrayBuffer;
-    }
-    const queue: PrewarmItem[] = [];
-    const { cacheVersion } = await getCodegenTarget();
-    let alreadyCached = 0;
-
-    for (const app of appletList) {
-      if (gen !== this.#prewarmGen || this.#slots.get(sourceSlot.id) !== sourceSlot || sourceSlot.stopRequested) {
-        return;
-      }
-      const pidLower = app.program_id.toLowerCase();
-      if (SKIP_PREWARM_APPLET_IDS.has(pidLower)) continue;
-      const pidBig = BigInt(`0x${pidLower}`);
-      const count = emu._wasmnx_emu_extract_applet_nsos(pidBig);
-      let nextBase = CODE_REGION_BASE;
-      for (let i = 0; i < count; i += 1) {
-        const ptr = Number(emu._wasmnx_emu_extracted_applet_nso_ptr(i));
-        const sz = emu._wasmnx_emu_extracted_applet_nso_size(i);
-        const modName = emu.UTF8ToString(Number(emu._wasmnx_emu_extracted_applet_nso_name(i))) || 'main';
-        if (ptr === 0 || sz < 0x100) continue;
-        const headerSlice = new Uint8Array(emu.wasmMemory.buffer, ptr, 0x100);
-        const header = parseNsoHeader(headerSlice);
-        if (!header) continue;
-        const baseVaHex = `0x${nextBase.toString(16)}`;
-        nextBase = nextModuleBase(nextBase, header);
-        if (await this.#aotCache.has(aotModuleId(header.buildIdHex, baseVaHex), cacheVersion)) {
-          alreadyCached += 1;
-          continue;
-        }
-        const rawCopy = new ArrayBuffer(sz);
-        new Uint8Array(rawCopy).set(new Uint8Array(emu.wasmMemory.buffer, ptr, sz));
-        queue.push({ label: `${app.name || pidLower}:${modName}`, baseVaHex, rawCopy });
-      }
-    }
-
-    if (queue.length === 0) {
-      if (alreadyCached > 0) {
-        this.#appendLog('AOT', 'info', `All ${alreadyCached} firmware applet module(s) already cached.`);
-      }
-      return;
-    }
-
-    this.#appendLog(
-      'AOT',
-      'info',
-      `Background pre-translating ${queue.length} firmware applet module(s) (${alreadyCached} already cached).`,
-    );
-
-    const worker = createRecompilerWorker();
-    this.#prewarmWorker = worker;
-    let compiled = 0;
-    try {
-      for (const item of queue) {
-        if (gen !== this.#prewarmGen) return;
-        const res = await this.#runTaskOnWorker(worker, item.label, item.rawCopy, item.baseVaHex, () => {});
-        if (res.cancelled || gen !== this.#prewarmGen) return;
-        if (res.response?.ok) {
-          compiled += 1;
-        }
-      }
-      if (gen === this.#prewarmGen) {
-        this.#aotCachedEntries = await this.#aotCache.listEntries();
-        this.#appendLog(
-          'AOT',
-          'info',
-          `Pre-translated ${compiled}/${queue.length} companion firmware applet(s) to persistent cache.`,
-        );
-        this.#emitTelemetry();
-      }
-    } finally {
-      if (this.#prewarmWorker === worker) {
-        this.#prewarmWorker = null;
-      }
-      worker.terminate();
-    }
-  }
-
   async #bootOverlayResident(openAfterBoot = false): Promise<void> {
     if (this.#settingsStore.getSnapshot().resolved.lowEndMode) return;
     if (
@@ -7684,15 +7529,9 @@ export class EmulatorHost {
         }, fallbackMs);
       }
 
-      // After Home Menu or a Game boots with firmware present, bring up resident overlayDisp
-      // and (for Home Menu) pre-translate companion firmware applets in the background!
-      if (!lowEndActive && slotId === 'qlaunch') {
-        void this.#bootOverlayResident(false).then(() => {
-          if (this.#slots.get('qlaunch') === slot && !slot.stopRequested) {
-            void this.#startBackgroundAppletPrewarm(slot);
-          }
-        });
-      } else if (!lowEndActive && slotId === 'game' && hasFirmwareForLle && !this.#slots.has('overlay')) {
+      // Home Menu and games with firmware present also bring up the resident overlayDisp.
+      const needsOverlay = slotId === 'qlaunch' || (slotId === 'game' && hasFirmwareForLle && !this.#slots.has('overlay'));
+      if (!lowEndActive && needsOverlay) {
         void this.#bootOverlayResident(false);
       }
     } catch (err) {
@@ -8837,7 +8676,6 @@ export class EmulatorHost {
   }
 
   stopGuestThreads(): void {
-    this.#stopBackgroundPrewarm();
     this.#clearPendingTimers();
     this.#closeMacrotaskChannel();
     this.#pendingAppletSwitch = false;
