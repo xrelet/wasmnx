@@ -22,12 +22,15 @@ inline constexpr u64 kPageTableBytes = kPageTableEntries * sizeof(u64);  // 64 M
 // Region ranges reported to guest via svcGetInfo
 inline constexpr VAddr kCodeRegionBase = 0x0000'0000'0800'0000ULL;   // 128 MiB .. 4 GiB
 inline constexpr u64   kCodeRegionSize = 0x0000'0000'F800'0000ULL;
-inline constexpr VAddr kAliasRegionBase = 0x0000'0002'0000'0000ULL;  // 8 GiB .. 16 GiB
-inline constexpr u64   kAliasRegionSize = 0x0000'0002'0000'0000ULL;
-inline constexpr VAddr kHeapRegionBase = 0x0000'0004'0000'0000ULL;   // 16 GiB .. 24 GiB
-inline constexpr u64   kHeapRegionSize = 0x0000'0002'0000'0000ULL;
-inline constexpr VAddr kStackRegionBase = 0x0000'0006'0000'0000ULL;  // 24 GiB .. 28 GiB
-inline constexpr u64   kStackRegionSize = 0x0000'0001'0000'0000ULL;
+// Games with virtual address memory reserve 12 GiB of the alias region up front.
+inline constexpr VAddr kAliasRegionBase = 0x0000'0001'0000'0000ULL;  // 4 GiB .. 20 GiB
+inline constexpr u64   kAliasRegionSize = 0x0000'0004'0000'0000ULL;
+inline constexpr VAddr kHeapRegionBase = 0x0000'0005'0000'0000ULL;   // 20 GiB .. 26 GiB
+inline constexpr u64   kHeapRegionSize = 0x0000'0001'8000'0000ULL;
+// The heap never grows past 4 GiB, so the end of its region is free for addresses the runtime hands out.
+inline constexpr VAddr kHeapSpareBase = kHeapRegionBase + 0x0000'0001'0000'0000ULL;
+inline constexpr VAddr kStackRegionBase = 0x0000'0006'8000'0000ULL;  // 26 GiB .. 28 GiB
+inline constexpr u64   kStackRegionSize = 0x0000'0000'8000'0000ULL;
 inline constexpr VAddr kTlsRegionBase = 0x0000'0007'0000'0000ULL;    // 28 GiB .. 30 GiB
 inline constexpr u64   kTlsRegionSize = 0x0000'0000'8000'0000ULL;
 inline constexpr VAddr kInterposeRegionBase = 0x0000'0007'FF00'0000ULL;  // Synthetic hook PCs

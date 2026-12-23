@@ -147,7 +147,7 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
     // On retail Switch hardware, qlaunch enables System Buffer Sharing and maps its 7.50 MiB
     // display swapchain via private NVX nvmap extensions outside its fixed ~47.58 MiB static
     // .bss RootHeap. Under standard ManagedDisplayLayer + NVN Window, relocate qlaunch's
-    // RootHeap slice to kHeapRegionBase + 4 GiB with +16 MiB headroom.
+    // RootHeap slice to kHeapSpareBase with +16 MiB headroom.
     if (program_id == 0x0100000000001000ULL) {
         for (size_t off = 0; off + 20 <= nso.text.size(); off += 4) {
             u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
@@ -166,7 +166,7 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
                 const u64 orig_sz = (static_cast<u64>(hi) << 16) | lo;
                 if (orig_sz >= 0x2000000ULL && orig_sz <= 0x3600000ULL) {
                     constexpr u32 kExtraHi = 0x100u;  // +16 MiB
-                    constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapRegionBase + 0x100000000ULL;
+                    constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapSpareBase;
                     static_assert((kQlaunchRelocHeapBase & 0xFFFFFFFFULL) == 0 &&
                                   (kQlaunchRelocHeapBase >> 32) <= 0xFFFFULL);
                     const u32 new_w0 = 0xD2C00009u |
@@ -729,7 +729,7 @@ bool WasmNxEmulator::LoadFirmwareAppletStorage(u64 program_id,
     }
 
     if (qlaunch_expanded_heap_sz > 0) {
-        constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapRegionBase + 0x100000000ULL;
+        constexpr VAddr kQlaunchRelocHeapBase = abi::kHeapSpareBase;
         const u64 map_sz = (qlaunch_expanded_heap_sz + abi::kPageMask) & ~abi::kPageMask;
         memory_.MapPages(kQlaunchRelocHeapBase, map_sz,
                          runtime::MemoryState::Normal,

@@ -529,9 +529,14 @@ Result GuestMemory::MapPhysicalMemory(VAddr va, u64 size) {
         gaps.push_back({begin, cur});
     }
 
+    u64 added = 0;
+    for (const Gap& gap : gaps) added += gap.end - gap.begin;
+    if (UsedProcessMemoryBytes() + added > ProcessMemoryLimit()) return svc_result::kOutOfMemory;
+
     for (std::size_t i = 0; i < gaps.size(); ++i) {
-        const Result r = MapPages(gaps[i].begin, gaps[i].end - gaps[i].begin, MemoryState::Normal,
-                                  MemoryPermission::ReadWrite);
+        // Games map gigabytes at once and touch a part of it, so pages get their memory on first use.
+        const Result r = MapDemandZeroPagesLocked(gaps[i].begin, gaps[i].end - gaps[i].begin, MemoryState::Normal,
+                                                  MemoryPermission::ReadWrite);
         if (r.IsFailure()) {
             for (std::size_t k = 0; k < i; ++k) UnmapPages(gaps[k].begin, gaps[k].end - gaps[k].begin);
             return r;
@@ -666,7 +671,7 @@ Result GuestMemory::SetAttribute(VAddr va, u64 size, u32 mask, u32 attr) {
 
 Result GuestMemory::SetHeapSize(u64 size, VAddr& out_heap_base) {
     std::lock_guard lock(mutex_);
-    if ((size % kHeapAlignment) != 0 || size > abi::kHeapRegionSize) {
+    if ((size % kHeapAlignment) != 0 || size > abi::kHeapSpareBase - abi::kHeapRegionBase) {
         return svc_result::kInvalidSize;
     }
 

@@ -140,6 +140,14 @@ void TestGuestMemoryAndAliasing() {
     CHECK(mem.Write<u64>(phys, 1) && mem.Write<u64>(phys + 0x5000, 1));
     CHECK(map_physical(phys, 0x6000) == 0);
     CHECK(map_physical(heap_base, 0x1000) == svc_result::kInvalidMemoryRegion.raw);
+    // Games reserve 12 GiB of addresses, then map most of the console's memory without touching it all
+    VAddr reserved = 0;
+    CHECK(mem.FindFreeRange(abi::kAliasRegionBase, abi::kAliasRegionSize, 0x3'0000'0000ULL, 0x200000, reserved)
+              .IsSuccess());
+    CHECK(map_physical(reserved, 0xC0000000ULL) == 0);
+    CHECK(mem.Write<u64>(reserved + 0xBFFFF000ULL, 7) && mem.ReadOr<u64>(reserved + 0xBFFFF000ULL) == 7);
+    CHECK(map_physical(reserved + 0xC0000000ULL, 0x40000000ULL) == svc_result::kOutOfMemory.raw);
+    CHECK(mem.UnmapPages(reserved, 0xC0000000ULL).IsSuccess());
     // Thread stacks can be mapped from it like from the heap
     const VAddr stack = abi::kStackRegionBase + 0x100000;
     CHECK(mem.MapMemory(stack, phys + 0x2000, 0x1000).IsSuccess());

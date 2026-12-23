@@ -1789,8 +1789,8 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
         case 5:  // HeapRegionSize
             out = abi::kHeapRegionSize;
             break;
-        case 6:  // TotalMemorySize (retail Switch application memory pool = 3.25 GiB)
-            out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
+        case 6:  // TotalMemorySize
+            out = memory_.ProcessMemoryLimit();
             break;
         case 7:  // UsedMemorySize
             out = memory_.UsedProcessMemoryBytes();
@@ -1844,7 +1844,7 @@ void HorizonKernel::SvcGetInfo(abi::CpuContext* ctx) {
             break;
         }
         case 21:  // TotalNonSystemMemorySize
-            out = std::max<u64>(memory_.TotalPhysicalBytes(), 0xCD500000ULL);
+            out = memory_.ProcessMemoryLimit();
             break;
         case 22:  // UsedNonSystemMemorySize
             out = memory_.UsedProcessMemoryBytes();

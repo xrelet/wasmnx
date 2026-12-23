@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/abi.hpp"
 #include "common/gpu_cmd.hpp"
 #include "common/types.hpp"
 #include "gpu/nvn/gpu_cmd_writer.hpp"
@@ -913,7 +914,7 @@ private:
     u32 next_window_id_ = 1;
     u32 next_sync_id_ = 1;
     u64 next_cmd_handle_ = 0x10000001ULL;
-    VAddr next_virtual_va_ = 0x0000'0005'0000'0000ULL;
+    VAddr next_virtual_va_ = abi::kHeapSpareBase;
 
     std::unordered_map<u32, NvnPoolInfo> pools_;
     std::unordered_map<u32, NvnTextureInfo> textures_;

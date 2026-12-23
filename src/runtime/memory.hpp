@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -156,6 +157,8 @@ public:
     u64 TotalPhysicalBytes() const;
     u64 UsedPhysicalBytes() const;
     u64 UsedProcessMemoryBytes() const;
+    // What a retail Switch gives an application (3.25 GiB), or more if the guest has it.
+    u64 ProcessMemoryLimit() const { return std::max<u64>(TotalPhysicalBytes(), 0xCD500000ULL); }
 
     // Virtual mapping operations
     Result MapPages(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
