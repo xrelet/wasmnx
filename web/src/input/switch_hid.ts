@@ -49,6 +49,7 @@ import {
   REPORT_FULL,
   REPORT_REPLY,
   REPORT_RUMBLE,
+  REPORT_SIMPLE,
   REPORT_USB_COMMAND,
   REPORT_USB_REPLY,
   type ControllerKind,
@@ -101,6 +102,18 @@ const FILTERS = PRODUCTS.map((productId) => ({ vendorId: NINTENDO_VENDOR_ID, pro
 
 const REPLY_TIMEOUT_MS = 400;
 const ATTEMPTS = 3;
+const RETRY_MS = 2000;
+
+/** Bluetooth controllers disconnect at random when they are sent more than this. */
+const BLUETOOTH_INTERVAL_MS = 60;
+const USB_INTERVAL_MS = 20;
+
+/** Full reports arrive every 15 ms, so a controller without any for a few checks has stopped. */
+const CHECK_MS = 500;
+const SILENT_CHECKS = 3;
+const SIMPLE_REPORTS = 5;
+/** A vibration that takes longer than this to send is lost. */
+const RUMBLE_TIMEOUT_MS = 1000;
 
 export type ControllerStatus = 'connecting' | 'ready' | 'failed';
 
@@ -138,38 +151,80 @@ class SwitchController {
   #sample = new Float64Array(6);
   #reportSeconds = REPORT_SECONDS;
   #lastReport = 0;
+  #rumbleSentAt = 0;
   #sendingRumble = false;
+  #silentChecks = 0;
+  #simpleReports = 0;
+  #keepTrying: boolean;
   #base = 0;
   #counter = 0;
   #pending: PendingReply | null = null;
   #closed = false;
 
-  constructor(device: HidDevice, owner: SwitchHidManager) {
+  /** With keepTrying a controller that does not answer is asked again until it is closed. */
+  constructor(device: HidDevice, owner: SwitchHidManager, keepTrying: boolean) {
     this.device = device;
     this.#owner = owner;
+    this.#keepTrying = keepTrying;
     this.kind = kindFromProduct(device.productId);
   }
 
+  get wired(): boolean {
+    return this.device.collections.some((collection) =>
+      collection.outputReports?.some((report) => report.reportId === REPORT_USB_COMMAND),
+    );
+  }
+
   async start(): Promise<void> {
+    while (!(await this.#connect())) {
+      if (this.#closed) return;
+      await this.device.close().catch(() => {});
+      if (!this.#keepTrying) {
+        this.status = 'failed';
+        this.player = -1;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+      if (this.#closed) return;
+    }
+    this.#owner.notify();
+  }
+
+  async #connect(): Promise<boolean> {
     try {
       if (!this.device.opened) await this.device.open();
       if (this.#closed) {
         await this.device.close();
-        return;
+        return false;
       }
       this.device.addEventListener('inputreport', this.#onReport as EventListener);
       await this.#setUp();
-      if (this.#closed) return;
+      if (this.#closed) return false;
       this.#base = PadState.laneOffset(this.player, PadLane.Pad);
+      this.#silentChecks = 0;
+      this.#simpleReports = 0;
+      this.#sendingRumble = false;
       this.status = 'ready';
+      return true;
     } catch {
-      if (this.#closed) return;
-      this.status = 'failed';
-      this.player = -1;
       this.device.removeEventListener('inputreport', this.#onReport as EventListener);
-      void this.device.close().catch(() => {});
+      return false;
     }
+  }
+
+  /** Called regularly. Sets the controller up again when its reports stopped. */
+  check(): void {
+    if (this.status !== 'ready') return;
+    this.#silentChecks += 1;
+    if (this.#silentChecks > SILENT_CHECKS) this.#recover();
+  }
+
+  #recover(): void {
+    this.status = 'connecting';
+    this.#keepTrying = true;
+    this.#owner.release(this);
     this.#owner.notify();
+    void this.start();
   }
 
   close(): void {
@@ -181,10 +236,7 @@ class SwitchController {
   }
 
   async #setUp(): Promise<void> {
-    const wired = this.device.collections.some((collection) =>
-      collection.outputReports?.some((report) => report.reportId === REPORT_USB_COMMAND),
-    );
-    if (wired) {
+    if (this.wired) {
       // Handshake, faster link, handshake again, then stay in HID mode without the USB timeout.
       for (const command of [0x02, 0x03, 0x02]) await this.#usbCommand(command);
       await this.device.sendReport(REPORT_USB_COMMAND, Uint8Array.of(0x04));
@@ -204,7 +256,7 @@ class SwitchController {
     );
 
     if (this.#closed) return;
-    this.player = this.#owner.assignPlayer(this);
+    if (this.player < 0) this.player = this.#owner.assignPlayer(this);
     await this.#command(COMMAND_PLAYER_LIGHTS, [playerLights(this.player)]);
     await this.#command(COMMAND_MOTION_SENSORS, [1]);
     await this.#command(COMMAND_VIBRATION, [1]);
@@ -215,8 +267,10 @@ class SwitchController {
 
   /** Returns false while the previous vibration is still on its way. */
   rumble(encoded: Uint8Array): boolean {
-    if (this.#sendingRumble) return false;
+    const now = performance.now();
+    if (this.#sendingRumble && now - this.#rumbleSentAt < RUMBLE_TIMEOUT_MS) return false;
     this.#sendingRumble = true;
+    this.#rumbleSentAt = now;
     this.#counter = (this.#counter + 1) & 0x0f;
     const done = (): void => {
       this.#sendingRumble = false;
@@ -267,7 +321,13 @@ class SwitchController {
 
   #onReport = (event: HidInputReportEvent): void => {
     const { reportId, data } = event;
+    this.#silentChecks = 0;
     if (this.#pending) this.#checkReply(this.#pending, reportId, data);
+    if (reportId === REPORT_SIMPLE && this.status === 'ready') {
+      this.#simpleReports += 1;
+      if (this.#simpleReports >= SIMPLE_REPORTS) this.#recover();
+      return;
+    }
     if (
       this.status !== 'ready' ||
       (reportId !== REPORT_FULL && reportId !== REPORT_REPLY) ||
@@ -339,6 +399,7 @@ export class SwitchHidManager implements RumbleOutput {
   #hid: HidApi | null;
   #controllers: SwitchController[] = [];
   #active = false;
+  #checkTimer: ReturnType<typeof setInterval> | null = null;
   #listeners = new Set<() => void>();
 
   constructor(pads: PadState, hid: HidApi | null, motion: MotionInput | null = null) {
@@ -374,6 +435,13 @@ export class SwitchHidManager implements RumbleOutput {
     );
   }
 
+  get intervalMs(): number {
+    const wireless = this.#controllers.some(
+      (controller) => controller.player === 0 && controller.status === 'ready' && !controller.wired,
+    );
+    return wireless ? BLUETOOTH_INTERVAL_MS : USB_INTERVAL_MS;
+  }
+
   /** Vibrates the controllers of player 1. */
   play(values: Float32Array): boolean {
     encodeRumble(this.#rumble, 0, values, 0);
@@ -399,12 +467,17 @@ export class SwitchHidManager implements RumbleOutput {
     if (active) {
       hid.addEventListener('connect', this.#onConnect as EventListener);
       hid.addEventListener('disconnect', this.#onDisconnect as EventListener);
+      this.#checkTimer = setInterval(() => {
+        for (const controller of this.#controllers) controller.check();
+      }, CHECK_MS);
       void hid
         .getDevices()
         .then((devices) => devices.forEach((device) => this.#open(device)))
         .catch(() => {});
       return;
     }
+    if (this.#checkTimer !== null) clearInterval(this.#checkTimer);
+    this.#checkTimer = null;
     hid.removeEventListener('connect', this.#onConnect as EventListener);
     hid.removeEventListener('disconnect', this.#onDisconnect as EventListener);
     for (const controller of [...this.#controllers]) this.#remove(controller);
@@ -445,7 +518,7 @@ export class SwitchHidManager implements RumbleOutput {
     for (const listener of this.#listeners) listener();
   }
 
-  #open(device: HidDevice): void {
+  #open(device: HidDevice, keepTrying = false): void {
     if (
       !this.#active ||
       device.vendorId !== NINTENDO_VENDOR_ID ||
@@ -454,7 +527,7 @@ export class SwitchHidManager implements RumbleOutput {
     ) {
       return;
     }
-    const controller = new SwitchController(device, this);
+    const controller = new SwitchController(device, this, keepTrying);
     this.#controllers.push(controller);
     this.notify();
     void controller.start();
@@ -463,18 +536,18 @@ export class SwitchHidManager implements RumbleOutput {
   #remove(controller: SwitchController): void {
     controller.close();
     this.#controllers = this.#controllers.filter((other) => other !== controller);
-    if (controller.player >= 0) {
-      this.#releaseLane(controller);
-      this.pads.commit(controller.player, true);
-    }
+    this.release(controller);
     this.notify();
   }
 
   // Lets go of everything the controller held, so a lost connection cannot leave a button stuck.
-  #releaseLane(controller: SwitchController): void {
+  release(controller: SwitchController): void {
+    if (controller.player < 0) return;
     const { lanes } = this.pads;
     const base = PadState.laneOffset(controller.player, PadLane.Pad);
-    const shared = this.#controllers.some((other) => other.player === controller.player);
+    const shared = this.#controllers.some(
+      (other) => other !== controller && other.player === controller.player,
+    );
     if (!shared) {
       this.pads.clearLane(controller.player, PadLane.Pad);
     } else if (controller.kind === 'left') {
@@ -487,10 +560,17 @@ export class SwitchHidManager implements RumbleOutput {
       lanes[base + PadWord.RY] = 0;
       lanes[base + PadWord.Flags]! &= ~PAD_FLAG_HOME;
     }
+    this.pads.commit(controller.player, true);
   }
 
   #onConnect = (event: HidConnectionEvent): void => {
-    this.#open(event.device);
+    const { device } = event;
+    // The same controller can come back as another device without a disconnect event for the first.
+    const lost = this.#controllers.find(
+      (other) => other.device !== device && other.device.productId === device.productId && other.status !== 'ready',
+    );
+    if (lost) this.#remove(lost);
+    this.#open(device, true);
   };
 
   #onDisconnect = (event: HidConnectionEvent): void => {

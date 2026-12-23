@@ -13,6 +13,8 @@ export const PRODUCT_CHARGING_GRIP = 0x200e;
 export const REPORT_COMMAND = 0x01;
 export const REPORT_RUMBLE = 0x10;
 export const REPORT_REPLY = 0x21;
+/** Buttons only. Controllers start with these and fall back to them when something resets them. */
+export const REPORT_SIMPLE = 0x3f;
 export const REPORT_FULL = 0x30;
 export const REPORT_USB_COMMAND = 0x80;
 export const REPORT_USB_REPLY = 0x81;

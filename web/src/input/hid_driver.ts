@@ -23,6 +23,7 @@ import {
 } from './pad_state.ts';
 import {
   canRumble,
+  GAMEPAD_RUMBLE_INTERVAL_MS,
   playGamepadRumble,
   RumblePlayer,
   VIBRATION_WORDS,
@@ -156,6 +157,7 @@ export class HidDriver {
   #assignment: number | null = null;
   #rumble = new RumblePlayer();
   #gamepadRumble: RumbleOutput = {
+    intervalMs: GAMEPAD_RUMBLE_INTERVAL_MS,
     play: (values) => this.#gamepad === null || playGamepadRumble(this.#gamepad, values),
   };
 

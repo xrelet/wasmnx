@@ -124,7 +124,7 @@ test('vibration is encoded the way the controller expects', () => {
 test('vibration repeats while it lasts and stops once', () => {
   const player = new RumblePlayer();
   const sent = [];
-  const output = { play: (values) => sent.push([...values]) > 0 };
+  const output = { intervalMs: 12, play: (values) => sent.push([...values]) > 0 };
   let value = null;
   const run = (from, to) => {
     for (let t = from; t < to; t += 16) player.update(t, output, () => value);
@@ -145,4 +145,14 @@ test('vibration repeats while it lasts and stops once', () => {
   run(1000, 1400);
   assert.equal(sent[0][0], 0.5);
   assert.equal(sent.at(-1)[0], 0);
+});
+
+test('vibration that changes all the time stays within the pace of the output', () => {
+  const player = new RumblePlayer();
+  const times = [];
+  let now = 0;
+  const output = { intervalMs: 60, play: () => times.push(now) > 0 };
+  for (; now < 1000; now += 16) player.update(now, output, () => [(now % 90) / 100 + 0.05, 160, 0, 320, 0, 160, 0, 320]);
+  assert.ok(times.length > 10);
+  assert.ok(times.every((time, i) => i === 0 || time - times[i - 1] >= 60));
 });

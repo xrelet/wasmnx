@@ -38,10 +38,12 @@ export function encodeRumble(out: Uint8Array, at: number, values: ArrayLike<numb
 
 /** Plays vibration somewhere. Returns false when the last one is still being sent. */
 export interface RumbleOutput {
+  /** Shortest time between two values. Controllers drop their connection when it gets too busy. */
+  readonly intervalMs: number;
   play(values: Float32Array): boolean;
 }
 
-const MIN_INTERVAL_MS = 12;
+export const GAMEPAD_RUMBLE_INTERVAL_MS = 12;
 /** Controllers stop on their own, so a lasting vibration is repeated. */
 const REPEAT_MS = 50;
 
@@ -64,7 +66,7 @@ export class RumblePlayer {
 
   /** read() is only called when a value can be sent, so short pulses are never dropped. */
   update(now: number, output: RumbleOutput | null, read: () => ArrayLike<number> | null): void {
-    if (!output || now - this.#sentAt < MIN_INTERVAL_MS) return;
+    if (!output || now - this.#sentAt < output.intervalMs) return;
     let source: ArrayLike<number> | null = null;
     if (this.#test) {
       source = this.#test((now - this.#testStart) / 1000);

@@ -246,6 +246,36 @@ test('a controller that never answers is reported as failed and closed', async (
   manager.setActive(false);
 });
 
+test('a controller that goes silent is set up again as the same player', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const pads = new PadState();
+  const device = new FakeDevice(0x2009, { type: 3 });
+  const hid = Object.assign(new EventTarget(), { getDevices: async () => [device], requestDevice: async () => [] });
+  const manager = new SwitchHidManager(pads, hid);
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const buttons = () => pads.lanes[PadState.laneOffset(0, PadLane.Pad) + PadWord.Buttons];
+  manager.setActive(true);
+  await settled();
+  assert.equal(manager.connected, true);
+  assert.equal(manager.intervalMs, 60, 'Bluetooth controllers are not flooded with vibration');
+
+  device.emitReport(0x30, inputReport({ right: 0x08 }));
+  assert.notEqual(buttons(), 0);
+  t.mock.timers.tick(1500);
+  assert.equal(manager.connected, true);
+  t.mock.timers.tick(500);
+  assert.equal(manager.connected, false);
+  assert.equal(buttons(), 0, 'nothing stays pressed');
+  await settled();
+  assert.deepEqual(manager.list().map(({ status, player }) => [status, player]), [['ready', 0]]);
+
+  for (let i = 0; i < 5; i += 1) device.emitReport(0x3f, new DataView(new ArrayBuffer(11)));
+  assert.equal(manager.connected, false, 'reports without sticks mean that the controller was reset');
+  await settled();
+  assert.equal(manager.connected, true);
+  manager.setActive(false);
+});
+
 test('without WebHID the manager reports it and stays idle', async () => {
   const manager = new SwitchHidManager(new PadState(), null);
   assert.equal(manager.supported, false);
