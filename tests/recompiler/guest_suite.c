@@ -297,6 +297,76 @@ uint64_t test_multivalue_chain(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x
     return a + b;
 }
 
+// ============================================================================
+// 11. longjmp out of nested calls, back to a setjmp that already returned
+// ============================================================================
+typedef uint64_t jump_buffer[13];
+
+__attribute__((naked, noinline, returns_twice))
+int setjmp(uint64_t* buffer) {
+    __asm__(
+        "stp x19, x20, [x0]\n\t"
+        "stp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\t"
+        "stp x25, x26, [x0, #48]\n\t"
+        "stp x27, x28, [x0, #64]\n\t"
+        "stp x29, x30, [x0, #80]\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0, #96]\n\t"
+        "mov w0, #0\n\t"
+        "ret");
+}
+
+__attribute__((naked, noinline, noreturn))
+void longjmp(uint64_t* buffer, int value) {
+    __asm__(
+        "ldp x19, x20, [x0]\n\t"
+        "ldp x21, x22, [x0, #16]\n\t"
+        "ldp x23, x24, [x0, #32]\n\t"
+        "ldp x25, x26, [x0, #48]\n\t"
+        "ldp x27, x28, [x0, #64]\n\t"
+        "ldp x29, x30, [x0, #80]\n\t"
+        "ldr x2, [x0, #96]\n\t"
+        "mov sp, x2\n\t"
+        "mov w0, w1\n\t"
+        "ret");
+}
+
+__attribute__((noinline))
+uint64_t jump_from_depth(uint64_t* buffer, uint64_t depth, int value) {
+    if (depth == 0) {
+        if (value != 0) longjmp(buffer, value);
+        return 1;
+    }
+    return jump_from_depth(buffer, depth - 1, value) + 1;
+}
+
+// Jumps `count` times, from one call deeper each time, and returns the sum of the values
+__attribute__((noinline))
+uint64_t test_longjmp(uint64_t count) {
+    jump_buffer buffer;
+    volatile uint64_t jumps = 0;
+    volatile uint64_t sum = 0;
+    sum += (uint64_t)setjmp(buffer);
+    if (jumps < count) {
+        jumps++;
+        jump_from_depth(buffer, jumps, (int)jumps * 10);
+    }
+    return sum * 100 + jump_from_depth(buffer, 4, 0);
+}
+
+// A protected call inside a protected call: each jump has to end up in its own one
+uint64_t test_nested_longjmp(uint64_t count) {
+    jump_buffer buffer;
+    volatile uint64_t inner = 0;
+    const int value = setjmp(buffer);
+    if (value == 0) {
+        inner = test_longjmp(count);
+        jump_from_depth(buffer, 3, 7);
+    }
+    return inner * 10 + (uint64_t)value;
+}
+
 // Explicit indirect tail call (BR x4 -> WASM multi-value return_call_indirect!)
 __attribute__((noinline))
 uint64_t test_indirect_tail_br(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,

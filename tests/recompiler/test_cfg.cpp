@@ -80,6 +80,37 @@ void TestLandingPadsAreEntries() {
     CHECK(lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr + 0x10)].catch_begin == 0);
 }
 
+// longjmp returns to the address behind a setjmp call, so that needs an entry of its own too.
+void TestSetjmpReturnsAreEntries() {
+    auto mod = MakeModule({
+        kNop, Bl(5), kNop, kRet,  // 0x00: calls the stub at 0x18
+        Bl(5), kRet,              // 0x10: calls the function at 0x24
+        0x90000010,               // 0x18: adrp x16, 0x0
+        0xF9402211,               // 0x1C: ldr x17, [x16, #0x40]
+        0xD61F0220,               // 0x20: br x17
+        kRet,                     // 0x24
+    });
+    mod.symbols.push_back({"setjmp", 0, 0, 2, 1, 0, 0});
+    mod.symbols.push_back({"_setjmp", 0x24, 4, 2, 1, 1, 1});
+    mod.relocations.push_back({0x40, 1026, 0, 0, true});
+
+    recompiler::CfgOptions options;
+    options.base_vaddr = 0x8000000;
+    options.extra_entry_offsets = {0};
+    mod.eh_fdes.push_back({0, 0x10, 0});
+    mod.eh_fdes.push_back({0x10, 0x8, 0});
+    const auto lifted = recompiler::RecoverAndLiftCfg(mod, recompiler::InterposeTable{}, options);
+    const auto catches = [&](u64 offset, u64 begin, u64 end) {
+        const auto& fn = lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr + offset)];
+        return fn.catch_begin == options.base_vaddr + begin && fn.catch_end == options.base_vaddr + end;
+    };
+    CHECK(catches(0x00, 0x00, 0x10));
+    CHECK(catches(0x08, 0x00, 0x10));
+    CHECK(catches(0x10, 0x10, 0x18));
+    CHECK(catches(0x14, 0x10, 0x18));
+    CHECK(lifted.functions.size() == 6);
+}
+
 // Cases that cannot happen point just past the function. Those behind them in the table still count.
 void TestJumpTableWithUnreachableCases() {
     auto mod = MakeModule({
@@ -108,6 +139,7 @@ void TestJumpTableWithUnreachableCases() {
 int main() {
     TestNoreturnCallAtEndOfFunction();
     TestLandingPadsAreEntries();
+    TestSetjmpReturnsAreEntries();
     TestJumpTableWithUnreachableCases();
     std::puts("ALL CFG TESTS PASSED!");
     return 0;

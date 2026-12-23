@@ -848,6 +848,50 @@ private:
     std::unordered_set<VAddr> seen_;
 };
 
+// Finds direct calls to setjmp, either to the function itself or to the PLT stub of an import
+class SetjmpCalls {
+public:
+    explicit SetjmpCalls(const loader::LoadedModule& mod) : mod_(mod) {
+        for (const auto& sym : mod.symbols) {
+            if (sym.IsDefined() && IsSetjmp(sym.name)) functions_.insert(sym.offset);
+        }
+        for (const auto& rel : mod.relocations) {
+            if (rel.sym_index < mod.symbols.size() && IsSetjmp(mod.symbols[rel.sym_index].name)) {
+                slots_.insert(rel.offset);
+            }
+        }
+    }
+
+    bool Any() const { return !functions_.empty() || !slots_.empty(); }
+
+    bool IsCallAt(u64 offset) const {
+        u32 insn = 0;
+        if (!ReadU32Image(mod_, offset, insn) || (insn & 0xFC000000u) != 0x94000000u) return false;  // BL
+        const u64 target = offset + static_cast<u64>(SignExtendBits(insn & 0x03FFFFFFu, 26) * 4);
+        return functions_.contains(target) || slots_.contains(PltSlot(target));
+    }
+
+private:
+    static bool IsSetjmp(std::string_view name) {
+        return name == "setjmp" || name == "_setjmp" || name == "__setjmp" || name == "sigsetjmp" ||
+               name == "__sigsetjmp";
+    }
+
+    // Address that the stub at `offset` loads its target from: ADRP X16, page; LDR X17, [X16, #imm]
+    u64 PltSlot(u64 offset) const {
+        u32 adrp = 0, ldr = 0;
+        if (!ReadU32Image(mod_, offset, adrp) || !ReadU32Image(mod_, offset + 4, ldr)) return 0;
+        if ((adrp & 0x9F00001Fu) != 0x90000010u || (ldr & 0xFFC003FFu) != 0xF9400211u) return 0;
+        const u64 pages = ((adrp >> 5) & 0x7FFFFu) << 2 | ((adrp >> 29) & 3u);
+        return (offset & ~0xFFFULL) + (static_cast<u64>(SignExtendBits(pages, 21)) << 12) +
+               ((ldr >> 10) & 0xFFFu) * 8;
+    }
+
+    const loader::LoadedModule& mod_;
+    std::unordered_set<u64> functions_;
+    std::unordered_set<u64> slots_;
+};
+
 }  // namespace
 
 LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
@@ -1092,6 +1136,33 @@ LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
                     if ((insn2 & 0x1Fu) == rd) break;
                 }
             }
+        }
+    }
+
+    // 5c. longjmp returns a second time from setjmp, by then with other code on the host stack. Like a
+    //     landing pad, the return address needs an entry of its own.
+    if (const SetjmpCalls setjmp_calls{mod}; setjmp_calls.Any()) {
+        std::vector<u64> starts;
+        starts.reserve(entries.size());
+        for (const auto& [off, info] : entries) starts.push_back(off);
+        std::sort(starts.begin(), starts.end());
+
+        for (u64 off = text_start; off + 8 <= text_end; off += 4) {
+            if (!setjmp_calls.IsCallAt(off)) continue;
+            const u64 resume = off + 4;
+            const auto next = std::upper_bound(starts.begin(), starts.end(), off);
+            if (next == starts.begin()) continue;
+            const u64 start = *std::prev(next);
+            std::pair<u64, u64> range{start, next == starts.end() ? text_end : *next};
+            if (const auto it = catch_ranges.find(start); it != catch_ranges.end()) {
+                range = it->second;
+            } else if (const u64 size = entries[start].known_size; size != 0 && start + size > resume) {
+                range.second = start + size;
+            }
+            add_entry(start, range.second - start, {});
+            add_entry(resume, range.second - resume, {});
+            catch_ranges[start] = range;
+            catch_ranges[resume] = range;
         }
     }
 

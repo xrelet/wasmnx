@@ -443,6 +443,12 @@ function runSuiteOnVM(vm, label) {
         }
     });
 
+    check("setjmp + longjmp out of nested calls", () => {
+        assert.equal(vm.call("test_longjmp", [0n]), 5n);
+        assert.equal(vm.call("test_longjmp", [3n]), 6005n); // 10 + 20 + 30
+        assert.equal(vm.call("test_nested_longjmp", [3n]), 60057n);
+    });
+
     // 5. NEON SIMD128 (f32x4 FMLA, i32x4, TBL+CNT)
     check("NEON SIMD128 (f32x4 FMLA, i32x4 mul/add/xor, u8x16 TBL+CNT)", () => {
         const va = vm.memoryMode === "direct" ? 0x230000n : 0x410000000n;
