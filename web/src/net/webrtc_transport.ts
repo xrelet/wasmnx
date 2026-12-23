@@ -1,11 +1,15 @@
 import type { SignalEnvelope, SignalSnapshot, SignalingClientLike, SignalingError } from './signaling_client.ts';
-import type { LdnPeer, LdnTransport, LdnTransportHandlers } from './transport.ts';
+import type { LdnLinkState, LdnPeer, LdnTransport, LdnTransportHandlers } from './transport.ts';
 
-// Full mesh of RTCPeerConnections, one per room member. The peer with the smaller id offers;
-// ICE runs non-trickle (gathering finishes before the SDP is posted), so each pair needs one
-// offer and one answer through the signaling server. Three pre-negotiated data channels:
-// "ldn-ctl" (reliable, ordered) for LDN control frames and "ldn-udp" (unordered, no
-// retransmits) for game datagrams, "chat" (reliable, text) for room chat.
+// Full mesh of RTCPeerConnections, one per room member. The peer with the smaller id offers. A
+// description waits briefly for ICE candidates so most pairs need one offer and one answer; slower
+// candidates follow in "ice" messages. Three pre-negotiated data channels: "ldn-ctl" (reliable,
+// ordered) for LDN control frames, "ldn-udp" (unordered, no retransmits) for game datagrams and
+// "chat" (reliable, text) for room chat.
+//
+// When a connection breaks, the offerer restarts ICE on it, so the channels and the game session
+// survive a change of network. The answerer asks for that with "want". Only when this does not work
+// within reconnectTimeoutMs is the peer reported lost and connected from scratch.
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
@@ -15,15 +19,21 @@ const CTL_CHANNEL_ID = 0;
 const UDP_CHANNEL_ID = 1;
 const CHAT_CHANNEL_ID = 2;
 const MAX_UNRELIABLE_BUFFERED = 256 * 1024;
+const CANDIDATE_BATCH_MS = 100;
 
 export interface WebRtcTransportOptions {
-  iceServers?: RTCIceServer[];
+  // Asked again for every new connection and ICE restart, since relay credentials expire.
+  iceServers?: () => Promise<RTCIceServer[]>;
   gatherTimeoutMs?: number;
   disconnectGraceMs?: number;
+  restartIntervalMs?: number;
+  reconnectTimeoutMs?: number;
   connectTimeoutMs?: number;
   retryDelayMs?: number;
   peerConnectionFactory?: (config: RTCConfiguration) => RTCPeerConnection;
 }
+
+type Timer = ReturnType<typeof setTimeout>;
 
 interface Link {
   peer: LdnPeer;
@@ -32,17 +42,34 @@ interface Link {
   udp: RTCDataChannel;
   chat: RTCDataChannel;
   role: 'offerer' | 'answerer';
+  // Chosen by the offerer: which connection, and which offer on it, a message belongs to.
   generation: number;
+  seq: number;
   up: boolean;
   closed: boolean;
-  graceTimer: ReturnType<typeof setTimeout> | null;
-  connectTimer: ReturnType<typeof setTimeout> | null;
+  described: boolean;
+  restarting: boolean;
+  candidates: RTCIceCandidateInit[];
+  candidateTimer: Timer | null;
+  repairTimer: Timer | null;
+  deadlineTimer: Timer | null;
+  // Signaling messages are applied one at a time, in order.
+  queue: Promise<void>;
 }
 
-interface SessionDescriptionMessage {
+interface LinkMessage {
+  gen: number;
+  seq: number;
+}
+
+interface DescriptionMessage extends LinkMessage {
   type: RTCSdpType;
   sdp: string;
-  gen: number;
+  restart?: boolean;
+}
+
+interface CandidatesMessage extends LinkMessage {
+  candidates: RTCIceCandidateInit[];
 }
 
 function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
@@ -69,22 +96,32 @@ function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<
   });
 }
 
+function isConnected(link: Link): boolean {
+  return link.pc.connectionState === 'connected';
+}
+
 export class WebRtcTransport implements LdnTransport {
   readonly kind = 'webrtc' as const;
   #signaling: SignalingClientLike;
   #selfId: string;
   #self: LdnPeer | null = null;
-  #iceServers: RTCIceServer[];
+  #iceServers: () => Promise<RTCIceServer[]>;
   #gatherTimeoutMs: number;
   #disconnectGraceMs: number;
+  #restartIntervalMs: number;
+  #reconnectTimeoutMs: number;
   #connectTimeoutMs: number;
   #retryDelayMs: number;
   #createPc: (config: RTCConfiguration) => RTCPeerConnection;
   #handlers: LdnTransportHandlers | null = null;
   #links = new Map<string, Link>();
+  #connecting = new Set<string>();
   #members = new Map<string, LdnPeer>();
   #retryAt = new Map<string, number>();
+  #blocked = new Set<string>();
+  #waitingKey = '';
   #generation = 0;
+  #signalingFailed = false;
   #closed = false;
   #readyResolve: ((self: LdnPeer) => void) | null = null;
   #readyReject: ((error: Error) => void) | null = null;
@@ -92,11 +129,13 @@ export class WebRtcTransport implements LdnTransport {
   constructor(signaling: SignalingClientLike, selfId: string, options: WebRtcTransportOptions = {}) {
     this.#signaling = signaling;
     this.#selfId = selfId;
-    this.#iceServers = options.iceServers ?? DEFAULT_ICE_SERVERS;
-    this.#gatherTimeoutMs = options.gatherTimeoutMs ?? 2500;
-    this.#disconnectGraceMs = options.disconnectGraceMs ?? 6000;
+    this.#iceServers = options.iceServers ?? (async () => DEFAULT_ICE_SERVERS);
+    this.#gatherTimeoutMs = options.gatherTimeoutMs ?? 1000;
+    this.#disconnectGraceMs = options.disconnectGraceMs ?? 1000;
+    this.#restartIntervalMs = options.restartIntervalMs ?? 6000;
+    this.#reconnectTimeoutMs = options.reconnectTimeoutMs ?? 30000;
     this.#connectTimeoutMs = options.connectTimeoutMs ?? 20000;
-    this.#retryDelayMs = options.retryDelayMs ?? 3000;
+    this.#retryDelayMs = options.retryDelayMs ?? 2000;
     this.#createPc = options.peerConnectionFactory ?? ((config) => new RTCPeerConnection(config));
   }
 
@@ -114,7 +153,7 @@ export class WebRtcTransport implements LdnTransport {
     });
     this.#signaling.start({
       onSnapshot: (snapshot) => this.#onSnapshot(snapshot),
-      onMessage: (envelope) => void this.#onSignal(envelope),
+      onMessage: (envelope) => this.#onSignal(envelope),
       onError: (error) => this.#onSignalError(error),
     });
     return ready.then(() => undefined);
@@ -151,11 +190,20 @@ export class WebRtcTransport implements LdnTransport {
     }
   }
 
+  recover(networkChanged: boolean): void {
+    if (this.#closed) return;
+    this.#retryAt.clear();
+    this.#signaling.wake();
+    for (const link of [...this.#links.values()]) {
+      if (link.up && (networkChanged || !isConnected(link))) this.#repair(link);
+    }
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#signaling.stop();
-    for (const id of [...this.#links.keys()]) this.#dropLink(id, false);
+    for (const link of [...this.#links.values()]) this.#dropLink(link, false);
     this.#handlers?.onStatus?.({ state: 'closed' });
   }
 
@@ -165,6 +213,7 @@ export class WebRtcTransport implements LdnTransport {
       this.#readyReject = null;
       this.#readyResolve = null;
     }
+    this.#signalingFailed = true;
     this.#handlers?.onStatus?.({ state: 'error', message: error.code });
   }
 
@@ -175,32 +224,53 @@ export class WebRtcTransport implements LdnTransport {
       this.#readyResolve?.(snapshot.self);
       this.#readyResolve = null;
       this.#readyReject = null;
+      this.#signalingFailed = true;
+    }
+    if (this.#signalingFailed) {
+      this.#signalingFailed = false;
       this.#handlers?.onStatus?.({ state: 'ready' });
     }
     this.#members = new Map(snapshot.peers.map((p) => [p.id, p]));
-    for (const id of [...this.#links.keys()]) {
-      if (!this.#members.has(id)) this.#dropLink(id, true);
+    for (const link of [...this.#links.values()]) {
+      // A working connection outlives a room server that restarted or lost track of the peer.
+      if (!this.#members.has(link.peer.id) && !link.up) this.#dropLink(link, false);
     }
+    for (const id of this.#blocked) if (!this.#members.has(id)) this.#blocked.delete(id);
     const now = Date.now();
     for (const peer of snapshot.peers) {
-      if (this.#links.has(peer.id) || this.#selfId >= peer.id) continue;
+      if (this.#links.has(peer.id) || this.#connecting.has(peer.id) || this.#selfId >= peer.id) continue;
       if ((this.#retryAt.get(peer.id) ?? 0) > now) continue;
       void this.#connect(peer);
     }
-    this.#updatePolling();
+    this.#update();
   }
 
-  #updatePolling(): void {
-    let pending = false;
-    for (const peer of this.#members.values()) {
-      const link = this.#links.get(peer.id);
-      if (!link || !link.up) pending = true;
-    }
-    this.#signaling.setFastPolling(pending);
+  #linkState(peerId: string): LdnLinkState | null {
+    const link = this.#links.get(peerId);
+    if (link?.up) return link.deadlineTimer === null || isConnected(link) ? null : 'reconnecting';
+    return this.#blocked.has(peerId) ? 'blocked' : 'connecting';
   }
 
-  #newLink(peer: LdnPeer, role: Link['role']): Link {
-    const pc = this.#createPc({ iceServers: this.#iceServers });
+  // Reports members without a working connection, and polls quickly while there are any.
+  #update(): void {
+    if (this.#closed) return;
+    const peers = new Map(this.#members);
+    for (const link of this.#links.values()) peers.set(link.peer.id, link.peer);
+    const waiting = [...peers.values()].flatMap((peer) => {
+      const state = this.#linkState(peer.id);
+      return state ? [{ ...peer, state }] : [];
+    });
+    this.#signaling.setFastPolling(waiting.length > 0);
+    const key = JSON.stringify(waiting);
+    if (key === this.#waitingKey) return;
+    this.#waitingKey = key;
+    this.#handlers?.onWaiting?.(waiting);
+  }
+
+  #newLink(peer: LdnPeer, role: Link['role'], generation: number, iceServers: RTCIceServer[]): Link {
+    const previous = this.#links.get(peer.id);
+    if (previous) this.#dropLink(previous, false);
+    const pc = this.#createPc({ iceServers });
     const ctl = pc.createDataChannel('ldn-ctl', { negotiated: true, id: CTL_CHANNEL_ID, ordered: true });
     const udp = pc.createDataChannel('ldn-udp', {
       negotiated: true,
@@ -211,7 +281,6 @@ export class WebRtcTransport implements LdnTransport {
     const chat = pc.createDataChannel('chat', { negotiated: true, id: CHAT_CHANNEL_ID, ordered: true });
     ctl.binaryType = 'arraybuffer';
     udp.binaryType = 'arraybuffer';
-    this.#generation += 1;
     const link: Link = {
       peer,
       pc,
@@ -219,17 +288,20 @@ export class WebRtcTransport implements LdnTransport {
       udp,
       chat,
       role,
-      generation: this.#generation,
+      generation,
+      seq: 0,
       up: false,
       closed: false,
-      graceTimer: null,
-      connectTimer: null,
+      described: false,
+      restarting: false,
+      candidates: [],
+      candidateTimer: null,
+      repairTimer: null,
+      deadlineTimer: null,
+      queue: Promise.resolve(),
     };
     // A lost offer or answer leaves the pair half negotiated; start over after a while.
-    link.connectTimer = setTimeout(() => {
-      link.connectTimer = null;
-      if (!link.closed && !link.up) this.#dropLink(peer.id, true);
-    }, this.#connectTimeoutMs);
+    link.deadlineTimer = setTimeout(() => this.#giveUp(link), this.#connectTimeoutMs);
     const onData = (event: MessageEvent) => {
       if (link.closed || !(event.data instanceof ArrayBuffer)) return;
       this.#handlers?.onFrame(peer.id, new Uint8Array(event.data));
@@ -243,111 +315,247 @@ export class WebRtcTransport implements LdnTransport {
     ctl.onopen = () => {
       if (link.closed || link.up) return;
       link.up = true;
-      if (link.connectTimer !== null) clearTimeout(link.connectTimer);
-      link.connectTimer = null;
+      this.#blocked.delete(peer.id);
       this.#retryAt.delete(peer.id);
+      this.#settle(link);
       this.#handlers?.onPeerUp(link.peer);
-      this.#updatePolling();
+      this.#update();
     };
     ctl.onclose = () => {
-      if (!link.closed) this.#dropLink(peer.id, true);
+      if (!link.closed) this.#dropLink(link, true);
     };
-    pc.onconnectionstatechange = () => {
-      if (link.closed) return;
-      const state = pc.connectionState;
-      if (state === 'failed' || state === 'closed') {
-        this.#dropLink(peer.id, true);
-      } else if (state === 'disconnected') {
-        if (link.graceTimer === null) {
-          link.graceTimer = setTimeout(() => {
-            link.graceTimer = null;
-            if (!link.closed && pc.connectionState !== 'connected') this.#dropLink(peer.id, true);
-          }, this.#disconnectGraceMs);
-        }
-      } else if (state === 'connected' && link.graceTimer !== null) {
-        clearTimeout(link.graceTimer);
-        link.graceTimer = null;
-      }
+    pc.onicecandidate = (event) => {
+      if (event.candidate && link.described) this.#queueCandidate(link, event.candidate.toJSON());
     };
-    const previous = this.#links.get(peer.id);
-    if (previous) this.#dropLink(peer.id, false);
+    pc.onconnectionstatechange = () => this.#onConnectionState(link);
     this.#links.set(peer.id, link);
+    this.#update();
     return link;
   }
 
-  #dropLink(peerId: string, scheduleRetry: boolean): void {
-    const link = this.#links.get(peerId);
-    if (!link) return;
-    this.#links.delete(peerId);
+  #onConnectionState(link: Link): void {
+    if (link.closed) return;
+    switch (link.pc.connectionState) {
+      case 'connected':
+        if (link.up) this.#settle(link);
+        return;
+      case 'closed':
+        this.#dropLink(link, true);
+        return;
+      case 'failed':
+        if (link.up) this.#repair(link);
+        else this.#giveUp(link);
+        return;
+      case 'disconnected':
+        // Often a short dropout that heals on its own.
+        if (link.up && link.repairTimer === null) {
+          link.repairTimer = setTimeout(() => this.#repair(link), this.#disconnectGraceMs);
+        }
+        return;
+      default:
+    }
+  }
+
+  #settle(link: Link): void {
+    if (link.repairTimer !== null) clearTimeout(link.repairTimer);
+    if (link.deadlineTimer !== null) clearTimeout(link.deadlineTimer);
+    link.repairTimer = null;
+    link.deadlineTimer = null;
+    this.#update();
+  }
+
+  // Restarts ICE until the connection works again or the deadline passes.
+  #repair(link: Link): void {
+    if (link.closed || !link.up) return;
+    if (link.repairTimer !== null) clearTimeout(link.repairTimer);
+    link.repairTimer = setTimeout(() => {
+      link.repairTimer = null;
+      if (isConnected(link)) this.#settle(link);
+      else this.#repair(link);
+    }, this.#restartIntervalMs);
+    if (link.deadlineTimer === null) {
+      link.deadlineTimer = setTimeout(() => {
+        link.deadlineTimer = null;
+        if (isConnected(link)) this.#settle(link);
+        else this.#dropLink(link, true);
+      }, this.#reconnectTimeoutMs);
+    }
+    this.#update();
+    if (link.role === 'offerer') void this.#offer(link, true);
+    else this.#signaling.send(link.peer.id, 'want', JSON.stringify({ gen: link.generation, seq: link.seq }));
+  }
+
+  #giveUp(link: Link): void {
+    if (link.closed) return;
+    this.#blocked.add(link.peer.id);
+    this.#dropLink(link, true);
+  }
+
+  #dropLink(link: Link, scheduleRetry: boolean): void {
+    if (link.closed) return;
     link.closed = true;
-    if (link.graceTimer !== null) clearTimeout(link.graceTimer);
-    if (link.connectTimer !== null) clearTimeout(link.connectTimer);
+    const { peer } = link;
+    if (this.#links.get(peer.id) === link) this.#links.delete(peer.id);
+    for (const timer of [link.repairTimer, link.deadlineTimer, link.candidateTimer]) {
+      if (timer !== null) clearTimeout(timer);
+    }
     try {
       link.pc.close();
     } catch {
       // already closed
     }
-    if (scheduleRetry) this.#retryAt.set(peerId, Date.now() + this.#retryDelayMs);
-    if (link.up) this.#handlers?.onPeerDown(peerId);
-    if (!this.#closed) this.#updatePolling();
+    if (scheduleRetry) this.#retryAt.set(peer.id, Date.now() + this.#retryDelayMs);
+    if (link.up) this.#handlers?.onPeerDown(peer.id);
+    this.#update();
   }
 
   async #connect(peer: LdnPeer): Promise<void> {
-    const link = this.#newLink(peer, 'offerer');
+    this.#connecting.add(peer.id);
+    const iceServers = await this.#iceServers();
+    this.#connecting.delete(peer.id);
+    if (this.#closed || this.#links.has(peer.id) || !this.#members.has(peer.id)) return;
+    this.#generation += 1;
+    await this.#offer(this.#newLink(peer, 'offerer', this.#generation, iceServers), false);
+  }
+
+  async #offer(link: Link, restart: boolean): Promise<void> {
+    if (link.restarting) return;
+    link.restarting = true;
     try {
-      const offer = await link.pc.createOffer();
+      if (restart) {
+        link.pc.setConfiguration({ iceServers: await this.#iceServers() });
+        if (link.closed) return;
+      }
+      link.seq += 1;
+      link.described = false;
+      const offer = await link.pc.createOffer({ iceRestart: restart });
       await link.pc.setLocalDescription(offer);
       await waitForIceGathering(link.pc, this.#gatherTimeoutMs);
-      if (link.closed) return;
-      this.#sendDescription(peer.id, 'offer', link);
+      this.#sendDescription(link, 'offer', restart);
     } catch {
-      this.#dropLink(peer.id, true);
+      if (!link.up) this.#dropLink(link, true);
+    } finally {
+      link.restarting = false;
     }
   }
 
-  #sendDescription(to: string, kind: 'offer' | 'answer', link: Link, gen = link.generation): void {
+  #sendDescription(link: Link, kind: 'offer' | 'answer', restart?: boolean): void {
     const desc = link.pc.localDescription;
-    if (!desc) return;
-    const message: SessionDescriptionMessage = { type: desc.type, sdp: desc.sdp, gen };
-    this.#signaling.send(to, kind, JSON.stringify(message));
+    if (link.closed || !desc) return;
+    link.described = true;
+    const message: DescriptionMessage = { type: desc.type, sdp: desc.sdp, gen: link.generation, seq: link.seq, restart };
+    this.#signaling.send(link.peer.id, kind, JSON.stringify(message));
   }
 
-  async #onSignal(envelope: SignalEnvelope): Promise<void> {
+  #queueCandidate(link: Link, candidate: RTCIceCandidateInit): void {
+    link.candidates.push(candidate);
+    if (link.candidateTimer !== null) return;
+    link.candidateTimer = setTimeout(() => {
+      link.candidateTimer = null;
+      const message: CandidatesMessage = { gen: link.generation, seq: link.seq, candidates: link.candidates };
+      link.candidates = [];
+      this.#signaling.send(link.peer.id, 'ice', JSON.stringify(message));
+    }, CANDIDATE_BATCH_MS);
+  }
+
+  #onSignal({ from, kind, data }: SignalEnvelope): void {
     if (this.#closed) return;
-    if (envelope.kind === 'bye') {
-      this.#dropLink(envelope.from, false);
+    const link = this.#links.get(from);
+    if (kind === 'bye') {
+      this.#members.delete(from);
+      this.#blocked.delete(from);
+      if (link) this.#dropLink(link, false);
       return;
     }
-    let message: SessionDescriptionMessage;
+    let message: LinkMessage;
     try {
-      message = JSON.parse(envelope.data) as SessionDescriptionMessage;
+      message = JSON.parse(data) as LinkMessage;
     } catch {
       return;
     }
-    if (envelope.kind === 'offer') {
-      const peer = this.#members.get(envelope.from) ?? { id: envelope.from, ip: 0 };
-      const link = this.#newLink(peer, 'answerer');
-      try {
-        await link.pc.setRemoteDescription({ type: 'offer', sdp: message.sdp });
-        const answer = await link.pc.createAnswer();
-        await link.pc.setLocalDescription(answer);
-        await waitForIceGathering(link.pc, this.#gatherTimeoutMs);
-        if (link.closed) return;
-        this.#sendDescription(envelope.from, 'answer', link, message.gen);
-      } catch {
-        this.#dropLink(envelope.from, true);
-      }
+    const current = link && link.generation === message.gen ? link : null;
+    switch (kind) {
+      case 'offer':
+        void this.#onOffer(from, current, message as DescriptionMessage);
+        return;
+      case 'answer':
+        if (current?.role === 'offerer') this.#onAnswer(current, message as DescriptionMessage);
+        return;
+      case 'ice':
+        if (current) this.#onCandidates(current, message as CandidatesMessage);
+        return;
+      case 'want':
+        this.#onWant(from, link, current);
+        return;
+      default:
+    }
+  }
+
+  async #onOffer(from: string, current: Link | null, message: DescriptionMessage): Promise<void> {
+    if (current?.role === 'answerer') {
+      this.#answer(current, message);
       return;
     }
-    if (envelope.kind === 'answer') {
-      const link = this.#links.get(envelope.from);
-      if (!link || link.role !== 'offerer' || link.generation !== message.gen) return;
-      if (link.pc.signalingState !== 'have-local-offer') return;
-      try {
-        await link.pc.setRemoteDescription({ type: 'answer', sdp: message.sdp });
-      } catch {
-        this.#dropLink(envelope.from, true);
-      }
+    if (message.restart) {
+      // The connection it repairs is gone here, so ask for a new one.
+      this.#signaling.send(from, 'want', JSON.stringify({ gen: 0, seq: 0 }));
+      return;
     }
+    const peer = this.#members.get(from) ?? { id: from, ip: 0 };
+    const link = this.#newLink(peer, 'answerer', message.gen, DEFAULT_ICE_SERVERS);
+    // Fetched after the link exists, so candidates that arrive meanwhile wait in its queue.
+    link.queue = this.#iceServers().then((iceServers) => {
+      if (!link.closed) link.pc.setConfiguration({ iceServers });
+    });
+    this.#answer(link, message);
+  }
+
+  #answer(link: Link, message: DescriptionMessage): void {
+    this.#enqueue(link, async () => {
+      if (message.seq <= link.seq) return;
+      link.seq = message.seq;
+      link.described = false;
+      if (message.restart) link.pc.setConfiguration({ iceServers: await this.#iceServers() });
+      await link.pc.setRemoteDescription({ type: 'offer', sdp: message.sdp });
+      await link.pc.setLocalDescription(await link.pc.createAnswer());
+      await waitForIceGathering(link.pc, this.#gatherTimeoutMs);
+      this.#sendDescription(link, 'answer');
+    });
+  }
+
+  #onAnswer(link: Link, message: DescriptionMessage): void {
+    this.#enqueue(link, async () => {
+      if (message.seq !== link.seq || link.pc.signalingState !== 'have-local-offer') return;
+      await link.pc.setRemoteDescription({ type: 'answer', sdp: message.sdp });
+    });
+  }
+
+  #onCandidates(link: Link, message: CandidatesMessage): void {
+    this.#enqueue(link, async () => {
+      if (message.seq !== link.seq || !Array.isArray(message.candidates)) return;
+      for (const candidate of message.candidates) {
+        await link.pc.addIceCandidate(candidate).catch(() => undefined);
+      }
+    });
+  }
+
+  #onWant(from: string, link: Link | undefined, current: Link | null): void {
+    if (current?.role === 'offerer') {
+      this.#repair(current);
+      return;
+    }
+    if (link?.role !== 'offerer') return;
+    this.#dropLink(link, false);
+    this.#retryAt.delete(from);
+    const peer = this.#members.get(from);
+    if (peer) void this.#connect(peer);
+  }
+
+  #enqueue(link: Link, step: () => Promise<void>): void {
+    link.queue = link.queue
+      .then(() => (link.closed ? undefined : step()))
+      .catch(() => {
+        if (!link.up) this.#dropLink(link, true);
+      });
   }
 }

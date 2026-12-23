@@ -13,12 +13,20 @@ export interface LdnTransportStatus {
   message?: string;
 }
 
+// A room member without a working connection. "blocked" means a full attempt has failed already.
+export type LdnLinkState = 'connecting' | 'reconnecting' | 'blocked';
+
+export interface LdnWaitingPeer extends LdnPeer {
+  state: LdnLinkState;
+}
+
 export interface LdnTransportHandlers {
   onPeerUp(peer: LdnPeer): void;
   onPeerDown(peerId: string): void;
   onFrame(peerId: string, frame: Uint8Array): void;
   onText?(peerId: string, text: string): void;
   onStatus?(status: LdnTransportStatus): void;
+  onWaiting?(peers: LdnWaitingPeer[]): void;
 }
 
 export interface LdnTransport {
@@ -30,6 +38,8 @@ export interface LdnTransport {
   send(peerId: string, frame: Uint8Array, reliable: boolean): boolean;
   // Room chat, kept apart from game frames.
   sendText(peerId: string, text: string): boolean;
+  // The device may have changed networks (or just woke up): repair connections now.
+  recover?(networkChanged: boolean): void;
   close(): void;
 }
 

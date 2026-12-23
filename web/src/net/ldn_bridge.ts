@@ -6,7 +6,7 @@ import {
   readFrameHeader,
 } from './ldn_frame.ts';
 import { RoomChat } from './room_chat.ts';
-import type { LdnPeer, LdnTransport, LdnTransportStatus } from './transport.ts';
+import type { LdnPeer, LdnTransport, LdnTransportStatus, LdnWaitingPeer } from './transport.ts';
 
 // Exports of an emulator instance (src/emulator/wasm_entry.cpp) that move LDN frames.
 export interface LdnNetExports {
@@ -36,6 +36,8 @@ export interface LdnBridgeStats {
 export interface LdnBridgeSnapshot {
   self: LdnPeer;
   peers: LdnPeer[];
+  // Room members whose connection is being set up or repaired.
+  waiting: LdnWaitingPeer[];
   attached: boolean;
   ldnState: number;
   transport: LdnTransportStatus;
@@ -68,6 +70,7 @@ export class LdnBridge {
   #maxFramesPerPump: number;
   #peers = new Map<string, LdnPeer>();
   #peerByIp = new Map<number, string>();
+  #waiting: LdnWaitingPeer[] = [];
   #attached: LdnNetExports | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
   #listeners = new Set<(snapshot: LdnBridgeSnapshot) => void>();
@@ -108,6 +111,10 @@ export class LdnBridge {
       },
       onFrame: (peerId, frame) => this.#deliver(peerId, frame),
       onText: (peerId, text) => this.chat.receive(peerId, text),
+      onWaiting: (peers) => {
+        this.#waiting = peers;
+        this.#emit();
+      },
       onStatus: (status) => {
         this.#transportStatus = status;
         this.#emit();
@@ -134,7 +141,12 @@ export class LdnBridge {
     this.#transport.close();
     this.#peers.clear();
     this.#peerByIp.clear();
+    this.#waiting = [];
     this.#emit();
+  }
+
+  recover(networkChanged: boolean): void {
+    this.#transport.recover?.(networkChanged);
   }
 
   subscribe(listener: (snapshot: LdnBridgeSnapshot) => void): () => void {
@@ -147,6 +159,7 @@ export class LdnBridge {
     return {
       self: this.#self,
       peers: [...this.#peers.values()],
+      waiting: this.#waiting,
       attached: this.#attached !== null,
       ldnState: this.#lastLdnState,
       transport: this.#transportStatus,

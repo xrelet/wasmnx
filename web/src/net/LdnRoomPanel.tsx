@@ -146,11 +146,17 @@ export function LdnRoomPanel({ host, playerName, avatar, gameName, titleId }: Ld
     const unsubscribe = session.subscribe(setSnap);
     const unsubscribeChat = session.chat.subscribe(setChat);
     const onUnload = () => session.leave();
+    // A page restored from the browser's cache comes back without its connections.
+    const onRestore = (event: PageTransitionEvent) => {
+      if (event.persisted) void join(session.room);
+    };
     window.addEventListener('pagehide', onUnload);
+    window.addEventListener('pageshow', onRestore);
     return () => {
       unsubscribe();
       unsubscribeChat();
       window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('pageshow', onRestore);
       session.leave();
     };
   }, [session]);
@@ -218,6 +224,8 @@ export function LdnRoomPanel({ host, playerName, avatar, gameName, titleId }: Ld
   }, [session]);
 
   const peerCount = snap?.peers.length ?? 0;
+  const waiting = snap?.waiting ?? [];
+  const newcomers = waiting.filter(({ state }) => state !== 'reconnecting');
   const transportError = snap?.transport.state === 'error' ? snap.transport.message : null;
 
   return (
@@ -329,20 +337,37 @@ export function LdnRoomPanel({ host, playerName, avatar, gameName, titleId }: Ld
                   const title = profile?.titleId ? host.findTitle(profile.titleId) : null;
                   const game = title?.name ?? profile?.game;
                   const gameIcon = title?.icon ?? profile?.icon;
+                  const broken = waiting.some(({ id }) => id === peer.id);
                   return (
                     <li key={peer.id}>
                       <Picture image={profile?.avatar ?? null} />
                       <span class="ldn-room-player">
                         {profile?.name || 'Player'}
-                        {game && <small>{game}</small>}
+                        {broken && <small>Reconnecting</small>}
+                        {!broken && game && <small>{game}</small>}
                       </span>
                       {gameIcon && <Picture image={gameIcon} />}
                       <code>{ipToString(peer.ip)}</code>
                     </li>
                   );
                 })}
+                {newcomers.map((peer) => (
+                  <li key={peer.id} class="is-waiting">
+                    <span class="ldn-room-player">
+                      Player
+                      <small>{peer.state === 'blocked' ? 'Could not connect, trying again' : 'Connecting'}</small>
+                    </span>
+                    <code>{ipToString(peer.ip)}</code>
+                  </li>
+                ))}
               </ul>
-              {peerCount === 0 && <p class="ldn-room-hint">Waiting for others to join this room.</p>}
+              {newcomers.some(({ state }) => state === 'blocked') && (
+                <p class="ldn-room-notice" id="ldn-room-blocked">
+                  A network between you and this player blocks direct connections. This is common with mobile data, VPNs
+                  and public Wi-Fi. Try the same Wi-Fi or another network.
+                </p>
+              )}
+              {peerCount === 0 && newcomers.length === 0 && <p class="ldn-room-hint">Waiting for others to join this room.</p>}
               {snap && (snap.stats.framesIn > 0 || snap.stats.framesOut > 0) && (
                 <p class="ldn-room-hint" id="ldn-room-traffic">
                   Packets sent {snap.stats.framesOut}, received {snap.stats.framesIn}

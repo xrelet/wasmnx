@@ -16,18 +16,52 @@ export interface LdnSessionOptions {
   server?: string | null;
 }
 
-async function fetchIceServers(endpoint: string): Promise<RTCIceServer[]> {
+async function fetchIceServers(endpoint: string): Promise<RTCIceServer[] | null> {
   try {
     const res = await fetch(endpoint, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(4000),
     });
-    if (!res.ok) return DEFAULT_ICE_SERVERS;
+    if (!res.ok) return null;
     const body = (await res.json()) as { iceServers?: RTCIceServer[] };
-    return Array.isArray(body.iceServers) && body.iceServers.length > 0 ? body.iceServers : DEFAULT_ICE_SERVERS;
+    return Array.isArray(body.iceServers) && body.iceServers.length > 0 ? body.iceServers : null;
   } catch {
-    return DEFAULT_ICE_SERVERS;
+    return null;
   }
+}
+
+// Half the lifetime of the relay credentials in the list (TURN_TTL_SECONDS in ldn_signal_core.mjs).
+const ICE_SERVERS_MAX_AGE_MS = 6 * 3600 * 1000;
+
+function iceServerSource(endpoint: string): () => Promise<RTCIceServer[]> {
+  let servers: RTCIceServer[] | null = null;
+  let fetchedAt = 0;
+  return async () => {
+    if (servers && Date.now() - fetchedAt < ICE_SERVERS_MAX_AGE_MS) return servers;
+    const fresh = await fetchIceServers(endpoint);
+    if (fresh) {
+      servers = fresh;
+      fetchedAt = Date.now();
+    }
+    return servers ?? DEFAULT_ICE_SERVERS;
+  };
+}
+
+// Calls back when the device may have changed networks or the page was asleep.
+function watchNetwork(recover: (networkChanged: boolean) => void): () => void {
+  const connection = (navigator as Navigator & { connection?: EventTarget }).connection;
+  const changed = () => recover(true);
+  const shown = () => {
+    if (document.visibilityState === 'visible') recover(false);
+  };
+  window.addEventListener('online', changed);
+  connection?.addEventListener?.('change', changed);
+  document.addEventListener('visibilitychange', shown);
+  return () => {
+    window.removeEventListener('online', changed);
+    connection?.removeEventListener?.('change', changed);
+    document.removeEventListener('visibilitychange', shown);
+  };
 }
 
 export function describeLdnError(err: unknown): string {
@@ -54,12 +88,14 @@ export class LdnSession {
   readonly kind: LdnTransportKind;
   readonly server: string | null;
   #bridge: LdnBridge;
+  #unwatch: () => void;
 
   constructor(room: string, kind: LdnTransportKind, server: string | null, bridge: LdnBridge) {
     this.room = room;
     this.kind = kind;
     this.server = server;
     this.#bridge = bridge;
+    this.#unwatch = watchNetwork((networkChanged) => bridge.recover(networkChanged));
   }
 
   static async join(options: LdnSessionOptions): Promise<LdnSession> {
@@ -71,7 +107,7 @@ export class LdnSession {
       self = { id: peerId, ip: pickVirtualIp(peerId, new Set()) };
       transport = new BroadcastChannelTransport(options.room, self);
     } else {
-      const iceServers = await fetchIceServers(`${server ?? ''}/ldn/ice`);
+      const iceServers = iceServerSource(`${server ?? ''}/ldn/ice`);
       const signaling = new HttpSignalingClient(options.room, peerId, {
         endpoint: `${server ?? ''}/ldn/signal`,
       });
@@ -100,6 +136,7 @@ export class LdnSession {
   }
 
   leave(): void {
+    this.#unwatch();
     this.#bridge.stop();
   }
 }

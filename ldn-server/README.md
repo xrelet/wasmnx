@@ -50,4 +50,6 @@ ldn.example.com {
 | `ALLOWED_ORIGINS` | Comma separated sites that may use the server. Any site when empty. |
 | `TURN_KEY_ID`, `TURN_KEY_API_TOKEN` | Cloudflare Realtime TURN key, for players whose networks block direct connections. |
 
-On Workers, set the TURN values with `npx wrangler secret put`.
+On Workers, set the TURN values with `npx wrangler secret put`. The site's own rooms read the same two
+names from the Pages project: `npx wrangler pages secret put TURN_KEY_ID --project-name <project>`.
+Without a TURN key, players on mobile data or behind strict firewalls often cannot connect.

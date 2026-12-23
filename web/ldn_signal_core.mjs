@@ -1,10 +1,11 @@
 // Room signaling for local wireless play (dependency free). Used by the Vite dev server, the
 // Cloudflare Pages Function in functions/ldn and the room server in ldn-server.
 //
-// POST /ldn/signal {room, peer, out?: [{to, kind, data}], leave?: true}
+// POST /ldn/signal {room, peer, ip?, out?: [{to, kind, data}], leave?: true}
 //   -> {you: {id, ip}, peers: [{id, ip}], inbox: [{from, kind, data}]}
 // Each call refreshes the caller's presence; peers that stop polling expire. Addresses are
-// handed out per room from 10.114.0.1 upward so they never collide.
+// handed out per room from 10.114.0.1 upward so they never collide. `ip` asks for the address a
+// returning player had before.
 
 export const LDN_SUBNET = 0x0a720000;
 export const ROOM_PEER_LIMIT = 8;
@@ -52,19 +53,24 @@ export function parseSignalRequest(body) {
       out.push({ to: msg.to, kind: msg.kind, data: msg.data });
     }
   }
-  return { room: room.toUpperCase(), peer, out, leave: body.leave === true };
+  const ip = Number.isInteger(body.ip) ? body.ip : 0;
+  return { room: room.toUpperCase(), peer, ip, out, leave: body.leave === true };
 }
 
 export function emptyRoomState() {
   return { v: 1, peers: {}, mail: {} };
 }
 
-function allocateIp(state) {
+function isUsableHost(host) {
+  return host > 0 && host < 0xfffe && (host & 0xff) !== 0 && (host & 0xff) !== 0xff;
+}
+
+function allocateIp(state, wanted) {
   const used = new Set(Object.values(state.peers).map((p) => p.ip));
+  if (isUsableHost(wanted - LDN_SUBNET) && !used.has(wanted)) return wanted;
   for (let host = 1; host < 0xfffe; host += 1) {
     const ip = (LDN_SUBNET + host) >>> 0;
-    if ((host & 0xff) === 0 || (host & 0xff) === 0xff) continue;
-    if (!used.has(ip)) return ip;
+    if (isUsableHost(host) && !used.has(ip)) return ip;
   }
   throw new SignalError(409, 'room-full');
 }
@@ -101,7 +107,7 @@ export function applySignal(prev, req, now) {
   let self = state.peers[req.peer];
   if (!self) {
     if (Object.keys(state.peers).length >= ROOM_PEER_LIMIT) throw new SignalError(409, 'room-full');
-    self = { ip: allocateIp(state), joined: now, seen: now };
+    self = { ip: allocateIp(state, req.ip), joined: now, seen: now };
     state.peers[req.peer] = self;
   }
   self.seen = now;
@@ -197,7 +203,10 @@ export const DEFAULT_ICE_SERVERS = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
 ];
 
-// TURN relays help the few peers behind symmetric NATs. With TURN_KEY_ID and
+// Longer than a play session: a relayed connection ends with its credentials.
+const TURN_TTL_SECONDS = 12 * 3600;
+
+// TURN relays connect players whose networks block direct connections, such as mobile data. With TURN_KEY_ID and
 // TURN_KEY_API_TOKEN set, short-lived Cloudflare Realtime TURN credentials are added.
 export async function resolveIceServers(env = {}, fetchFn = globalThis.fetch) {
   const keyId = env.TURN_KEY_ID;
@@ -209,7 +218,7 @@ export async function resolveIceServers(env = {}, fetchFn = globalThis.fetch) {
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ttl: 3600 }),
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
       },
     );
     if (!res.ok) return DEFAULT_ICE_SERVERS;
