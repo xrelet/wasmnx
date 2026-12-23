@@ -16,7 +16,7 @@ dist/
 .env
 .certs/
 .wrangler/
-.pnpm/
+.pnpm-store/
 dev_captures/
 /docs/
 *.keys
