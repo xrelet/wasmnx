@@ -3901,6 +3901,10 @@ html.is-playing .error-toast {
   cursor: pointer;
 }
 
+.sys-toggle-row .icon-btn {
+  margin-left: auto;
+}
+
 .sys-toggle-copy {
   display: flex;
   flex-direction: column;

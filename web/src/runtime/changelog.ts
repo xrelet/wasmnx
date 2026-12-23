@@ -6,7 +6,7 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    title: 'Latest',
+    title: '0.2.0',
     changes: [
       'Controls has a new dashboard with input source, console mode, controller type, button mapping, motion controls, and HD rumble.',
       'Joy-Con and Pro Controllers can connect directly through WebHID, and each controller is its own player.',
