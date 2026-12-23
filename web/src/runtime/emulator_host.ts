@@ -20,7 +20,7 @@ import {
   isLikelyTitleKeysText,
   type VaultSummary,
 } from './key_vault';
-import { FrameClock } from './frame_clock';
+import { FrameClock, PresentPacer } from './frame_clock';
 import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
 import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
 import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
@@ -646,6 +646,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_set_audio_buffered?(frames: number): void;
   _wasmnx_emu_pad_states_ptr(): bigint;
   _wasmnx_emu_publish_pads(): void;
+  _wasmnx_emu_present_interval(): number;
   _wasmnx_emu_motion_state_ptr(): bigint;
   _wasmnx_emu_publish_motion(): void;
   _wasmnx_emu_take_vibration(): bigint;
@@ -765,9 +766,7 @@ interface GuestProcessSlot {
   activeJspiTasks: number;
   emuDisposed: boolean;
   disposeFallbackTimer: number;
-  frameWaiters: Array<() => void>;
-  /** The guest was still busy at the last display frame, so its next one may start at once. */
-  missedFrame: boolean;
+  presents: PresentPacer;
   yieldWaiters: Array<() => void>;
   sliceStartMs: number;
   lastPaintYieldMs: number;
@@ -6208,8 +6207,7 @@ export class EmulatorHost {
       activeJspiTasks: 0,
       emuDisposed: false,
       disposeFallbackTimer: 0,
-      frameWaiters: [],
-      missedFrame: false,
+      presents: new PresentPacer(),
       yieldWaiters: [],
       sliceStartMs: performance.now(),
       lastPaintYieldMs: performance.now(),
@@ -7934,7 +7932,7 @@ export class EmulatorHost {
       }
     }
 
-    if (!wokeAny && slot.parkedResolvers.size > 0 && slot.frameWaiters.length === 0) {
+    if (!wokeAny && slot.parkedResolvers.size > 0 && !slot.presents.waiting) {
       let anyActive = false;
       for (let i = 0; i < count; i += 1) {
         if (emu._wasmnx_emu_thread_state(i) === 1 && !slot.parkedResolvers.has(i)) {
@@ -7957,7 +7955,7 @@ export class EmulatorHost {
           ) {
             return;
           }
-          if (slot.frameWaiters.length > 0) return;
+          if (slot.presents.waiting) return;
           if (slot.emu._wasmnx_emu_poll_scheduler(1) > 0) {
             this.#scheduleSlotPump(slot);
           }
@@ -7992,11 +7990,7 @@ export class EmulatorHost {
       resolve();
     }
     slot.parkedResolvers.clear();
-    const waiters = slot.frameWaiters;
-    slot.frameWaiters = [];
-    for (const w of waiters) {
-      w();
-    }
+    slot.presents.releaseAll();
     const yieldWaiters = slot.yieldWaiters;
     slot.yieldWaiters = [];
     for (const yw of yieldWaiters) {
@@ -8511,23 +8505,13 @@ export class EmulatorHost {
       return;
     }
 
-    const waiters = slot.frameWaiters;
-    slot.frameWaiters = [];
-    slot.missedFrame = waiters.length === 0;
-    for (const w of waiters) {
-      w();
-    }
+    slot.presents.nextFrame();
     this.#scheduleSlotPump(slot);
   }
 
-  /** Holds a guest that presented until the next display frame, unless it is already behind. */
+  /** Holds a guest that presented for as long as its frame stays up, unless it is already behind. */
   #waitForFrame(slot: GuestProcessSlot, resume: () => void): void {
-    if (slot.missedFrame) {
-      slot.missedFrame = false;
-      resume();
-      return;
-    }
-    slot.frameWaiters.push(resume);
+    slot.presents.present(slot.emu._wasmnx_emu_present_interval(), resume);
   }
 
   runGpuSelfTest(animated = false): void {

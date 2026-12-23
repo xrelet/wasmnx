@@ -50,3 +50,48 @@ export class FrameClock {
     return Math.max(0, this.#nextMs - now);
   }
 }
+
+interface HeldPresent {
+  due: number;
+  resume: () => void;
+}
+
+/** Keeps every presented frame on screen for as many guest frames as the game asked for. */
+export class PresentPacer {
+  #frame = 0;
+  #lastDue = 0;
+  #held: HeldPresent[] = [];
+
+  get waiting(): boolean {
+    return this.#held.length > 0;
+  }
+
+  /** Resumes the guest once its frame has been shown for `interval` frames, or now if it is late. */
+  present(interval: number, resume: () => void): void {
+    this.#lastDue = Math.max(this.#lastDue + Math.max(1, interval), this.#frame);
+    if (this.#lastDue <= this.#frame) {
+      resume();
+      return;
+    }
+    this.#held.push({ due: this.#lastDue, resume });
+  }
+
+  nextFrame(): void {
+    this.#frame += 1;
+    this.#release((held) => held.due <= this.#frame);
+  }
+
+  releaseAll(): void {
+    this.#lastDue = this.#frame;
+    this.#release(() => true);
+  }
+
+  #release(isDue: (held: HeldPresent) => boolean): void {
+    if (this.#held.length === 0) return;
+    const held = this.#held;
+    this.#held = held.filter((entry) => !isDue(entry));
+    for (const entry of held) {
+      if (isDue(entry)) entry.resume();
+    }
+  }
+}

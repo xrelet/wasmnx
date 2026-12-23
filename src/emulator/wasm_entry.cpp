@@ -1306,6 +1306,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_gpu_drain_ready() {
     return (g_emu && g_emu->GpuDrainReady()) ? 1u : 0u;
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_present_interval() {
+    return g_emu ? g_emu->Gpu().Runtime().CmdWriter().LastSwapInterval() : 1u;
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_last_gpu_bank() {
     return g_last_gpu_bank.load(std::memory_order_acquire);
 }

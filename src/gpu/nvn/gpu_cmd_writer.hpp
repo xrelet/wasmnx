@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <span>
 #include <string_view>
@@ -143,6 +144,8 @@ public:
     }
 
     bool Empty() const { return packet_count_ == 0; }
+    // Display frames the newest presented image stays on screen.
+    u32 LastSwapInterval() const { return last_swap_interval_.load(std::memory_order_relaxed); }
     u32 PacketCount() const { return packet_count_; }
     const u8* Data() {
         SyncHeader();
@@ -387,6 +390,7 @@ public:
         GpuCmdPresent pkt{};
         pkt.tex_id = tex_id;
         pkt.swap_interval = swap_interval;
+        last_swap_interval_.store(swap_interval, std::memory_order_relaxed);
         pkt.crop_x = crop_x;
         pkt.crop_y = crop_y;
         pkt.crop_w = crop_w;
@@ -419,6 +423,7 @@ private:
 
     std::vector<u8> buf_;
     u32 packet_count_ = 0;
+    std::atomic<u32> last_swap_interval_{1};
 };
 
 }  // namespace wasmnx::gpu
