@@ -32,6 +32,7 @@ using IRValue = Dynarmic::IR::Value;
 using IRCond = Dynarmic::IR::Cond;
 using HostImport = wasmnx::abi::HostImport;
 using FpHelperOp = wasmnx::abi::FpHelperOp;
+using VecHelperOp = wasmnx::abi::VecHelperOp;
 
 constexpr u32 kMemRam   = 0;
 constexpr u32 kMemPt    = 1;
@@ -1313,34 +1314,71 @@ private:
         fb_.LocalSet(dst_loc);
     }
 
-    // Route an exotic vector IR opcode cleanly to HostImport::VecHelper via thread-local scratch slots 32..34
-    void EmitVecHelperFallback(IRInst& inst) {
+    struct VecHelperCall {
+        VecHelperOp op;
+        u32 element_bytes = 0;
+    };
+
+    static std::optional<VecHelperCall> VecHelperCallFor(IROp op) {
+        switch (op) {
+        case IROp::AESEncryptSingleRound: return VecHelperCall{VecHelperOp::AesEncryptRound};
+        case IROp::AESDecryptSingleRound: return VecHelperCall{VecHelperOp::AesDecryptRound};
+        case IROp::AESMixColumns: return VecHelperCall{VecHelperOp::AesMixColumns};
+        case IROp::AESInverseMixColumns: return VecHelperCall{VecHelperOp::AesInvMixColumns};
+        case IROp::VectorPolynomialMultiply8: return VecHelperCall{VecHelperOp::PolynomialMultiply, 1};
+        case IROp::VectorPolynomialMultiplyLong8: return VecHelperCall{VecHelperOp::PolynomialMultiplyLong, 1};
+        case IROp::VectorPolynomialMultiplyLong64: return VecHelperCall{VecHelperOp::PolynomialMultiplyLong, 8};
+        case IROp::VectorRoundingShiftLeftS8: return VecHelperCall{VecHelperOp::RoundingShiftLeftSigned, 1};
+        case IROp::VectorRoundingShiftLeftS16: return VecHelperCall{VecHelperOp::RoundingShiftLeftSigned, 2};
+        case IROp::VectorRoundingShiftLeftS32: return VecHelperCall{VecHelperOp::RoundingShiftLeftSigned, 4};
+        case IROp::VectorRoundingShiftLeftS64: return VecHelperCall{VecHelperOp::RoundingShiftLeftSigned, 8};
+        case IROp::VectorRoundingShiftLeftU8: return VecHelperCall{VecHelperOp::RoundingShiftLeftUnsigned, 1};
+        case IROp::VectorRoundingShiftLeftU16: return VecHelperCall{VecHelperOp::RoundingShiftLeftUnsigned, 2};
+        case IROp::VectorRoundingShiftLeftU32: return VecHelperCall{VecHelperOp::RoundingShiftLeftUnsigned, 4};
+        case IROp::VectorRoundingShiftLeftU64: return VecHelperCall{VecHelperOp::RoundingShiftLeftUnsigned, 8};
+        case IROp::VectorSignedSaturatedAccumulateUnsigned8: return VecHelperCall{VecHelperOp::AccumulateUnsigned, 1};
+        case IROp::VectorSignedSaturatedAccumulateUnsigned16: return VecHelperCall{VecHelperOp::AccumulateUnsigned, 2};
+        case IROp::VectorSignedSaturatedAccumulateUnsigned32: return VecHelperCall{VecHelperOp::AccumulateUnsigned, 4};
+        case IROp::VectorSignedSaturatedAccumulateUnsigned64: return VecHelperCall{VecHelperOp::AccumulateUnsigned, 8};
+        case IROp::VectorUnsignedSaturatedAccumulateSigned8: return VecHelperCall{VecHelperOp::AccumulateSigned, 1};
+        case IROp::VectorUnsignedSaturatedAccumulateSigned16: return VecHelperCall{VecHelperOp::AccumulateSigned, 2};
+        case IROp::VectorUnsignedSaturatedAccumulateSigned32: return VecHelperCall{VecHelperOp::AccumulateSigned, 4};
+        case IROp::VectorUnsignedSaturatedAccumulateSigned64: return VecHelperCall{VecHelperOp::AccumulateSigned, 8};
+        case IROp::VectorSignedSaturatedDoublingMultiplyLong16: return VecHelperCall{VecHelperOp::DoublingMultiplyLong, 2};
+        case IROp::VectorSignedSaturatedDoublingMultiplyLong32: return VecHelperCall{VecHelperOp::DoublingMultiplyLong, 4};
+        case IROp::VectorSignedSaturatedAbs64: return VecHelperCall{VecHelperOp::SaturatedAbs64, 8};
+        case IROp::VectorSignedSaturatedNeg64: return VecHelperCall{VecHelperOp::SaturatedNeg64, 8};
+        case IROp::VectorUnsignedRecipEstimate: return VecHelperCall{VecHelperOp::RecipEstimate, 4};
+        case IROp::VectorUnsignedRecipSqrtEstimate: return VecHelperCall{VecHelperOp::RecipSqrtEstimate, 4};
+        case IROp::FPVectorMulX32: return VecHelperCall{VecHelperOp::FpMultiplyExtended, 4};
+        case IROp::FPVectorMulX64: return VecHelperCall{VecHelperOp::FpMultiplyExtended, 8};
+        default: return std::nullopt;
+        }
+    }
+
+    // Call HostImport::VecHelper with the operands in the scratch slots of the CPU context
+    void EmitVecHelperCall(IRInst& inst) {
+        const auto call = VecHelperCallFor(inst.GetOpcode());
         if (stats_) {
             stats_->vec_helper_calls++;
-            stats_->unimplemented_opcodes[Dynarmic::IR::GetNameOf(inst.GetOpcode())]++;
+            if (!call) stats_->unimplemented_opcodes[Dynarmic::IR::GetNameOf(inst.GetOpcode())]++;
         }
-        u32 imm = 0;
-        u32 vec_arg_slot = 0;
-        for (size_t i = 0; i < inst.NumArgs(); ++i) {
+        u32 slot_reg = kScratchVecRn;
+        for (size_t i = 0; i < inst.NumArgs() && slot_reg <= kScratchVecRm; ++i) {
             const IRValue arg = inst.GetArg(i);
-            if (arg.GetType() == IRType::U128) {
-                if (vec_arg_slot < 2) {
-                    const u32 slot_reg = kScratchVecRn + vec_arg_slot;
-                    fb_.LocalGet(kParamCtx);
-                    EmitValV128(arg);
-                    fb_.SimdMem(SimdOp::V128Store, 4, abi::kOffV + slot_reg * 16, kMemRam);
-                    ++vec_arg_slot;
-                }
-            } else if (arg.IsImmediate()) {
-                imm = static_cast<u32>(arg.GetImmediateAsU64());
-            }
+            if (arg.GetType() != IRType::U128) continue;
+            fb_.LocalGet(kParamCtx);
+            EmitValV128(arg);
+            fb_.SimdMem(SimdOp::V128Store, 4, abi::kOffV + slot_reg * 16, kMemRam);
+            ++slot_reg;
         }
+        const auto [helper_op, element_bytes] = call.value_or(VecHelperCall{});
         fb_.LocalGet(kParamCtx);
-        fb_.I32ConstU(static_cast<u32>(inst.GetOpcode()));
+        fb_.I32ConstU(static_cast<u32>(helper_op));
         fb_.I32ConstU(kScratchVecRd);
         fb_.I32ConstU(kScratchVecRn);
         fb_.I32ConstU(kScratchVecRm);
-        fb_.I32ConstU(imm);
+        fb_.I32ConstU(element_bytes);
         fb_.Call(HostFn(HostImport::VecHelper));
 
         if (inst.GetType() == IRType::U128) {
@@ -1445,6 +1483,33 @@ private:
         }
         while (out < 16) s[out++] = 0;
         return s;
+    }
+
+    // Combine neighbouring elements of the two operands, taken as one long vector
+    void EmitPaired(IRInst& inst, u32 element_bytes, SimdOp combine, bool lower) {
+        EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+        EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+        fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+        fb_.I8x16Shuffle(MakeDeinterleaveShuffle(element_bytes, false, lower));
+        fb_.LocalGet(loc_tmpv128_a_); fb_.LocalGet(loc_tmpv128_b_);
+        fb_.I8x16Shuffle(MakeDeinterleaveShuffle(element_bytes, true, lower));
+        fb_.Simd(combine);
+        if (lower) { fb_.I64Const(0); fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1); }
+        fb_.LocalSet(GetOrAllocLocal(&inst));
+    }
+
+    // (a - b) >> 1 without the carry out: (a >> 1) - (b >> 1) - (~a & b & 1)
+    void EmitHalvingSub(IRInst& inst, i32 bits, SimdOp halve, SimdOp shl, SimdOp shr_u, SimdOp sub) {
+        EmitValV128(inst.GetArg(0)); fb_.LocalSet(loc_tmpv128_a_);
+        EmitValV128(inst.GetArg(1)); fb_.LocalSet(loc_tmpv128_b_);
+        fb_.LocalGet(loc_tmpv128_a_); fb_.I32Const(1); fb_.Simd(halve);
+        fb_.LocalGet(loc_tmpv128_b_); fb_.I32Const(1); fb_.Simd(halve);
+        fb_.Simd(sub);
+        fb_.LocalGet(loc_tmpv128_b_); fb_.LocalGet(loc_tmpv128_a_); fb_.Simd(SimdOp::V128AndNot);
+        fb_.I32Const(bits - 1); fb_.Simd(shl);
+        fb_.I32Const(bits - 1); fb_.Simd(shr_u);
+        fb_.Simd(sub);
+        fb_.LocalSet(GetOrAllocLocal(&inst));
     }
 
     static std::array<u8, 16> MakeTransposeShuffle(u32 elem_bytes, bool odd) {
@@ -4803,11 +4868,60 @@ private:
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
-        // =====================================================================
-        // Any remaining exotic / rare vector or crypto opcodes -> VecHelper!
-        // =====================================================================
+        case IROp::VectorPairedMaxS8: EmitPaired(inst, 1, SimdOp::I8x16MaxS, false); break;
+        case IROp::VectorPairedMaxLowerS8: EmitPaired(inst, 1, SimdOp::I8x16MaxS, true); break;
+        case IROp::VectorPairedMaxS16: EmitPaired(inst, 2, SimdOp::I16x8MaxS, false); break;
+        case IROp::VectorPairedMaxLowerS16: EmitPaired(inst, 2, SimdOp::I16x8MaxS, true); break;
+        case IROp::VectorPairedMaxS32: EmitPaired(inst, 4, SimdOp::I32x4MaxS, false); break;
+        case IROp::VectorPairedMaxLowerS32: EmitPaired(inst, 4, SimdOp::I32x4MaxS, true); break;
+        case IROp::VectorPairedMaxU8: EmitPaired(inst, 1, SimdOp::I8x16MaxU, false); break;
+        case IROp::VectorPairedMaxLowerU8: EmitPaired(inst, 1, SimdOp::I8x16MaxU, true); break;
+        case IROp::VectorPairedMaxU16: EmitPaired(inst, 2, SimdOp::I16x8MaxU, false); break;
+        case IROp::VectorPairedMaxLowerU16: EmitPaired(inst, 2, SimdOp::I16x8MaxU, true); break;
+        case IROp::VectorPairedMaxU32: EmitPaired(inst, 4, SimdOp::I32x4MaxU, false); break;
+        case IROp::VectorPairedMaxLowerU32: EmitPaired(inst, 4, SimdOp::I32x4MaxU, true); break;
+        case IROp::VectorPairedMinS8: EmitPaired(inst, 1, SimdOp::I8x16MinS, false); break;
+        case IROp::VectorPairedMinLowerS8: EmitPaired(inst, 1, SimdOp::I8x16MinS, true); break;
+        case IROp::VectorPairedMinS16: EmitPaired(inst, 2, SimdOp::I16x8MinS, false); break;
+        case IROp::VectorPairedMinLowerS16: EmitPaired(inst, 2, SimdOp::I16x8MinS, true); break;
+        case IROp::VectorPairedMinS32: EmitPaired(inst, 4, SimdOp::I32x4MinS, false); break;
+        case IROp::VectorPairedMinLowerS32: EmitPaired(inst, 4, SimdOp::I32x4MinS, true); break;
+        case IROp::VectorPairedMinU8: EmitPaired(inst, 1, SimdOp::I8x16MinU, false); break;
+        case IROp::VectorPairedMinLowerU8: EmitPaired(inst, 1, SimdOp::I8x16MinU, true); break;
+        case IROp::VectorPairedMinU16: EmitPaired(inst, 2, SimdOp::I16x8MinU, false); break;
+        case IROp::VectorPairedMinLowerU16: EmitPaired(inst, 2, SimdOp::I16x8MinU, true); break;
+        case IROp::VectorPairedMinU32: EmitPaired(inst, 4, SimdOp::I32x4MinU, false); break;
+        case IROp::VectorPairedMinLowerU32: EmitPaired(inst, 4, SimdOp::I32x4MinU, true); break;
+
+        case IROp::VectorHalvingSubS8: EmitHalvingSub(inst, 8, SimdOp::I8x16ShrS, SimdOp::I8x16Shl, SimdOp::I8x16ShrU, SimdOp::I8x16Sub); break;
+        case IROp::VectorHalvingSubS16: EmitHalvingSub(inst, 16, SimdOp::I16x8ShrS, SimdOp::I16x8Shl, SimdOp::I16x8ShrU, SimdOp::I16x8Sub); break;
+        case IROp::VectorHalvingSubS32: EmitHalvingSub(inst, 32, SimdOp::I32x4ShrS, SimdOp::I32x4Shl, SimdOp::I32x4ShrU, SimdOp::I32x4Sub); break;
+        case IROp::VectorHalvingSubU8: EmitHalvingSub(inst, 8, SimdOp::I8x16ShrU, SimdOp::I8x16Shl, SimdOp::I8x16ShrU, SimdOp::I8x16Sub); break;
+        case IROp::VectorHalvingSubU16: EmitHalvingSub(inst, 16, SimdOp::I16x8ShrU, SimdOp::I16x8Shl, SimdOp::I16x8ShrU, SimdOp::I16x8Sub); break;
+        case IROp::VectorHalvingSubU32: EmitHalvingSub(inst, 32, SimdOp::I32x4ShrU, SimdOp::I32x4Shl, SimdOp::I32x4ShrU, SimdOp::I32x4Sub); break;
+
+        case IROp::SignedSaturatedDoublingMultiplyReturnHigh16:
+            // Only -1 * -1 overflows, to exactly 0x8000
+            EmitValI32(inst.GetArg(0)); fb_.I32Extend16S();
+            EmitValI32(inst.GetArg(1)); fb_.I32Extend16S();
+            fb_.I32Mul(); fb_.I32Const(15); fb_.I32ShrS(); fb_.LocalTee(loc_tmp32_a_);
+            fb_.LocalGet(loc_tmp32_a_); fb_.I32Const(0x8000); fb_.I32Eq();
+            fb_.I32Sub(); fb_.I32Const(0xFFFF); fb_.I32And();
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+
+        case IROp::SignedSaturatedDoublingMultiplyReturnHigh32:
+            EmitValI32(inst.GetArg(0)); fb_.I64ExtendI32S();
+            EmitValI32(inst.GetArg(1)); fb_.I64ExtendI32S();
+            fb_.I64Mul(); fb_.I64Const(31); fb_.I64ShrS(); fb_.LocalTee(loc_tmp64_a_);
+            fb_.I32WrapI64();
+            fb_.LocalGet(loc_tmp64_a_); fb_.I64Const(0x80000000LL); fb_.I64Eq();
+            fb_.I32Sub();
+            fb_.LocalSet(GetOrAllocLocal(&inst));
+            break;
+
         default:
-            EmitVecHelperFallback(inst);
+            EmitVecHelperCall(inst);
             break;
         }
     }

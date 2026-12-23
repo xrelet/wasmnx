@@ -164,6 +164,27 @@ enum class HostImport : u32 {
 };
 
 // Complex FP / Crypto scalar helper sub-opcodes (HostImport::FpHelper)
+// Vector instructions without a short WASM equivalent. The operands are slots of CpuContext::v.
+// Unless noted, imm is the element size in bytes and the result is rd = op(rn, rm).
+enum class VecHelperOp : u32 {
+    AesEncryptRound = 1,        // rd = ShiftRows(SubBytes(rn))
+    AesDecryptRound,            // rd = InvShiftRows(InvSubBytes(rn))
+    AesMixColumns,              // rd = MixColumns(rn)
+    AesInvMixColumns,           // rd = InvMixColumns(rn)
+    PolynomialMultiply,         // PMUL on bytes
+    PolynomialMultiplyLong,     // PMULL on the low halves of 1 or 8 byte elements
+    RoundingShiftLeftSigned,    // SRSHL
+    RoundingShiftLeftUnsigned,  // URSHL
+    AccumulateUnsigned,         // SUQADD: unsigned rn + signed accumulator rm, saturated
+    AccumulateSigned,           // USQADD: signed rn + unsigned accumulator rm, saturated
+    DoublingMultiplyLong,       // SQDMULL on the low halves
+    SaturatedAbs64,             // SQABS on rn
+    SaturatedNeg64,             // SQNEG on rn
+    RecipEstimate,              // URECPE on rn
+    RecipSqrtEstimate,          // URSQRTE on rn
+    FpMultiplyExtended,         // FMULX: 0 * infinity is 2
+};
+
 enum class FpHelperOp : u32 {
     Crc32B = 1,
     Crc32H = 2,

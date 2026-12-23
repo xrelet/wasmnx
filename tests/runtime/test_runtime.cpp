@@ -325,22 +325,33 @@ void TestHostHelpers() {
     CHECK(FpHelper(&ctx, static_cast<u32>(abi::FpHelperOp::F32Compare),
                    std::bit_cast<u32>(2.0f), std::bit_cast<u32>(2.0f), 0) == 0x60000000u);  // EQ
 
-    // VecHelper AESE + AESMC + AESIMC + AESD roundtrip
-    for (int i = 0; i < 16; ++i) {
-        ctx.v[0][i] = static_cast<u8>(i * 7 + 3);
-        ctx.v[1][i] = static_cast<u8>(0xA5 ^ i);
-    }
-    u8 orig[16];
-    std::memcpy(orig, ctx.v[0], 16);
-    VecHelper(&ctx, static_cast<u32>(VecHelperOp::AesEncryptRound), 0, 1, 0, 0);
-    VecHelper(&ctx, static_cast<u32>(VecHelperOp::AesMixColumns), 0, 0, 0, 0);
-    VecHelper(&ctx, static_cast<u32>(VecHelperOp::AesInvMixColumns), 0, 0, 0, 0);
-    std::memset(ctx.v[2], 0, 16);
-    VecHelper(&ctx, static_cast<u32>(VecHelperOp::AesDecryptRound), 0, 2, 0, 0);
-    // XOR key back
-    for (int i = 0; i < 16; ++i) {
-        CHECK((ctx.v[0][i] ^ ctx.v[1][i]) == orig[i]);
-    }
+    using VecOp = abi::VecHelperOp;
+    const auto vec = [&](VecOp op, std::array<u8, 16> n, std::array<u8, 16> m, u32 element_bytes) {
+        std::memcpy(ctx.v[1], n.data(), 16);
+        std::memcpy(ctx.v[2], m.data(), 16);
+        VecHelper(&ctx, static_cast<u32>(op), 0, 1, 2, element_bytes);
+        std::array<u8, 16> out;
+        std::memcpy(out.data(), ctx.v[0], 16);
+        return out;
+    };
+    const auto lanes32 = [](u32 a, u32 b, u32 c, u32 d) { return std::bit_cast<std::array<u8, 16>>(std::array{a, b, c, d}); };
+
+    // First round of the FIPS-197 appendix B example, up to the round key
+    const std::array<u8, 16> state{0x19, 0x3D, 0xE3, 0xBE, 0xA0, 0xF4, 0xE2, 0x2B, 0x9A, 0xC6, 0x8D, 0x2A, 0xE9, 0xF8, 0x48, 0x08};
+    const std::array<u8, 16> shifted{0xD4, 0xBF, 0x5D, 0x30, 0xE0, 0xB4, 0x52, 0xAE, 0xB8, 0x41, 0x11, 0xF1, 0x1E, 0x27, 0x98, 0xE5};
+    const std::array<u8, 16> mixed{0x04, 0x66, 0x81, 0xE5, 0xE0, 0xCB, 0x19, 0x9A, 0x48, 0xF8, 0xD3, 0x7A, 0x28, 0x06, 0x26, 0x4C};
+    CHECK(vec(VecOp::AesEncryptRound, state, {}, 0) == shifted);
+    CHECK(vec(VecOp::AesMixColumns, shifted, {}, 0) == mixed);
+    CHECK(vec(VecOp::AesInvMixColumns, mixed, {}, 0) == shifted);
+    CHECK(vec(VecOp::AesDecryptRound, shifted, {}, 0) == state);
+
+    // Shift counts are signed bytes, right shifts round and results saturate where the name says so
+    CHECK(vec(VecOp::RoundingShiftLeftSigned, lanes32(5, 0xFFFFFFFBu, 1, 0x7FFFFFFF), lanes32(0xFF, 0xFF, 4, 0xE0), 4) ==
+          lanes32(3, 0xFFFFFFFEu, 16, 0));
+    CHECK(vec(VecOp::AccumulateUnsigned, lanes32(3, 1, 0xFFFFFFFFu, 7), lanes32(0xFFFFFFFFu, 0x7FFFFFFF, 0, 0), 4) ==
+          lanes32(2, 0x7FFFFFFF, 0x7FFFFFFF, 7));
+    CHECK(vec(VecOp::DoublingMultiplyLong, lanes32(0x80000000u, 3, 0, 0), lanes32(0x80000000u, 0xFFFFFFFFu, 0, 0), 4) ==
+          lanes32(0xFFFFFFFFu, 0x7FFFFFFF, 0xFFFFFFFAu, 0xFFFFFFFFu));
 
     // DC ZVA zeroes 64 bytes
     CHECK(mem.MapPages(abi::kHeapRegionBase, 0x1000, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());

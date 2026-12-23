@@ -6,6 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <type_traits>
+#include <utility>
 
 #include "dynarmic/common/crypto/aes.h"
 #include "dynarmic/common/crypto/crc32.h"
@@ -16,6 +19,7 @@
 #include "dynarmic/common/fp/process_nan.h"
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/common/fp/unpacked.h"
+#include "dynarmic/common/math_util.h"
 #include "runtime/memory.hpp"
 
 namespace wasmnx::runtime {
@@ -104,22 +108,88 @@ FPT ArmFpMinMax(FPT a_bits, FPT b_bits, FPCR fpcr, FPSR& fpsr, bool is_max, bool
     return (fa < fb) ? fa_bits : fb_bits;
 }
 
-inline u32 Ror32(u32 v, u32 n) {
-    return (v >> n) | (v << (32 - n));
+using VecBytes = std::array<u8, 16>;
+
+template <typename T, typename Fn>
+VecBytes MapLanes(const VecBytes& n, const VecBytes& m, Fn fn) {
+    using Lanes = std::array<T, 16 / sizeof(T)>;
+    auto a = std::bit_cast<Lanes>(n);
+    const auto b = std::bit_cast<Lanes>(m);
+    for (std::size_t i = 0; i < a.size(); ++i) a[i] = fn(a[i], b[i]);
+    return std::bit_cast<VecBytes>(a);
 }
 
-inline u32 Rol32(u32 v, u32 n) {
-    return (v << n) | (v >> (32 - n));
+template <bool Signed, typename Fn>
+VecBytes MapSized(u32 element_bytes, const VecBytes& n, const VecBytes& m, Fn fn) {
+    switch (element_bytes) {
+    case 1: return MapLanes<std::conditional_t<Signed, i8, u8>>(n, m, fn);
+    case 2: return MapLanes<std::conditional_t<Signed, i16, u16>>(n, m, fn);
+    case 4: return MapLanes<std::conditional_t<Signed, i32, u32>>(n, m, fn);
+    default: return MapLanes<std::conditional_t<Signed, i64, u64>>(n, m, fn);
+    }
 }
 
-inline u32 LoadU32LE(const u8* p) {
-    u32 v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
+template <typename T>
+T Saturate(__int128 value) {
+    return static_cast<T>(std::clamp<__int128>(value, std::numeric_limits<T>::min(), std::numeric_limits<T>::max()));
 }
 
-inline void StoreU32LE(u8* p, u32 v) {
-    std::memcpy(p, &v, sizeof(v));
+// The shift is the signed low byte of the second operand. Negative shifts go right and round.
+template <typename T>
+T RoundingShiftLeft(T value, T shift_operand) {
+    constexpr int kBits = sizeof(T) * 8;
+    const int shift = static_cast<i8>(shift_operand);
+    if (shift >= kBits) return 0;
+    if (shift >= 0) return static_cast<T>(static_cast<std::make_unsigned_t<T>>(value) << shift);
+    if (shift < -kBits) return 0;
+    const auto wide = static_cast<__int128>(value);
+    return static_cast<T>((wide + (static_cast<__int128>(1) << (-shift - 1))) >> -shift);
+}
+
+std::pair<u64, u64> CarrylessMultiply(u64 a, u64 b) {
+    u64 lo = 0, hi = 0;
+    for (u32 bit = 0; bit < 64; ++bit) {
+        if (((b >> bit) & 1u) == 0) continue;
+        lo ^= a << bit;
+        if (bit > 0) hi ^= a >> (64 - bit);
+    }
+    return {lo, hi};
+}
+
+VecBytes PolynomialMultiplyLong(const VecBytes& n, const VecBytes& m, u32 element_bytes) {
+    if (element_bytes == 8) {
+        const auto a = std::bit_cast<std::array<u64, 2>>(n);
+        const auto b = std::bit_cast<std::array<u64, 2>>(m);
+        const auto [lo, hi] = CarrylessMultiply(a[0], b[0]);
+        return std::bit_cast<VecBytes>(std::array{lo, hi});
+    }
+    std::array<u16, 8> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<u16>(CarrylessMultiply(n[i], m[i]).first);
+    return std::bit_cast<VecBytes>(out);
+}
+
+template <typename T, typename Wide>
+VecBytes DoublingMultiplyLong(const VecBytes& n, const VecBytes& m) {
+    const auto a = std::bit_cast<std::array<T, 16 / sizeof(T)>>(n);
+    const auto b = std::bit_cast<std::array<T, 16 / sizeof(T)>>(m);
+    std::array<Wide, 16 / sizeof(Wide)> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = Saturate<Wide>(static_cast<__int128>(a[i]) * b[i] * 2);
+    return std::bit_cast<VecBytes>(out);
+}
+
+template <typename T>
+T FpMultiplyExtended(T a, T b) {
+    const bool zero_times_infinity = (a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0);
+    if (!zero_times_infinity) return a * b;
+    return std::signbit(a) == std::signbit(b) ? T{2} : T{-2};
+}
+
+template <typename Step>
+VecBytes AesStep(Step step, const VecBytes& state) {
+    Dynarmic::Common::Crypto::AES::State in{}, out{};
+    std::memcpy(in.data(), state.data(), 16);
+    step(out, in);
+    return std::bit_cast<VecBytes>(out);
 }
 
 }  // namespace
@@ -266,207 +336,56 @@ u64 FpHelper(abi::CpuContext* ctx, u32 op_raw, u64 a, u64 b, u64 c) {
 }
 
 void VecHelper(abi::CpuContext* ctx, u32 op_raw, u32 rd, u32 rn, u32 rm, u32 imm) {
-    // Allow scratch slots 32..34 in kCpuContextStride (0x350..0x37F) used by EmitVecHelperFallback.
+    // Slots 32..34 (0x350..0x37F) are the scratch slots the recompiler passes operands in.
     if (!ctx || rd >= 35 || rn >= 35 || rm >= 35) return;
-    const auto op = static_cast<VecHelperOp>(op_raw);
-
-    auto reg_ptr = [&](u32 reg) -> u8* {
+    using Op = abi::VecHelperOp;
+    const auto slot = [&](u32 reg) {
         return reinterpret_cast<u8*>(ctx) + abi::kOffV + static_cast<std::size_t>(reg) * 16;
     };
-    auto load_state = [&](u32 reg) {
-        Dynarmic::Common::Crypto::AES::State s{};
-        std::memcpy(s.data(), reg_ptr(reg), 16);
-        return s;
-    };
-    auto store_state = [&](u32 reg, const Dynarmic::Common::Crypto::AES::State& s) {
-        std::memcpy(reg_ptr(reg), s.data(), 16);
-    };
+    VecBytes n{}, m{};
+    std::memcpy(n.data(), slot(rn), 16);
+    std::memcpy(m.data(), slot(rm), 16);
+    const auto finish = [&](const VecBytes& out) { std::memcpy(slot(rd), out.data(), 16); };
 
-    switch (op) {
-        case VecHelperOp::AesEncryptRound: {
-            auto d = load_state(rd);
-            auto n = load_state(rn);
-            for (std::size_t i = 0; i < 16; ++i) d[i] ^= n[i];
-            Dynarmic::Common::Crypto::AES::State out{};
-            Dynarmic::Common::Crypto::AES::EncryptSingleRound(out, d);
-            store_state(rd, out);
-            break;
-        }
-        case VecHelperOp::AesDecryptRound: {
-            auto d = load_state(rd);
-            auto n = load_state(rn);
-            for (std::size_t i = 0; i < 16; ++i) d[i] ^= n[i];
-            Dynarmic::Common::Crypto::AES::State out{};
-            Dynarmic::Common::Crypto::AES::DecryptSingleRound(out, d);
-            store_state(rd, out);
-            break;
-        }
-        case VecHelperOp::AesMixColumns: {
-            auto n = load_state(rn);
-            Dynarmic::Common::Crypto::AES::State out{};
-            Dynarmic::Common::Crypto::AES::MixColumns(out, n);
-            store_state(rd, out);
-            break;
-        }
-        case VecHelperOp::AesInvMixColumns: {
-            auto n = load_state(rn);
-            Dynarmic::Common::Crypto::AES::State out{};
-            Dynarmic::Common::Crypto::AES::InverseMixColumns(out, n);
-            store_state(rd, out);
-            break;
-        }
-        case VecHelperOp::Pmul64: {
-            u64 a = 0, b = 0;
-            const std::size_t lane = (imm & 1u) ? 8 : 0;
-            std::memcpy(&a, reg_ptr(rn) + lane, 8);
-            std::memcpy(&b, reg_ptr(rm) + lane, 8);
-            u64 lo = 0, hi = 0;
-            for (u32 bit = 0; bit < 64; ++bit) {
-                if ((b >> bit) & 1ULL) {
-                    lo ^= (a << bit);
-                    if (bit > 0) hi ^= (a >> (64 - bit));
-                }
-            }
-            std::memcpy(reg_ptr(rd), &lo, 8);
-            std::memcpy(reg_ptr(rd) + 8, &hi, 8);
-            break;
-        }
-        case VecHelperOp::Sha256H:
-        case VecHelperOp::Sha256H2: {
-            u32 x[4], y[4], w[4];
-            for (int i = 0; i < 4; ++i) {
-                x[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                y[i] = LoadU32LE(reg_ptr(rn) + i * 4);
-                w[i] = LoadU32LE(reg_ptr(rm) + i * 4);
-            }
-            const bool is_h = (op == VecHelperOp::Sha256H);
-            for (int i = 0; i < 4; ++i) {
-                u32 ch = (y[0] & y[1]) ^ (~y[0] & y[2]);
-                u32 maj = (x[0] & x[1]) ^ (x[0] & x[2]) ^ (x[1] & x[2]);
-                u32 s1 = Ror32(y[0], 6) ^ Ror32(y[0], 11) ^ Ror32(y[0], 25);
-                u32 s0 = Ror32(x[0], 2) ^ Ror32(x[0], 13) ^ Ror32(x[0], 22);
-                u32 t = ch + s1 + w[i] + y[3];
-                u32 t2 = t + maj + s0;
-                y[3] = y[2];
-                y[2] = y[1];
-                y[1] = y[0];
-                y[0] = t + x[3];
-                x[3] = x[2];
-                x[2] = x[1];
-                x[1] = x[0];
-                x[0] = t2;
-            }
-            for (int i = 0; i < 4; ++i) {
-                StoreU32LE(reg_ptr(rd) + i * 4, is_h ? x[i] : y[i]);
-            }
-            break;
-        }
-        case VecHelperOp::Sha256Su0: {
-            u32 d[4], n[4], out[4];
-            for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
-            }
-            u32 elt[4] = {d[1], d[2], d[3], n[0]};
-            for (int i = 0; i < 4; ++i) {
-                u32 sig0 = Ror32(elt[i], 7) ^ Ror32(elt[i], 18) ^ (elt[i] >> 3);
-                out[i] = d[i] + sig0;
-                StoreU32LE(reg_ptr(rd) + i * 4, out[i]);
-            }
-            break;
-        }
-        case VecHelperOp::Sha256Su1: {
-            u32 d[4], n[4], m[4];
-            for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
-                m[i] = LoadU32LE(reg_ptr(rm) + i * 4);
-            }
-            u32 t0[4] = {n[1], n[2], n[3], m[0]};
-            u32 t1[2] = {m[2], m[3]};
-            for (int i = 0; i < 2; ++i) {
-                u32 sig1 = Ror32(t1[i], 17) ^ Ror32(t1[i], 19) ^ (t1[i] >> 10);
-                d[i] += t0[i] + sig1;
-            }
-            for (int i = 2; i < 4; ++i) {
-                u32 sig1 = Ror32(d[i - 2], 17) ^ Ror32(d[i - 2], 19) ^ (d[i - 2] >> 10);
-                d[i] += t0[i] + sig1;
-            }
-            for (int i = 0; i < 4; ++i) {
-                StoreU32LE(reg_ptr(rd) + i * 4, d[i]);
-            }
-            break;
-        }
-        case VecHelperOp::Sha1H: {
-            u32 x = LoadU32LE(reg_ptr(rn));
-            std::memset(reg_ptr(rd), 0, 16);
-            StoreU32LE(reg_ptr(rd), Rol32(x, 30));
-            break;
-        }
-        case VecHelperOp::Sha1C:
-        case VecHelperOp::Sha1P:
-        case VecHelperOp::Sha1M: {
-            u32 x[4], w[4];
-            for (int i = 0; i < 4; ++i) {
-                x[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                w[i] = LoadU32LE(reg_ptr(rm) + i * 4);
-            }
-            u32 y = LoadU32LE(reg_ptr(rn));
-            for (int i = 0; i < 4; ++i) {
-                u32 f = 0;
-                if (op == VecHelperOp::Sha1C) {
-                    f = (x[1] & x[2]) ^ (~x[1] & x[3]);
-                } else if (op == VecHelperOp::Sha1P) {
-                    f = x[1] ^ x[2] ^ x[3];
-                } else {
-                    f = (x[1] & x[2]) | (x[1] & x[3]) | (x[2] & x[3]);
-                }
-                u32 t = f + y + Rol32(x[0], 5) + w[i];
-                y = x[3];
-                x[3] = x[2];
-                x[2] = Rol32(x[1], 30);
-                x[1] = x[0];
-                x[0] = t;
-            }
-            for (int i = 0; i < 4; ++i) {
-                StoreU32LE(reg_ptr(rd) + i * 4, x[i]);
-            }
-            break;
-        }
-        case VecHelperOp::Sha1Su0: {
-            u32 d[4], n[4], m[4];
-            for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
-                m[i] = LoadU32LE(reg_ptr(rm) + i * 4);
-            }
-            u32 t[4] = {d[2], d[3], n[0], n[1]};
-            for (int i = 0; i < 4; ++i) {
-                StoreU32LE(reg_ptr(rd) + i * 4, d[i] ^ t[i] ^ m[i]);
-            }
-            break;
-        }
-        case VecHelperOp::Sha1Su1: {
-            u32 d[4], n[4];
-            for (int i = 0; i < 4; ++i) {
-                d[i] = LoadU32LE(reg_ptr(rd) + i * 4);
-                n[i] = LoadU32LE(reg_ptr(rn) + i * 4);
-            }
-            u32 t0 = d[0] ^ n[1];
-            u32 t1 = d[1] ^ n[2];
-            u32 t2 = d[2] ^ n[3];
-            u32 r0 = Rol32(t0, 1);
-            u32 r1 = Rol32(t1, 1);
-            u32 r2 = Rol32(t2, 1);
-            u32 r3 = Rol32(d[3] ^ r0, 1);
-            StoreU32LE(reg_ptr(rd) + 0, r0);
-            StoreU32LE(reg_ptr(rd) + 4, r1);
-            StoreU32LE(reg_ptr(rd) + 8, r2);
-            StoreU32LE(reg_ptr(rd) + 12, r3);
-            break;
-        }
-        default:
-            break;
+    switch (static_cast<Op>(op_raw)) {
+    case Op::AesEncryptRound: return finish(AesStep(Dynarmic::Common::Crypto::AES::EncryptSingleRound, n));
+    case Op::AesDecryptRound: return finish(AesStep(Dynarmic::Common::Crypto::AES::DecryptSingleRound, n));
+    case Op::AesMixColumns: return finish(AesStep(Dynarmic::Common::Crypto::AES::MixColumns, n));
+    case Op::AesInvMixColumns: return finish(AesStep(Dynarmic::Common::Crypto::AES::InverseMixColumns, n));
+    case Op::PolynomialMultiply:
+        return finish(MapLanes<u8>(n, m, [](u8 a, u8 b) { return static_cast<u8>(CarrylessMultiply(a, b).first); }));
+    case Op::PolynomialMultiplyLong: return finish(PolynomialMultiplyLong(n, m, imm));
+    case Op::RoundingShiftLeftSigned:
+        return finish(MapSized<true>(imm, n, m, [](auto a, auto b) { return RoundingShiftLeft(a, b); }));
+    case Op::RoundingShiftLeftUnsigned:
+        return finish(MapSized<false>(imm, n, m, [](auto a, auto b) { return RoundingShiftLeft(a, b); }));
+    case Op::AccumulateUnsigned:
+        return finish(MapSized<true>(imm, n, m, [](auto a, auto b) {
+            using T = decltype(a);
+            return Saturate<T>(static_cast<__int128>(b) + static_cast<std::make_unsigned_t<T>>(a));
+        }));
+    case Op::AccumulateSigned:
+        return finish(MapSized<false>(imm, n, m, [](auto a, auto b) {
+            using T = decltype(a);
+            return Saturate<T>(static_cast<__int128>(b) + static_cast<std::make_signed_t<T>>(a));
+        }));
+    case Op::DoublingMultiplyLong:
+        return finish(imm == 2 ? DoublingMultiplyLong<i16, i32>(n, m) : DoublingMultiplyLong<i32, i64>(n, m));
+    case Op::SaturatedAbs64:
+        return finish(MapLanes<i64>(n, m, [](i64 a, i64) { return Saturate<i64>(a < 0 ? -static_cast<__int128>(a) : a); }));
+    case Op::SaturatedNeg64:
+        return finish(MapLanes<i64>(n, m, [](i64 a, i64) { return Saturate<i64>(-static_cast<__int128>(a)); }));
+    case Op::RecipEstimate:
+        return finish(MapLanes<u32>(n, m, [](u32 a, u32) {
+            return a < 0x80000000u ? 0xFFFFFFFFu : (0x100u | Dynarmic::Common::RecipEstimate(a >> 23)) << 23;
+        }));
+    case Op::RecipSqrtEstimate:
+        return finish(MapLanes<u32>(n, m, [](u32 a, u32) {
+            return a < 0x40000000u ? 0xFFFFFFFFu : (0x100u | Dynarmic::Common::RecipSqrtEstimate(a >> 23)) << 23;
+        }));
+    case Op::FpMultiplyExtended:
+        if (imm == 4) return finish(MapLanes<f32>(n, m, FpMultiplyExtended<f32>));
+        return finish(MapLanes<f64>(n, m, FpMultiplyExtended<f64>));
     }
 }
 

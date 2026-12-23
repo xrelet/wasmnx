@@ -162,6 +162,20 @@ void test_neon_i32x4(const int32_t* a, const int32_t* b, int32_t* out) {
     *(v4i32*)out = sum;
 }
 
+// Paired minimum and maximum on 64-bit vectors, as used for rectangle overlap tests, and a halving subtract
+void test_neon_paired(const int32_t* a, const int32_t* b, int32_t* out) {
+    __asm__ volatile(
+        "ldr d0, [%0]\n\t"
+        "ldr d1, [%1]\n\t"
+        "smaxp v2.2s, v0.2s, v1.2s\n\t"
+        "sminp v3.2s, v0.2s, v1.2s\n\t"
+        "umaxp v4.2s, v0.2s, v1.2s\n\t"
+        "shsub v5.2s, v0.2s, v1.2s\n\t"
+        "stp d2, d3, [%2]\n\t"
+        "stp d4, d5, [%2, #16]\n\t"
+        : : "r"(a), "r"(b), "r"(out) : "v0", "v1", "v2", "v3", "v4", "v5", "memory");
+}
+
 void test_neon_bytes(const uint8_t* src, const uint8_t* idx, uint8_t* out) {
     v16u8 vsrc = *(const v16u8*)src;
     v16u8 vidx = *(const v16u8*)idx;

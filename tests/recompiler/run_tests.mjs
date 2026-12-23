@@ -29,6 +29,7 @@ const OFF_TPIDR       = 0x118;
 const OFF_TPIDRRO     = 0x120;
 const OFF_DCZID       = 0x148;
 const OFF_V           = 0x150;
+const OFF_YIELD_FUEL  = 0x380;
 
 const PTE_READ  = 1n << 0n;
 const PTE_WRITE = 1n << 1n;
@@ -247,6 +248,7 @@ class WasmNxTestVM {
         this.setSp(this.stackTop);
         this.setX(30, 0xDEAD0000n); // Sentinel return LR
         this.ramDV.setUint32(Number(this.ctxAddr) + OFF_DCZID, 4, true);
+        this.ramDV.setUint32(Number(this.ctxAddr) + OFF_YIELD_FUEL, 0x4000, true);
     }
 
     getX(r) { return this.ramDV.getBigUint64(Number(this.ctxAddr) + OFF_X + r * 8, true); }
@@ -471,6 +473,13 @@ function runSuiteOnVM(vm, label) {
             const exp = ((ia[i] + ib[i]) ^ Math.imul(ia[i], ib[i])) | 0;
             assert.equal(got, exp, `neon i32x4 lane ${i}`);
         }
+
+        // SMAXP, SMINP and UMAXP combine neighbours of both inputs. SHSUB rounds down.
+        const pairs = [5, -9, 100, 40];
+        for (let i = 0; i < 4; i++) vm.ramDV.setInt32(Number(pa) + 0x40 + i * 4, pairs[i], true);
+        vm.call("test_neon_paired", [va + 0x40n, va + 0x48n, va + 0x60n]);
+        const paired = Array.from({ length: 8 }, (_, i) => vm.ramDV.getInt32(Number(pa) + 0x60 + i * 4, true));
+        assert.deepEqual(paired, [5, 100, -9, 40, -9, 100, -48, -25], "neon paired min/max");
 
         // u8x16 TBL + CNT + ADD (including out-of-range index >= 16 -> 0!)
         const src = [0x01,0x03,0x07,0x0F,0x1F,0x3F,0x7F,0xFF, 0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80];
