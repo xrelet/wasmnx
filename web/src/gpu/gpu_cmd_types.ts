@@ -195,6 +195,11 @@ export const GpuTopology = {
 } as const;
 export type GpuTopology = (typeof GpuTopology)[keyof typeof GpuTopology];
 
+/** Constant buffer bank of a uniform binding. Banks 16 and 17 come after the storage buffers' 16 to 31. */
+export function uniformBank(binding: number): number {
+  return binding >= 32 ? binding - 16 : binding;
+}
+
 export const GpuShaderStage = {
   Vertex: 0,
   Fragment: 1,

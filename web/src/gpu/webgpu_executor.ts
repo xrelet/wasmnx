@@ -11,6 +11,7 @@ import {
   GpuFormat,
   GpuIndexType,
   GpuShaderStage,
+  uniformBank,
   GpuTextureTarget,
   GpuTopology,
   getGpuFormatInfo,
@@ -1419,6 +1420,17 @@ function alignUp256(value: number): number {
   return (value + 255) & ~255;
 }
 
+const MAX_FALLBACK_SHADERS = 64;
+
+/** A Maxwell program that needed the basic translator, as hex. */
+export interface FallbackShader {
+  id: number;
+  stage: number;
+  reason: string;
+  code: string;
+  constants: string;
+}
+
 const FS_GROUP0_COLLISION_OFFSET = 64;
 const FS_GROUP1_COLLISION_OFFSET = 128;
 
@@ -1867,6 +1879,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #scaledBlitter: ScaledBlitter | null = null;
   #integerResolver: IntegerTextureResolver | null = null;
   #reportedFallbacks = new Set<string>();
+  #fallbackShaders: FallbackShader[] = [];
   #swizzleBlitModule: GPUShaderModule | null = null;
   #swizzleBlitPipelines = new Map<string, GPURenderPipeline>();
   #pipelineState: PipelineStateSnapshot = {
@@ -2001,6 +2014,8 @@ export class WebGpuExecutor implements GpuExecutor {
     const requiredLimits: Record<string, number> | undefined = adapter.limits
       ? {
           maxVertexBuffers: Math.min(16, adapter.limits.maxVertexBuffers),
+          maxSampledTexturesPerShaderStage: Math.min(32, adapter.limits.maxSampledTexturesPerShaderStage),
+          maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage),
           ...(typeof adapter.limits.maxColorAttachments === 'number'
             ? { maxColorAttachments: Math.min(8, adapter.limits.maxColorAttachments) }
             : {}),
@@ -2738,6 +2753,10 @@ export class WebGpuExecutor implements GpuExecutor {
     }
     pool.needsInitialUpload = false;
     return buffer;
+  }
+
+  getFallbackShaders(): readonly FallbackShader[] {
+    return this.#fallbackShaders;
   }
 
   getStats(): GpuExecutorStats {
@@ -3951,7 +3970,9 @@ export class WebGpuExecutor implements GpuExecutor {
         const rawSlice = new Uint8Array(view.buffer, wgslStart, wgslByteLen);
         const wgslCopy = new Uint8Array(wgslByteLen);
         wgslCopy.set(rawSlice);
-        const rawWgsl = this.#textDecoder.decode(wgslCopy);
+        const source = this.#textDecoder.decode(wgslCopy);
+        const maxwell = /^\/\/ maxwell: (\w*) (\w*)$/m.exec(source);
+        const rawWgsl = maxwell ? source.slice(0, maxwell.index) : source;
         const wgsl =
           stage === GpuShaderStage.Fragment &&
           !/\bderivative_uniformity\b/.test(rawWgsl) &&
@@ -3965,6 +3986,9 @@ export class WebGpuExecutor implements GpuExecutor {
         if (fallback && !this.#reportedFallbacks.has(fallback)) {
           this.#reportedFallbacks.add(fallback);
           this.#reportError(`Shader #${shaderId} (stage ${stage}) uses the basic translator: ${fallback}`);
+        }
+        if (fallback && maxwell && this.#fallbackShaders.length < MAX_FALLBACK_SHADERS) {
+          this.#fallbackShaders.push({ id: shaderId, stage, reason: fallback, code: maxwell[1]!, constants: maxwell[2]! });
         }
 
         const label = this.#slotLabel(`shader-${shaderId}-s${stage}`);
@@ -6911,7 +6935,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       const req = group0[i]!;
       if (req.kind === 'uniform') {
         const minBytes = alignUp16(Math.max(16, req.minBytes));
-        const binding = this.#lookupBufferBinding(this.#uniformBuffers, req.stages, req.guestBinding, true);
+        const binding = this.#lookupBufferBinding(this.#uniformBuffers, req.stages, uniformBank(req.guestBinding), true);
         const pool = binding ? this.#pools.get(binding.poolId) : undefined;
         const poolBuf = pool ? this.#ensurePoolBuffer(device, pool) : null;
         if (!binding || !pool || !poolBuf || binding.offset >= pool.allocatedSize) {

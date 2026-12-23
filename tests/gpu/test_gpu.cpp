@@ -2968,6 +2968,20 @@ void TestShaderTranslationCache() {
     EXPECT_EQ(FindMaxwellProgramSize(code, GpuShaderStage::Vertex), program_size);
     EXPECT_EQ(FindMaxwellProgramSize(std::span(code).first(program_size - 8), GpuShaderStage::Vertex), 0u);
 
+    // A subroutine behind the end of the main function belongs to the program
+    std::vector<u8> with_call;
+    word(with_call, 0);
+    word(with_call, 0xE260000001000040ULL);  // CAL 0x20
+    word(with_call, kEnd);
+    word(with_call, 0);
+    word(with_call, 0);
+    word(with_call, 0xE32000000007000FULL);  // RET
+    EXPECT_EQ(FindMaxwellProgramSize(with_call, GpuShaderStage::Compute), 0u);
+    word(with_call, kEnd);
+    const size_t with_call_size = with_call.size();
+    word(with_call, 0x1234);
+    EXPECT_EQ(FindMaxwellProgramSize(with_call, GpuShaderStage::Compute), with_call_size);
+
     const auto key_of = [](std::initializer_list<u8> bytes) {
         ShaderKeyHasher h;
         h.Add(std::span<const u8>(bytes.begin(), bytes.size()));

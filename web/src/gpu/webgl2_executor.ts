@@ -10,6 +10,7 @@ import {
   GpuFormat,
   GpuIndexType,
   GpuShaderStage,
+  uniformBank,
   GpuTextureTarget,
   GpuTopology,
   getGpuFormatInfo,
@@ -4346,7 +4347,7 @@ export class WebGl2Executor implements GpuExecutor {
     const addUbo = (ub: GlslUniformBinding, stage: GpuShaderStage) => {
       const glBinding = allocGlBinding(ub.binding);
       uniformBindings.push({
-        guestSlot: ub.binding,
+        guestSlot: uniformBank(ub.binding),
         glBinding,
         blockName: ub.blockName,
         minBytes: ub.minBytes,

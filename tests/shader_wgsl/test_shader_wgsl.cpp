@@ -75,11 +75,10 @@ void CheckFailures() {
     Reject(Binary({0xe24000004007000f}), 2); // BRA outside the shader
     Reject(Binary({0xe2400fffff07000f}), 2); // BRA to itself, no reachable EXIT
     Reject(Binary({0xe2600fffff070000, kExit}), 2); // Recursive CAL
-    Reject(Vertex(16), 0); // First binding reserved for storage
-    Reject(Vertex(31), 0); // Outside the Maxwell constant buffer table
+    Reject(Vertex(18), 0); // Outside the Maxwell constant buffer table
     Reject(Compute(), 2, {.workgroup_size = {32, 32, 1}});
     Reject(SharedCompute(), 2, {.compute_shared_memory_size = 0});
-    Reject(Binary({0xef9500003907ff04, 0xeedc200000070402, kExit}), 2); // NVN slot 8
+    Reject(Binary({0xef9500004107ff04, 0xeedc200000070402, kExit}), 2); // NVN slot 16
 }
 
 void Run(const std::filesystem::path& out_dir) {
@@ -89,6 +88,9 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "vertex_last", Vertex(15), 0, 1u << 15, 0, {},
               {"@group(0) @binding(15)", "result.position.y = -result.position.y;"},
               {.flip_y = true, .depth_minus_one_to_one = false});
+    // Bindings 16 to 31 belong to storage buffers
+    Translate(out_dir, "vertex_bank_16", Vertex(16), 0, 1u << 16, 0, {}, {"@group(0) @binding(32) var<uniform> cb16:"});
+    Translate(out_dir, "vertex_bank_17", Vertex(17), 0, 1u << 17, 0, {}, {"@group(0) @binding(33) var<uniform> cb17:"});
     Translate(out_dir, "fragment", Fragment(), 1, 0, 0, {32, 40},
               {"@fragment", "@group(1) @binding(0)", "@group(1) @binding(1)",
                "@group(1) @binding(2)", "@group(1) @binding(3)", "textureSample(tex0, samp0",
@@ -163,6 +165,32 @@ void Run(const std::filesystem::path& out_dir) {
               {"var<workgroup> scratch: array<atomic<u32>", "atomicAdd(&scratch["}, compute);
     Translate(out_dir, "sparse", SparseCompute(), 2, 1, 128, {},
               {"@group(0) @binding(23)", "extractBits(bitcast<i32>", "wasmnx_cas_iter", "atomicCompareExchangeWeak", "insertBits"});
+    Translate(out_dir, "storage_slot_15", Binary({0xef9500004007ff04, 0xeedc200000070402, kExit}), 2, 1, 1u << 15, {},
+              {"@group(0) @binding(31) var<storage, read_write> sb15:"});
+    // 20 sampled textures and a texel fetch. WebGPU has 16 samplers per stage, so the last textures share one.
+    {
+        std::vector<u64> code{
+            0xe0000007cff7ff07, // IPA R7, a[0x7c]
+            0x5080000000470707, // MUFU.RCP R7, R7
+            0xe04000080077ff04, // IPA.MUL R4, a[0x80], R7
+            0xe04000084077ff05, // IPA.MUL R5, a[0x84], R7
+        };
+        std::vector<u32> handles;
+        for (u64 word = 8; word < 48; word += 2) {
+            code.push_back(0xc0b80007aff70408 | word << 36); // TEX.LZ R8, R4, RZ, word, 2D, RGBA
+            code.push_back(0x5c58000000870000);              // FADD R0, R0, R8
+            handles.push_back(static_cast<u32>(word * 4));
+        }
+        code.push_back(kExit);
+        auto many = Binary(code, kFragmentHeader);
+        many[0x17] = 0x80;
+        many[0x18] = 0x0a;
+        many[0x48] = 0x0f;
+        Translate(out_dir, "many_textures", many, 1, 0, 0, handles,
+                  {"var samp15: sampler;", "var tex19: texture_2d<f32>;", "textureSampleLevel(tex19, samp15,"});
+        const auto out = CompileMaxwellShaderToWgsl(many, 1);
+        Check(out.wgsl.find("var samp16:") == std::string::npos, "many_textures uses more than 16 samplers");
+    }
     Translate(out_dir, "warp", WarpCompute(), 2, 1, 1, {},
               {"@builtin(local_invocation_index)", "ballot(thread_id,", "shuffle(thread_id,"},
               {.workgroup_size = {48, 1, 1}});

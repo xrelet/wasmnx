@@ -85,10 +85,19 @@ std::string Uniform(const IR::Inst& inst) {
     return Extract(op, word(0), Value(offset));
 }
 
+// Maxwell has 18 constant buffer banks. Storage buffers own bindings 16 to 31, so the last two banks follow them.
+constexpr u32 kCbufBanks = 18;
+constexpr u32 kStorageSlots = 16;
+constexpr u32 kStorageBinding = 16;
+
+u32 UniformBinding(u32 bank) {
+    return bank < kStorageBinding ? bank : bank + kStorageSlots;
+}
+
 void DeclareUniforms(const Shader::Info& info, u32 full_size_cbuf_mask, CompiledWgsl& out) {
     out.cbuf_mask = info.constant_buffer_mask | full_size_cbuf_mask;
-    if (out.cbuf_mask >> 16) {
-        throw std::invalid_argument("Constant buffer outside slots 0 to 15");
+    if (out.cbuf_mask >> kCbufBanks) {
+        throw std::invalid_argument("Constant buffer outside slots 0 to 17");
     }
     std::string cases;
     u32 declared_mask = 0;
@@ -99,16 +108,17 @@ void DeclareUniforms(const Shader::Info& info, u32 full_size_cbuf_mask, Compiled
         if (descriptor.count != 1 || size == 0 || size > 65536) {
             throw std::invalid_argument("Invalid constant buffer size or count");
         }
-        out.wgsl += format("@group(0) @binding({0}) var<uniform> cb{0}: array<vec4<u32>, {1}>;\n",
-                           i, (size + 15) / 16);
+        out.wgsl += format("@group(0) @binding({}) var<uniform> cb{}: array<vec4<u32>, {}>;\n",
+                           UniformBinding(i), i, (size + 15) / 16);
         declared_mask |= 1u << i;
         if (info.uses_cbuf_indirect) {
             cases += format("    case {0}u: {{ return cb{0}[addr >> 4u][(addr >> 2u) & 3u]; }}\n", i);
         }
     }
-    for (u32 i = 0; i < 16; ++i) {
+    for (u32 i = 0; i < kCbufBanks; ++i) {
         if (((full_size_cbuf_mask & ~declared_mask) >> i) & 1u) {
-            out.wgsl += format("@group(0) @binding({0}) var<uniform> cb{0}: array<vec4<u32>, 4096>;\n", i);
+            out.wgsl += format("@group(0) @binding({}) var<uniform> cb{}: array<vec4<u32>, 4096>;\n",
+                               UniformBinding(i), i);
             if (info.uses_cbuf_indirect) {
                 cases += format("    case {0}u: {{ return cb{0}[addr >> 4u][(addr >> 2u) & 3u]; }}\n", i);
             }
@@ -157,19 +167,20 @@ Memory::Memory(const IR::Program& program, CompiledWgsl& out) : globals{out.wgsl
             ((desc.cbuf_offset - kComputeVpcUniformBase) % 16u) == 0u && !desc.is_written) {
             const u32 ubo_idx = (desc.cbuf_offset - kComputeVpcUniformBase) / 16u;
             const u32 bank = ubo_idx + 3u;
-            if (bank < 16u) {
+            if (bank < kCbufBanks) {
                 compute_vpc_cbuf_mask |= 1u << bank;
                 storage.push_back({format("cb{}", bank), false, true, bank});
                 continue;
             }
         }
         if (desc.cbuf_index != 0 || desc.count != 1 || desc.cbuf_offset < info.nvn_buffer_base) {
-            throw std::invalid_argument("Expected an NVN storage buffer in slots 0 to 7");
+            throw std::invalid_argument(format("Storage buffer address in c{}[{:#x}] is outside the NVN table",
+                                               desc.cbuf_index, desc.cbuf_offset));
         }
         const u32 relative = desc.cbuf_offset - info.nvn_buffer_base;
         const u32 slot = relative / 16u;
-        if ((relative % 16u) != 0u || slot >= 8u || (out.ssbo_mask & (1u << slot))) {
-            throw std::invalid_argument("Expected an NVN storage buffer in slots 0 to 7");
+        if ((relative % 16u) != 0u || slot >= kStorageSlots || (out.ssbo_mask & (1u << slot))) {
+            throw std::invalid_argument("Expected an NVN storage buffer in slots 0 to 15");
         }
         if (desc.is_written && program.stage == Shader::Stage::VertexB) {
             throw std::invalid_argument("Writable storage in vertex stage");
@@ -198,7 +209,7 @@ Memory::Memory(const IR::Program& program, CompiledWgsl& out) : globals{out.wgsl
         }
         const auto& desc = info.storage_buffers_descriptors[i];
         globals += format("@group(0) @binding({}) var<storage, {}> {}: array<{}>;\n",
-                          16 + storage[i].slot, desc.is_written ? "read_write" : "read",
+                          kStorageBinding + storage[i].slot, desc.is_written ? "read_write" : "read",
                           storage[i].name, storage[i].atomic ? "atomic<u32>" : "u32");
     }
     if (uses_shared) {

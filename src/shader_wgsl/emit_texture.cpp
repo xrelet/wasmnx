@@ -1,5 +1,6 @@
 #include "emit_texture.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <optional>
 #include <stdexcept>
@@ -21,7 +22,9 @@ using enum Shader::TextureType;
 using enum Shader::IR::Opcode;
 using fmt::format;
 
-constexpr u32 kMaxTextures = 16;
+constexpr u32 kMaxTextures = 32;
+constexpr u32 kMaxSamplers = 16;  // no WebGPU implementation offers more per stage
+constexpr u32 kNoSampler = ~0u;
 constexpr u32 kMaxHostSlots = 64;
 
 // Where NVN keeps the handles in the driver constant buffer, 8 bytes per binding.
@@ -83,7 +86,70 @@ void AssignSeparateHosts(const TextureDescriptor& desc, TextureSlot& slot) {
     slot.samp_host = *samp;
 }
 
-std::vector<TextureSlot> ResolveTextureSlots(const Shader::Info& info) {
+// Which slots sample through a sampler. Texel fetches and size queries do not.
+std::vector<bool> SampledSlots(const Shader::IR::Program& program, size_t slot_count) {
+    const auto& descriptors = program.info.texture_descriptors;
+    std::vector<bool> sampled(slot_count);
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : *block) {
+            const auto op = inst.GetOpcode();
+            if (op < ImageSampleImplicitLod || op > ImageGradient || op == ImageFetch ||
+                op == ImageQueryDimensions || op == ImageQueryLod) {
+                continue;
+            }
+            const u32 index = inst.Flags<IR::TextureInstInfo>().descriptor_index.Value();
+            u32 base = 0;
+            for (u32 i = 0; i < index; ++i) {
+                base += descriptors[i].count;
+            }
+            for (u32 i = 0; i < descriptors[index].count; ++i) {
+                sampled[base + i] = true;
+            }
+        }
+    }
+    return sampled;
+}
+
+// Drops the samplers nothing uses. If that is not enough, the last textures share one of the others.
+void LimitSamplers(const Shader::IR::Program& program, std::vector<TextureSlot>& slots) {
+    if (slots.size() <= kMaxSamplers) {
+        return;
+    }
+    const auto sampled = SampledSlots(program, slots.size());
+    std::vector<u32> kept;
+    std::vector<u32> replacement(slots.size(), kNoSampler);
+    // Comparison samplers first, since a plain sampler cannot stand in for them
+    for (const bool depth : {true, false}) {
+        for (u32 i = 0; i < slots.size(); ++i) {
+            if (!sampled[i] || slots[i].desc->is_depth != depth) {
+                continue;
+            }
+            auto& target = replacement[slots[i].samp];
+            if (target != kNoSampler) {
+                continue;
+            }
+            // Always leaves room for one plain sampler
+            if (kept.size() < (depth ? kMaxSamplers - 1 : kMaxSamplers)) {
+                target = i;
+                kept.push_back(i);
+                continue;
+            }
+            const auto same_kind = [&](u32 k) { return slots[k].desc->is_depth == depth; };
+            const auto same_type = [&](u32 k) { return same_kind(k) && slots[k].desc->type == slots[i].desc->type; };
+            auto it = std::find_if(kept.rbegin(), kept.rend(), same_type);
+            if (it == kept.rend()) {
+                it = std::find_if(kept.rbegin(), kept.rend(), same_kind);
+            }
+            target = *it;
+        }
+    }
+    for (u32 i = 0; i < slots.size(); ++i) {
+        slots[i].samp = sampled[i] ? replacement[slots[i].samp] : kNoSampler;
+    }
+}
+
+std::vector<TextureSlot> ResolveTextureSlots(const Shader::IR::Program& program) {
+    const auto& info = program.info;
     std::vector<TextureSlot> slots;
     u32 combined_hosts = 0;
     u32 separate_hosts = 0;
@@ -146,6 +212,7 @@ std::vector<TextureSlot> ResolveTextureSlots(const Shader::Info& info) {
             }
         }
     }
+    LimitSamplers(program, slots);
     return slots;
 }
 
@@ -380,7 +447,7 @@ void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
         !info.texture_buffer_descriptors.empty()) {
         throw std::invalid_argument("No WebGPU binding for storage images or texture buffers");
     }
-    const auto slots = ResolveTextureSlots(info);
+    const auto slots = ResolveTextureSlots(program);
     out.texture_count = static_cast<u32>(slots.size());
     out.texture_cbuf_offsets.clear();
     for (u32 i = 0; i < slots.size(); ++i) {
@@ -474,7 +541,7 @@ std::string EmitTexture(const Shader::IR::Program& program, const Shader::IR::In
     for (u32 i = 0; i < index; ++i) {
         base += descriptors[i].count;
     }
-    const auto slots = ResolveTextureSlots(program.info);
+    const auto slots = ResolveTextureSlots(program);
     const auto emit = [&](u32 number) {
         const auto& slot = slots[number];
         switch (inst.GetOpcode()) {

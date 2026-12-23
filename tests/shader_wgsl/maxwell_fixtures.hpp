@@ -12,7 +12,7 @@ inline constexpr u64 kExit = 0xe30000000007000f;
 inline constexpr u32 kVertexHeader = 0x00020461;
 inline constexpr u32 kFragmentHeader = 0x00021462;
 
-inline std::vector<u8> Binary(std::initializer_list<u64> instructions, u32 header = 0) {
+inline std::vector<u8> Binary(const std::vector<u64>& instructions, u32 header = 0) {
     std::vector<u8> bytes(header ? 0x50 : 0);
     if (header) {
         for (u32 i = 0; i < 4; ++i) {

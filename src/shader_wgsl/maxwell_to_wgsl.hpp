@@ -8,7 +8,7 @@ namespace wasmnx::gpu {
 
 struct CompiledWgsl {
     std::string wgsl;
-    u32 cbuf_mask{}; // bit i selects group 0, binding i
+    u32 cbuf_mask{}; // bit i selects group 0, binding i (banks 16 and 17 use bindings 32 and 33)
     u32 ssbo_mask{}; // bit i selects group 0, binding 16 + i
     u32 texture_count{};
     std::vector<u32> texture_cbuf_offsets; // byte offsets in group 1 texture/sampler pair order

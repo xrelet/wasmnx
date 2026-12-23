@@ -56,16 +56,46 @@ ShaderKey ShaderKeyHasher::Finish() const {
     return {mix(a_), mix(b_)};
 }
 
+namespace {
+
+// Where a relative branch, call or stack push leads, or 0 for any other instruction.
+size_t BranchTarget(u64 inst, size_t offset) {
+    constexpr u64 kConstantBufferTarget = 1ULL << 5;
+    if ((inst & kConstantBufferTarget) != 0) return 0;
+    switch (inst >> 52) {
+    case 0xE23:  // PEXIT
+    case 0xE24:  // BRA
+    case 0xE26:  // CAL
+    case 0xE29:  // SSY
+    case 0xE2A:  // PBK
+    case 0xE2B: {  // PCNT
+        const i64 relative = static_cast<i64>(inst << 20) >> 40;
+        const i64 target = static_cast<i64>(offset) + 8 + relative;
+        return target > 0 ? static_cast<size_t>(target) : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+}  // namespace
+
 size_t FindMaxwellProgramSize(std::span<const u8> bytes, GpuShaderStage stage) {
     constexpr size_t kGraphicsHeaderSize = 0x50;
     constexpr u64 kBranchToSelf = 0xE2400FFFFF87000FULL;
     constexpr u64 kBranchToSelfAlt = 0xE2400FFFFF07000FULL;
     const size_t start = stage == GpuShaderStage::Compute ? 0 : kGraphicsHeaderSize;
+    size_t furthest = 0;
     for (size_t pos = start; pos + sizeof(u64) <= bytes.size(); pos += sizeof(u64)) {
         if ((pos - start) % 32 == 0) continue;  // Scheduling word
         u64 inst;
         std::memcpy(&inst, bytes.data() + pos, sizeof(inst));
-        if (inst == kBranchToSelf || inst == kBranchToSelfAlt) return pos + sizeof(u64);
+        if (inst != kBranchToSelf && inst != kBranchToSelfAlt) {
+            furthest = std::max(furthest, BranchTarget(inst, pos));
+            continue;
+        }
+        // Subroutines can follow the main function, each ending the same way
+        if (furthest <= pos) return pos + sizeof(u64);
     }
     return 0;
 }

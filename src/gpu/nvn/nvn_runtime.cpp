@@ -2067,6 +2067,17 @@ u64   NvnRuntime::SamplerPoolGetMemoryOffset(const GuestMemCallbacks& mem, VAddr
 // Program & Shader Compilation API
 // ============================================================================
 
+static std::string HexString(std::span<const u8> bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const u8 b : bytes) {
+        out += kDigits[b >> 4];
+        out += kDigits[b & 15];
+    }
+    return out;
+}
+
 u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> shader_bytes,
                                      const ComputeShaderInfo& compute_info,
                                      std::span<const u8> cb1_bytes,
@@ -2139,6 +2150,8 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
         if (!yuzu_err.empty()) {
             // Keep diagnostic() directives on line 1 if present; append comment at end.
             compiled.wgsl += "\n// yuzu_fallback: " + yuzu_err + "\n";
+            // The original program, so that a dev capture can include it
+            compiled.wgsl += "// maxwell: " + HexString(shader_bytes) + " " + HexString(cb1_bytes) + "\n";
         }
     }
     const u32 shader_id = next_shader_id_++;
@@ -2204,20 +2217,26 @@ i32 NvnRuntime::ProgramSetShaders(const GuestMemCallbacks& mem, VAddr program, i
             next_prog.workgroup_z = comp_info.workgroup_z;
         }
 
-        // Locate shader bytecode in guest memory pool (cap to 256 KiB per stage)
-        size_t read_len = 4096;
+        u64 available = 4096;
         VAddr read_va = code_gpu_va;
         if (auto resolved = ResolveGpuAddress(code_gpu_va)) {
-            read_len = static_cast<size_t>(std::min<u64>(resolved->max_size, 256ULL * 1024ULL));
+            available = resolved->max_size;
             if (resolved->cpu_va != 0) read_va = resolved->cpu_va;
         }
 
-        std::vector<u8> shader_bytes(read_len, 0);
-        mem.ReadBytes(read_va, shader_bytes.data(), read_len);
-        // Whatever follows the program in its pool differs between runs
-        if (const size_t size = FindMaxwellProgramSize(shader_bytes, NvnStageToGpuStage(nvn_stage)); size != 0) {
-            shader_bytes.resize(size);
-            shader_bytes.shrink_to_fit();
+        // Few programs need the larger read
+        std::vector<u8> shader_bytes;
+        for (const u64 limit : {256ULL * 1024ULL, 1024ULL * 1024ULL}) {
+            shader_bytes.assign(static_cast<size_t>(std::min(available, limit)), 0);
+            mem.ReadBytes(read_va, shader_bytes.data(), shader_bytes.size());
+            // Whatever follows the program in its pool differs between runs
+            const size_t size = FindMaxwellProgramSize(shader_bytes, NvnStageToGpuStage(nvn_stage));
+            if (size != 0) {
+                shader_bytes.resize(size);
+                shader_bytes.shrink_to_fit();
+                break;
+            }
+            if (available <= limit) break;
         }
 
         std::vector<u8> cb1_bytes;

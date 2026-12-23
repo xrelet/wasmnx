@@ -2645,6 +2645,7 @@ export class EmulatorHost {
           title: this.#devCaptureTitle || null,
           session,
           diagnostics: JSON.parse(this.exportDiagnosticsJson()),
+          fallbackShaders: this.#gpu instanceof WebGpuExecutor ? this.#gpu.getFallbackShaders() : [],
           capturedModules: this.#devCapturedNsos.map((m) => ({
             index: m.index,
             name: m.name,
