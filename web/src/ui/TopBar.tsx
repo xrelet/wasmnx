@@ -22,14 +22,8 @@ import type { EmulatorFileInputs } from './useEmulatorFiles';
 function formatGuestTitle(processes: TelemetrySnapshot['processes']): string {
   const fgName = processes.foregroundName?.trim() || 'Running';
   const fgVer = processes.foregroundVersion?.trim() || null;
-  const fgTid = processes.foregroundTitleId?.trim() || null;
-  const verPart = fgVer
-    ? fgVer.startsWith('v') || fgVer.startsWith('V')
-      ? fgVer
-      : `v${fgVer}`
-    : null;
-  const base = verPart ? `${fgName} ${verPart}` : fgName;
-  return fgTid ? `${base} [${fgTid}]` : base;
+  if (!fgVer) return fgName;
+  return `${fgName} ${/^v/i.test(fgVer) ? fgVer : `v${fgVer}`}`;
 }
 
 function resolveTopBarState(
@@ -138,7 +132,7 @@ export function TopBar({
           disabled={isInitializing}
           aria-label="Open Game File"
           data-tooltip="Open File"
-          title="Open NSP, XCI, or NSO file"
+          title="Open a game file"
           onClick={onOpenFiles}
         >
           <IconOpenFile size={18} />
@@ -151,7 +145,7 @@ export function TopBar({
           disabled={isInitializing}
           aria-label="Game Library"
           data-tooltip="Library"
-          title="Game Library & Virtual Game Cards"
+          title="Game Library"
           onClick={() => onOpenSection('library')}
         >
           <IconFolder size={18} />
@@ -165,11 +159,11 @@ export function TopBar({
               class="icon-btn"
               id="btn-home"
               disabled={homeShortBlocked}
-              aria-label={homeShortBlocked ? 'Home button blocked by running title' : 'Home Menu'}
+              aria-label={homeShortBlocked ? 'Home button blocked by the game' : 'Home Menu'}
               data-tooltip={homeShortBlocked ? 'HOME blocked' : 'Home (Home key)'}
               title={
                 homeShortBlocked
-                  ? 'Home button is blocked by the running title'
+                  ? 'The game blocks the Home button right now'
                   : 'Short press HOME (Home key or Gamepad Guide)'
               }
               onClick={onPressHomeShort}
@@ -184,13 +178,13 @@ export function TopBar({
                 id="btn-overlay"
                 disabled={homeLongBlocked}
                 aria-label={
-                  homeLongBlocked ? 'Quick Settings blocked by running title' : 'Quick Settings'
+                  homeLongBlocked ? 'Quick Settings blocked by the game' : 'Quick Settings'
                 }
                 aria-pressed={telemetry.processes.overlayOpen}
                 data-tooltip={homeLongBlocked ? 'Quick Settings blocked' : 'Quick Settings (F9)'}
                 title={
                   homeLongBlocked
-                    ? 'Quick Settings is blocked by the running title'
+                    ? 'The game blocks Quick Settings right now'
                     : 'Long press HOME (F9, Shift+Home, or hold Gamepad Guide)'
                 }
                 onClick={onPressHomeLong}
@@ -281,7 +275,7 @@ export function TopBar({
           disabled={isInitializing}
           aria-label="Console Settings"
           data-tooltip="Settings"
-          title="Console Settings, Theme, Low-End Mode & Backend"
+          title="Console Settings"
           onClick={() => onOpenSection('settings')}
         >
           <IconSettings size={18} />
@@ -297,7 +291,7 @@ export function TopBar({
             aria-expanded={drawerOpen}
             aria-controls="inspector-drawer"
             data-tooltip={drawerOpen ? 'Close Inspector' : 'Inspector'}
-            title="Runtime Console Logs & GPU Inspector"
+            title="Logs and graphics statistics"
             onClick={onToggleDrawer}
           >
             <IconInspector size={18} />

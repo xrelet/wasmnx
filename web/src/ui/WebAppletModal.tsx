@@ -91,7 +91,7 @@ export function WebAppletModal({ session, onComplete }: WebAppletModalProps) {
               type="button"
               class="icon-btn"
               id="btn-web-applet-close"
-              aria-label="Close web applet"
+              aria-label="Close web browser"
               title="Close (Esc)"
               onClick={() => onComplete(1, activeUrl ?? session.initialUrl)}
             >
@@ -104,7 +104,7 @@ export function WebAppletModal({ session, onComplete }: WebAppletModalProps) {
           <input
             type="text"
             class="setting-input webapplet-url-input"
-            aria-label="Web applet URL"
+            aria-label="Web address"
             placeholder="https://example.com"
             value={urlInput}
             readOnly={!isStandalone}
@@ -130,19 +130,16 @@ export function WebAppletModal({ session, onComplete }: WebAppletModalProps) {
             <div class="webapplet-placeholder">
               <h3 class="sys-heading">
                 {session.documentPath
-                  ? 'Offline Switch HTML Document'
-                  : 'Switch Web Browser Applet'}
+                  ? 'Page From the Game'
+                  : 'Web Browser'}
               </h3>
               <p class="sys-meta">
                 {session.documentPath
-                  ? `Document path: ${session.documentPath}`
+                  ? 'This page is stored inside the game and cannot be shown here.'
                   : isStandalone
-                    ? 'Enter an https:// URL above to browse inside the sandboxed Switch Web Applet bridge, or click Return to exit.'
-                    : 'No external URL was supplied by the calling title. Click Return to send WebCommonReturnValue back to the caller.'}
+                    ? 'Enter an https:// address above, or click Return to exit.'
+                    : 'The game did not give an address. Click Return to go back to it.'}
               </p>
-              {session.callbackUrl && (
-                <p class="sys-meta mono-val">Callback URL: {session.callbackUrl}</p>
-              )}
             </div>
           )}
         </div>

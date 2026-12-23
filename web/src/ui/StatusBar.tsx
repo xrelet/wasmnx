@@ -113,7 +113,7 @@ export function StatusBar({
           id="status-firmware"
           title={
             telemetry.vault.firmwareDisplayTitle
-              ? `${telemetry.vault.firmwareDisplayTitle} (click to manage)`
+              ? `Firmware ${telemetry.vault.firmwareDisplayVersion ?? ''} (click to manage)`
               : 'No firmware installed (click to add)'
           }
           onClick={() => onOpenSection('keys')}
@@ -133,7 +133,7 @@ export function StatusBar({
               type="button"
               class="status-seg is-accent"
               id="status-lowend"
-              title="Low-End Device Mode active (Home Menu & Quick Settings disabled)"
+              title="Low-End Device Mode is on"
               onClick={() => onOpenSection('settings')}
             >
               Low-End

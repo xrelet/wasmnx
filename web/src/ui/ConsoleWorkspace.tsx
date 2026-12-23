@@ -23,6 +23,7 @@ import {
   MAX_USER_ACCOUNTS,
   SWITCH_LANGUAGES,
   SWITCH_REGIONS,
+  accountPictureUrl,
   getAccountColorHex,
   type AstcRecompressionSetting,
   type OperationModeSetting,
@@ -32,6 +33,7 @@ import {
 import { isSystemSaveTitleId } from '../runtime/save_store';
 import { getSystemTitleInfo } from '../runtime/system_titles';
 import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
+import { firmwareLabel } from '../runtime/key_vault';
 import { formatByteSize } from './BootOverlay';
 import { ControllerSettings } from './ControllerSettings';
 import { GameSettingsModal } from './GameSettingsModal';
@@ -443,7 +445,7 @@ export function ConsoleWorkspace({
     } else if (library.savedFolderName) {
       parts.push(`Saved: ${library.savedFolderName} (remount to insert)`);
     } else {
-      parts.push('Drop NSP, XCI, or NSO files anywhere');
+      parts.push('Drop NSP or XCI files anywhere');
     }
     if (library.titles.length > 0) {
       parts.push(`${insertedCount} inserted`);
@@ -454,17 +456,14 @@ export function ConsoleWorkspace({
 
   const keysSummary = (() => {
     if (!vault.keysPersisted) {
-      return 'Add prod.keys to decrypt NSP and XCI files.';
+      return 'Add prod.keys to play NSP and XCI files.';
     }
     const parts = [
       vault.prodKeysFileNames.length > 0
         ? vault.prodKeysFileNames.join(', ')
         : (vault.prodKeysFileName ?? 'prod.keys'),
-      `${vault.rootKeyCount} root keys`,
+      `${vault.rootKeyCount} keys`,
     ];
-    if (vault.highestMasterKeyGen !== null) {
-      parts.push(`mk 0x${vault.highestMasterKeyGen.toString(16).padStart(2, '0')}`);
-    }
     if (vault.consoleKeypairCount > 0) {
       parts.push(
         `${vault.consoleKeypairCount} console${vault.consoleKeypairCount === 1 ? '' : 's'}`,
@@ -697,9 +696,9 @@ export function ConsoleWorkspace({
                 <div class="setup-strip" role="status">
                   <span class="setup-strip-text">
                     {!vault.keysPersisted && !vault.firmwarePersisted
-                      ? 'Add prod.keys to decrypt games and Firmware 23.6.0 (recommended; other versions may not work) for fonts and Home Menu.'
+                      ? 'Add prod.keys to play games and Firmware 23.6.0 (recommended; other versions may not work) for fonts and Home Menu.'
                       : !vault.keysPersisted
-                        ? 'Add prod.keys to decrypt NSP and XCI files.'
+                        ? 'Add prod.keys to play NSP and XCI files.'
                         : 'Firmware 23.6.0 is recommended (other versions may not work) for system fonts and Home Menu.'}
                   </span>
                   <div class="sys-actions">
@@ -791,7 +790,7 @@ export function ConsoleWorkspace({
                         disabled={!canLaunchApplets || bootActive}
                         title={
                           canLaunchApplets
-                            ? 'Launch Nintendo Switch Home Menu (qlaunch)'
+                            ? 'Launch Home Menu'
                             : 'Add prod.keys and Firmware 23.6.0 to launch Home Menu'
                         }
                         onClick={() => {
@@ -813,7 +812,7 @@ export function ConsoleWorkspace({
                         <div class="sys-vgc-info">
                           <span class="sys-vgc-name">Home Menu</span>
                           <span class="sys-vgc-sub">
-                            {canLaunchApplets ? 'Horizon OS · System' : 'Needs prod.keys & FW 23.6.0'}
+                            {canLaunchApplets ? 'System' : 'Needs prod.keys and firmware'}
                           </span>
                         </div>
                       </button>
@@ -975,7 +974,7 @@ export function ConsoleWorkspace({
                 <div>
                   <h1 class="sys-page-heading">User Profiles</h1>
                   <p class="sys-meta">
-                    {settings.resolved.accounts.length} of {MAX_USER_ACCOUNTS} Switch profiles · Custom icons encode to 256x256 JPEG (128 KiB max)
+                    {settings.resolved.accounts.length} of {MAX_USER_ACCOUNTS} profiles
                   </p>
                 </div>
               </div>
@@ -998,7 +997,7 @@ export function ConsoleWorkspace({
                     onUpdateAccount(targetUid, { avatarJpegBase64: encoded.base64 });
                     setAvatarNotice({
                       tone: 'ok',
-                      text: `Updated profile icon (${(encoded.byteLength / 1024).toFixed(1)} KiB, 256x256 JPEG).`,
+                      text: 'Profile icon updated.',
                     });
                   } catch (err) {
                     setAvatarNotice({
@@ -1081,7 +1080,7 @@ export function ConsoleWorkspace({
                           <button
                             type="button"
                             class="user-avatar-btn"
-                            title="Upload custom 256x256 JPEG profile icon"
+                            title="Choose a picture for this profile"
                             aria-label={`Change icon for ${acc.nickname}`}
                             onClick={() => {
                               avatarUploadUidRef.current = acc.uid;
@@ -1093,15 +1092,11 @@ export function ConsoleWorkspace({
                               style={{ backgroundColor: getAccountColorHex(acc.bgColorId) }}
                               aria-hidden="true"
                             >
-                              {acc.avatarJpegBase64 ? (
-                                <img
-                                  class="user-avatar-img"
-                                  src={`data:image/jpeg;base64,${acc.avatarJpegBase64}`}
-                                  alt=""
-                                />
-                              ) : (
-                                (acc.nickname.slice(0, 2) || 'WX').toUpperCase()
-                              )}
+                              <img
+                                class="user-avatar-img"
+                                src={accountPictureUrl(acc.avatarJpegBase64)}
+                                alt=""
+                              />
                             </span>
                           </button>
                           <div class="user-card-info">
@@ -1141,9 +1136,7 @@ export function ConsoleWorkspace({
                                 }
                               }}
                             />
-                            <span class="save-item-meta">
-                              {isActive ? 'Active Profile · ' : ''}UID {acc.uid.slice(0, 8)}...{acc.uid.slice(-6)}
-                            </span>
+                            {isActive && <span class="save-item-meta">Active Profile</span>}
                           </div>
                         </div>
 
@@ -1157,32 +1150,20 @@ export function ConsoleWorkspace({
                                 avatarInputRef.current?.click();
                               }}
                             >
-                              {acc.avatarJpegBase64 ? 'Change Icon' : 'Set Icon'}
+                              Change Icon
                             </button>
                             {canLaunchApplets && (
                               <button
                                 type="button"
                                 class="btn"
                                 disabled={bootActive}
-                                title="Open Nintendo Switch user icon editor (playerSelect mode 3)"
+                                title="Pick an icon with the console's own editor"
                                 onClick={() => {
                                   closeIfModal();
                                   onEditAccountIconInHorizon(acc.uid);
                                 }}
                               >
-                                Edit in Horizon
-                              </button>
-                            )}
-                            {acc.avatarJpegBase64 && (
-                              <button
-                                type="button"
-                                class="btn"
-                                onClick={() => {
-                                  setAvatarNotice(null);
-                                  onUpdateAccount(acc.uid, { avatarJpegBase64: '' });
-                                }}
-                              >
-                                Reset Icon
+                                Edit on Console
                               </button>
                             )}
                             {!isActive && (
@@ -1215,7 +1196,7 @@ export function ConsoleWorkspace({
                     <div>
                       <h3 class="sys-heading">Nintendo Switch Initial Setup</h3>
                       <p class="sys-meta">
-                        Resets InitialLaunchFlags to 0 and boots Home Menu so qlaunch runs starter cleanly from start to finish.
+                        Goes through the console's own first-time setup again.
                       </p>
                     </div>
                     <div class="sys-actions">
@@ -1267,10 +1248,10 @@ export function ConsoleWorkspace({
                   </div>
                 </div>
                 <p class="sys-note">
-                  Load one or more console prod.keys dumps (merged automatically) and optional title.keys.
-                  {vault.titleKeyCount > 0 ? ` Currently storing ${vault.titleKeyCount} title keys.` : ''}
+                  Add prod.keys from your console, and title.keys if you have it. Several files are combined.
+                  {vault.titleKeyCount > 0 ? ` ${vault.titleKeyCount} title keys stored.` : ''}
                 </p>
-                {vault.keysPersisted && vault.rootKeyNames.length > 0 && (
+                {inspectorEnabled && vault.keysPersisted && vault.rootKeyNames.length > 0 && (
                   <ul class="root-key-list" aria-label="Stored root key names">
                     {vault.rootKeyNames.map((name) => (
                       <li key={name}>{name}</li>
@@ -1307,8 +1288,8 @@ export function ConsoleWorkspace({
                       })()}
                     </div>
                     <p class="sys-meta" id="modal-firmware-status">
-                      {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
-                        ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
+                      {vault.firmwarePersisted
+                        ? `${firmwareLabel(vault)} (${formatByteSize(vault.firmwareByteLength)})`
                         : 'Not loaded'}
                     </p>
                   </div>
@@ -1334,18 +1315,18 @@ export function ConsoleWorkspace({
                   </div>
                 </div>
                 <p class="sys-note is-emphasis" id="firmware-recommended-note">
-                  Firmware 23.6.0 is recommended; other versions may not work. Provides system fonts, Home Menu, and system applets.
+                  Firmware 23.6.0 is recommended; other versions may not work. It provides the system fonts, Home Menu, and system apps.
                 </p>
               </div>
 
               <div class="sys-card">
                 <div class="sys-row-head">
                   <div>
-                    <h3 class="sys-heading">AOT Module Cache</h3>
+                    <h3 class="sys-heading">Compiled Games</h3>
                     <p class="sys-meta">
                       {aotCachedCount > 0
-                        ? `${aotCachedCount} compiled NSO module${aotCachedCount === 1 ? '' : 's'} cached (${telemetry.aotBackend.toUpperCase()})`
-                        : `Empty (${telemetry.aotBackend.toUpperCase()})`}
+                        ? 'Games you have played start faster. Clear this if one stops working after an update.'
+                        : 'Nothing stored yet. Games you play are kept here so they start faster next time.'}
                     </p>
                   </div>
                   <button
@@ -1363,13 +1344,13 @@ export function ConsoleWorkspace({
               <div class="sys-card">
                 <div class="sys-row-head">
                   <div>
-                    <h3 class="sys-heading">Persistent Storage & App Install</h3>
+                    <h3 class="sys-heading">Storage</h3>
                     <p class="sys-meta" id="storage-persist-status">
                       {storagePersistence.persisted
-                        ? 'Protected (persistent storage granted; browser will not auto-evict keys, firmware, or saves)'
+                        ? 'Protected. The browser keeps your keys, firmware and saves.'
                         : storagePersistence.supported
-                          ? 'Best-effort storage (browser may clear data under disk pressure unless protected or installed as an app)'
-                          : 'Persistent storage API unavailable in this browser'}
+                          ? 'The browser may clear your data when the disk is full. Protect it or install the app to prevent that.'
+                          : 'This browser cannot protect stored data.'}
                       {storagePersistence.usageBytes !== null
                         ? ` · ${formatByteSize(storagePersistence.usageBytes)} used`
                         : ''}
@@ -1406,7 +1387,7 @@ export function ConsoleWorkspace({
               <div class="sys-card">
                 <div class="sys-row-head">
                   <div>
-                    <h3 class="sys-heading">System Applets</h3>
+                    <h3 class="sys-heading">System Apps</h3>
                     <p class="sys-meta">
                       {canLaunchApplets ? 'Ready' : 'Requires prod.keys and Firmware 23.6.0'}
                     </p>
@@ -1425,7 +1406,6 @@ export function ConsoleWorkspace({
                       }}
                     >
                       <span class="applet-btn-label">{applet.label}</span>
-                      <span class="applet-btn-id">{applet.shortName}</span>
                     </button>
                   ))}
                 </div>
@@ -1493,8 +1473,8 @@ export function ConsoleWorkspace({
               {visibleSaves.length === 0 ? (
                 <div class="sys-empty">
                   {systemSaveCount > 0 && !showSystemSaves
-                    ? 'No game save data stored yet. Enable "Show system saves" below to inspect Horizon OS system saves.'
-                    : 'Game save data is stored automatically when titles commit changes, or imported from JKSV .zip backups and save folders.'}
+                    ? 'No game saves yet. Turn on "Show system saves" below to see the ones the console made.'
+                    : 'Games save here automatically. You can also import JKSV .zip backups and save folders.'}
                 </div>
               ) : (
                 <ul class="save-list">
@@ -1618,7 +1598,7 @@ export function ConsoleWorkspace({
                 <div class="sys-row-head">
                   <div>
                     <h3 class="sys-heading">Performance & Mode</h3>
-                    <p class="sys-meta">Device profile, dock state, theme, and graphics backend</p>
+                    <p class="sys-meta">Console mode, theme, and graphics</p>
                   </div>
                   <div class="sys-actions">
                     <button
@@ -1650,7 +1630,7 @@ export function ConsoleWorkspace({
                     <div class="sys-toggle-copy">
                       <span class="sys-field-label">Low-End Device Mode</span>
                       <span class="sys-field-desc">
-                        Disables Home Menu (qlaunch) and Quick Settings (overlayDisp), hides Home and Quick Menu buttons, and caps compile workers to reduce memory usage.
+                        Uses less memory by leaving out Home Menu and Quick Settings.
                       </span>
                     </div>
                     <input
@@ -1690,9 +1670,9 @@ export function ConsoleWorkspace({
 
                   <div class="sys-field-row">
                     <div class="sys-toggle-copy">
-                      <span class="sys-field-label">ASTC Texture Recompression</span>
+                      <span class="sys-field-label">Texture Compression</span>
                       <span class="sys-field-desc">
-                        Recompresses ASTC textures into BC7 or BC3 on GPUs without native ASTC to cut VRAM usage by 4x.
+                        Lowers graphics memory use on graphics cards that can't read the console's textures directly.
                       </span>
                     </div>
                     <select
@@ -1716,7 +1696,7 @@ export function ConsoleWorkspace({
                     <div class="sys-toggle-copy">
                       <span class="sys-field-label">Theme</span>
                       <span class="sys-field-desc">
-                        Applies Horizon Basic White or Basic Black to both this interface and Home Menu.
+                        Applies to this interface and Home Menu.
                       </span>
                     </div>
                     <select
@@ -1863,13 +1843,13 @@ export function ConsoleWorkspace({
 
                   <div class="sys-field-row">
                     <div class="sys-toggle-copy">
-                      <span class="sys-field-label">Console Clock (RTC)</span>
+                      <span class="sys-field-label">Console Clock</span>
                       <span class="sys-field-desc mono-val">
                         {formatConsoleClock(liveConsoleEpochMs, settings.resolved.utcOffsetSeconds)}
                       </span>
                     </div>
                     <select
-                      aria-label="RTC clock source"
+                      aria-label="Clock source"
                       class="setting-select"
                       value={settings.stored.rtcMode}
                       onChange={(event) => {
@@ -2181,14 +2161,12 @@ export function ConsoleWorkspace({
                     <span class="sys-field-label">Firmware</span>
                     <span class="mono-val">
                       {vault.firmwarePersisted
-                        ? vault.firmwareDisplayTitle ||
-                          vault.firmwareDisplayVersion ||
-                          'Installed'
+                        ? firmwareLabel(vault)
                         : 'Not installed'}
                     </span>
                   </div>
                   <div class="sys-field-row">
-                    <span class="sys-field-label">AOT Cache</span>
+                    <span class="sys-field-label">Compiled Games</span>
                     <span class="mono-val">
                       {aotCachedCount} {aotCachedCount === 1 ? 'module' : 'modules'}
                     </span>

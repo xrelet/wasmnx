@@ -3,10 +3,12 @@ import type { SystemSettingsPatch, TelemetrySnapshot } from '../runtime/emulator
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
   DEFAULT_ACCOUNT_BG_COLOR_ID,
+  accountPictureUrl,
   getAccountColorHex,
   type OperationModeSetting,
   type ThemeModeSetting,
 } from '../runtime/system_settings';
+import { firmwareLabel } from '../runtime/key_vault';
 import { formatByteSize } from './BootOverlay';
 import { IconClose, IconFolder, IconKeys, IconSettings, IconUser } from './Icons';
 
@@ -154,7 +156,7 @@ export function SetupWizard({
               <div class="wizard-intro">
                 <IconKeys size={22} />
                 <div>
-                  <h3 class="sys-heading">Console Decryption Keys</h3>
+                  <h3 class="sys-heading">Console Keys</h3>
                   <p class="sys-meta">
                     Add your Nintendo Switch prod.keys (and optional title.keys) to decrypt NSP/XCI games and system firmware. Keys stay in browser storage and are never uploaded.
                   </p>
@@ -167,7 +169,7 @@ export function SetupWizard({
                     <span class="sys-field-label">Status</span>
                     <p class="sys-meta" id="wizard-keys-status">
                       {vault.keysPersisted
-                        ? `${vault.prodKeysFileName ?? 'prod.keys'} loaded (${vault.rootKeyCount} root keys${vault.titleKeyCount > 0 ? `, ${vault.titleKeyCount} title keys` : ''})`
+                        ? `${vault.prodKeysFileName ?? 'prod.keys'} loaded (${vault.rootKeyCount} keys${vault.titleKeyCount > 0 ? `, ${vault.titleKeyCount} title keys` : ''})`
                         : 'No keys loaded yet'}
                     </p>
                   </div>
@@ -191,7 +193,7 @@ export function SetupWizard({
                 <div>
                   <h3 class="sys-heading">System Firmware</h3>
                   <p class="sys-meta">
-                    Firmware provides Nintendo system fonts, Home Menu (qlaunch), Quick Settings, Initial Setup (starter), and system applets.
+                    Firmware provides the system fonts, Home Menu, Quick Settings, and system apps.
                   </p>
                 </div>
               </div>
@@ -205,8 +207,8 @@ export function SetupWizard({
                   <div>
                     <span class="sys-field-label">Installed Firmware</span>
                     <p class="sys-meta" id="wizard-fw-status">
-                      {vault.firmwarePersisted && (vault.firmwareDisplayTitle || vault.firmwareFileName)
-                        ? `${vault.firmwareDisplayTitle || vault.firmwareFileName} (${formatByteSize(vault.firmwareByteLength)})`
+                      {vault.firmwarePersisted
+                        ? `${firmwareLabel(vault)} (${formatByteSize(vault.firmwareByteLength)})`
                         : 'Not loaded'}
                     </p>
                   </div>
@@ -230,7 +232,7 @@ export function SetupWizard({
                 <div>
                   <h3 class="sys-heading">User Profile & Device Mode</h3>
                   <p class="sys-meta">
-                    Customize your default Switch profile, theme, dock state, and performance profile. You can add up to 8 accounts anytime in the Users tab.
+                    Choose your profile, theme, and console mode. You can add up to 8 accounts anytime in the Users tab.
                   </p>
                 </div>
               </div>
@@ -247,15 +249,11 @@ export function SetupWizard({
                           ),
                         }}
                       >
-                        {primaryAccount?.avatarJpegBase64 ? (
-                          <img
-                            class="user-avatar-img"
-                            src={`data:image/jpeg;base64,${primaryAccount.avatarJpegBase64}`}
-                            alt=""
-                          />
-                        ) : (
-                          (profileName.trim().slice(0, 2) || 'WX').toUpperCase()
-                        )}
+                        <img
+                          class="user-avatar-img"
+                          src={accountPictureUrl(primaryAccount?.avatarJpegBase64)}
+                          alt=""
+                        />
                       </span>
                       <div class="sys-toggle-copy">
                         <label class="sys-field-label" htmlFor="wizard-profile-name">
@@ -282,7 +280,7 @@ export function SetupWizard({
                       <div class="sys-toggle-copy">
                         <span class="sys-field-label">Profile Icon</span>
                         <span class="sys-field-desc">
-                          Center-cropped to 256x256 JPEG (128 KiB max)
+                          Any picture works. It is cropped to a square.
                         </span>
                       </div>
                       <div class="sys-actions">
@@ -302,19 +300,8 @@ export function SetupWizard({
                           class="btn"
                           onClick={() => avatarInputRef.current?.click()}
                         >
-                          {primaryAccount.avatarJpegBase64 ? 'Change Icon' : 'Set Icon'}
+                          Change Icon
                         </button>
-                        {primaryAccount.avatarJpegBase64 && (
-                          <button
-                            type="button"
-                            class="btn"
-                            onClick={() =>
-                              onUpdateAccount(primaryAccount.uid, { avatarJpegBase64: '' })
-                            }
-                          >
-                            Reset
-                          </button>
-                        )}
                       </div>
                     </div>
                   )}
@@ -364,7 +351,7 @@ export function SetupWizard({
                     <div class="sys-toggle-copy">
                       <span class="sys-field-label">Low-End Device Mode</span>
                       <span class="sys-field-desc">
-                        Skips Home Menu and Quick Settings and caps compile workers to reduce memory usage.
+                        Uses less memory by leaving out Home Menu and Quick Settings.
                       </span>
                     </div>
                     <input
@@ -390,7 +377,7 @@ export function SetupWizard({
                 <div>
                   <h3 class="sys-heading">Game Folder & Finish</h3>
                   <p class="sys-meta">
-                    Point WasmNX to a folder of NSP/XCI dumps to populate cover art and Virtual Game Cards, or open individual files anytime.
+                    Select the folder with your NSP and XCI files to fill the library, or open single files anytime.
                   </p>
                 </div>
               </div>
@@ -421,9 +408,9 @@ export function SetupWizard({
                 <div class="sys-card">
                   <div class="sys-row-head">
                     <div>
-                      <span class="sys-field-label">Nintendo Switch Initial Setup (starter)</span>
+                      <span class="sys-field-label">Nintendo Switch Initial Setup</span>
                       <p class="sys-meta">
-                        Optionally run the real Horizon OS first-time setup menu via qlaunch instead of going straight to Library.
+                        Optionally go through the console's own first-time setup.
                       </p>
                     </div>
                     <button

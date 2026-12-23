@@ -95,8 +95,8 @@ function wasmRow(feature: WasmFeatureResult, browser: BrowserFamily): Capability
     const release =
       browser === 'ios-webkit' ? 'iOS 27' : browser === 'mac-safari' ? 'Safari 27' : null;
     detail = release
-      ? `Safari adds JSPI in ${release}. Until then guest threads run in synchronous fallback mode.`
-      : 'Not available, so guest threads run in synchronous fallback mode.';
+      ? `Safari adds JSPI in ${release}. Until then games run in a slower mode.`
+      : 'Not available, so games run in a slower mode.';
   }
   return { id: `wasm-${feature.id}`, label: feature.label, requirement: usageLabel(feature), statusLabel, tone, detail };
 }
@@ -178,7 +178,7 @@ function buildCapabilityGroups(
       ...(cap.opfs
         ? availability(true)
         : { statusLabel: 'IndexedDB', tone: 'muted' as Tone }),
-      detail: 'Local storage for firmware, saves and the AOT cache.',
+      detail: 'Local storage for firmware, saves and compiled games.',
     },
     {
       id: 'audio-worklet',
@@ -239,7 +239,7 @@ function buildCapabilityGroups(
       requirement: 'Informational',
       statusLabel: p.hardwareConcurrency !== null ? String(p.hardwareConcurrency) : 'Unknown',
       tone: p.hardwareConcurrency !== null && p.hardwareConcurrency < 4 ? 'warn' : 'ok',
-      detail: 'Guest CPU cores and the recompiler run on worker threads.',
+      detail: 'CPU cores of the console run on these.',
     },
     {
       id: 'memory',
@@ -267,7 +267,7 @@ function buildCapabilityGroups(
           ...(sabReady
             ? availability(true)
             : { statusLabel: 'Missing', tone: 'err' as Tone }),
-          detail: 'SharedArrayBuffer for shared guest RAM and the page table.',
+          detail: 'Lets the CPU cores of the console share memory.',
         },
       ],
     },
@@ -390,8 +390,8 @@ export function CompatGate({
             </h1>
             <p class="compat-subtitle">
               {missingCore.length === 0
-                ? `All ${requiredTotal} required runtime features are available. Pick a graphics backend.`
-                : 'This browser is missing runtime features the emulator needs.'}
+                ? `All ${requiredTotal} required features are available. Pick a graphics backend.`
+                : 'This browser is missing features the emulator needs.'}
             </p>
           </div>
           {!isFirstLoad && onCancel && (
@@ -498,7 +498,7 @@ export function CompatGate({
                   {showWebGl2OptIn && (
                     <div class="compat-optin-panel" id="compat-webgl2-panel">
                       <p class="compat-warning-text">
-                        WebGL2 compatibility is limited to simpler 2D games. Compute shaders, 3D storage-buffer pipelines, and advanced NVN effects require WebGPU.
+                        WebGL2 compatibility is limited to simpler 2D games. Most 3D games need WebGPU.
                       </p>
                       <div class="compat-optin-actions">
                         <button
@@ -537,7 +537,7 @@ export function CompatGate({
                   WebGPU is unavailable in this browser or driver
                 </strong>
                 <p class="compat-callout-body">
-                  WebGL2 compatibility is limited to simpler 2D games. Compute shaders, 3D storage-buffer pipelines, and advanced NVN effects require WebGPU in Chrome or Edge 137+ with hardware acceleration enabled.
+                  WebGL2 compatibility is limited to simpler 2D games. Most 3D games need WebGPU in Chrome or Edge 137+ with hardware acceleration enabled.
                 </p>
               </div>
 

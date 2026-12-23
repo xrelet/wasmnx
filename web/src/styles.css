@@ -1896,12 +1896,6 @@ html.is-playing .error-toast {
   color: var(--text-primary);
 }
 
-.applet-btn-id {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
 .root-key-list {
   margin: 4px 0 0;
   padding: 8px 10px;
@@ -5010,6 +5004,20 @@ html.is-playing .error-toast {
 .is-tour-target {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
+  animation: tour-target-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tour-target-pulse {
+  50% {
+    outline-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    outline-offset: 7px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-tour-target {
+    animation: none;
+  }
 }
 
 @media (max-width: 640px) {

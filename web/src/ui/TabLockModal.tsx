@@ -30,8 +30,8 @@ export function TabLockModal({ state, onRetry, onTakeover }: TabLockModalProps) 
         <div class="tab-lock-body">
           <p class="sys-meta tab-lock-desc">
             {state === 'taken-over'
-              ? 'Another browser tab took over the active WasmNX session and this tab was stopped to prevent conflicting save data or cache writes. This dialog closes automatically once the other tab is closed.'
-              : 'Another browser tab is already running WasmNX. Running two instances simultaneously can corrupt save data, settings, or cached modules. This dialog closes automatically once the other tab is closed.'}
+              ? 'Another browser tab took over WasmNX, and this tab was stopped to protect your save data. This dialog closes automatically once the other tab is closed.'
+              : 'Another browser tab is already running WasmNX. Running two at once can damage save data and settings. This dialog closes automatically once the other tab is closed.'}
           </p>
           <div class="sys-actions" style={{ justifyContent: 'flex-end' }}>
             <button type="button" class="btn" id="btn-tab-lock-retry" onClick={onRetry}>
