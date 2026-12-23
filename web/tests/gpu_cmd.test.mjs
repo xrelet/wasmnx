@@ -4189,6 +4189,88 @@ test('WebGpuExecutor honors ClearColor mask/scissor, guards empty RTs, promotes 
   exec.destroy();
 });
 
+test('WebGpuExecutor clears depth only inside the scissor', () => {
+  globalThis.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256, MAP_READ: 1 };
+  globalThis.GPUTextureUsage ??= { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 };
+  const passes = [];
+  const pipelines = [];
+  const mockDevice = {
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    createBuffer: (desc) => ({ label: desc.label ?? 'buf', size: desc.size, destroy() {} }),
+    createTexture: (desc) => ({ label: desc.label, createView: () => ({}), destroy() {} }),
+    createSampler: () => ({}),
+    createShaderModule: (desc) => desc,
+    createRenderPipeline(desc) {
+      pipelines.push(desc);
+      return { label: desc.label, getBindGroupLayout: () => ({}) };
+    },
+    createBindGroup: (desc) => desc,
+    createCommandEncoder: () => ({
+      clearBuffer() {},
+      copyBufferToBuffer() {},
+      beginRenderPass(desc) {
+        const pass = { desc, draws: 0, scissors: [] };
+        passes.push(pass);
+        return {
+          setPipeline() {},
+          setViewport() {},
+          setScissorRect: (...rect) => pass.scissors.push(rect),
+          setBindGroup() {},
+          setVertexBuffer() {},
+          setStencilReference() {},
+          draw: () => (pass.draws += 1),
+          end() {},
+        };
+      },
+      finish: () => ({}),
+    }),
+    queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+  };
+  const context = { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const canvas = { width: 1280, height: 720, getContext: () => context };
+  const exec = new WebGpuExecutor(canvas);
+  exec.initializeWithDevice(mockDevice, context, 'bgra8unorm');
+  const run = (build) => {
+    passes.length = 0;
+    const stream = build(new GpuCmdStreamBuilder(4096, true)).finish();
+    exec.executeStream(stream.buffer, new Uint8Array(1024), stream.byteOffset, stream.byteLength);
+  };
+
+  run((s) =>
+    s
+      .createTexture({
+        texId: 30,
+        poolId: 0,
+        poolOffset: 0n,
+        width: 64,
+        height: 64,
+        levels: 1,
+        layers: 1,
+        format: GpuFormat.D32Float,
+        target: GpuTextureTarget.Tex2D,
+      })
+      .setRenderTargets([], 30, 64, 64)
+      .setScissor(0, 0, 16384, 16384)
+      .clearDepthStencil(1, 0, 1),
+  );
+  assert.equal(passes.at(-1).desc.depthStencilAttachment.depthLoadOp, 'clear');
+  assert.equal(passes.at(-1).draws, 0);
+
+  run((s) => s.setRenderTargets([], 30, 64, 64).setScissor(32, 0, 32, 32).clearDepthStencil(0.5, 0, 1));
+  assert.equal(passes.length, 1);
+  assert.equal(passes[0].desc.depthStencilAttachment.depthLoadOp, 'load', 'depth outside the scissor stays');
+  assert.equal(passes[0].draws, 1);
+  assert.deepEqual(passes[0].scissors[0], [32, 0, 32, 32]);
+  const pipeline = pipelines.find((p) => p.label === 'wasmnx-clear-depth-pipe');
+  assert.equal(pipeline.depthStencil.depthWriteEnabled, true);
+  assert.equal(pipeline.depthStencil.depthCompare, 'always');
+
+  run((s) => s.setRenderTargets([], 30, 64, 64).setScissor(64, 64, 8, 8).clearDepthStencil(1, 0, 1));
+  assert.equal(passes.length, 0, 'a scissor outside the target clears nothing');
+  exec.destroy();
+});
+
 test('WebGpuExecutor unpacks RGB10A2Snorm vertex attributes to signed [-1, 1] normals in VS', () => {
   globalThis.GPUBufferUsage ??= {
     MAP_READ: 0x0001,

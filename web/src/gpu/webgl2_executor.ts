@@ -3457,8 +3457,16 @@ export class WebGl2Executor implements GpuExecutor {
         const mask = view.getUint32(base + o.mask, true);
         const fbo = this.#ensureFramebuffer(gl);
         if (!fbo || !fbo.hasDepth) return;
+        const scissor = this.#scissor;
+        const partial =
+          scissor.active &&
+          (scissor.x > 0 ||
+            scissor.y > 0 ||
+            scissor.x + scissor.w < fbo.width ||
+            scissor.y + scissor.h < fbo.height);
         const dt = fbo.depthTexId !== 0 ? this.#textures.get(fbo.depthTexId) : undefined;
-        if (dt) {
+        // Copies of this target replay a clear by its value, which only works for a whole one
+        if (dt && !partial) {
           const syncTarget = fbo.depthProxy ?? dt;
           if ((mask & 1) !== 0) {
             dt.depthClearGen += 1;
@@ -3471,7 +3479,17 @@ export class WebGl2Executor implements GpuExecutor {
             syncTarget.syncedStencilClearGen = dt.stencilClearGen;
           }
         }
-        gl.disable(gl.SCISSOR_TEST);
+        if (partial) {
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(
+            Math.max(0, scissor.x),
+            Math.max(0, scissor.y),
+            Math.max(0, scissor.w),
+            Math.max(0, scissor.h),
+          );
+        } else {
+          gl.disable(gl.SCISSOR_TEST);
+        }
         if ((mask & 1) !== 0) {
           gl.depthMask(true);
         }
@@ -3484,6 +3502,7 @@ export class WebGl2Executor implements GpuExecutor {
           this.#clearStencilScratch[0] = stencil;
           gl.clearBufferiv(gl.STENCIL, 0, this.#clearStencilScratch);
         }
+        gl.disable(gl.SCISSOR_TEST);
         return;
       }
 
