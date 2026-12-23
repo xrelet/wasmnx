@@ -5545,8 +5545,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
   #applyScissor(pass: GPURenderPassEncoder): void {
     const rtW = Math.max(1, this.#activePassWidth);
     const rtH = Math.max(1, this.#activePassHeight);
-    const x = Math.max(0, Math.floor(this.#scissor.x));
-    const y = Math.max(0, Math.floor(this.#scissor.y));
+    // A scissor outside the target draws nothing. WebGPU rejects the pass unless it is clamped.
+    const x = Math.min(rtW, Math.max(0, Math.floor(this.#scissor.x)));
+    const y = Math.min(rtH, Math.max(0, Math.floor(this.#scissor.y)));
     const maxW = Math.max(0, rtW - x);
     const maxH = Math.max(0, rtH - y);
     const w = Math.max(0, Math.min(Math.floor(this.#scissor.w), maxW));
