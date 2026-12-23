@@ -1045,6 +1045,7 @@ export class EmulatorHost {
   #devCaptureTitle = '';
   #devAutoSendNso = false;
   #devNsoUploadBusy = false;
+  #gpuReportTimer = 0;
   #devLastNsoUpload: string | null = null;
   #rafId = 0;
   #idleTickTimer = 0;
@@ -2917,6 +2918,39 @@ export class EmulatorHost {
     void this.#audio.stop();
   }
 
+  // Dev server only: keeps what is needed to reproduce a graphics problem, even if the page dies later.
+  #scheduleGpuReport(reason: string, delayMs: number): void {
+    if (!import.meta.env?.DEV) return;
+    window.clearTimeout(this.#gpuReportTimer);
+    this.#gpuReportTimer = window.setTimeout(() => void this.#saveGpuReport(reason), delayMs);
+  }
+
+  async #saveGpuReport(reason: string): Promise<void> {
+    if (!(this.#gpu instanceof WebGpuExecutor)) return;
+    const title = (this.#devCaptureTitle || 'title').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48);
+    const session = `${title}_gpu_${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    try {
+      const res = await fetch('/__dev/capture-nso', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Wasmnx-Session': session,
+          'X-Wasmnx-Filename': 'report.json',
+        },
+        body: JSON.stringify({
+          reason,
+          title: this.#devCaptureTitle || null,
+          diagnostics: JSON.parse(this.exportDiagnosticsJson()),
+          fallbackShaders: this.#gpu.getFallbackShaders(),
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this.#appendLog('DEV', 'info', `Saved a graphics report to dev_captures/${session}`);
+    } catch (err) {
+      this.#appendLog('DEV', 'warn', `Graphics report not saved: ${this.#formatError(err)}`);
+    }
+  }
+
   #handleGpuError(errorMsg: string): void {
     const normalizedMsg = this.#normalizeErrorText(errorMsg, 'Unknown graphics backend error');
     const lower = normalizedMsg.toLowerCase();
@@ -2937,12 +2971,14 @@ export class EmulatorHost {
       }
       this.#handlingFatalGpuError = true;
       this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
+      this.#scheduleGpuReport(normalizedMsg, 0);
       this.#cleanupAfterCrash({ preserveError: false, preserveFatal: false });
       this.#errorMessage = `${backendLabel} fatal error (emulation stopped): ${normalizedMsg}`;
       this.#emitTelemetry();
       return;
     }
     this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
+    if (lower.includes('uses the basic translator')) this.#scheduleGpuReport('fallback shaders', 5000);
   }
 
   #formatGuestCrash(line: string): string {
