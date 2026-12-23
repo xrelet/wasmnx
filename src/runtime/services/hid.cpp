@@ -575,10 +575,11 @@ private:
 class HidServerService final : public IService {
 public:
     explicit HidServerService(HorizonServices& services)
-        : services_(services),
-          style_update_event_(KEventPair::Create(false)),
-          palma_event_(KEventPair::Create(false)) {
-        services_.RegisterHidStyleUpdateEvent(style_update_event_.writable);
+        : services_(services), palma_event_(KEventPair::Create(false)) {
+        for (KEventPair& event : style_update_events_) {
+            event = KEventPair::Create(false);
+            services_.RegisterHidStyleUpdateEvent(event.writable);
+        }
     }
 
     const char* Name() const override { return "hid"; }
@@ -635,9 +636,11 @@ public:
                 ctx.resp.Push<u32>(supported_style_set_);
                 return svc_result::kSuccess;
             }
-            case 106: {  // AcquireNpadStyleSetUpdateEventHandle -> CopyHandle
-                if (style_update_event_.writable) style_update_event_.writable->Signal();
-                return ctx.PushCopyHandle(style_update_event_.readable);
+            case 106: {  // AcquireNpadStyleSetUpdateEventHandle(u32 npad_id, u64 aruid, u64 unknown) -> CopyHandle
+                const auto index = NpadIdToIndex(ctx.req.ReadArgOr<u32>(0, 0));
+                const KEventPair& event = style_update_events_[index.value_or(0u)];
+                event.writable->Signal();
+                return ctx.PushCopyHandle(event.readable);
             }
             case 107: {  // DisconnectNpad(u32 npad_id, u64 aruid)
                 const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
@@ -786,7 +789,8 @@ public:
 private:
     HorizonServices& services_;
     u32 supported_style_set_ = 0x3Fu;
-    KEventPair style_update_event_;
+    // One per npad: games poll them one after another, and a shared one would be cleared by the first.
+    std::array<KEventPair, 9> style_update_events_;
     KEventPair palma_event_;
 };
 
