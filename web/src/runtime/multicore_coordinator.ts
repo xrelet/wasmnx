@@ -96,9 +96,11 @@ export interface MultiCoreCreateOptions {
 
 const LOW_END_MAX_CORES = 2;
 
-export function computeMultiCoreWorkerCount(lowEndMode: boolean, hardwareConcurrency?: number): number {
-  const reported = hardwareConcurrency ?? globalThis.navigator?.hardwareConcurrency ?? 0;
-  const hostThreads = reported > 0 ? reported : 4;
+export function hostThreadCount(): number {
+  return globalThis.navigator?.hardwareConcurrency || 4;
+}
+
+export function computeMultiCoreWorkerCount(lowEndMode: boolean, hostThreads = hostThreadCount()): number {
   // Leave room for the page itself and the GPU process.
   const available = Math.max(1, hostThreads - 2);
   return Math.min(available, lowEndMode ? LOW_END_MAX_CORES : MULTICORE_MAX_CORES);

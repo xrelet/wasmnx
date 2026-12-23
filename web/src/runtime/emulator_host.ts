@@ -29,6 +29,7 @@ import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes
 import {
   MultiCoreSlotCoordinator,
   computeMultiCoreWorkerCount,
+  hostThreadCount,
   isMultiCoreSupported,
   type CoreDispatchManifestEntry,
 } from './multicore_coordinator';
@@ -752,6 +753,10 @@ interface LoadedDynamicNroEntry {
 
 const FRAME_TRACE_INTERVAL_MS = 15_000;
 const FRAME_TRACE_LIMIT = 12;
+
+function createRecompilerWorker(): Worker {
+  return new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' });
+}
 
 function captureName(title: string): string {
   return (title || 'title').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48);
@@ -1542,14 +1547,8 @@ export class EmulatorHost {
         }
       }
       if (!decoded && emu) {
-        try {
-          const lastErr = emu.UTF8ToString(Number(emu._wasmnx_emu_last_error())).trim();
-          if (lastErr && lastErr !== 'not initialized') {
-            decoded = `WASM C++ exception: ${lastErr}`;
-          }
-        } catch {
-          // Ignore error lookup failures.
-        }
+        const lastErr = this.#emuLastError(emu, '');
+        if (lastErr) decoded = `WASM C++ exception: ${lastErr}`;
       }
       msg = this.#normalizeErrorText(decoded, 'Unhandled WebAssembly.Exception in WASM runtime.');
       this.#lastErrorDetail = msg;
@@ -4568,10 +4567,7 @@ export class EmulatorHost {
 
   #ensureWorkerPool(poolSize: number): Worker[] {
     while (this.#workerPool.length < poolSize) {
-      const worker = new Worker(new URL('./recompiler_worker.ts', import.meta.url), {
-        type: 'module',
-      });
-      this.#workerPool.push(worker);
+      this.#workerPool.push(createRecompilerWorker());
     }
     return this.#workerPool.slice(0, poolSize);
   }
@@ -4903,7 +4899,7 @@ export class EmulatorHost {
       const baseVaHex = `0x${baseVa.toString(16)}`;
       const shortId = (metaObj.module_id_hex || '').slice(0, 12) || baseVaHex;
       const modLabel = `nro-${shortId}`;
-      const rawCopy = new Uint8Array(emu.wasmMemory.buffer, rawPtr, rawSz).slice();
+      const rawCopy = new Uint8Array(emu.wasmMemory.buffer, rawPtr, rawSz).slice().buffer;
 
       const tStart = performance.now();
       const textBytes = metaObj.text_size || rawSz;
@@ -4926,14 +4922,11 @@ export class EmulatorHost {
         });
       }
 
-      const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+      const hwThreads = hostThreadCount();
       const lowEnd = this.#settingsStore.getSnapshot().resolved.lowEndMode;
       const maxWorkers = lowEnd || rawSz > 20 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(4, hwThreads);
       const poolSize = Math.min(Math.max(1, tasks.length), Math.max(1, maxWorkers));
-      const workers = Array.from(
-        { length: poolSize },
-        () => new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' }),
-      );
+      const workers = Array.from({ length: poolSize }, createRecompilerWorker);
 
       interface CompiledDynShard {
         wasmBytes: ArrayBuffer;
@@ -4954,7 +4947,7 @@ export class EmulatorHost {
             const res = await this.#runTaskOnWorker(
               worker,
               task.name,
-              rawCopy.slice().buffer,
+              rawCopy,
               baseVaHex,
               () => {},
               task.shardIndex,
@@ -6230,9 +6223,7 @@ export class EmulatorHost {
       `Background pre-translating ${queue.length} firmware applet module(s) (${alreadyCached} already cached).`,
     );
 
-    const worker = new Worker(new URL('./recompiler_worker.ts', import.meta.url), {
-      type: 'module',
-    });
+    const worker = createRecompilerWorker();
     this.#prewarmWorker = worker;
     let compiled = 0;
     try {
@@ -6974,7 +6965,7 @@ export class EmulatorHost {
             index: i,
             name: modName,
             baseVa: baseVaHex,
-            bytes: new Uint8Array(rawCopy.slice(0)),
+            bytes: new Uint8Array(rawCopy),
           });
         }
 
@@ -7043,7 +7034,7 @@ export class EmulatorHost {
         .map((_, idx) => idx)
         .sort((a, b) => tasks[b]!.rawCopy.byteLength - tasks[a]!.rawCopy.byteLength);
       const maxNsoBytes = taskOrder.length > 0 ? tasks[taskOrder[0]!]!.rawCopy.byteLength : 0;
-      const hwThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+      const hwThreads = hostThreadCount();
       const lowEnd = this.#settingsStore.getSnapshot().resolved.lowEndMode;
       const maxWorkers =
         lowEnd || maxNsoBytes > 8 * 1024 * 1024 ? Math.min(2, hwThreads) : Math.min(3, hwThreads);
@@ -7072,7 +7063,7 @@ export class EmulatorHost {
 
       const compiledSlots: Array<CompiledMod | undefined> = new Array(tasks.length);
       const workers = silent
-        ? [new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' })]
+        ? [createRecompilerWorker()]
         : this.#ensureWorkerPool(poolSize);
       let nextOrderPos = 0;
       let firstError: Error | null = null;
@@ -8055,13 +8046,8 @@ export class EmulatorHost {
               return;
             }
             const msg = this.#formatError(err);
-            const rawDetail = slot.emu._wasmnx_emu_last_error
-              ? slot.emu.UTF8ToString(Number(slot.emu._wasmnx_emu_last_error()))
-              : '';
-            const fullMsg =
-              rawDetail && rawDetail !== 'not initialized' && !msg.includes(rawDetail)
-                ? `${msg} (${rawDetail})`
-                : msg;
+            const rawDetail = this.#emuLastError(slot.emu, '');
+            const fullMsg = rawDetail && !msg.includes(rawDetail) ? `${msg} (${rawDetail})` : msg;
             this.#appendLog(
               'SYS',
               'error',
