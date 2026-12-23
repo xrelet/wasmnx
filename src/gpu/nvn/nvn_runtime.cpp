@@ -12,6 +12,9 @@ namespace wasmnx::gpu {
 
 namespace {
 
+constexpr size_t kLargeShaderSize = 96 * 1024;
+constexpr size_t kMaxLargeShaderVariants = 512;
+
 i32 NormalizePoolFlags(i32 flags) {
     i32 cpu = (flags & kNvnPoolCpuUncached) ? kNvnPoolCpuUncached
             : (flags & kNvnPoolCpuCached)   ? kNvnPoolCpuCached
@@ -2135,7 +2138,7 @@ static std::string HexString(std::span<const u8> bytes) {
 u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> shader_bytes,
                                      const ComputeShaderInfo& compute_info,
                                      std::span<const u8> cb1_bytes,
-                                     std::optional<bool> flip_y_override) {
+                                     std::optional<bool> flip_y_override, bool allow_large) {
     const bool flip_y = flip_y_override.value_or(window_origin_mode_ == 0);
     const bool depth_m1_1 = (depth_mode_ == 0);
     ShaderKeyHasher hasher;
@@ -2147,11 +2150,23 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     }
     hasher.Add(shader_bytes);
     hasher.Add(cb1_bytes);
+    if (allow_large) hasher.Add(1u);
     const ShaderKey key = hasher.Finish();
     auto it = shader_hash_to_id_.find(key);
     if (it != shader_hash_to_id_.end()) {
         return it->second;
     }
+
+#ifdef WASMNX_HAS_YUZU_SHADER_WGSL
+    if (!allow_large && stage == GpuShaderStage::Fragment && shader_bytes.size() > kLargeShaderSize) {
+        const u32 large_id = next_shader_id_++;
+        shader_hash_to_id_[key] = large_id;
+        NvnLargeShader& large = large_shaders_[large_id];
+        large.bytes.assign(shader_bytes.begin(), shader_bytes.end());
+        large.cb1_bytes.assign(cb1_bytes.begin(), cb1_bytes.end());
+        return large_id;
+    }
+#endif
 
     ShaderCompileOptions opts{};
     opts.stage = stage;
@@ -2210,10 +2225,45 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     }
     const u32 shader_id = next_shader_id_++;
     shader_hash_to_id_[key] = shader_id;
-    shader_dump_.Add(shader_id, opts, shader_bytes, cb1_bytes, yuzu_err);
+    if (!allow_large || !yuzu_err.empty()) shader_dump_.Add(shader_id, opts, shader_bytes, cb1_bytes, yuzu_err);
     cmd_writer_.EmitCreateShaderModule(shader_id, static_cast<u32>(stage), compiled.wgsl);
     compiled_shaders_[shader_id] = std::move(compiled);
     return shader_id;
+}
+
+u32 NvnRuntime::ResolveLargeShader(const GuestMemCallbacks& mem, const NvnQueueState& st) {
+    const auto it = large_shaders_.find(st.large_fs_id);
+    if (it == large_shaders_.end()) return 0;
+    NvnLargeShader& large = it->second;
+#ifdef WASMNX_HAS_YUZU_SHADER_WGSL
+    const UniformReader read = [&](u32 bank, u32 offset) -> std::optional<u32> {
+        if (bank >= st.fs_uniforms.size() || st.fs_uniforms[bank].cpu_va == 0) return std::nullopt;
+        const NvnUniformBinding& uniform = st.fs_uniforms[bank];
+        return static_cast<u64>(offset) + 4 <= uniform.size ? mem.Read<u32>(uniform.cpu_va + offset) : 0u;
+    };
+    const auto match = std::find_if(large.variants.begin(), large.variants.end(), [&](const auto& variant) {
+        return std::all_of(variant.uniforms.begin(), variant.uniforms.end(),
+                           [&](const UniformWord& word) { return read(word.bank, word.offset) == word.value; });
+    });
+    if (match != large.variants.end()) {
+        std::rotate(large.variants.begin(), match, std::next(match));
+        return large.variants.front().shader_id;
+    }
+    if (large.variants.size() < kMaxLargeShaderVariants) {
+        auto picked = SpecializeBranches(large.bytes, static_cast<u32>(GpuShaderStage::Fragment), large.cb1_bytes, read);
+        if (picked) {
+            const u32 id = CompileOrCacheShader(GpuShaderStage::Fragment, picked->code, {}, large.cb1_bytes,
+                                                std::nullopt, /*allow_large*/ true);
+            large.variants.insert(large.variants.begin(), {std::move(picked->uniforms), id});
+            return id;
+        }
+    }
+#endif
+    if (large.fallback_id == 0) {
+        large.fallback_id = CompileOrCacheShader(GpuShaderStage::Fragment, large.bytes, {}, large.cb1_bytes,
+                                                 std::nullopt, /*allow_large*/ true);
+    }
+    return large.fallback_id;
 }
 
 i32 NvnRuntime::ProgramInitialize(const GuestMemCallbacks& mem, VAddr program, VAddr device) {
@@ -4019,7 +4069,12 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
     }
 }
 
-void NvnRuntime::FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo) {
+void NvnRuntime::FlushGraphicsStateBeforeDraw(const GuestMemCallbacks& mem, NvnQueueState& st, GpuTopology topo) {
+    if (st.large_fs_id != 0) {
+        const u32 variant = ResolveLargeShader(mem, st);
+        st.pipeline_dirty |= variant != st.fs_id;
+        st.fs_id = variant;
+    }
     if (st.viewport_dirty) {
         cmd_writer_.EmitSetViewport(st.vp_x, st.vp_y, st.vp_w, st.vp_h, st.depth_near, st.depth_far);
         st.viewport_dirty = false;
@@ -4136,6 +4191,12 @@ bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode,
     }
 }
 
+static void TrackFragmentUniforms(NvnQueueState& st, u32 gpu_stage, u32 bank, VAddr cpu_va, u64 size) {
+    if (gpu_stage == static_cast<u32>(GpuShaderStage::Fragment) && bank < st.fs_uniforms.size()) {
+        st.fs_uniforms[bank] = {cpu_va, size};
+    }
+}
+
 // The host can't tell how much of a draw was visible, so all of it counts as visible.
 static void CountSamplesPassed(NvnQueueState& st) {
     st.samples_passed += static_cast<u64>(std::max(1.0f, std::abs(st.vp_w * st.vp_h)));
@@ -4155,6 +4216,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 }
                 if (stages & (1u << kNvnStageFragment)) {
                     st.fs_id = (cmd.u1 & (1u << kNvnStageFragment)) ? cmd.u3 : 0;
+                    st.large_fs_id = large_shaders_.contains(st.fs_id) ? st.fs_id : 0;
                     st.pipeline_dirty = true;
                 }
                 if (stages & (1u << kNvnStageCompute)) {
@@ -4296,6 +4358,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     // Maxwell / NVN constant buffer banks: cb0=driver, cb1=compiler consts, cb2=internal,
                     // cb3..cb15 = NVN user uniform buffers index 0..12.
                     const u32 cbuf_bank = cmd.u1 + 3u;
+                    TrackFragmentUniforms(st, cmd.u0, cbuf_bank, res->cpu_va, sz);
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cbuf_bank, res->pool_id, res->offset, sz);
                 }
                 break;
@@ -4312,6 +4375,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                             EnsureBufferSliceUploaded(mem, *res, upload_sz);
                         }
                         const u32 cbuf_bank = (cmd.u1 + i) + 3u;
+                        TrackFragmentUniforms(st, cmd.u0, cbuf_bank, res->cpu_va, sz);
                         cmd_writer_.EmitBindBuffer(GpuCmdOp::BindUniformBuffer, cmd.u0, cbuf_bank, res->pool_id, res->offset, sz);
                     }
                 }
@@ -4625,12 +4689,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
                 if (NeedsExpandedIndices(topo)) {
                     if (const u32 n = BindExpandedIndices(mem, topo, cmd.u2, 0, 0)) {
-                        FlushGraphicsStateBeforeDraw(st, GpuTopology::TriangleList);
+                        FlushGraphicsStateBeforeDraw(mem, st, GpuTopology::TriangleList);
                         cmd_writer_.EmitDrawElements(GpuTopology::TriangleList, 2, n, 0, cmd.u1, cmd.u3, cmd.u4);
                     }
                     break;
                 }
-                FlushGraphicsStateBeforeDraw(st, topo);
+                FlushGraphicsStateBeforeDraw(mem, st, topo);
                 cmd_writer_.EmitDrawArrays(topo, cmd.u1, cmd.u2, cmd.u3, cmd.u4);
                 break;
             }
@@ -4645,7 +4709,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (NeedsExpandedIndices(topo) && res->cpu_va != 0) {
                         const u32 count = static_cast<u32>(sz / elem_bytes);
                         if (const u32 n = BindExpandedIndices(mem, topo, count, res->cpu_va, elem_bytes)) {
-                            FlushGraphicsStateBeforeDraw(st, GpuTopology::TriangleList);
+                            FlushGraphicsStateBeforeDraw(mem, st, GpuTopology::TriangleList);
                             cmd_writer_.EmitDrawElements(GpuTopology::TriangleList, 2, n, 0, cmd.u3, cmd.u4, cmd.u5);
                         }
                         break;
@@ -4656,7 +4720,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindIndexBuffer, 0, 0, res->pool_id, res->offset, sz, cmd.u1);
                 }
-                FlushGraphicsStateBeforeDraw(st, topo);
+                FlushGraphicsStateBeforeDraw(mem, st, topo);
                 cmd_writer_.EmitDrawElements(topo, cmd.u1, cmd.u2, 0, cmd.u3, cmd.u4, cmd.u5);
                 break;
             }

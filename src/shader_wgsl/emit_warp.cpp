@@ -39,6 +39,14 @@ Shuffle ShuffleSource(const IR::Inst& inst) {
 
 std::string WarpHelpers(const IR::Program& program, unsigned shared_bytes) {
     const auto& info = program.info;
+    if (program.stage != Shader::Stage::Compute) {
+        if (info.uses_subgroup_shuffles || info.uses_fswzadd) {
+            throw std::invalid_argument("Warp operations outside compute require native subgroups");
+        }
+        // A warp of one thread: loops over the distinct values of a warp still visit every one.
+        return "const thread_id = 0u;\nconst thread_count = 1u;\n"
+               "fn ballot(idx: u32, pred: bool) -> u32 { return select(0u, 1u, pred); }\n";
+    }
     if (!info.uses_subgroup_shuffles && !info.uses_subgroup_vote) {
         return {};
     }

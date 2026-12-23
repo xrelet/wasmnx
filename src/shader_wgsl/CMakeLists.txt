@@ -7,6 +7,7 @@ add_subdirectory(../../third_party/shader_recompiler shader_recompiler)
 
 add_library(shader_wgsl STATIC
     maxwell_to_wgsl.cpp
+    specialize_branches.cpp
     emit_wgsl.cpp
     emit_alu.cpp
     emit_memory.cpp

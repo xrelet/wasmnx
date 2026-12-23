@@ -135,11 +135,8 @@ private:
         const bool warp = info.uses_subgroup_vote || info.uses_subgroup_shuffles ||
                           info.uses_subgroup_invocation_id || info.uses_subgroup_mask || info.uses_fswzadd;
         if (warp) {
-            if (stage != Stage::Compute) {
-                throw std::invalid_argument("Warp operations outside compute require native subgroups");
-            }
             out.wgsl += WarpHelpers(program, memory.SharedBytes());
-            input("@builtin(local_invocation_index) thread_id: u32");
+            if (stage == Stage::Compute) input("@builtin(local_invocation_index) thread_id: u32");
         }
         switch (stage) {
         case Stage::VertexB:
@@ -351,8 +348,9 @@ std::string Emitter::Instruction(const Inst& inst) {
     using enum Opcode;
     const auto op = inst.GetOpcode();
     const auto arg = [&](size_t i) { return Value(inst.Arg(i)); };
-    const bool collective = (op >= VoteAll && op <= SubgroupBallot) ||
-                            (op >= ShuffleIndex && op <= ShuffleButterfly);
+    // Outside compute a warp is a single thread, with nothing to wait for
+    const bool collective = stage == Stage::Compute && ((op >= VoteAll && op <= SubgroupBallot) ||
+                                                        (op >= ShuffleIndex && op <= ShuffleButterfly));
     if ((collective || (op >= Barrier && op <= DeviceMemoryBarrier)) &&
         (indent > 1 || conditional_exit)) {
         throw std::invalid_argument("Workgroup synchronization in conditional control flow");
@@ -392,6 +390,10 @@ std::string Emitter::Instruction(const Inst& inst) {
         break;
     case SampleId:
         if (stage == Stage::Fragment) return "sample_id";
+        break;
+    case IsHelperInvocation:
+        // WebGPU can't tell, but it already ignores what helper invocations write
+        if (stage == Stage::Fragment) return "false";
         break;
     case LocalInvocationId: case WorkgroupId:
         if (stage == Stage::Compute) return op == LocalInvocationId ? "local_id" : "group_id";

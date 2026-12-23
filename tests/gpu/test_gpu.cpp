@@ -2952,6 +2952,107 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     }
 }
 
+// Programs too big to translate are cut down to the paths their uniforms pick when something is drawn.
+void TestNvnLargeShaderVariants() {
+    std::cout << "[TEST] NVN large fragment programs...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(8ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    const VAddr storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+    const u64 pool_gpu = rt.MemoryPoolGetBufferAddress(mem, pool);
+
+    constexpr u64 kUniforms = 0x8000;
+    constexpr u64 kProgram = 0x10000;
+    constexpr size_t kFiller = 13002;
+    std::vector<u64> insns{
+        0x4C98078C00070000ULL,  // MOV R0, c[0x3][0x0]
+        0x366503800037000FULL,  // ISETP.EQ.AND P1, PT, R0, 0x3, PT
+        0,                      // @!P1 BRA to the end
+        EncMOV32I(0, 0x3F800000u),
+        EncEXIT(),
+    };
+    insns.insert(insns.end(), kFiller, 0x50B0000000070F00ULL);
+    const size_t target = insns.size();
+    const auto address = [](size_t index) { return static_cast<u64>(index / 3 * 32 + index % 3 * 8 + 8); };
+    insns[2] = 0xE24000000009000FULL | ((address(target) - address(2) - 8) << 20);
+    insns.push_back(EncMOV32I(0, 0));
+    insns.push_back(EncEXIT());
+    insns.push_back(0xE2400FFFFF87000FULL);  // BRA to itself, which ends every program
+    std::vector<u8> sph(kMaxwellSphSize, 0);
+    sph[0x00] = 0x62; sph[0x01] = 0x14; sph[0x48] = 0x0F;
+    const auto code = PackMaxwellCode(insns, &sph);
+    EXPECT_TRUE(code.size() > 96 * 1024);
+    mem.WriteBytes(storage + kProgram, code.data(), code.size());
+
+    const VAddr prog = kRamBase + 0x5200;
+    const VAddr ctrl_data = kRamBase + 0x6000;
+    const VAddr sdata = kRamBase + 0x7000;
+    mem.WriteZeroes(ctrl_data, 0x900);
+    mem.Write<u32>(ctrl_data, nvn_off::kControlMagic);
+    mem.Write<i32>(ctrl_data + nvn_off::kControlStage, kNvnStageFragment);
+    mem.Write<u32>(ctrl_data + nvn_off::kControlProgOffset, static_cast<u32>(kProgram));
+    mem.Write<u64>(sdata, pool_gpu);
+    mem.Write<u64>(sdata + 8, ctrl_data);
+    EXPECT_EQ(rt.ProgramInitialize(mem, prog, dev), 1);
+    EXPECT_EQ(rt.ProgramSetShaders(mem, prog, 1, sdata, 16), 1);
+
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    // Returns the fragment shader of the draw and how many shaders it had to create
+    const auto draw = [&](u32 value) {
+        mem.Write<u32>(storage + kUniforms, value);
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, kRamBase + 0x9000, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferBindProgram(mem, cb, prog, 0x1F);
+        rt.CommandBufferBindUniformBuffer(mem, cb, kNvnStageFragment, 0, pool_gpu + kUniforms, 256);
+        rt.CommandBufferDrawArrays(mem, cb, 4 /* triangles */, 0, 3, 0, 1);
+        mem.Write<u64>(sub_arr, rt.CommandBufferEndRecording(mem, cb));
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        std::pair<u32, u32> result{};
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::SetPipelineState) {
+                GpuCmdSetPipelineState p{};
+                std::memcpy(&p, stream.data() + off, sizeof(p));
+                result.first = p.fs_id;
+            }
+            result.second += static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::CreateShaderModule ? 1 : 0;
+            off += hdr.byte_size;
+        }
+        return result;
+    };
+    const auto first = draw(3), second = draw(4), again = draw(3), same_path = draw(5);
+    EXPECT_TRUE(first.first != 0 && second.first != 0 && first.first != second.first);
+    EXPECT_TRUE(first.second == 1 && second.second == 1);
+    EXPECT_TRUE(again.first == first.first && again.second == 0);
+    EXPECT_TRUE(same_path.first == second.first && same_path.second == 0);
+}
+
 // A 4 sample target and an ordinary texture of twice the size can be two views of the same memory.
 void TestNvnSampleAliasesAndCounters() {
     std::cout << "[TEST] NVN multisample aliases, downsample and sample counters...\n";
@@ -3328,6 +3429,7 @@ int main(int argc, char** argv) {
     TestNvnMipChainUploadAndPolygonOffset();
     TestNvnConditionalClear();
     TestNvnSampleAliasesAndCounters();
+    TestNvnLargeShaderVariants();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

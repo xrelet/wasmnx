@@ -1,3 +1,4 @@
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -8,6 +9,7 @@
 
 #include "maxwell_fixtures.hpp"
 #include "shader_wgsl/maxwell_to_wgsl.hpp"
+#include "shader_wgsl/specialize_branches.hpp"
 
 #ifdef __EMSCRIPTEN__
 static_assert(sizeof(void*) == 8, "These tests require Emscripten MEMORY64");
@@ -81,7 +83,42 @@ void CheckFailures() {
     Reject(Binary({0xef9500004107ff04, 0xeedc200000070402, kExit}), 2); // NVN slot 16
 }
 
+void CheckSpecialization() {
+    // Two paths picked by an integer uniform. PBK has no predicate, even though its bits look like P0.
+    const auto program = Binary({
+        0x50900380e007f007, // PSETP.AND.AND P0, PT, !PT, PT, PT
+        0xe2a0000005000000, // PBK 0x68
+        0x4c98079800070000, // MOV R0, c[0x6][0x0]
+        0x366503800037000f, // ISETP.EQ.AND P1, PT, R0, 0x3, PT
+        0xe24000000189000f, // @!P1 BRA 0x50
+        0x010000000017f002, // MOV32I R2, 0x1
+        0xe34000000007000f, // BRK
+        0x010000000027f002, // MOV32I R2, 0x2
+        0xe34000000007000f, // BRK
+        kExit,
+    });
+    const auto run = [&](std::optional<u32> value) {
+        return SpecializeBranches(program, 2, {}, [value](u32, u32) { return value; });
+    };
+    const auto word = [](const SpecializedShader& shader, size_t offset) {
+        u64 insn = 0;
+        std::memcpy(&insn, shader.code.data() + offset, sizeof(insn));
+        return insn;
+    };
+    constexpr size_t kBranch = 0x30;
+    const auto equal = run(3), other = run(4), unknown = run({});
+    Check(equal && other && unknown, "Specialization failed");
+    Check(word(*equal, kBranch) == 0x50b0000000070f00, "Branch that is never taken");
+    Check((word(*other, kBranch) >> 16 & 15) == 7, "Branch that is always taken");
+    Check(word(*unknown, kBranch) == word({program, {}, 0}, kBranch), "Branch on an unknown value was changed");
+    Check(equal->uniforms.size() == 1 && equal->uniforms[0].bank == 6 && equal->uniforms[0].value == 3,
+          "Values the choice depends on");
+    Check(unknown->uniforms.empty(), "Unknown value was recorded");
+    Check(equal->live_instructions < unknown->live_instructions, "Unused path was followed");
+}
+
 void Run(const std::filesystem::path& out_dir) {
+    CheckSpecialization();
     Translate(out_dir, "vertex", Vertex(), 0, 8, 0, {},
               {"@vertex", "@location(1)", "@builtin(position)", "@group(0) @binding(3)",
                "array<vec4<u32>, 2>", " * ", " + ", "result.attr0.x"});

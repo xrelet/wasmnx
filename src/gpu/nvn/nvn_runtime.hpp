@@ -23,6 +23,7 @@
 #include "gpu/shader/translation_cache.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
 #include "gpu/texture/block_linear.hpp"
+#include "shader_wgsl/specialize_branches.hpp"
 
 namespace wasmnx::gpu {
 
@@ -283,9 +284,29 @@ struct PendingGpuReadback {
     u32 bpp = 4;
 };
 
+// A program too big to translate whole. Each set of uniform values that picks other paths gets its own shader.
+struct NvnLargeShader {
+    struct Variant {
+        std::vector<UniformWord> uniforms;
+        u32 shader_id = 0;
+    };
+
+    std::vector<u8> bytes;
+    std::vector<u8> cb1_bytes;
+    std::vector<Variant> variants;  // Last used first
+    u32 fallback_id = 0;
+};
+
+struct NvnUniformBinding {
+    VAddr cpu_va = 0;
+    u64 size = 0;
+};
+
 struct NvnQueueState {
     u32 vs_id = 0;
     u32 fs_id = 0;
+    u32 large_fs_id = 0;  // The program as bound, when fs_id is one of its variants
+    std::array<NvnUniformBinding, 16> fs_uniforms{};
     u32 cs_id = 0;
     u32 cull_mode = 0;
     bool front_face_ccw = true;  // NVN default: CCW
@@ -786,7 +807,8 @@ private:
     u32 CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> shader_bytes,
                              const ComputeShaderInfo& compute_info,
                              std::span<const u8> cb1_bytes = {},
-                             std::optional<bool> flip_y_override = std::nullopt);
+                             std::optional<bool> flip_y_override = std::nullopt,
+                             bool allow_large = false);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
     // Writes made by GPU commands: guest memory first, then the host buffer in stream order
     void WriteBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, const void* data, u64 size);
@@ -826,7 +848,8 @@ private:
     void EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const ResolvedBuffer& res,
                                    u64 upload_sz, bool is_cb1 = false);
     u8* AllocUploadStaging(size_t size);
-    void FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology topo);
+    void FlushGraphicsStateBeforeDraw(const GuestMemCallbacks& mem, NvnQueueState& st, GpuTopology topo);
+    u32 ResolveLargeShader(const GuestMemCallbacks& mem, const NvnQueueState& st);
 
     GpuCmdWriter cmd_writer_;
     bool upload_staging_enabled_ = false;
@@ -935,6 +958,7 @@ private:
     ShaderTranslationCache translation_cache_;
     ShaderDump shader_dump_;
     std::unordered_map<u32, CompiledWgslShader> compiled_shaders_;
+    std::unordered_map<u32, NvnLargeShader> large_shaders_;
     std::unordered_map<u32, VertexShaderSource> vs_sources_;
     std::unordered_map<u32, u32> vs_neg_y_variants_;
     ResolveNvMapCallback resolve_nvmap_cb_;
