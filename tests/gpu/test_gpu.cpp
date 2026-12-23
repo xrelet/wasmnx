@@ -2781,6 +2781,34 @@ void TestNvnClearTextureBlendColorAndSwizzleAliases() {
     EXPECT_EQ(rt_sets_to_rgba, 2u);
     // ...and sampling the swizzled alias pulls the rendered data through a swizzling copy.
     EXPECT_EQ(swizzle_copies, 1u);
+
+    // Copying out of the alias needs the rendered data just the same, even if nothing sampled it.
+    const VAddr region = kRamBase + 0x4900;
+    const i32 region_words[6] = {0, 0, 0, 64, 32, 1};
+    for (u32 i = 0; i < 6; ++i) mem.Write<i32>(region + i * 4, region_words[i]);
+    rt.CommandBufferBeginRecording(mem, cb);
+    rt.CommandBufferClearTexture(mem, cb, tex_rgba, 0, 0, color, 0xF);
+    rt.CommandBufferCopyTextureToBuffer(mem, cb, tex_gbar, 0, region, kRamBase + 0x180000, 0);
+    const u64 copy_h = rt.CommandBufferEndRecording(mem, cb);
+    mem.Write<u64>(sub_arr, copy_h);
+    rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+    const auto copy_stream = rt.DrainCommands();
+    u32 synced = 0;
+    for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= copy_stream.size();) {
+        GpuCmdHeader hdr{};
+        std::memcpy(&hdr, copy_stream.data() + off, sizeof(hdr));
+        if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+        if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::CopyTextureToTexture) {
+            GpuCmdCopyTextureToTexture p{};
+            std::memcpy(&p, copy_stream.data() + off, sizeof(p));
+            if (p.src_tex == id_rgba && p.dst_tex == id_gbar) ++synced;
+        }
+        off += hdr.byte_size;
+    }
+    EXPECT_EQ(synced, 1u);
+    PendingGpuReadback job{};
+    EXPECT_TRUE(rt.PopPendingReadback(job));
+    EXPECT_EQ(job.tex_id, id_gbar);
 }
 
 void TestNvnMipChainUploadAndPolygonOffset() {

@@ -4549,11 +4549,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         sit != textures_.end() && sit->second.dirty_upload) {
                         FlushDirtyPoolsAndTextures(mem);
                     }
+                    const u32 src_id = ResolveBoundTextureId(cmd.u0);
                     if (auto dit = textures_.find(cmd.u1); dit != textures_.end()) {
                         MarkTextureGpuRendered(dit->second);
                     }
                     GpuCmdCopyTextureToTexture pkt{};
-                    pkt.src_tex = cmd.u0;
+                    pkt.src_tex = src_id;
                     pkt.dst_tex = cmd.u1;
                     pkt.src_x = cmd.words[0]; pkt.src_y = cmd.words[1]; pkt.src_z = cmd.words[2];
                     pkt.dst_x = cmd.words[3]; pkt.dst_y = cmd.words[4]; pkt.dst_z = cmd.words[5];
@@ -4568,7 +4569,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 EnsureHostTextureCreatedById(cmd.u0);
                 FlushDirtyPoolsAndTextures(mem);
                 auto dst = ResolveGpuAddress(cmd.a0);
-                auto tit = textures_.find(cmd.u0);
+                // It may have been drawn through another texture on the same memory
+                auto tit = textures_.find(ResolveBoundTextureId(cmd.u0));
                 if (dst && dst->cpu_va != 0 && dst->max_size > 0 && tit != textures_.end()) {
                     const NvnTextureInfo& tex = tit->second;
                     const u32 mip = cmd.u7 & 0xFFFFu;
