@@ -136,8 +136,12 @@ inline constexpr Result kNotPermittedPort         {result_module::kNs, 8179};
 
 // Mii results (module 126)
 namespace mii_result {
+inline constexpr Result kNotUpdated               {result_module::kMii, 3};
 inline constexpr Result kNotFound                 {result_module::kMii, 4};
-inline constexpr Result kDatabaseFull             {result_module::kMii, 109};
+inline constexpr Result kDatabaseFull             {result_module::kMii, 5};
+inline constexpr Result kInvalidCharInfo          {result_module::kMii, 100};
+inline constexpr Result kInvalidCoreData          {result_module::kMii, 108};
+inline constexpr Result kInvalidStoreData         {result_module::kMii, 109};
 }  // namespace mii_result
 
 // RO (Dynamic Module Loader) results (module 22)

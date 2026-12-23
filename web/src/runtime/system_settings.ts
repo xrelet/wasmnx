@@ -226,6 +226,8 @@ export interface StoredSystemSettings {
   setupWizardCompleted: boolean;
   activeAccountUid: string;
   accounts: UserAccountProfile[];
+  /** Saved Miis, packed the way the console stores them (base64). */
+  miis: string;
 }
 
 export interface ResolvedSystemSettings {
@@ -250,6 +252,7 @@ export interface ResolvedSystemSettings {
   setupWizardCompleted: boolean;
   activeAccountUid: string;
   accounts: readonly UserAccountProfile[];
+  miis: string;
 }
 
 export interface SystemSettingsSnapshot {
@@ -462,6 +465,9 @@ export function createDefaultAccount(nickname = 'WasmNX'): UserAccountProfile {
   };
 }
 
+// 100 Miis of 68 bytes.
+const MAX_MII_BASE64_LENGTH = 9068;
+
 export function createDefaultStoredSettings(): StoredSystemSettings {
   const defaultAccount = createDefaultAccount('WasmNX');
   return {
@@ -485,6 +491,7 @@ export function createDefaultStoredSettings(): StoredSystemSettings {
     setupWizardCompleted: false,
     activeAccountUid: defaultAccount.uid,
     accounts: [defaultAccount],
+    miis: '',
   };
 }
 
@@ -637,6 +644,7 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
         : def.setupWizardCompleted,
     activeAccountUid,
     accounts,
+    miis: typeof obj.miis === 'string' && obj.miis.length <= MAX_MII_BASE64_LENGTH ? obj.miis : def.miis,
   };
 }
 
@@ -761,6 +769,7 @@ export class SystemSettingsStore {
         setupWizardCompleted: this.#stored.setupWizardCompleted,
         activeAccountUid: this.#stored.activeAccountUid,
         accounts: this.#stored.accounts.map((a) => ({ ...a })),
+        miis: this.#stored.miis,
       },
       browserDetected: {
         language: browserLanguage,
@@ -1014,6 +1023,10 @@ export class SystemSettingsStore {
         }
         changed = true;
       }
+    }
+    if (typeof parsed.miis === 'string' && parsed.miis !== before.miis) {
+      next.miis = parsed.miis;
+      changed = true;
     }
     const incomingActive = normalizeAccountUidHex(parsed.activeUserUid ?? parsed.activeAccountUid);
     if (

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -993,299 +994,145 @@ private:
 // ============================================================================
 // mii:e & miiimg (Mii Database + Image Database)
 // ============================================================================
-#pragma pack(push, 1)
-struct MiiCharInfo {
-    std::array<u8, 16> create_id{};
-    std::array<u16, 11> nickname{};  // 10 UTF-16LE chars + NUL
-    u8 font_region = 0;
-    u8 favorite_color = 0;
-    u8 gender = 0;
-    u8 height = 64;
-    u8 build = 64;
-    u8 type = 0;
-    u8 region_move = 0;
-    u8 faceline_type = 0;
-    u8 faceline_color = 0;
-    u8 faceline_wrinkle = 0;
-    u8 faceline_make = 0;
-    u8 hair_type = 33;
-    u8 hair_color = 1;
-    u8 hair_flip = 0;
-    u8 eye_type = 2;
-    u8 eye_color = 0;
-    u8 eye_scale = 4;
-    u8 eye_aspect = 3;
-    u8 eye_rotate = 4;
-    u8 eye_x = 2;
-    u8 eye_y = 12;
-    u8 eyebrow_type = 6;
-    u8 eyebrow_color = 1;
-    u8 eyebrow_scale = 4;
-    u8 eyebrow_aspect = 3;
-    u8 eyebrow_rotate = 6;
-    u8 eyebrow_x = 2;
-    u8 eyebrow_y = 10;  // Must be in [3..18] for Horizon CharInfo::Verify()
-    u8 nose_type = 1;
-    u8 nose_scale = 4;
-    u8 nose_y = 9;
-    u8 mouth_type = 23;
-    u8 mouth_color = 0;
-    u8 mouth_scale = 4;
-    u8 mouth_aspect = 3;
-    u8 mouth_y = 13;
-    u8 beard_color = 0;
-    u8 beard_type = 0;
-    u8 mustache_type = 0;
-    u8 mustache_scale = 4;
-    u8 mustache_y = 10;
-    u8 glass_type = 0;
-    u8 glass_color = 0;
-    u8 glass_scale = 4;
-    u8 glass_y = 10;
-    u8 mole_type = 0;
-    u8 mole_scale = 4;
-    u8 mole_x = 2;
-    u8 mole_y = 20;
-    u8 reserved = 0;
-};
-#pragma pack(pop)
-static_assert(sizeof(MiiCharInfo) == 0x58);
-
-struct MiiCharInfoElement {
-    MiiCharInfo info{};
-    u32 source = 0;  // 0 = Database
-};
-static_assert(sizeof(MiiCharInfoElement) == 0x5C);
-
-MiiCharInfo MakeDefaultMii(u32 seed, const char* ascii_name) {
-    MiiCharInfo m{};
-    // RFC 4122 UUID v4: byte 6 high nibble = 0x4 (0x49 = 'I'), byte 8 top two bits = 0b10 (0x80).
-    // nn::mii::CreateId::IsValid() checks (create_id[8] & 0xC0) == 0x80.
-    m.create_id = {
-        0x57, 0x41, 0x53, 0x4D, 0x4D, 0x49, 0x49, 0x00,
-        0x80, 0x00, 0x00, 0x00,
-        static_cast<u8>(seed & 0xFFu),
-        static_cast<u8>((seed >> 8) & 0xFFu),
-        static_cast<u8>((seed >> 16) & 0xFFu),
-        static_cast<u8>((seed >> 24) | 0x01u)
-    };
-    for (std::size_t i = 0; i < 10 && ascii_name[i] != '\0'; ++i) {
-        m.nickname[i] = static_cast<u16>(static_cast<u8>(ascii_name[i]));
-    }
-    m.favorite_color = static_cast<u8>(seed % 12u);
-    return m;
-}
-
 class MiiDatabaseService final : public IService {
 public:
-    MiiDatabaseService() {
-        miis_.push_back(MakeDefaultMii(1, "WasmNX"));
-        static constexpr const char* kGuestNames[6] = {
-            "Guest A", "Guest B", "Guest C", "Guest D", "Guest E", "Guest F"
-        };
-        for (u32 i = 0; i < 6; ++i) {
-            MiiCharInfo g = MakeDefaultMii(0x100u + i, kGuestNames[i]);
-            g.gender = static_cast<u8>(i & 1u);
-            g.favorite_color = static_cast<u8>((i * 2u) % 12u);
-            g.hair_type = static_cast<u8>((10u + i * 19u) % 132u);
-            g.eye_type = static_cast<u8>((4u + i * 9u) % 60u);
-            g.mouth_type = static_cast<u8>((2u + i * 5u) % 36u);
-            default_miis_[i] = g;
-        }
-    }
+    explicit MiiDatabaseService(HorizonServices& services)
+        : services_(services), seen_revision_(services.SnapshotSystemSettings().mii_revision) {}
     const char* Name() const override { return "mii::IDatabaseService"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // IsUpdated(SourceFlag) -> bool
-                ctx.resp.Push<u8>(updated_ ? 1 : 0);
-                updated_ = false;
+                const u32 revision = services_.SnapshotSystemSettings().mii_revision;
+                const bool updated = (ctx.req.ReadArgOr<u32>(0, 3) & kSavedFlag) != 0 && revision != seen_revision_;
+                if (updated) seen_revision_ = revision;
+                ctx.resp.Push<u8>(updated ? 1 : 0);
                 return svc_result::kSuccess;
             }
-            case 1: {  // IsFullDatabase -> bool
-                ctx.resp.Push<u8>(miis_.size() >= 100 ? 1 : 0);
+            case 1:  // IsFullDatabase -> bool
+                ctx.resp.Push<u8>(Saved().size() >= mii::kMaxMiis ? 1 : 0);
                 return svc_result::kSuccess;
-            }
-            case 2: {  // GetCount(SourceFlag) -> u32
-                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
-                u32 count = 0;
-                if ((source_flag & 1u) != 0) count += static_cast<u32>(miis_.size());
-                if ((source_flag & 2u) != 0) count += static_cast<u32>(default_miis_.size());
-                ctx.resp.Push<u32>(count);
+            case 2:  // GetCount(SourceFlag) -> u32
+                ctx.resp.Push<u32>(static_cast<u32>(List(ctx).size()));
                 return svc_result::kSuccess;
-            }
-            case 3: {  // Get(SourceFlag) -> (i32 count, OutBuf CharInfoElement[0x5C])
-                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
-                const u64 cap = ctx.OutAutoBufferSize(0);
-                const std::size_t max_n = static_cast<std::size_t>(cap / sizeof(MiiCharInfoElement));
-                std::vector<MiiCharInfoElement> elems;
-                elems.reserve(max_n);
-                if ((source_flag & 1u) != 0) {
-                    for (const auto& m : miis_) {
-                        if (elems.size() >= max_n) break;
-                        elems.push_back(MiiCharInfoElement{m, 0u});
-                    }
-                }
-                if ((source_flag & 2u) != 0) {
-                    for (const auto& m : default_miis_) {
-                        if (elems.size() >= max_n) break;
-                        elems.push_back(MiiCharInfoElement{m, 1u});
-                    }
-                }
-                if (!elems.empty()) {
-                    ctx.WriteOutAutoBuffer(elems.data(), elems.size() * sizeof(MiiCharInfoElement), 0);
-                }
-                ctx.resp.Push<i32>(static_cast<i32>(elems.size()));
-                return svc_result::kSuccess;
-            }
-            case 4: {  // Get1(SourceFlag) -> (i32 count, OutBuf CharInfo[0x58])
-                const u32 source_flag = ctx.req.ReadArgOr<u32>(0, 3);
-                const u64 cap = ctx.OutAutoBufferSize(0);
-                const std::size_t max_n = static_cast<std::size_t>(cap / sizeof(MiiCharInfo));
-                std::vector<MiiCharInfo> out;
-                out.reserve(max_n);
-                if ((source_flag & 1u) != 0) {
-                    for (const auto& m : miis_) {
-                        if (out.size() >= max_n) break;
-                        out.push_back(m);
-                    }
-                }
-                if ((source_flag & 2u) != 0) {
-                    for (const auto& m : default_miis_) {
-                        if (out.size() >= max_n) break;
-                        out.push_back(m);
-                    }
-                }
-                if (!out.empty()) {
-                    ctx.WriteOutAutoBuffer(out.data(), out.size() * sizeof(MiiCharInfo), 0);
-                }
-                ctx.resp.Push<i32>(static_cast<i32>(out.size()));
-                return svc_result::kSuccess;
-            }
-            case 5: {  // UpdateLatest(CharInfo old, SourceFlag) -> CharInfo
-                MiiCharInfo old_info{};
-                if (ctx.req.ReadArg(0, old_info)) {
-                    for (const auto& m : miis_) {
-                        if (m.create_id == old_info.create_id) {
-                            ctx.resp.Push(m);
-                            return svc_result::kSuccess;
-                        }
-                    }
-                    for (const auto& m : default_miis_) {
-                        if (m.create_id == old_info.create_id) {
-                            ctx.resp.Push(m);
-                            return svc_result::kSuccess;
-                        }
-                    }
-                    ctx.resp.Push(old_info);
-                } else {
-                    ctx.resp.Push(miis_.empty() ? default_miis_[0] : miis_.front());
-                }
-                return svc_result::kSuccess;
+            case 3:  // Get(SourceFlag) -> (i32 count, OutBuf CharInfoElement)
+                return WriteList<CharInfoElement>(ctx, [](const Entry& e) {
+                    return CharInfoElement{mii::ToCharInfo(e.store), e.source};
+                });
+            case 4:  // Get1(SourceFlag) -> (i32 count, OutBuf CharInfo)
+                return WriteList<mii::CharInfo>(ctx, [](const Entry& e) { return mii::ToCharInfo(e.store); });
+            case 5: {  // UpdateLatest(CharInfo, SourceFlag) -> CharInfo
+                mii::CharInfo current{};
+                if (!ctx.req.ReadArg(0, current)) return mii_result::kInvalidCharInfo;
+                const std::optional<mii::StoreData> store = FindSaved(current.create_id);
+                if (!store) return mii_result::kNotFound;
+                const mii::CharInfo latest = mii::ToCharInfo(*store);
+                ctx.resp.Push(latest);
+                return latest == current ? mii_result::kNotUpdated : svc_result::kSuccess;
             }
             case 6: {  // BuildRandom(Age, Gender, Race) -> CharInfo
-                u32 gender = ctx.req.ReadArgOr<u32>(4, 0);
-                MiiCharInfo m = MakeDefaultMii(++random_counter_, "Mii");
-                m.gender = static_cast<u8>(gender > 1 ? (random_counter_ & 1u) : gender);
-                m.hair_type = static_cast<u8>((random_counter_ * 17u) % 132u);
-                m.eye_type = static_cast<u8>((random_counter_ * 7u) % 60u);
-                m.mouth_type = static_cast<u8>((random_counter_ * 5u) % 36u);
-                ctx.resp.Push(m);
+                const mii::CoreData core = generator_.BuildRandom(
+                    ctx.req.ReadArgOr<u32>(0, 3), ctx.req.ReadArgOr<u32>(4, 2), ctx.req.ReadArgOr<u32>(8, 3));
+                ctx.resp.Push(mii::ToCharInfo(core, generator_.MakeCreateId()));
                 return svc_result::kSuccess;
             }
-            case 7: {  // BuildDefault(u32 index) -> CharInfo
-                u32 idx = ctx.req.ReadArgOr<u32>(0, 0);
-                ctx.resp.Push(default_miis_[idx % default_miis_.size()]);
+            case 7:  // BuildDefault(u32 index) -> CharInfo
+                ctx.resp.Push(mii::ToCharInfo(mii::DefaultMii(ctx.req.ReadArgOr<u32>(0, 0))));
                 return svc_result::kSuccess;
-            }
-            case 8:    // Get2 (StoreDataElement)
-            case 9: {  // Get3 (StoreData)
-                ctx.resp.Push<u32>(0);
-                return svc_result::kSuccess;
-            }
-            case 10: {  // UpdateLatest1(StoreData) -> StoreData (0x44 bytes)
-                if (ctx.req.raw_data.size() >= 0x44) {
-                    ctx.resp.raw_data.insert(ctx.resp.raw_data.end(),
-                                             ctx.req.raw_data.begin(),
-                                             ctx.req.raw_data.begin() + 0x44);
-                } else {
-                    ctx.resp.PushZero(0x44);
-                }
-                return svc_result::kSuccess;
+            case 8:  // Get2(SourceFlag) -> (i32 count, OutBuf StoreDataElement)
+                return WriteList<StoreDataElement>(ctx, [](const Entry& e) {
+                    return StoreDataElement{e.store, e.source};
+                });
+            case 9:  // Get3(SourceFlag) -> (i32 count, OutBuf StoreData)
+                return WriteList<mii::StoreData>(ctx, [](const Entry& e) { return e.store; });
+            case 10: {  // UpdateLatest1(StoreData, SourceFlag) -> StoreData
+                mii::StoreData current{};
+                if (!ctx.req.ReadArg(0, current)) return mii_result::kInvalidStoreData;
+                const std::optional<mii::StoreData> latest = FindSaved(current.create_id);
+                if (!latest) return mii_result::kNotFound;
+                ctx.resp.Push(*latest);
+                return *latest == current ? mii_result::kNotUpdated : svc_result::kSuccess;
             }
             case 11: {  // FindIndex(CreateId, bool) -> i32
-                std::array<u8, 16> cid{};
-                ctx.req.ReadArg(0, cid);
-                for (std::size_t i = 0; i < miis_.size(); ++i) {
-                    if (miis_[i].create_id == cid) {
-                        ctx.resp.Push<i32>(static_cast<i32>(i));
-                        return svc_result::kSuccess;
+                mii::CreateId id{};
+                ctx.req.ReadArg(0, id);
+                return PushIndex(ctx, id);
+            }
+            case 12: {  // Move(CreateId, i32 new_index)
+                mii::CreateId id{};
+                ctx.req.ReadArg(0, id);
+                const auto target = static_cast<std::size_t>(std::max(0, ctx.req.ReadArgOr<i32>(16, 0)));
+                return Change([&](std::vector<mii::StoreData>& miis) -> Result {
+                    const auto it = std::ranges::find(miis, id, &mii::StoreData::create_id);
+                    if (it == miis.end()) return mii_result::kNotFound;
+                    const auto to = miis.begin() + static_cast<std::ptrdiff_t>(std::min(target, miis.size() - 1));
+                    if (it == to) return mii_result::kNotUpdated;
+                    if (it < to) {
+                        std::rotate(it, it + 1, to + 1);
+                    } else {
+                        std::rotate(to, it, it + 1);
                     }
+                    return svc_result::kSuccess;
+                });
+            }
+            case 13: {  // AddOrReplace(StoreData)
+                mii::StoreData store{};
+                if (!ctx.req.ReadArg(0, store) || !mii::HasValidDataCrc(store) || !mii::IsValid(store.core) ||
+                    !mii::IsValidCreateId(store.create_id)) {
+                    return mii_result::kInvalidStoreData;
                 }
-                return mii_result::kNotFound;
+                return AddOrReplace(store);
             }
-            case 12:  // Move
-            case 13:  // AddOrReplace
-            case 15:  // DestroyFile
-            case 16:  // DeleteFile
-            case 18:  // Import
-            case 19:  // Export
-                return svc_result::kSuccess;
             case 14: {  // Delete(CreateId)
-                std::array<u8, 16> cid{};
-                ctx.req.ReadArg(0, cid);
-                miis_.erase(std::remove_if(miis_.begin(), miis_.end(),
-                                           [&](const MiiCharInfo& m) { return m.create_id == cid; }),
-                            miis_.end());
-                updated_ = true;
-                return svc_result::kSuccess;
+                mii::CreateId id{};
+                ctx.req.ReadArg(0, id);
+                return Change([&](std::vector<mii::StoreData>& miis) -> Result {
+                    const bool found = std::erase_if(miis, [&](const auto& m) { return m.create_id == id; }) != 0;
+                    return found ? svc_result::kSuccess : mii_result::kNotFound;
+                });
             }
+            case 15:    // DestroyFile
+            case 16:    // DeleteFile
             case 17: {  // Format
-                miis_.clear();
-                miis_.push_back(MakeDefaultMii(1, "WasmNX"));
-                updated_ = true;
-                return svc_result::kSuccess;
+                return Change([](std::vector<mii::StoreData>& miis) -> Result {
+                    miis.clear();
+                    return svc_result::kSuccess;
+                });
             }
-            case 20: {  // IsBrokenDatabaseWithClearFlag -> bool
+            case 20:  // IsBrokenDatabaseWithClearFlag -> bool
                 ctx.resp.Push<u8>(0);
                 return svc_result::kSuccess;
-            }
             case 21: {  // GetIndex(CharInfo) -> i32
-                MiiCharInfo q{};
-                ctx.req.ReadArg(0, q);
-                for (std::size_t i = 0; i < miis_.size(); ++i) {
-                    if (miis_[i].create_id == q.create_id) {
-                        ctx.resp.Push<i32>(static_cast<i32>(i));
-                        return svc_result::kSuccess;
-                    }
-                }
-                return mii_result::kNotFound;
+                mii::CharInfo info{};
+                if (!ctx.req.ReadArg(0, info) || !mii::IsValid(info)) return mii_result::kInvalidCharInfo;
+                return PushIndex(ctx, info.create_id);
             }
-            case 22: {  // SetInterfaceVersion(u32) / GetInterfaceVersion -> u32
+            case 22:  // SetInterfaceVersion(u32) / GetInterfaceVersion -> u32
                 if (ctx.req.raw_data.size() >= 4) {
                     interface_version_ = ctx.req.ReadArgOr<u32>(0, 1);
                 } else {
                     ctx.resp.Push<u32>(interface_version_);
                 }
                 return svc_result::kSuccess;
-            }
-            case 23:    // Convert(Ver3StoreData) -> CharInfo
-            case 24: {  // ConvertCoreDataToCharInfo -> CharInfo
-                ctx.resp.Push(MakeDefaultMii(++random_counter_, "Mii"));
+            case 23:  // Convert(Ver3StoreData) -> CharInfo
+                ctx.resp.Push(mii::ToCharInfo(generator_.BuildRandom(3, 2, 3), generator_.MakeCreateId()));
+                return svc_result::kSuccess;
+            case 24: {  // ConvertCoreDataToCharInfo(CoreData) -> CharInfo
+                mii::CoreData core{};
+                if (!ctx.req.ReadArg(0, core) || !mii::IsValid(core)) return mii_result::kInvalidCoreData;
+                ctx.resp.Push(mii::ToCharInfo(core, generator_.MakeCreateId()));
                 return svc_result::kSuccess;
             }
-            case 25: {  // ConvertCharInfoToCoreData -> CoreData (0x30 bytes)
-                ctx.resp.PushZero(0x30);
+            case 25: {  // ConvertCharInfoToCoreData(CharInfo) -> CoreData
+                mii::CharInfo info{};
+                if (!ctx.req.ReadArg(0, info) || !mii::IsValid(info)) return mii_result::kInvalidCharInfo;
+                ctx.resp.Push(mii::ToCoreData(info));
                 return svc_result::kSuccess;
             }
             case 26: {  // Append(CharInfo)
-                MiiCharInfo m{};
-                if (ctx.req.ReadArg(0, m)) {
-                    if (miis_.size() >= 100) return mii_result::kDatabaseFull;
-                    miis_.push_back(m);
-                    updated_ = true;
-                }
-                return svc_result::kSuccess;
+                mii::CharInfo info{};
+                if (!ctx.req.ReadArg(0, info) || !mii::IsValid(info)) return mii_result::kInvalidCharInfo;
+                return AddOrReplace(mii::MakeStoreData(mii::ToCoreData(info), generator_.MakeCreateId()));
             }
             default:
                 return svc_result::kSuccess;
@@ -1293,25 +1140,115 @@ public:
     }
 
 private:
-    std::vector<MiiCharInfo> miis_;
-    std::array<MiiCharInfo, 6> default_miis_{};
+    static constexpr u32 kSavedFlag = 1u;
+    static constexpr u32 kDefaultFlag = 2u;
+
+    struct Entry {
+        mii::StoreData store;
+        u32 source;  // 0 = saved, 1 = default
+    };
+    struct CharInfoElement {
+        mii::CharInfo info;
+        u32 source;
+    };
+    static_assert(sizeof(CharInfoElement) == 0x5C);
+    struct StoreDataElement {
+        mii::StoreData store;
+        u32 source;
+    };
+    static_assert(sizeof(StoreDataElement) == 0x48);
+
+    std::vector<mii::StoreData> Saved() const { return services_.SnapshotSystemSettings().miis; }
+
+    std::optional<mii::StoreData> FindSaved(const mii::CreateId& id) const {
+        const std::vector<mii::StoreData> miis = Saved();
+        const auto it = std::ranges::find(miis, id, &mii::StoreData::create_id);
+        if (it == miis.end()) return std::nullopt;
+        return *it;
+    }
+
+    std::vector<Entry> List(IpcContext& ctx) const {
+        const u32 flags = ctx.req.ReadArgOr<u32>(0, kSavedFlag | kDefaultFlag);
+        std::vector<Entry> entries;
+        if ((flags & kSavedFlag) != 0) {
+            for (const mii::StoreData& store : Saved()) entries.push_back({store, 0});
+        }
+        if ((flags & kDefaultFlag) != 0) {
+            for (std::size_t i = 0; i < mii::kDefaultMiiCount; ++i) entries.push_back({mii::DefaultMii(i), 1});
+        }
+        return entries;
+    }
+
+    template <typename T, typename Convert>
+    Result WriteList(IpcContext& ctx, Convert convert) const {
+        const auto capacity = static_cast<std::size_t>(ctx.OutAutoBufferSize(0) / sizeof(T));
+        std::vector<T> out;
+        for (const Entry& entry : List(ctx)) {
+            if (out.size() >= capacity) break;
+            out.push_back(convert(entry));
+        }
+        if (!out.empty()) ctx.WriteOutAutoBuffer(out.data(), out.size() * sizeof(T), 0);
+        ctx.resp.Push<i32>(static_cast<i32>(out.size()));
+        return svc_result::kSuccess;
+    }
+
+    Result PushIndex(IpcContext& ctx, const mii::CreateId& id) const {
+        const std::vector<mii::StoreData> miis = Saved();
+        const auto it = std::ranges::find(miis, id, &mii::StoreData::create_id);
+        if (it == miis.end()) return mii_result::kNotFound;
+        ctx.resp.Push<i32>(static_cast<i32>(it - miis.begin()));
+        return svc_result::kSuccess;
+    }
+
+    // Applies an edit to the saved Miis, which live in the system settings so every program shares them.
+    template <typename Edit>
+    Result Change(Edit edit) {
+        Result result = svc_result::kSuccess;
+        services_.MutateSystemSettings([&](SystemSettingsState& s) {
+            result = edit(s.miis);
+            if (result.IsSuccess()) ++s.mii_revision;
+        });
+        if (result.IsSuccess()) services_.MarkSettingsDirty();
+        return result;
+    }
+
+    Result AddOrReplace(const mii::StoreData& received) {
+        // Sign it as this console's own.
+        const mii::StoreData store = mii::MakeStoreData(received.core, received.create_id);
+        return Change([&](std::vector<mii::StoreData>& miis) -> Result {
+            const auto it = std::ranges::find(miis, store.create_id, &mii::StoreData::create_id);
+            if (it != miis.end()) {
+                *it = store;
+                return svc_result::kSuccess;
+            }
+            if (miis.size() >= mii::kMaxMiis) return mii_result::kDatabaseFull;
+            miis.push_back(store);
+            return svc_result::kSuccess;
+        });
+    }
+
+    HorizonServices& services_;
+    mii::Generator generator_;
+    u32 seen_revision_;
     u32 interface_version_ = 1;
-    u32 random_counter_ = 1;
-    bool updated_ = false;
 };
 
 class MiiStaticService final : public IService {
 public:
+    explicit MiiStaticService(HorizonServices& services) : services_(services) {}
     const char* Name() const override { return "mii:e"; }
 
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetDatabaseService(u32 key_code) -> IDatabaseService
-                return ctx.PushInterface(std::make_shared<MiiDatabaseService>());
+                return ctx.PushInterface(std::make_shared<MiiDatabaseService>(services_));
             default:
                 return sf_result::kUnknownCommandId;
         }
     }
+
+private:
+    HorizonServices& services_;
 };
 
 class MiiImageDatabaseService final : public IService {
@@ -3019,7 +2956,7 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     reg_priv("fatal:p", [&services]() { return std::make_shared<FatalUserService>(services, "fatal:p"); });
     kernel.RegisterService("stpl:u",   []() { return std::make_shared<StplService>("stpl:u", false); });
     kernel.RegisterService("erpt:c",   []() { return std::make_shared<StubSubService>("erpt:c"); });
-    kernel.RegisterService("mii:u",    []() { return std::make_shared<MiiStaticService>(); });
+    kernel.RegisterService("mii:u",    [&services]() { return std::make_shared<MiiStaticService>(services); });
     kernel.RegisterService("ldn:u",    []() { return std::make_shared<LdnCreatorService>("ldn:u"); });
     kernel.RegisterService("lp2p:app", []() { return std::make_shared<LdnCreatorService>("lp2p:app"); });
     kernel.RegisterService("nfc:user", []() { return std::make_shared<NfcNfpManagerService>("nfc:user"); });
@@ -3040,7 +2977,7 @@ void RegisterSystemAppletServices(HorizonKernel& kernel, HorizonServices& servic
     reg_priv("ns:web",  [&services]() { return std::make_shared<NsServiceGetterService>(services); });
     reg_priv("ns:su",   []() { return std::make_shared<NsSystemUpdateService>(); });
     reg_priv("ns:vm",   []() { return std::make_shared<NsVulnerabilityManagerService>(); });
-    reg_priv("mii:e",   []() { return std::make_shared<MiiStaticService>(); });
+    reg_priv("mii:e",   [&services]() { return std::make_shared<MiiStaticService>(services); });
     reg_priv("miiimg",  []() { return std::make_shared<MiiImageDatabaseService>(); });
     reg_priv("hid:sys", [&services]() { return std::make_shared<HidSystemServerService>(services); });
     reg_priv("lbl",     []() { return std::make_shared<LblControllerService>(); });

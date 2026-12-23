@@ -18,6 +18,7 @@
 #include "runtime/fs/storage.hpp"
 #include "runtime/kernel/k_object.hpp"
 #include "runtime/kernel/kernel.hpp"
+#include "runtime/services/mii_database.hpp"
 #include "video/video_subsystem.hpp"
 
 namespace wasmnx::runtime {
@@ -321,6 +322,8 @@ struct SystemSettingsState {
     NotificationSettingsState notification_settings{};
     std::vector<std::array<u8, 0x18>> account_notification_settings;
     std::vector<u8> network_settings;   // packed 0x400-byte entries
+    std::vector<mii::StoreData> miis;
+    u32 mii_revision = 0;               // changes with every edit of miis
     std::array<u8, 16> clock_source_id{
         0x57, 0x4E, 0x58, 0x54, 0x49, 0x4D, 0x45, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01

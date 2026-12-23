@@ -1869,22 +1869,43 @@ void TestSystemAppletServices() {
         close_handle(kernel, ctx, prof_ed_h);
         close_handle(kernel, ctx, accsu_h);
 
-        // mii:e -> GetDatabaseService -> GetCount(1) + Get1(0x58 CharInfo) + BuildRandom
+        // mii:e -> GetDatabaseService: a random Mii can be saved, listed, moved to other programs and deleted
         Handle miie_h = GetService(kernel, ctx, sm_h, "mii:e");
         CHECK(SendIpc(kernel, ctx, miie_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0), resp));
         CHECK(resp.result.IsSuccess() && resp.move_handles.size() == 1);
         Handle miidb_h = resp.move_handles[0];
-        CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(2).Push<u32>(1), resp));  // GetCount
-        u32 mii_cnt = 0;
-        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, mii_cnt) && mii_cnt == 1);
-        VAddr mii_buf_va = abi::kHeapRegionBase + 0x26000;
+        const auto saved_miis = [&] {
+            CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(2).Push<u32>(1), resp));
+            u32 count = 0;
+            CHECK(resp.result.IsSuccess() && resp.ReadOut(0, count));
+            return count;
+        };
+        CHECK(saved_miis() == 0);
+        mii::CharInfo made{};
+        for (u32 i = 0; i < 200; ++i) {
+            CHECK(SendIpc(kernel, ctx, miidb_h,
+                          IpcRequestBuilder().SetCommand(6).Push<u32>(i % 4).Push<u32>(i % 3).Push<u32>(i % 4), resp));
+            CHECK(resp.result.IsSuccess() && resp.ReadOut(0, made) && mii::IsValid(made));
+        }
+        CHECK(mii::ToCharInfo(mii::ToCoreData(made), made.create_id) == made);
+        CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(26).Push(made), resp));  // Append
+        CHECK(resp.result.IsSuccess() && saved_miis() == 1);
+        const VAddr mii_buf_va = abi::kHeapRegionBase + 0x26000;
         CHECK(SendIpc(kernel, ctx, miidb_h,
-                      IpcRequestBuilder().SetCommand(4).Push<u32>(1).AddRecvBuffer(mii_buf_va, 0x58 * 4),
-                      resp));
-        i32 got_miis = 0;
-        CHECK(resp.result.IsSuccess() && resp.ReadOut(0, got_miis) && got_miis == 1);
-        CHECK(mem.ReadOr<u16>(mii_buf_va + 0x10) == static_cast<u16>('W'));
-        CHECK(mem.ReadOr<u8>(mii_buf_va + 0x41) >= 3);  // eyebrow_y valid
+                      IpcRequestBuilder().SetCommand(9).Push<u32>(1).AddRecvBuffer(mii_buf_va, 0x44 * 4), resp));
+        mii::StoreData store{};
+        CHECK(resp.result.IsSuccess() && mem.ReadBytes(mii_buf_va, &store, sizeof(store)));
+        CHECK(mii::HasValidDataCrc(store) && mii::ToCharInfo(store).fields == made.fields);
+        CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(13).Push(store), resp));  // AddOrReplace
+        CHECK(resp.result.IsSuccess() && saved_miis() == 1);
+
+        const std::string with_mii = services.ExportSystemSettingsJson();
+        CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(14).Push(store.create_id), resp));  // Delete
+        CHECK(resp.result.IsSuccess() && saved_miis() == 0);
+        CHECK(services.ApplySystemSettingsJson(with_mii) && saved_miis() == 1);
+        store.core.bytes[0] ^= 1;
+        CHECK(SendIpc(kernel, ctx, miidb_h, IpcRequestBuilder().SetCommand(13).Push(store), resp));
+        CHECK(!resp.result.IsSuccess());
         close_handle(kernel, ctx, miidb_h);
         close_handle(kernel, ctx, miie_h);
 

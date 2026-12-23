@@ -1440,9 +1440,7 @@ public:
                 return svc_result::kSuccess;
             }
             case 90: {  // GetMiiAuthorId -> Uuid (16 bytes)
-                auto uid = services_.ActiveUserId();
-                if (HorizonServices::IsZeroUid(uid)) uid = services_.DefaultUserId();
-                ctx.resp.raw_data.insert(ctx.resp.raw_data.end(), uid.begin(), uid.end());
+                ctx.resp.Push(mii::kAuthorId);
                 return svc_result::kSuccess;
             }
             case 95: {  // GetAutoUpdateEnableFlag -> bool

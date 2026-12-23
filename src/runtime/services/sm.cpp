@@ -2245,6 +2245,14 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                         if (!parser.Consume(',')) return false;
                     }
                 }
+            } else if (key == "miis") {
+                std::string b64;
+                if (!parser.ParseString(b64)) return false;
+                std::vector<mii::StoreData> miis = mii::ParseStore(Base64DecodeBytes(b64));
+                if (miis != updated.miis) {
+                    updated.miis = std::move(miis);
+                    ++updated.mii_revision;
+                }
             } else if (key == "operationMode") {
                 i64 val = 1;
                 if (!parser.ParseInt64(val)) return false;
@@ -2349,7 +2357,9 @@ std::string HorizonServices::ExportSystemSettingsJson() const {
     }
     std::string out;
     out.reserve(512);
-    out += "{\"language\":\"";
+    out += "{\"miis\":\"";
+    out += Base64EncodeBytes({reinterpret_cast<const u8*>(s.miis.data()), s.miis.size() * sizeof(mii::StoreData)});
+    out += "\",\"language\":\"";
     out += EscapeJsonString(s.language_code);
     out += "\",\"colorSetId\":";
     out += std::to_string(s.color_set_id);

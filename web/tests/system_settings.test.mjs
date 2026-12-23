@@ -152,6 +152,11 @@ test('SystemSettingsStore persists updates and applies guest JSON changes', () =
     assert.equal(reloaded.getSnapshot().resolved.initialLaunchFlags, 0x00010101);
     assert.equal(reloaded.getSnapshot().resolved.activeAccountUid, DEFAULT_ACCOUNT_UID_HEX);
 
+    // Miis saved by one program survive a reload and reach the others
+    assert.equal(reloaded.applyFromGuestJson(JSON.stringify({ miis: 'AAAA' })), true);
+    assert.equal(reloaded.applyFromGuestJson(JSON.stringify({ miis: 'AAAA' })), false);
+    assert.equal(JSON.parse(new SystemSettingsStore().toRuntimeJson()).miis, 'AAAA');
+
     // Fill up to MAX_USER_ACCOUNTS and verify cap + deleting down to 0 enforces Initial Setup
     while (reloaded.getSnapshot().resolved.accounts.length < MAX_USER_ACCOUNTS) {
       assert.ok(reloaded.addAccount('Extra'));
