@@ -3,6 +3,7 @@ import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_e
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { controllerSettings } from '../input/controller_settings';
+import { gameOverrides, type GameOverridesSnapshot } from './game_overrides';
 import { HidDriver, type HidInputSnapshot, type InputTarget, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
 import type { LdnNetExports } from '../net/ldn_bridge';
@@ -948,6 +949,7 @@ export class EmulatorHost {
   #saveSummaries: SavedTitleSummary[] = [];
   #settingsStore = new SystemSettingsStore();
   #hid = new HidDriver(controllerSettings);
+  #unsubGameOverrides: () => void;
   #audio = new AudrenSink();
 
   #libraryScanning = false;
@@ -1066,6 +1068,16 @@ export class EmulatorHost {
       this.#pushSettingsToAllSlots();
       this.#emitTelemetry();
     });
+    this.#unsubGameOverrides = gameOverrides.subscribe((next) => this.#applyGameOverrides(next));
+  }
+
+  #applyGameOverrides({ games, running, selected }: GameOverridesSnapshot): void {
+    const controls = selected ? games[selected.titleId]?.controls : undefined;
+    controllerSettings.setGameControls(controls ?? null, (next) => {
+      if (selected) gameOverrides.update(selected.titleId, { controls: next });
+    });
+    const mode = running ? games[running.titleId]?.operationMode : undefined;
+    this.#settingsStore.setGameOperationMode(mode ?? null);
   }
 
   #getForegroundSlot(): GuestProcessSlot | null {
@@ -1088,7 +1100,12 @@ export class EmulatorHost {
   }
 
   updateSystemSettings(patch: SystemSettingsPatch): SystemSettingsSnapshot {
-    const snap = this.#settingsStore.update(patch);
+    const { operationMode, ...rest } = patch;
+    const { running } = gameOverrides.snapshot();
+    // A game with its own console mode keeps the change to itself.
+    const ownsMode = running !== null && gameOverrides.get(running.titleId).operationMode !== undefined;
+    if (operationMode && running && ownsMode) gameOverrides.update(running.titleId, { operationMode });
+    const snap = this.#settingsStore.update(ownsMode ? rest : patch);
     if (snap.resolved.lowEndMode) {
       if (this.#slots.has('overlay')) {
         this.#destroySlot('overlay');
@@ -4925,6 +4942,10 @@ export class EmulatorHost {
     const saveKeyBig = slot.isApplication ? pid & ~0xfffn : pid;
     slot.titleIdHex =
       saveKeyBig !== 0n ? saveKeyBig.toString(16).toUpperCase().padStart(16, '0') : '';
+    if (slot.id === 'game' && slot.titleIdHex) {
+      const name = this.#titleLibrary.getTitle(slot.titleIdHex)?.name ?? slot.name;
+      gameOverrides.setRunning({ titleId: slot.titleIdHex, name });
+    }
     slot.accountUid = slot.isApplication ? this.#resolveSaveAccountUid(slot.accountUid) : null;
     slot.saveStorageKey = slot.titleIdHex
       ? makeSaveStorageKey(slot.titleIdHex, slot.accountUid)
@@ -5463,6 +5484,7 @@ export class EmulatorHost {
     this.#wakeAllParked(slot, 1);
     slot.videoBridge.dispose();
     this.#slots.delete(slotId);
+    if (slotId === 'game') gameOverrides.setRunning(null);
     this.#gpu?.resetSlot(slotId);
     if (slotId === 'overlay') {
       this.#overlayOpen = false;
@@ -6949,7 +6971,8 @@ export class EmulatorHost {
         }
       }
       const lowEndActive = this.#settingsStore.getSnapshot().resolved.lowEndMode;
-      const canUseMultiCore = slotId === 'game' && isMultiCoreSupported(emu);
+      const singleCore = gameOverrides.get(slot.titleIdHex).singleCore === true;
+      const canUseMultiCore = slotId === 'game' && !singleCore && isMultiCoreSupported(emu);
       const workerCount = canUseMultiCore ? computeMultiCoreWorkerCount(lowEndActive) : 0;
 
       updateProgress(
@@ -8983,6 +9006,7 @@ export class EmulatorHost {
     this.#terminateWorkerPool();
     this.stopGuestThreads();
     this.#closeMacrotaskChannel();
+    this.#unsubGameOverrides();
     this.#unsubSettings?.();
     this.#unsubSettings = null;
     this.#settingsStore.destroy();

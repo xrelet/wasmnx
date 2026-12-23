@@ -3936,6 +3936,53 @@ html.is-playing .error-toast {
   outline: none;
 }
 
+.sys-vgc-cell {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.sys-vgc-cell .sys-vgc-tile {
+  flex: 1;
+  min-width: 0;
+}
+
+.sys-vgc-gear {
+  appearance: none;
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(18, 18, 18, 0.78);
+  color: #f5f5f5;
+  cursor: pointer;
+}
+
+/* Reaches the full touch size without covering more of the cover art. */
+.sys-vgc-gear::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.sys-vgc-gear:hover,
+.sys-vgc-gear:focus-visible {
+  background: #121212;
+  outline: 2px solid var(--hz-cyan);
+}
+
+.sys-vgc-gear.is-set {
+  background: #087ea4;
+  color: #ffffff;
+}
+
 .sys-vgc-tile:disabled {
   opacity: 0.55;
   cursor: not-allowed;

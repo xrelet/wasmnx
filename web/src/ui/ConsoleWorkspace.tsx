@@ -9,6 +9,7 @@ import {
   type CompatBadge as CompatBadgeKind,
 } from '../runtime/compat_db';
 import { featureFlags } from '../runtime/feature_flags';
+import { gameOverrides, type GameRef } from '../runtime/game_overrides';
 import {
   SYSTEM_APPLETS,
   type SystemSettingsPatch,
@@ -31,6 +32,7 @@ import { getSystemTitleInfo } from '../runtime/system_titles';
 import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
 import { formatByteSize } from './BootOverlay';
 import { ControllerSettings } from './ControllerSettings';
+import { GameSettingsModal } from './GameSettingsModal';
 import {
   HomeMenuCoverArt,
   IconAlertCircle,
@@ -50,6 +52,7 @@ import {
   IconUser,
 } from './Icons';
 import { useFeatureFlags } from './useFeatureFlags';
+import { useGameOverrides } from './useGameOverrides';
 
 const COMMUNITY_URL = 'https://fluxer.gg/SXQp5Yzz';
 
@@ -313,6 +316,13 @@ export function ConsoleWorkspace({
     telemetry;
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const gameSettings = useGameOverrides();
+  const [settingsGame, setSettingsGame] = useState<GameRef | null>(null);
+  const paneRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (paneRef.current) paneRef.current.scrollTop = 0;
+  }, [section]);
   const [showSystemSaves, setShowSystemSaves] = useState<boolean>(false);
   const [newUserName, setNewUserName] = useState<string>('');
   const [accountNameDrafts, setAccountNameDrafts] = useState<Record<string, string>>({});
@@ -591,7 +601,7 @@ export function ConsoleWorkspace({
           </div>
         </aside>
 
-        <div class="sysmodal-pane">
+        <div class="sysmodal-pane" ref={paneRef}>
           {section === 'library' && (
             <div class="sys-stack" id="launcher-vgc-section">
               <div class="sys-row-head">
@@ -807,45 +817,54 @@ export function ConsoleWorkspace({
                           ? `Launch ${record.name}`
                           : `${record.name} is not inserted. Remount Game Folder to launch.`;
                       return (
-                        <button
-                          key={record.titleId}
-                          type="button"
-                          role="listitem"
-                          class={`sys-vgc-tile ${record.status === 'ejected' ? 'is-ejected' : ''}`.trim()}
-                          data-title-id={record.titleId}
-                          data-status={record.status}
-                          data-compat={badge ?? undefined}
-                          disabled={record.status !== 'inserted' || bootActive}
-                          title={badge ? `${baseTitle} (${COMPAT_BADGES[badge]})` : baseTitle}
-                          onClick={() => {
-                            closeIfModal();
-                            onBootVgcTitle(record.titleId);
-                          }}
-                        >
-                          <div class="sys-vgc-art">
-                            {record.iconBase64 ? (
-                              <img
-                                src={`data:image/jpeg;base64,${record.iconBase64}`}
-                                alt=""
-                                loading="lazy"
-                              />
-                            ) : (
-                              <span class="sys-vgc-mono">
-                                {getTitleMonogram(record.name, record.titleId)}
-                              </span>
-                            )}
-                            {badge && (
-                              <span class="sys-vgc-badges">
-                                <CompatBadge kind={badge} />
-                              </span>
-                            )}
-                            {verLabel && <span class="sys-vgc-ver">{verLabel}</span>}
-                          </div>
-                          <div class="sys-vgc-info">
-                            <span class="sys-vgc-name">{record.name}</span>
-                            <span class="sys-vgc-sub">{subParts.join(' · ')}</span>
-                          </div>
-                        </button>
+                        <div key={record.titleId} class="sys-vgc-cell" role="listitem">
+                          <button
+                            type="button"
+                            class={`sys-vgc-tile ${record.status === 'ejected' ? 'is-ejected' : ''}`.trim()}
+                            data-title-id={record.titleId}
+                            data-status={record.status}
+                            data-compat={badge ?? undefined}
+                            disabled={record.status !== 'inserted' || bootActive}
+                            title={badge ? `${baseTitle} (${COMPAT_BADGES[badge]})` : baseTitle}
+                            onClick={() => {
+                              closeIfModal();
+                              onBootVgcTitle(record.titleId);
+                            }}
+                          >
+                            <div class="sys-vgc-art">
+                              {record.iconBase64 ? (
+                                <img
+                                  src={`data:image/jpeg;base64,${record.iconBase64}`}
+                                  alt=""
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <span class="sys-vgc-mono">
+                                  {getTitleMonogram(record.name, record.titleId)}
+                                </span>
+                              )}
+                              {badge && (
+                                <span class="sys-vgc-badges">
+                                  <CompatBadge kind={badge} />
+                                </span>
+                              )}
+                              {verLabel && <span class="sys-vgc-ver">{verLabel}</span>}
+                            </div>
+                            <div class="sys-vgc-info">
+                              <span class="sys-vgc-name">{record.name}</span>
+                              <span class="sys-vgc-sub">{subParts.join(' · ')}</span>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            class={`sys-vgc-gear ${gameSettings.games[record.titleId] ? 'is-set' : ''}`.trim()}
+                            aria-label={`Settings for ${record.name}`}
+                            title="Game settings"
+                            onClick={() => setSettingsGame({ titleId: record.titleId, name: record.name })}
+                          >
+                            <IconSettings size={16} />
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -876,6 +895,18 @@ export function ConsoleWorkspace({
                     </div>
                   )}
                 </>
+              )}
+
+              {settingsGame && (
+                <GameSettingsModal
+                  game={settingsGame}
+                  onEditControls={() => {
+                    gameOverrides.setEdited(settingsGame);
+                    setSettingsGame(null);
+                    onSelectSection('controls');
+                  }}
+                  onClose={() => setSettingsGame(null)}
+                />
               )}
 
               <div class="mobile-page-links" aria-label="Project links">

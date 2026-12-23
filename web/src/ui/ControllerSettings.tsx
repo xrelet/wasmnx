@@ -11,6 +11,7 @@ import {
   keyLabel,
   KEYS_PER_INPUT,
   MAX_DEADZONE,
+  pickGameControls,
   SWITCH_INPUTS,
   type ControllerSettings as Settings,
   type InputSource,
@@ -20,8 +21,10 @@ import { selectGamepad, type HidDriver } from '../input/hid_driver';
 import { PAD_FLAG_HOME, PadWord, STICK_MAX } from '../input/pad_state';
 import type { ControllerInfo } from '../input/switch_hid';
 import { canRumble } from '../input/rumble';
+import { gameOverrides } from '../runtime/game_overrides';
 import { MotionCard, RumbleCard } from './ControllerSensors';
 import { IconClose } from './Icons';
+import { useGameOverrides } from './useGameOverrides';
 
 const SOURCE_META: Record<InputSource, { label: string; description: string }> = {
   auto: { label: 'Automatic', description: 'Keyboard and connected gamepads together.' },
@@ -244,6 +247,37 @@ function WebHidCard({
   );
 }
 
+function GameControlsCard({ settings }: { settings: Settings }) {
+  const { games, selected } = useGameOverrides();
+  if (!selected) return null;
+  const ownControls = games[selected.titleId]?.controls !== undefined;
+  return (
+    <div class="sys-card">
+      <label class="sys-toggle-row" htmlFor="chk-game-controls">
+        <div class="sys-toggle-copy">
+          <span class="sys-field-label">Separate Controls for {selected.name}</span>
+          <span class="sys-field-desc">
+            {ownControls
+              ? 'Changes to the input source, buttons and sticks stay with this game.'
+              : 'Changes on this page apply to every game.'}
+          </span>
+        </div>
+        <input
+          type="checkbox"
+          id="chk-game-controls"
+          checked={ownControls}
+          onChange={(event) => {
+            const own = (event.currentTarget as HTMLInputElement).checked;
+            gameOverrides.update(selected.titleId, {
+              controls: own ? pickGameControls(settings) : undefined,
+            });
+          }}
+        />
+      </label>
+    </div>
+  );
+}
+
 export interface ControllerSettingsProps {
   driver: HidDriver;
   lowEndMode: boolean;
@@ -273,6 +307,7 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
   }, [driver]);
 
   useEffect(() => setCapture(null), [shownTable]);
+  useEffect(() => () => gameOverrides.setEdited(null), []);
 
   // Takes the key before the page's own shortcuts see it, until it is released again.
   useEffect(() => {
@@ -398,6 +433,7 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
 
   return (
     <div class="sys-stack" id="controls-section">
+      <GameControlsCard settings={settings} />
       <div class="sys-card">
         <div>
           <h3 class="sys-heading">Input Source</h3>

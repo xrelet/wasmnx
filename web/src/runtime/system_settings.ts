@@ -637,6 +637,7 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
 
 export class SystemSettingsStore {
   #stored: StoredSystemSettings;
+  #gameOperationMode: OperationModeSetting | null = null;
   #mediaQuery: MediaQueryList | null = null;
   #mediaHandler: (() => void) | null = null;
   #listeners = new Set<(snap: SystemSettingsSnapshot) => void>();
@@ -748,7 +749,7 @@ export class SystemSettingsStore {
         nfc: this.#stored.nfc,
         autoUpdate: this.#stored.autoUpdate,
         skipAccountSelection: this.#stored.skipAccountSelection,
-        operationMode: this.#stored.operationMode,
+        operationMode: this.#gameOperationMode ?? this.#stored.operationMode,
         astcRecompression: this.#stored.astcRecompression,
         lowEndMode: this.#stored.lowEndMode,
         initialLaunchFlags: this.#stored.initialLaunchFlags,
@@ -875,6 +876,13 @@ export class SystemSettingsStore {
     this.#saveToStorage();
     this.#notify();
     return this.getSnapshot();
+  }
+
+  /** Console mode of the running game, or null to use the stored one. */
+  setGameOperationMode(mode: OperationModeSetting | null): void {
+    if (mode === this.#gameOperationMode) return;
+    this.#gameOperationMode = mode;
+    this.#notify();
   }
 
   resetToBrowserDefaults(): SystemSettingsSnapshot {

@@ -131,6 +131,15 @@ export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
   deviceMotion: false,
 };
 
+/** The settings a game can have its own version of. The rest belongs to the hardware or the player. */
+const GAME_CONTROL_FIELDS = ['source', 'keys', 'gamepad', 'deadzone', 'dpadMovesStick'] as const;
+export type GameControls = Pick<ControllerSettings, (typeof GAME_CONTROL_FIELDS)[number]>;
+
+export function pickGameControls(settings: ControllerSettings): GameControls {
+  const { source, keys, gamepad, deadzone, dpadMovesStick } = settings;
+  return { source, keys, gamepad, deadzone, dpadMovesStick };
+}
+
 /** Puts a key into a slot of an input. A key drives one input, so it leaves its previous one. */
 export function assignKey(
   keys: KeyBindings,
@@ -257,6 +266,10 @@ export function parseControllerSettings(raw: unknown): ControllerSettings {
 
 export class ControllerSettingsStore {
   #storage: SettingsStorage | null;
+  #shared: ControllerSettings;
+  #gameControls: GameControls | null = null;
+  #saveGameControls: (controls: GameControls) => void = () => {};
+  // The shared settings with the game's own controls on top.
   #settings: ControllerSettings;
   #listeners = new Set<(settings: ControllerSettings) => void>();
 
@@ -268,7 +281,8 @@ export class ControllerSettingsStore {
     } catch {
       // Unreadable storage leaves the defaults.
     }
-    this.#settings = parseControllerSettings(raw);
+    this.#shared = parseControllerSettings(raw);
+    this.#settings = this.#shared;
   }
 
   get(): ControllerSettings {
@@ -276,12 +290,44 @@ export class ControllerSettingsStore {
   }
 
   update(patch: Partial<ControllerSettings>): void {
-    this.#settings = { ...this.#settings, ...patch };
+    if (this.#gameControls) this.#updateWithGame(this.#gameControls, patch);
+    else this.#updateShared(patch);
+    this.#publish();
+  }
+
+  /** Puts a game's own controls on top of the shared ones. Changes to them go to `save`. */
+  setGameControls(controls: GameControls | null, save: (controls: GameControls) => void): void {
+    this.#saveGameControls = save;
+    if (controls === this.#gameControls) return;
+    this.#gameControls = controls;
+    this.#publish();
+  }
+
+  #updateWithGame(controls: GameControls, patch: Partial<ControllerSettings>): void {
+    const next = pickGameControls({ ...this.#shared, ...controls, ...patch });
+    const shared: Partial<Record<keyof ControllerSettings, unknown>> = { ...patch };
+    let gameChanged = false;
+    for (const field of GAME_CONTROL_FIELDS) {
+      gameChanged ||= field in shared;
+      delete shared[field];
+    }
+    if (Object.keys(shared).length > 0) this.#updateShared(shared as Partial<ControllerSettings>);
+    if (!gameChanged) return;
+    this.#gameControls = next;
+    this.#saveGameControls(next);
+  }
+
+  #updateShared(patch: Partial<ControllerSettings>): void {
+    this.#shared = { ...this.#shared, ...patch };
     try {
-      this.#storage?.setItem(STORAGE_KEY, JSON.stringify(this.#settings));
+      this.#storage?.setItem(STORAGE_KEY, JSON.stringify(this.#shared));
     } catch {
       // Storage is optional.
     }
+  }
+
+  #publish(): void {
+    this.#settings = { ...this.#shared, ...this.#gameControls };
     for (const listener of this.#listeners) listener(this.#settings);
   }
 
