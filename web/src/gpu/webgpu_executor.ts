@@ -1831,6 +1831,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #indexScratchCapacity = 0;
   #clearColorModules = new Map<number, GPUShaderModule>();
   #clearColorPipelines = new Map<string, GPURenderPipeline>();
+  #clearDepthModule: GPUShaderModule | null = null;
   #clearColorParamsScratch = new Float32Array(4);
   #noopFragment: ShaderSource | null = null;
   #dummyTexture2D: GPUTexture | null = null;
@@ -2970,11 +2971,19 @@ export class WebGpuExecutor implements GpuExecutor {
         return;
       }
       case GpuCmdOp.ClearDepthStencil:
-        trace.event('clear depth');
+        trace.event(`clear depth ${this.#traceDepthClear(view, base)}`);
         return;
       case GpuCmdOp.CopyBufferToTexture:
         trace.event('copy buffer to texture');
     }
+  }
+
+  #traceDepthClear(view: DataView, base: number): string {
+    const o = GPU_CMD_OFFSETS.ClearDepthStencil;
+    const { active, x, y, w, h } = this.#scissor;
+    const depth = view.getFloat32(base + o.depth, true);
+    const mask = view.getUint32(base + o.mask, true);
+    return `${depth} mask ${mask} area ${active ? [x, y, w, h].join(',') : 'all'}`;
   }
 
   #skipReason(): string {
@@ -4213,13 +4222,7 @@ export class WebGpuExecutor implements GpuExecutor {
         const b = view.getFloat32(base + o.b, true);
         const a = view.getFloat32(base + o.a, true);
         const resolved = this.#resolveActiveAttachments();
-        const scissorRestricts =
-          this.#scissor.active &&
-          (this.#scissor.x > 0 ||
-            this.#scissor.y > 0 ||
-            this.#scissor.x + this.#scissor.w < resolved.width ||
-            this.#scissor.y + this.#scissor.h < resolved.height);
-        if (mask === 0xf && !scissorRestricts) {
+        if (mask === 0xf && this.#scissorCovers(resolved.width, resolved.height)) {
           this.#endActiveRenderPass();
           this.#pendingColorClears.set(rtIndex, { r, g, b, a });
         } else {
@@ -4229,13 +4232,19 @@ export class WebGpuExecutor implements GpuExecutor {
       }
 
       case GpuCmdOp.ClearDepthStencil: {
-        this.#endActiveRenderPass();
         const o = GPU_CMD_OFFSETS.ClearDepthStencil;
-        this.#pendingDepthClear = {
+        const clear: PendingClearDepth = {
           depth: view.getFloat32(base + o.depth, true),
           stencil: view.getUint32(base + o.stencil, true),
           mask: view.getUint32(base + o.mask, true),
         };
+        const resolved = this.#resolveActiveAttachments();
+        if (this.#scissorCovers(resolved.width, resolved.height)) {
+          this.#endActiveRenderPass();
+          this.#pendingDepthClear = clear;
+        } else {
+          this.#executePartialDepthClear(device, clear);
+        }
         return;
       }
 
@@ -5348,6 +5357,135 @@ export class WebGpuExecutor implements GpuExecutor {
     return pass;
   }
 
+  /** The part of the bound targets the scissor covers, or null when that is nothing. */
+  #scissorWithin(width: number, height: number): { x: number; y: number; w: number; h: number } | null {
+    if (!this.#scissor.active) return { x: 0, y: 0, w: width, h: height };
+    const x = Math.max(0, Math.min(width, Math.floor(this.#scissor.x)));
+    const y = Math.max(0, Math.min(height, Math.floor(this.#scissor.y)));
+    const w = Math.min(width, Math.floor(this.#scissor.x + this.#scissor.w)) - x;
+    const h = Math.min(height, Math.floor(this.#scissor.y + this.#scissor.h)) - y;
+    return w > 0 && h > 0 ? { x, y, w, h } : null;
+  }
+
+  #scissorCovers(width: number, height: number): boolean {
+    const area = this.#scissorWithin(width, height);
+    return area !== null && area.w === width && area.h === height;
+  }
+
+  #getOrCreateClearDepthPipeline(
+    device: GPUDevice,
+    clearsDepth: boolean,
+    clearsStencil: boolean,
+    colorFormats: ReadonlyArray<GPUTextureFormat | null>,
+    depthFormat: GPUTextureFormat,
+  ): GPURenderPipeline {
+    const key = `depth|${clearsDepth}|${clearsStencil}|${colorFormats.map((f) => f ?? 'null').join(',')}|${depthFormat}`;
+    const cached = this.#clearColorPipelines.get(key);
+    if (cached) return cached;
+    this.#clearDepthModule ??= device.createShaderModule({
+      label: 'wasmnx-clear-depth',
+      code: /* wgsl */ `
+@group(0) @binding(0) var<uniform> params: vec4<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+  );
+  return vec4<f32>(positions[vid], params.x, 1.0);
+}
+
+@fragment
+fn fs_main() {}
+`,
+    });
+    const module = this.#clearDepthModule;
+    const stencilFace: GPUStencilFaceState = {
+      compare: 'always',
+      failOp: 'keep',
+      depthFailOp: 'keep',
+      passOp: clearsStencil ? 'replace' : 'keep',
+    };
+    const pipeline = device.createRenderPipeline({
+      label: 'wasmnx-clear-depth-pipe',
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs_main' },
+      fragment: {
+        module,
+        entryPoint: 'fs_main',
+        targets: colorFormats.map((format) => (format ? { format, writeMask: 0 } : null)),
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: depthFormat,
+        depthWriteEnabled: clearsDepth,
+        depthCompare: 'always',
+        stencilFront: stencilFace,
+        stencilBack: stencilFace,
+      },
+    });
+    if (this.#clearColorPipelines.size >= 256) this.#clearColorPipelines.clear();
+    this.#clearColorPipelines.set(key, pipeline);
+    return pipeline;
+  }
+
+  /** A load op always clears the whole target, so clearing only the scissor area takes a draw. */
+  #executePartialDepthClear(device: GPUDevice, clear: PendingClearDepth): void {
+    const resolved = this.#resolveActiveAttachments();
+    const depthTex = resolved.depthTexture;
+    const area = this.#scissorWithin(resolved.width, resolved.height);
+    if (!resolved.hasAny || !depthTex || !area) return;
+    const clearsDepth = (clear.mask & 1) !== 0;
+    const clearsStencil = depthTex.isStencil && (clear.mask & 2) !== 0;
+    if (!clearsDepth && !clearsStencil) return;
+
+    const params = this.#clearColorParamsScratch;
+    params.fill(0);
+    params[0] = Number.isFinite(clear.depth) ? Math.max(0, Math.min(1, clear.depth)) : 1;
+    const staged = this.#stageComputeUniform(device, new Uint8Array(params.buffer, 0, 16));
+    if (!staged) return;
+    const pipeline = this.#getOrCreateClearDepthPipeline(
+      device,
+      clearsDepth,
+      clearsStencil,
+      resolved.colorFormats,
+      depthTex.webgpuFormat,
+    );
+    const pass = this.#ensureRenderPass();
+    if (!pass) return;
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: staged.buffer, offset: staged.offset, size: 16 } },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    if (clearsStencil) pass.setStencilReference(clear.stencil & 0xff);
+    this.#drawClear(pass, area);
+    if (clearsStencil) pass.setStencilReference(0);
+    if (clearsDepth) depthTex.depthWriteGen += 1;
+  }
+
+  /** Draws over `area` with the bound clear pipeline, then puts the guest's own state back. */
+  #drawClear(
+    pass: GPURenderPassEncoder,
+    area: { x: number; y: number; w: number; h: number },
+  ): void {
+    pass.setViewport(0, 0, this.#activePassWidth, this.#activePassHeight, 0, 1);
+    pass.setScissorRect(area.x, area.y, area.w, area.h);
+    pass.draw(3, 1, 0, 0);
+    this.#forgetPassBindings();
+    this.#applyViewport(pass);
+    if (this.#scissor.active) {
+      this.#applyScissor(pass);
+    } else {
+      pass.setScissorRect(0, 0, this.#activePassWidth, this.#activePassHeight);
+    }
+  }
+
   #getOrCreateClearColorPipeline(
     device: GPUDevice,
     rtIndex: number,
@@ -5455,20 +5593,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       ? resolved.depthTexture.webgpuFormat
       : '';
 
-    let sx = 0;
-    let sy = 0;
-    let sw = resolved.width;
-    let sh = resolved.height;
-    if (this.#scissor.active) {
-      sx = Math.max(0, Math.min(resolved.width, Math.floor(this.#scissor.x)));
-      sy = Math.max(0, Math.min(resolved.height, Math.floor(this.#scissor.y)));
-      const ex = Math.max(0, Math.min(resolved.width, Math.floor(this.#scissor.x + this.#scissor.w)));
-      const ey = Math.max(0, Math.min(resolved.height, Math.floor(this.#scissor.y + this.#scissor.h)));
-      sw = Math.max(0, ex - sx);
-      sh = Math.max(0, ey - sy);
-      if (sw <= 0 || sh <= 0) {
-        return;
-      }
+    const area = this.#scissorWithin(resolved.width, resolved.height);
+    if (!area) {
+      return;
     }
 
     this.#clearColorParamsScratch[0] = r;
@@ -5506,18 +5633,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         },
       ],
     });
-    pass.setViewport(0, 0, this.#activePassWidth, this.#activePassHeight, 0, 1);
-    pass.setScissorRect(sx, sy, sw, sh);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bg);
-    pass.draw(3, 1, 0, 0);
-    this.#forgetPassBindings();
-    this.#applyViewport(pass);
-    if (this.#scissor.active) {
-      this.#applyScissor(pass);
-    } else {
-      pass.setScissorRect(0, 0, this.#activePassWidth, this.#activePassHeight);
-    }
+    this.#drawClear(pass, area);
   }
 
   #flushPendingClears(_device: GPUDevice): void {
@@ -9399,6 +9517,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#computePipelines.clear();
     this.#clearColorPipelines.clear();
     this.#clearColorModules.clear();
+    this.#clearDepthModule = null;
     this.#videoBlitPipelines.clear();
     this.#uploadScratch = new Uint8Array(0);
     this.#texUploadScratch = new Uint8Array(0);
