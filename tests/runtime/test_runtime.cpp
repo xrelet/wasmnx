@@ -5418,6 +5418,24 @@ void TestFriendList() {
         CHECK(r.result.IsSuccess() && r.ReadOut(0, size) && size > 0);
         CHECK(guest.mem->ReadOr<u16>(guest.scratch) == 0xD8FF);
     }
+
+    // A friend's own picture replaces the default one, and their game is described by what they sent.
+    auto game = std::make_shared<InstalledTitleEntry>();
+    game->title_id = 0x0100ABCDEF120000ULL;
+    game->name = "Quest";
+    DefaultFriendList().Set({{.id = 9, .application_id = game->title_id, .name = "Cy", .playing = true,
+                              .image_jpeg = {0xFF, 0xD8, 1, 2}, .title = game}});
+    CHECK(DefaultFriendList().FindTitle(game->title_id) == game);
+    CHECK(DefaultFriendList().FindTitle(1) == nullptr);
+    {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(friends,
+                           IpcRequestBuilder().SetCommand(10110).Push(uid).Push<u64>(9).AddRecvBuffer(guest.scratch, 0x4000),
+                           r));
+        i32 size = 0;
+        CHECK(r.result.IsSuccess() && r.ReadOut(0, size) && size == 4);
+        CHECK(guest.mem->ReadOr<u32>(guest.scratch) == 0x0201D8FFu);
+    }
     DefaultFriendList().Set({});
 }
 

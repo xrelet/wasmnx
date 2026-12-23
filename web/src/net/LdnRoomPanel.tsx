@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { accountPictureUrl } from '../runtime/system_settings.ts';
 import type { LdnBridgeSnapshot, LdnEmuSource } from './ldn_bridge.ts';
 import { ipToString } from './ldn_frame.ts';
 import { normalizeServerUrl, serverLabel } from './ldn_servers.ts';
@@ -13,13 +14,27 @@ export interface RoomFriend {
   id: number;
   name: string;
   titleId: string | null;
+  // What the friend says about the game, for titles that are not in the library here.
+  game: string | null;
+  icon: string | null;
+  avatar: string | null;
+}
+
+export interface RoomTitle {
+  name: string;
+  icon: string | null;
 }
 
 interface LdnRoomPanelProps {
   // Room members also appear as online friends in the system's own friend list.
-  host: LdnEmuSource & { setRoomFriends(friends: readonly RoomFriend[]): void; notifyFriendOnline(id: number): boolean };
-  // Shown to the other players in the room.
+  host: LdnEmuSource & {
+    setRoomFriends(friends: readonly RoomFriend[]): void;
+    notifyFriendOnline(id: number): boolean;
+    findTitle(titleId: string): RoomTitle | null;
+  };
+  // Shown to the other players in the room. Pictures are base64 JPEGs.
   playerName: string;
+  avatar: string | null;
   gameName: string | null;
   titleId: string | null;
 }
@@ -60,7 +75,11 @@ function inviteLink({ room, kind, server }: LdnSession): string {
 
 const EMPTY_CHAT: RoomChatSnapshot = { profiles: new Map(), messages: [] };
 
-export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPanelProps) {
+function Picture({ image }: { image: string | null }) {
+  return <img class="ldn-room-picture" src={accountPictureUrl(image)} alt="" />;
+}
+
+export function LdnRoomPanel({ host, playerName, avatar, gameName, titleId }: LdnRoomPanelProps) {
   const initial = useRef(readInvite());
   const servers = useLdnServers();
   // A link's server is used for that room without adding it to the saved list.
@@ -137,8 +156,11 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
   }, [session]);
 
   useEffect(() => {
-    session?.chat.setProfile({ name: playerName, game: gameName, titleId });
-  }, [session, playerName, gameName, titleId]);
+    if (!session) return;
+    session.chat.knowsTitle = (id) => host.findTitle(id) !== null;
+    const icon = titleId ? (host.findTitle(titleId)?.icon ?? null) : null;
+    session.chat.setProfile({ name: playerName, avatar, game: gameName, titleId, icon });
+  }, [session, host, playerName, avatar, gameName, titleId]);
 
   const peers = snap?.peers;
   const announced = useRef(new Set<string>());
@@ -146,7 +168,9 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
     host.setRoomFriends(
       (peers ?? []).flatMap(({ id, ip }) => {
         const profile = chat.profiles.get(id);
-        return ip ? [{ id: ip, name: profile?.name || 'Player', titleId: profile?.titleId ?? null }] : [];
+        if (!ip) return [];
+        const { titleId = null, game = null, icon = null, avatar = null } = profile ?? {};
+        return [{ id: ip, name: profile?.name || 'Player', titleId, game, icon, avatar }];
       }),
     );
     const online = new Set<string>();
@@ -273,8 +297,8 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
                   </p>
                   <p class="ldn-room-notice" id="ldn-room-notice">
                     Local play and chat are peer to peer. Your IP address can be visible to everyone in
-                    the room and to the room server, along with your profile name and current game. Only
-                    join rooms with people you trust.
+                    the room and to the room server. Players also see your profile name, picture and
+                    current game. Only join rooms with people you trust.
                   </p>
                 </>
               )}
@@ -295,18 +319,24 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
               <ul class="ldn-room-peers" id="ldn-room-peers">
                 {snap && (
                   <li>
-                    <span>You</span>
+                    <Picture image={avatar} />
+                    <span class="ldn-room-player">You</span>
                     <code>{ipToString(snap.self.ip)}</code>
                   </li>
                 )}
                 {snap?.peers.map((peer) => {
                   const profile = chat.profiles.get(peer.id);
+                  const title = profile?.titleId ? host.findTitle(profile.titleId) : null;
+                  const game = title?.name ?? profile?.game;
+                  const gameIcon = title?.icon ?? profile?.icon;
                   return (
                     <li key={peer.id}>
+                      <Picture image={profile?.avatar ?? null} />
                       <span class="ldn-room-player">
                         {profile?.name || 'Player'}
-                        {profile?.game && <small>{profile.game}</small>}
+                        {game && <small>{game}</small>}
                       </span>
+                      {gameIcon && <Picture image={gameIcon} />}
                       <code>{ipToString(peer.ip)}</code>
                     </li>
                   );

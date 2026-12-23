@@ -7,9 +7,9 @@ import type {
 
 const PHASE_LABELS: Record<BootPhase, string> = {
   reading: 'Reading',
-  decrypting: 'Decrypting',
+  decrypting: 'Loading',
   compiling: 'Compiling',
-  instantiating: 'Instantiating',
+  instantiating: 'Preparing',
   starting: 'Starting',
 };
 
@@ -37,10 +37,12 @@ export function formatByteSize(bytes: number): string {
 
 export interface BootOverlayProps {
   progress: BootProgressState;
+  /** Lists every module, for people who use the Inspector. */
+  showModules: boolean;
   onCancel: () => void;
 }
 
-export function BootOverlay({ progress, onCancel }: BootOverlayProps) {
+export function BootOverlay({ progress, showModules, onCancel }: BootOverlayProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
@@ -104,7 +106,7 @@ export function BootOverlay({ progress, onCancel }: BootOverlayProps) {
           <div class="progress-fill" style={{ width: `${clampedPercent}%` }} />
         </div>
 
-        {progress.modules.length > 0 && (
+        {showModules && progress.modules.length > 0 && (
           <div class="boot-modules-wrap">
             <table class="boot-modules-table">
               <thead>

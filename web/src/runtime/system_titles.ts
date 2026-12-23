@@ -80,7 +80,7 @@ export const SYSTEM_TITLE_CATALOG: readonly SystemTitleDescriptor[] = [
   {
     titleId: '0100000000001008',
     programId: 0x0100000000001008n,
-    name: 'Keyboard (swkbd)',
+    name: 'Keyboard',
     shortName: 'swkbd',
     category: 'library-applet',
     launchable: true,
@@ -248,7 +248,7 @@ export const SYSTEM_TITLE_CATALOG: readonly SystemTitleDescriptor[] = [
   {
     titleId: '0100000000001048',
     programId: 0x0100000000001048n,
-    name: 'GameShare (StreamPlay)',
+    name: 'GameShare',
     shortName: 'splay',
     category: 'library-applet',
     launchable: true,
@@ -256,7 +256,7 @@ export const SYSTEM_TITLE_CATALOG: readonly SystemTitleDescriptor[] = [
   {
     titleId: '0100000000001054',
     programId: 0x0100000000001054n,
-    name: 'GameShare (StreamPlay)',
+    name: 'GameShare',
     shortName: 'splay',
     category: 'library-applet',
     launchable: false,

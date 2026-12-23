@@ -191,6 +191,11 @@ export function generateSwitchAccountUid(): string {
   return bytesToUidHex(bytes);
 }
 
+/** The picture shown for a user, given their own one as a base64 JPEG if they chose one. */
+export function accountPictureUrl(jpegBase64: string | null | undefined): string {
+  return jpegBase64 ? `data:image/jpeg;base64,${jpegBase64}` : '/icons/icon-maskable.svg';
+}
+
 export function getAccountColorHex(bgColorId: number): string {
   const normalized = normalizeAccountBgColorId(bgColorId);
   const idx = normalized - SWITCH_BG_COLOR_ID_MIN;

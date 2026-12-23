@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
-import { roomNotices, type RoomNoticesSnapshot } from './room_notices.ts';
+import { IconVolume } from '../ui/Icons';
+import { playClick, roomNotices, type RoomNoticesSnapshot } from './room_notices.ts';
 import './ldn_room_panel.css';
 
 export function useRoomNotices(): RoomNoticesSnapshot {
@@ -44,6 +45,16 @@ export function RoomNoticeSettings() {
             <span class="sys-field-label">Message Sound</span>
             <span class="sys-field-desc">A soft click when a message is sent or received.</span>
           </div>
+          <button
+            type="button"
+            class="icon-btn"
+            id="btn-room-sound-test"
+            title="Play the message sound"
+            aria-label="Play the message sound"
+            onClick={playClick}
+          >
+            <IconVolume />
+          </button>
           <input
             type="checkbox"
             id="chk-room-sound"

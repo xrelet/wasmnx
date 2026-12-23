@@ -40,6 +40,12 @@ export interface TitleKeysSaveResult {
 export type KeyVaultStorageBackend = 'indexeddb' | 'memory';
 export type FirmwareVaultStorageBackend = 'opfs' | 'indexeddb' | 'memory';
 
+/** "Version 23.6.0", or the file name when the archive does not tell its version. */
+export function firmwareLabel(vault: VaultSummary): string {
+  if (vault.firmwareDisplayVersion) return `Version ${vault.firmwareDisplayVersion}`;
+  return vault.firmwareFileName ?? 'Installed';
+}
+
 export interface VaultSummary {
   storageBackend: KeyVaultStorageBackend;
   firmwareBackend: FirmwareVaultStorageBackend;

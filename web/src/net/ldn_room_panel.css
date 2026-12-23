@@ -125,7 +125,8 @@
 
 .ldn-room-peers li {
   display: flex;
-  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   background: var(--bg-well);
@@ -165,8 +166,17 @@
 .ldn-room-player {
   display: flex;
   flex-direction: column;
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.ldn-room-picture {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-control);
 }
 
 .ldn-room-player small {

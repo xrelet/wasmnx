@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { LdnServerStore, normalizeServerUrl } from '../src/net/ldn_servers.ts';
 import { CHAT_MAX_TEXT, RoomChat } from '../src/net/room_chat.ts';
+import { jpegSize, PeerImages } from '../src/net/room_images.ts';
 import { RoomNotices } from '../src/net/room_notices.ts';
 
 function memoryStorage(initial = {}) {
@@ -53,18 +54,18 @@ function pair() {
     }, () => time);
   chats.a = make('a', 'b');
   chats.b = make('b', 'a');
-  chats.a.setProfile({ name: 'Ann', game: null, titleId: null });
-  chats.b.setProfile({ name: 'Bo', game: 'Kart', titleId: '0100152000022000' });
+  chats.a.setProfile({ name: 'Ann', game: null, titleId: null, avatar: null, icon: null });
+  chats.b.setProfile({ name: 'Bo', game: 'Kart', titleId: '0100152000022000', avatar: null, icon: null });
   chats.a.peerUp({ id: 'b', ip: 2 });
   chats.b.peerUp({ id: 'a', ip: 1 });
-  chats.a.setProfile({ name: 'Ann', game: 'Kart', titleId: null });
+  chats.a.setProfile({ name: 'Ann', game: 'Kart', titleId: null, avatar: null, icon: null });
   return { ...chats, advance: (ms) => (time += ms) };
 }
 
 test('players see names, games and messages', () => {
   const { a, b } = pair();
-  assert.deepEqual(a.snapshot().profiles.get('b'), { name: 'Bo', game: 'Kart', titleId: '0100152000022000' });
-  assert.deepEqual(b.snapshot().profiles.get('a'), { name: 'Ann', game: 'Kart', titleId: null });
+  assert.deepEqual(a.snapshot().profiles.get('b'), { name: 'Bo', game: 'Kart', titleId: '0100152000022000', avatar: null, icon: null });
+  assert.deepEqual(b.snapshot().profiles.get('a'), { name: 'Ann', game: 'Kart', titleId: null, avatar: null, icon: null });
   assert.equal(a.say('  hello\n there '), true);
   assert.equal(a.say('   '), false);
   assert.deepEqual(
@@ -76,6 +77,62 @@ test('players see names, games and messages', () => {
   assert.equal(b.snapshot().profiles.size, 0);
 });
 
+const image = (seed, size) => btoa(seed.repeat(size)).slice(0, Math.floor(size / 4) * 4);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('pictures arrive in parts, once, and only when the title is unknown here', async () => {
+  const chats = {};
+  const sent = { a: [], b: [] };
+  const make = (self, other) =>
+    new RoomChat((to, text) => {
+      sent[self].push(JSON.parse(text).t);
+      chats[other].receive(self, text);
+      return true;
+    }, () => 0, async (data) => `redrawn:${data}`);
+  chats.a = make('a', 'b');
+  chats.b = make('b', 'a');
+  const profile = { name: 'Ann', game: 'Kart', titleId: '0100152000022000', avatar: image('x', 40_000), icon: image('y', 20_000) };
+  chats.b.knowsTitle = () => true;
+  chats.a.setProfile(profile);
+  chats.a.peerUp({ id: 'b', ip: 2 });
+  chats.b.peerUp({ id: 'a', ip: 1 });
+  await settle();
+  const seen = () => chats.b.snapshot().profiles.get('a');
+  assert.equal(seen().avatar, `redrawn:${profile.avatar}`);
+  assert.equal(seen().icon, null);
+  assert.equal(sent.a.filter((t) => t === 'part').length, 3);
+
+  chats.a.setProfile({ ...profile, name: 'Anna' });
+  assert.deepEqual([seen().name, seen().avatar], ['Anna', `redrawn:${profile.avatar}`]);
+  assert.equal(sent.b.filter((t) => t === 'get').length, 1, 'an unchanged picture is not sent again');
+
+  chats.b.knowsTitle = () => false;
+  chats.a.setProfile({ ...profile, avatar: null });
+  await settle();
+  assert.deepEqual([seen().avatar, seen().icon], [null, `redrawn:${profile.icon}`]);
+});
+
+test('unrequested, oversized or misordered picture parts are dropped', () => {
+  const images = new PeerImages();
+  const part = { kind: 'avatar', key: 'k', at: 0, of: 2, data: 'abcd' };
+  assert.equal(images.receive(part), null);
+  images.request('avatar', 'k');
+  assert.equal(images.receive(part), null);
+  assert.equal(images.receive({ ...part, at: 1 }).image, 'abcdabcd');
+  images.request('avatar', 'k');
+  images.receive({ ...part, of: 5000 });
+  assert.equal(images.receive({ ...part, of: 1 }), null, 'a bad part ends the transfer');
+  for (let i = 0; i < 3; i += 1) assert.equal(images.parts('icon', 'k', 'abcd').length, 1);
+  assert.equal(images.parts('icon', 'k', 'abcd').length, 0);
+});
+
+test('picture dimensions are read before decoding', () => {
+  const frame = [0xff, 0xc0, 0, 17, 8, 1, 0, 2, 0, 3, 0, 0, 0];
+  assert.deepEqual(jpegSize(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, ...frame])), [512, 256]);
+  assert.equal(jpegSize(new Uint8Array([0x89, 0x50, ...frame])), null);
+  assert.equal(jpegSize(new Uint8Array([0xff, 0xd8])), null);
+});
+
 test('a profile sent before the other side is ready is asked for again', () => {
   const chats = {};
   const make = (self, other) =>
@@ -85,7 +142,7 @@ test('a profile sent before the other side is ready is asked for again', () => {
     });
   chats.a = make('a', 'b');
   chats.b = make('b', 'a');
-  chats.a.setProfile({ name: 'Ann', game: null, titleId: null });
+  chats.a.setProfile({ name: 'Ann', game: null, titleId: null, avatar: null, icon: null });
   chats.a.peerUp({ id: 'b', ip: 2 });
   assert.equal(chats.b.snapshot().profiles.size, 0);
   chats.b.peerUp({ id: 'a', ip: 1 });

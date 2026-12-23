@@ -91,7 +91,7 @@ export class RoomNotices {
 
 let audio: AudioContext | null = null;
 
-function playClick(): void {
+export function playClick(): void {
   audio ??= new AudioContext();
   // Without a user gesture the context stays suspended, and a late click would only confuse.
   if (audio.state === 'suspended') void audio.resume();

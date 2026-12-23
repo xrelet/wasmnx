@@ -24,6 +24,7 @@ export interface ViewportStageProps {
     active: boolean,
   ) => void;
   onCancelBoot: () => void;
+  showBootModules: boolean;
   onDismissFatal: () => void;
   onViewErrorLogs: () => void;
   onDismissError: () => void;
@@ -52,6 +53,7 @@ export function ViewportStage({
   onDrop,
   onCanvasPointer,
   onCancelBoot,
+  showBootModules,
   onDismissFatal,
   onViewErrorLogs,
   onDismissError,
@@ -143,7 +145,11 @@ export function ViewportStage({
             )}
 
             {showBlockingBootOverlay && (
-              <BootOverlay progress={bootProgress} onCancel={onCancelBoot} />
+              <BootOverlay
+                progress={bootProgress}
+                showModules={showBootModules}
+                onCancel={onCancelBoot}
+              />
             )}
 
             {fatalError && (
@@ -156,7 +162,7 @@ export function ViewportStage({
                 <div class="fatal-screen-inner">
                   <div class="fatal-header">
                     <h2 class="fatal-title" id="fatal-error-heading">
-                      A fatal error occurred when running Horizon OS.
+                      The console stopped because of an error.
                     </h2>
                     <div class="fatal-code mono-val" id="fatal-error-code">
                       Error Code: {fatalError.codeText} ({fatalError.rawHex})

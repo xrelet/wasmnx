@@ -35,6 +35,14 @@ bool FriendList::Empty() const {
     return friends_.empty();
 }
 
+std::shared_ptr<const InstalledTitleEntry> FriendList::FindTitle(u64 title_id) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& f : friends_) {
+        if (f.title && f.application_id == title_id) return f.title;
+    }
+    return nullptr;
+}
+
 void FriendList::AddListener(std::weak_ptr<KWritableEvent> event) {
     std::lock_guard lock(mutex_);
     listeners_.push_back(std::move(event));
@@ -191,7 +199,9 @@ public:
                 return svc_result::kSuccess;
             case 10110: {  // GetFriendProfileImage(Uid, id) -> i32 size, B jpeg
                 // The overlay applet drops its notification without a picture
-                const std::span<const u8> image{kDefaultAvatarJpeg};
+                const auto f = FindFriend(ctx.req.ReadArgOr<u64>(0x10, 0));
+                std::span<const u8> image{kDefaultAvatarJpeg};
+                if (f && !f->image_jpeg.empty()) image = f->image_jpeg;
                 const u64 capacity = ctx.OutAutoBufferSize(0);
                 if (capacity >= image.size()) ctx.WriteOutAutoBuffer(image.data(), image.size(), 0);
                 ctx.resp.Push<i32>(static_cast<i32>(capacity >= image.size() ? image.size() : 0));

@@ -154,6 +154,8 @@ export interface ProcessStateSnapshot {
   foregroundTitleId: string | null;
   homeMenuAlive: boolean;
   gameAlive: boolean;
+  gameName: string | null;
+  gameTitleId: string | null;
   appletAlive: boolean;
   overlayAlive: boolean;
   overlayOpen: boolean;
@@ -175,12 +177,12 @@ export interface SystemAppletDescriptor {
 export const SYSTEM_APPLETS: readonly SystemAppletDescriptor[] = [
   { id: 'qlaunch', programId: 0x0100000000001000n, label: 'Home Menu', shortName: 'qlaunch' },
   { id: 'controller', programId: 0x0100000000001003n, label: 'Controllers', shortName: 'controller' },
-  { id: 'splay', programId: 0x0100000000001048n, label: 'GameShare (StreamPlay)', shortName: 'splay' },
+  { id: 'splay', programId: 0x0100000000001048n, label: 'GameShare', shortName: 'splay' },
   { id: 'myPage', programId: 0x0100000000001013n, label: 'My Page', shortName: 'myPage' },
   { id: 'playerSelect', programId: 0x0100000000001007n, label: 'Player Select', shortName: 'playerSelect' },
   { id: 'miiEdit', programId: 0x0100000000001009n, label: 'Mii Editor', shortName: 'miiEdit' },
   { id: 'photoViewer', programId: 0x010000000000100dn, label: 'Album', shortName: 'photoViewer' },
-  { id: 'swkbd', programId: 0x0100000000001008n, label: 'Keyboard (swkbd)', shortName: 'swkbd' },
+  { id: 'swkbd', programId: 0x0100000000001008n, label: 'Keyboard', shortName: 'swkbd' },
   { id: 'web', programId: 0x010000000000100an, label: 'Web Browser', shortName: 'web' },
   { id: 'offlineWeb', programId: 0x010000000000100fn, label: 'Offline Web', shortName: 'offlineWeb' },
   { id: 'netConnect', programId: 0x0100000000001006n, label: 'Internet Settings', shortName: 'netConnect' },
@@ -203,7 +205,7 @@ const HORIZON_APPLET_ID_MAP: Readonly<Record<number, { programId: bigint; label:
   0x0e: { programId: 0x0100000000001005n, label: 'Error' },
   0x0f: { programId: 0x0100000000001006n, label: 'Internet Settings' },
   0x10: { programId: 0x0100000000001007n, label: 'Player Select' },
-  0x11: { programId: 0x0100000000001008n, label: 'Keyboard (swkbd)' },
+  0x11: { programId: 0x0100000000001008n, label: 'Keyboard' },
   0x12: { programId: 0x0100000000001009n, label: 'Mii Editor' },
   0x13: { programId: 0x010000000000100an, label: 'Web Browser' },
   0x14: { programId: 0x010000000000100bn, label: 'Nintendo eShop' },
@@ -219,7 +221,7 @@ const HORIZON_APPLET_ID_MAP: Readonly<Record<number, { programId: bigint; label:
   0x35: { programId: 0x0100000000001010n, label: 'Login & Share' },
   0x36: { programId: 0x0100000000001010n, label: 'Login & Share' },
   0x37: { programId: 0x0100000000001010n, label: 'Login & Share' },
-  0x66: { programId: 0x0100000000001048n, label: 'GameShare (StreamPlay)' },
+  0x66: { programId: 0x0100000000001048n, label: 'GameShare' },
 };
 
 const SKIP_PREWARM_APPLET_IDS = new Set<string>([
@@ -1321,6 +1323,12 @@ export class EmulatorHost {
     }
   }
 
+  /** Name and icon of a title in the library. */
+  findTitle(titleId: string): { name: string; icon: string | null } | null {
+    const record = this.#titleLibrary.getTitle(titleId);
+    return record?.name ? { name: record.name, icon: record.iconBase64 || null } : null;
+  }
+
   /** Shows the system's friend notification. False when its overlay applet is not running. */
   notifyFriendOnline(friendId: number): boolean {
     const ov = this.#slots.get('overlay');
@@ -1335,17 +1343,29 @@ export class EmulatorHost {
 
   #pushRoomFriends(emu: WasmNxEmulatorModule): void {
     if (!emu._wasmnx_emu_set_friends) return;
-    const recordSize = 0x38;
-    const records = this.#allocBytes(emu, new Uint8Array(Math.max(1, this.#roomFriends.length) * recordSize));
+    const recordSize = 0x150;
+    const friends = this.#roomFriends.map((friend) => ({
+      ...friend,
+      pictures: [friend.avatar, friend.icon].map((image) => base64ToBytes(image ?? '')),
+    }));
+    // Allocating can move the memory, so the records are written after everything is in place.
+    const pictures = friends.map((friend) => friend.pictures.map((bytes) => this.#allocBytes(emu, bytes)));
+    const records = this.#allocBytes(emu, new Uint8Array(Math.max(1, friends.length) * recordSize));
     const view = new DataView(emu.wasmMemory.buffer);
-    this.#roomFriends.forEach(({ id, name, titleId }, i) => {
+    friends.forEach(({ id, name, titleId, game, pictures: [avatar, icon] }, i) => {
       const at = records + i * recordSize;
       view.setBigUint64(at, BigInt(id), true);
       view.setBigUint64(at + 8, titleId ? BigInt(`0x${titleId}`) : 0n, true);
       emu.stringToUTF8(name, at + 0x10, 0x21);
       view.setUint8(at + 0x31, titleId ? 1 : 0);
+      view.setUint32(at + 0x34, avatar!.length, true);
+      view.setBigUint64(at + 0x38, BigInt(pictures[i]![0]!), true);
+      view.setBigUint64(at + 0x40, BigInt(pictures[i]![1]!), true);
+      view.setUint32(at + 0x48, icon!.length, true);
+      emu.stringToUTF8(game ?? '', at + 0x50, 0x100);
     });
-    emu._wasmnx_emu_set_friends(BigInt(records), this.#roomFriends.length);
+    emu._wasmnx_emu_set_friends(BigInt(records), friends.length);
+    for (const ptr of pictures.flat()) emu._free(ptr);
     emu._free(records);
   }
 
@@ -2046,6 +2066,7 @@ export class EmulatorHost {
   getTelemetry(): TelemetrySnapshot {
     const vault = this.#vault.getSummary();
     const fgSlot = this.#getForegroundSlot();
+    const gameSlot = this.#slots.get('game');
     const homeBlock = this.#getHomeButtonBlockState();
     let totalThreads = 0;
     let totalHeapBytes = 0;
@@ -2093,7 +2114,9 @@ export class EmulatorHost {
         foregroundVersion: fgSlot ? this.#resolveSlotDisplayVersion(fgSlot) : null,
         foregroundTitleId: fgSlot ? this.#resolveSlotTitleIdHex(fgSlot) : null,
         homeMenuAlive: this.#slots.has('qlaunch'),
-        gameAlive: this.#slots.has('game'),
+        gameAlive: gameSlot !== undefined,
+        gameName: gameSlot?.name ?? null,
+        gameTitleId: gameSlot ? this.#resolveSlotTitleIdHex(gameSlot) : null,
         appletAlive: this.#slots.has('applet') || this.#slots.has('subapplet'),
         overlayAlive: this.#slots.has('overlay'),
         overlayOpen: this.#overlayOpen,
@@ -3269,7 +3292,6 @@ export class EmulatorHost {
 
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();
-    const fwSubtitle = this.#vault.getSummary().firmwareDisplayTitle ?? null;
     this.#errorMessage = null;
     this.#pendingAppletSwitch = false;
     this.#loadingMessage = `Booting ${label}...`;
@@ -3277,7 +3299,7 @@ export class EmulatorHost {
       active: true,
       immersive,
       title: label,
-      subtitle: fwSubtitle,
+      subtitle: null,
       iconUrl: null,
       phase: 'reading',
       detail: `Preparing ${label}...`,
@@ -3638,7 +3660,7 @@ export class EmulatorHost {
       }
     }
     this.#errorMessage = `${
-      record ? `${record.name} (${normHex})` : normHex
+      record?.name ?? 'This game'
     } is not inserted. Select or remount your Game Folder to launch it.`;
     this.#appendLog('SYS', 'warn', this.#errorMessage);
     this.#recoverQlaunchAfterAbortedLaunch();
@@ -3855,7 +3877,7 @@ export class EmulatorHost {
         this.#bootProgress = {
           ...this.#bootProgress,
           phase: 'decrypting',
-          detail: 'Reading SystemVersion...',
+          detail: 'Checking the version...',
           percent: 45,
         };
         this.#emitTelemetry();
@@ -4007,7 +4029,7 @@ export class EmulatorHost {
           sizeBytes: file.size,
           status: 'loading',
           compileMs: null,
-          detail: isXci ? 'Streaming XCI on demand' : 'Streaming Base NSP on demand',
+          detail: 'Opening game...',
         });
         await this.#bootSlot(
           'game',
@@ -4024,7 +4046,7 @@ export class EmulatorHost {
         return;
       }
 
-      this.#errorMessage = `${file.name} is not a recognized NSO0, NSP (PFS0), or XCI binary.`;
+      this.#errorMessage = `${file.name} is not an NSP, XCI, or NSO file.`;
       this.#appendLog('SYS', 'error', this.#errorMessage);
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
@@ -4175,7 +4197,7 @@ export class EmulatorHost {
         sizeBytes: baseFile.size + (updateFile?.size ?? 0),
         status: 'loading',
         compileMs: null,
-        detail: updateFile ? 'Streaming Base + Update' : 'Streaming on demand',
+        detail: updateFile ? 'Opening game and update...' : 'Opening game...',
       });
 
       this.#stagedNspPair = { baseFile, updateFile };
@@ -4439,7 +4461,6 @@ export class EmulatorHost {
     let totalWeight = 0;
     let doneWeight = 0;
     let completedCount = 0;
-    const activeNames: string[] = [];
 
     for (const mod of mods) {
       const weight = Math.max(1, mod.sizeBytes);
@@ -4447,19 +4468,15 @@ export class EmulatorHost {
       doneWeight += weight * COMPILE_STAGE_WEIGHTS[mod.stage];
       if (mod.stage === 'cached' || mod.stage === 'ready') {
         completedCount += 1;
-      } else if (mod.stage !== 'queued' && mod.stage !== 'error') {
-        activeNames.push(mod.name);
       }
     }
 
     const percent = 20 + Math.round((62 * doneWeight) / Math.max(1, totalWeight));
-    const activeSummary =
-      activeNames.length > 0 ? ` (${activeNames.slice(0, 2).join(', ')})` : '';
     this.#bootProgress = {
       ...this.#bootProgress,
       phase: 'compiling',
       percent: Math.min(82, Math.max(20, percent)),
-      detail: `Compiled ${completedCount}/${mods.length} NSO modules${activeSummary}`,
+      detail: `${completedCount} of ${mods.length} parts ready`,
     };
   }
 
@@ -6248,12 +6265,12 @@ export class EmulatorHost {
         active: true,
         title: this.#bootProgress.title || target.name,
         phase: 'decrypting',
-        detail: 'Allocating WASM64 guest memory and Horizon kernel...',
+        detail: 'Preparing memory...',
         percent: 12,
         startedAtMs,
         modules: [],
       },
-      'Starting WasmNX WASM64 runtime...',
+      'Starting WasmNX...',
     );
     if (!silent) await this.#nextPaint();
     if (!silent && this.#isBootCancelled(gen)) return;
@@ -6440,7 +6457,7 @@ export class EmulatorHost {
         if (!attachPreloaded()) {
           updateProgress({
             phase: 'decrypting',
-            detail: 'Extracting Switch firmware SharedFonts...',
+            detail: 'Loading system fonts...',
             percent: 14,
           });
           if (!silent) await this.#nextPaint();
@@ -6651,7 +6668,7 @@ export class EmulatorHost {
         if (slotId === 'qlaunch' || slotId === 'applet') {
           updateProgress({
             phase: 'decrypting',
-            detail: 'Syncing Virtual Game Cards...',
+            detail: 'Updating the game library...',
             percent: 18,
           });
           await this.#registerVgcTitlesOnEmulator(emu);
@@ -6708,9 +6725,7 @@ export class EmulatorHost {
                 lastUiUpdateMs = now;
                 updateProgress({
                   phase: 'decrypting',
-                  detail: `Streaming NSP boot data (${(bytesStreamed / (1024 * 1024)).toFixed(
-                    1,
-                  )} MiB read across ${chunksRead} blocks)...`,
+                  detail: `Reading game data (${(bytesStreamed / (1024 * 1024)).toFixed(1)} MiB)...`,
                   percent: Math.min(18, 16 + Math.floor(chunksRead / 8)),
                 });
               }
@@ -6802,7 +6817,7 @@ export class EmulatorHost {
 
       updateProgress({
         phase: 'decrypting',
-        detail: 'Building NVN and libc interpose trampolines...',
+        detail: 'Preparing graphics...',
         percent: 19,
       });
       if (!silent) await this.#nextPaint();
@@ -6933,11 +6948,11 @@ export class EmulatorHost {
       updateProgress(
         {
           phase: 'compiling',
-          detail: `Compiling 0/${tasks.length} NSO modules (${poolSize} worker${poolSize > 1 ? 's' : ''})`,
+          detail: `0 of ${tasks.length} parts ready`,
           percent: 20,
           modules: moduleProgress,
         },
-        `Compiling ${tasks.length} NSO module(s) across ${poolSize} worker(s)...`,
+        `Compiling ${target.name}...`,
       );
       if (!silent) await this.#nextPaint();
       if (!silent && this.#isBootCancelled(gen)) return;
@@ -7142,14 +7157,14 @@ export class EmulatorHost {
         {
           phase: 'instantiating',
           detail: canUseMultiCore
-            ? `Compiling ${compiledMods.length} WASM64 modules for ${workerCount} CPU core${workerCount === 1 ? '' : 's'}...`
-            : `Instantiating ${compiledMods.length} WASM64 modules...`,
+            ? 'Preparing CPU cores...'
+            : 'Almost ready...',
           percent: 82,
           modules: moduleProgress,
         },
         canUseMultiCore
-          ? `Compiling ${compiledMods.length} WASM64 module(s) for ${workerCount} CPU core${workerCount === 1 ? '' : 's'}...`
-          : `Instantiating ${compiledMods.length} WASM64 module(s)...`,
+          ? 'Preparing CPU cores...'
+          : `Starting ${target.name}...`,
       );
       if (!silent) await this.#nextPaint();
       if (!silent && this.#isBootCancelled(gen)) return;
@@ -7201,7 +7216,7 @@ export class EmulatorHost {
               const pct = 82 + Math.round((10 * (i + 1)) / Math.max(1, compiledMods.length));
               updateProgress({
                 phase: 'instantiating',
-                detail: `Compiled ${i + 1}/${compiledMods.length} WASM64 modules`,
+                detail: 'Preparing CPU cores...',
                 percent: Math.min(92, pct),
                 modules: moduleProgress,
               });
@@ -7215,7 +7230,7 @@ export class EmulatorHost {
           if (!silent) {
             updateProgress({
               phase: 'instantiating',
-              detail: `Starting ${workerCount} CPU core worker${workerCount === 1 ? '' : 's'}...`,
+              detail: 'Starting CPU cores...',
               percent: 94,
               modules: moduleProgress,
             });
@@ -7392,7 +7407,7 @@ export class EmulatorHost {
             const pct = 82 + Math.round((14 * instantiatedCount) / Math.max(1, compiledMods.length));
             updateProgress({
               phase: 'instantiating',
-              detail: `Instantiated ${instantiatedCount}/${compiledMods.length} WASM64 modules`,
+              detail: 'Almost ready...',
               percent: Math.min(96, pct),
               modules: moduleProgress,
             });
@@ -7444,7 +7459,7 @@ export class EmulatorHost {
 
       updateProgress({
         phase: 'starting',
-        detail: `Starting guest threads for ${target.name}...`,
+        detail: `Starting ${target.name}...`,
         percent: 98,
       });
       if (!silent) await this.#nextPaint();

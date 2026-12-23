@@ -1812,7 +1812,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_net_push_inbound(uint32_t size) {
 // Players of the current room, as packed 0x38 byte records:
 // u64 id, u64 application id, char name[0x21], u8 playing, padding.
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_friends(const uint8_t* records, uint32_t count) {
-    constexpr std::size_t kRecordSize = 0x38;
+    constexpr std::size_t kRecordSize = 0x150;
     std::vector<wasmnx::runtime::FriendEntry> friends(count);
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* r = records + i * kRecordSize;
@@ -1821,6 +1821,23 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_friends(const uint8_t* records, uint32_
         const char* name = reinterpret_cast<const char*>(r + 0x10);
         friends[i].name.assign(name, strnlen(name, 0x20));
         friends[i].playing = r[0x31] != 0;
+
+        const auto picture = [r](std::size_t pointer_offset, std::size_t size_offset) {
+            const uint8_t* data = nullptr;
+            uint32_t size = 0;
+            std::memcpy(&data, r + pointer_offset, sizeof(data));
+            std::memcpy(&size, r + size_offset, sizeof(size));
+            return std::vector<wasmnx::u8>(data, data + size);
+        };
+        friends[i].image_jpeg = picture(0x38, 0x34);
+        const char* game = reinterpret_cast<const char*>(r + 0x50);
+        if (friends[i].application_id == 0 || game[0] == '\0') continue;
+        auto title = std::make_shared<wasmnx::runtime::InstalledTitleEntry>();
+        title->title_id = friends[i].application_id;
+        title->name.assign(game, strnlen(game, 0xFF));
+        title->icon_jpeg = picture(0x40, 0x48);
+        title->nacp_raw = wasmnx::runtime::HorizonServices::BuildDefaultNacp(title->name, "", "", title->title_id);
+        friends[i].title = std::move(title);
     }
     wasmnx::runtime::DefaultFriendList().Set(std::move(friends));
 }

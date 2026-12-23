@@ -149,6 +149,8 @@ export function App() {
 
   const isRunning = telemetry.runMode !== 'idle';
   const lowEndMode = telemetry.settings.resolved.lowEndMode;
+  const { accounts, activeAccountUid } = telemetry.settings.resolved;
+  const activeAccount = accounts.find(({ uid }) => uid === activeAccountUid);
   const isDark = uiTheme === 'dark';
   const gpuCapLabel = telemetry.gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
   const isInitializing =
@@ -311,6 +313,7 @@ export function App() {
       <div class={`workspace ${drawerOpen ? '' : 'drawer-collapsed'}`.trim()} id="workspace">
         <main class="stage-column">
           <ViewportStage
+            showBootModules={inspectorEnabled}
             dropZoneRef={files.dropZoneRef}
             viewportFrameRef={viewport.viewportFrameRef}
             canvasRef={canvasRef}
@@ -390,8 +393,9 @@ export function App() {
                 <LdnRoomPanel
                   host={host}
                   playerName={telemetry.settings.resolved.nickname}
-                  gameName={telemetry.processes.gameAlive ? telemetry.processes.foregroundName : null}
-                  titleId={telemetry.processes.gameAlive ? telemetry.processes.foregroundTitleId : null}
+                  avatar={activeAccount?.avatarJpegBase64 ?? null}
+                  gameName={telemetry.processes.gameName}
+                  titleId={telemetry.processes.gameTitleId}
                 />
               )
             }

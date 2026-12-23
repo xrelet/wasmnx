@@ -1,4 +1,5 @@
 #include "runtime/services/services.hpp"
+#include "runtime/services/friend_service.hpp"
 #include "runtime/services/icon_resize.hpp"
 #include "runtime/ldn/ldn_service.hpp"
 #include "runtime/ldn/virtual_network.hpp"
@@ -208,9 +209,18 @@ enum class ControlDataMode {
     V3,            // cmd 19 / 23 (FW 23.0+): out u32(0x10001), u32(flag1==1 ? 0x10001 : 0), u32(actual_size)
 };
 
+// Installed titles come first. Titles that only a friend plays are described by the friend.
+const InstalledTitleEntry* FindTitleOrFriends(const HorizonServices& services, u64 title_id,
+                                              std::shared_ptr<const InstalledTitleEntry>& keep_alive) {
+    if (const auto* installed = services.FindTitle(title_id)) return installed;
+    keep_alive = DefaultFriendList().FindTitle(title_id);
+    return keep_alive.get();
+}
+
 Result WriteApplicationControlData(HorizonServices& services, IpcContext& ctx, u64 title_id,
                                    ControlDataMode mode, u8 flag1 = 0) {
-    const InstalledTitleEntry* entry = services.FindTitle(title_id);
+    std::shared_ptr<const InstalledTitleEntry> friend_title;
+    const InstalledTitleEntry* entry = FindTitleOrFriends(services, title_id, friend_title);
     InstalledTitleEntry logo_fallback{};
     if (!entry) {
         if (title_id != 0 && title_id == services.LogoApplicationId()) {
@@ -347,7 +357,8 @@ public:
                     for (std::size_t i = 0; i < count; ++i) {
                         u64 tid = 0;
                         std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
-                        const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                        std::shared_ptr<const InstalledTitleEntry> friend_title;
+                        const InstalledTitleEntry* entry = FindTitleOrFriends(services_, tid, friend_title);
                         if (entry && !entry->icon_jpeg.empty() &&
                             data_cursor + entry->icon_jpeg.size() <= tmem_sz) {
                             tmem->WriteHost(data_cursor, entry->icon_jpeg.data(), entry->icon_jpeg.size());
@@ -387,7 +398,8 @@ public:
                         if (off + 0x300ULL > tmem_sz) break;
                         u64 tid = 0;
                         std::memcpy(&tid, in_bytes.data() + i * sizeof(u64), sizeof(u64));
-                        const InstalledTitleEntry* entry = services_.FindTitle(tid);
+                        std::shared_ptr<const InstalledTitleEntry> friend_title;
+                        const InstalledTitleEntry* entry = FindTitleOrFriends(services_, tid, friend_title);
                         if (entry && entry->nacp_raw.size() >= 0x4000 && entry->nacp_raw[0x3215] == 1u) {
                             std::array<u8, 0x300> title_entry{};
                             const std::size_t nlen = std::min<std::size_t>(entry->name.size(), 0x1FFu);
@@ -412,6 +424,7 @@ public:
                 return ctx.PushInterface(std::make_shared<NsAsyncValueService>(std::move(val)));
             }
             case 19:    // GetApplicationControlData3 (FW 23.0.0+)
+            case 20:    // The same, used by My Page for a friend's game
             case 23: {  // GetApplicationControlData3Ex (FW 23.0.0+)
                 u8 flag1 = ctx.req.ReadArgOr<u8>(1, 0);
                 u64 app_id = ctx.req.ReadArgOr<u64>(8, 0);
