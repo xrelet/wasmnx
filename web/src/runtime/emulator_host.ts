@@ -7774,6 +7774,14 @@ export class EmulatorHost {
     if (useJspi && wa.Suspending) {
       const Suspending = wa.Suspending;
 
+      const haltIfStopped = (ctxBig: bigint): void => {
+        if (slot.stopRequested && !slot.emuDisposed) {
+          getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+        }
+      };
+      const yieldSlice = (ctxBig: bigint): Promise<void> =>
+        this.#yieldToBrowser(slot).then(() => haltIfStopped(ctxBig));
+
       // A thread the guest paused with svcSetThreadActivity stays parked until it is resumed.
       const holdWhilePaused = (ctxBig: bigint): Promise<void> | undefined => {
         if (
@@ -7786,9 +7794,7 @@ export class EmulatorHost {
         return new Promise<void>((resolve) => {
           slot.parkedResolvers.set(this.#findThreadIdx(slot, ctxBig), resolve);
         }).then(() => {
-          if (slot.stopRequested && !slot.emuDisposed) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-          }
+          haltIfStopped(ctxBig);
           return holdWhilePaused(ctxBig);
         });
       };
@@ -7796,6 +7802,28 @@ export class EmulatorHost {
         new Suspending((ctxBig: bigint, arg: number) =>
           handler(ctxBig, arg)?.then(() => holdWhilePaused(ctxBig)),
         ) as unknown as WebAssembly.ImportValue;
+
+      const maybePark = (ctxBig: bigint): Promise<void> | undefined => {
+        if (slot.stopRequested) {
+          haltIfStopped(ctxBig);
+          return undefined;
+        }
+        if (getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true) === 3) {
+          const tIdx = this.#findThreadIdx(slot, ctxBig);
+          return new Promise<void>((resolve) => {
+            slot.parkedResolvers.set(tIdx, resolve);
+            this.#scheduleSlotPump(slot);
+          }).then(() => haltIfStopped(ctxBig));
+        }
+        return this.#shouldYieldSlice(slot) ? yieldSlice(ctxBig) : undefined;
+      };
+
+      const drainVideo = (ctxBig: bigint): Promise<void> => {
+        this.#gpu?.setActiveSlot(slot.id);
+        return slot.videoBridge
+          .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
+          .then(() => maybePark(ctxBig));
+      };
 
       envImports.svc = suspending((ctxBig, imm) => {
         (emu._wasmnx_host_svc as (c: bigint, i: number) => void)(ctxBig, imm);
@@ -7812,39 +7840,16 @@ export class EmulatorHost {
         ) {
           this.#scheduleSlotPump(slot);
         }
-        const dv = getDv();
         if (slot.stopRequested) {
-          dv.setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
           return undefined;
         }
-        const markStopOnResume = (): void => {
-          if (slot.stopRequested && !slot.emuDisposed) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-          }
-        };
-        const maybePark = (): Promise<void> | undefined => {
-          if (slot.stopRequested) {
-            markStopOnResume();
-            return undefined;
-          }
-          const hr = getDv().getUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, true);
-          if (hr === 3) {
-            const tIdx = this.#findThreadIdx(slot, ctxBig);
-            return new Promise<void>((resolve) => {
-              slot.parkedResolvers.set(tIdx, resolve);
-              this.#scheduleSlotPump(slot);
-            }).then(markStopOnResume);
-          }
-          if (this.#shouldYieldSlice(slot)) {
-            return this.#yieldToBrowser(slot).then(markStopOnResume);
-          }
-          return undefined;
-        };
-        if ((imm === 0x21 || imm === 0x22) && typeof emu._wasmnx_emu_pop_unloaded_dynamic_module === 'function') {
+        const isIpcRequest = imm === 0x21 || imm === 0x22;
+        if (!isIpcRequest) return maybePark(ctxBig);
+        if (typeof emu._wasmnx_emu_pop_unloaded_dynamic_module === 'function') {
           void this.#drainUnloadedDynamicModules(slot);
         }
         if (
-          (imm === 0x21 || imm === 0x22) &&
           typeof emu._wasmnx_emu_pending_dynamic_module_count === 'function' &&
           emu._wasmnx_emu_pending_dynamic_module_count() > 0
         ) {
@@ -7855,11 +7860,10 @@ export class EmulatorHost {
               }
               return undefined;
             }
-            return maybePark();
+            return maybePark(ctxBig);
           });
         }
         if (
-          (imm === 0x21 || imm === 0x22) &&
           typeof emu._wasmnx_emu_blob_pending === 'function' &&
           emu._wasmnx_emu_blob_pending() !== 0
         ) {
@@ -7870,83 +7874,43 @@ export class EmulatorHost {
               }
               return undefined;
             }
-            if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
-              this.#gpu?.setActiveSlot(slot.id);
-              return slot.videoBridge
-                .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
-                .then(() => maybePark());
-            }
-            return maybePark();
+            return emu._wasmnx_emu_video_pending_count() > 0 ? drainVideo(ctxBig) : maybePark(ctxBig);
           });
         }
-        if ((imm === 0x21 || imm === 0x22) && emu._wasmnx_emu_video_pending_count() > 0) {
-          this.#gpu?.setActiveSlot(slot.id);
-          return slot.videoBridge
-            .drainPending(emu, this.#gpu, () => this.#drainGpuCommandsOnly(slot))
-            .then(() => maybePark());
-        }
-        return maybePark();
+        return emu._wasmnx_emu_video_pending_count() > 0 ? drainVideo(ctxBig) : maybePark(ctxBig);
       });
 
-      // Waits for a present or readback after a hook, or lets the browser run when it is time.
-      const afterHook = (ctxBig: bigint, hookId: number): Promise<void> | undefined => {
-        const markStopOnResume = (): void => {
-          if (slot.stopRequested && !slot.emuDisposed) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-          }
-        };
+      const finishHook = (ctxBig: bigint, hookId: number): Promise<void> | undefined => {
         if (slot.stopRequested) {
-          markStopOnResume();
+          haltIfStopped(ctxBig);
           return undefined;
-        }
-        if ((emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
-          return this.#drainGpuReadbacks(slot).then(() => {
-            if (slot.stopRequested) {
-              markStopOnResume();
-              return undefined;
-            }
-            if (presentHookIds.has(hookId)) {
-              this.#drainSlotOutputs(slot);
-              return new Promise<void>((resolve) => {
-                this.#waitForFrame(slot, resolve);
-                this.#scheduleSlotPump(slot);
-              }).then(markStopOnResume);
-            }
-            if (performance.now() - slot.sliceStartMs >= 8) {
-              return this.#yieldToBrowser(slot).then(markStopOnResume);
-            }
-            return undefined;
-          });
         }
         if (presentHookIds.has(hookId)) {
           this.#drainSlotOutputs(slot);
           return new Promise<void>((resolve) => {
             this.#waitForFrame(slot, resolve);
             this.#scheduleSlotPump(slot);
-          }).then(markStopOnResume);
+          }).then(() => haltIfStopped(ctxBig));
         }
-        if (performance.now() - slot.sliceStartMs >= 8) {
-          return this.#yieldToBrowser(slot).then(markStopOnResume);
+        return performance.now() - slot.sliceStartMs >= 8 ? yieldSlice(ctxBig) : undefined;
+      };
+
+      // Waits for a present or readback after a hook, or lets the browser run when it is time.
+      const afterHook = (ctxBig: bigint, hookId: number): Promise<void> | undefined => {
+        if (!slot.stopRequested && (emu._wasmnx_emu_gpu_readback_count?.() ?? 0) > 0) {
+          return this.#drainGpuReadbacks(slot).then(() => finishHook(ctxBig, hookId));
         }
-        return undefined;
+        return finishHook(ctxBig, hookId);
       };
       envImports.interpose_after = suspending(afterHook);
 
       envImports.interpose = suspending((ctxBig, hookId) => {
-        const markStopOnResume = (): void => {
-          if (slot.stopRequested && !slot.emuDisposed) {
-            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
-          }
-        };
         if (hookId === 0xffff) {
           if (slot.stopRequested) {
-            markStopOnResume();
+            haltIfStopped(ctxBig);
             return undefined;
           }
-          if (performance.now() - slot.sliceStartMs >= 8) {
-            return this.#yieldToBrowser(slot).then(markStopOnResume);
-          }
-          return undefined;
+          return performance.now() - slot.sliceStartMs >= 8 ? yieldSlice(ctxBig) : undefined;
         }
         (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
         return afterHook(ctxBig, hookId);

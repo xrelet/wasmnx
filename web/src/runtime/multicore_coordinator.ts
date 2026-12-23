@@ -416,6 +416,15 @@ export class MultiCoreSlotCoordinator {
     });
   }
 
+  #finishRpc(core: CoreChannelState, reqId: number): void {
+    if (this.#disposed || core.stopped) return;
+    try {
+      core.port.postMessage({ type: 'rpc-done', reqId });
+    } catch {
+      // Ignore closed port during teardown.
+    }
+  }
+
   #handleWorkerMessage(core: CoreChannelState, msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     const data = msg as Record<string, unknown>;
@@ -435,15 +444,7 @@ export class MultiCoreSlotCoordinator {
       }
       case 'rpc': {
         const reqId = Number(data.reqId);
-        const reply = () => {
-          if (!this.#disposed && !core.stopped) {
-            try {
-              core.port.postMessage({ type: 'rpc-done', reqId });
-            } catch {
-              // Ignore closed port during teardown.
-            }
-          }
-        };
+        const reply = () => this.#finishRpc(core, reqId);
         if (data.op === 'svc-post') {
           this.#callbacks.onSvcPostRpc(
             {
@@ -474,15 +475,6 @@ export class MultiCoreSlotCoordinator {
       }
       case 'present': {
         const reqId = Number(data.reqId);
-        const reply = () => {
-          if (!this.#disposed && !core.stopped) {
-            try {
-              core.port.postMessage({ type: 'rpc-done', reqId });
-            } catch {
-              // Ignore closed port during teardown.
-            }
-          }
-        };
         this.#callbacks.onPresentOrReadbackRpc(
           {
             coreId: core.coreId,
@@ -490,7 +482,7 @@ export class MultiCoreSlotCoordinator {
             hasReadback: Boolean(data.hasReadback),
             isPresent: true,
           },
-          reply,
+          () => this.#finishRpc(core, reqId),
         );
         break;
       }
