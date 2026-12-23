@@ -45,6 +45,7 @@ inline constexpr u64 kPteRead  = 1ULL << 0;
 inline constexpr u64 kPteWrite = 1ULL << 1;
 inline constexpr u64 kPteExec  = 1ULL << 2;
 inline constexpr u64 kPteValid = 1ULL << 3;
+inline constexpr u64 kPteDemandZero = 1ULL << 4;  // Reads as zero; moves to its own page on the first write
 inline constexpr u64 kPteAddrMask = ~kPageMask;
 
 // ============================================================================

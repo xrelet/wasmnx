@@ -82,6 +82,9 @@ struct ModuleHelpers {
     u32 fn_pt_st128 = 0;
     u32 fn_landing_pad = 0;
     u32 fn_yield = 0;
+    // Two values next to each other, of 4, 8 and 16 bytes each
+    std::array<u32, 3> fn_pt_ld_pair{};
+    std::array<u32, 3> fn_pt_st_pair{};
     u32 shard_begin = 0;
     u32 shard_end = 0;
 };
@@ -562,6 +565,81 @@ std::vector<u8> BuildRunTrampoline(u32 ty_mv_guest) {
     return fb.Finish();
 }
 
+ValType PairType(u32 bytesize) {
+    switch (bytesize) {
+    case 4:  return ValType::I32;
+    case 8:  return ValType::I64;
+    default: return ValType::V128;
+    }
+}
+
+// (ctx, va) -> two values, or (ctx, va, a, b) -> (). `fn_single` accesses one value, for pairs on two
+// pages and everything else that needs the slow path.
+std::vector<u8> BuildPtPairHelper(u32 bytesize, bool is_write, u32 fn_single) {
+    FuncBuilder fb(is_write ? 4 : 2);
+    const u32 loc_pte = fb.AddLocal(ValType::I64);
+    const u32 loc_off = fb.AddLocal(ValType::I64);
+    const u32 perm = static_cast<u32>(abi::kPteValid | (is_write ? abi::kPteWrite : abi::kPteRead));
+    const auto access = [&](u32 offset) {
+        switch (bytesize) {
+        case 4:  is_write ? fb.I32Store(0, offset, kMemRam) : fb.I32Load(0, offset, kMemRam); break;
+        case 8:  is_write ? fb.I64Store(0, offset, kMemRam) : fb.I64Load(0, offset, kMemRam); break;
+        default: fb.SimdMem(is_write ? SimdOp::V128Store : SimdOp::V128Load, 0, offset, kMemRam); break;
+        }
+    };
+
+    fb.LocalGet(1);
+    fb.I64ConstU(abi::kPageMask);
+    fb.I64And();
+    fb.LocalTee(loc_off);
+    fb.I64ConstU(abi::kPageSize - 2 * bytesize);
+    fb.I64LeU();
+    fb.LocalGet(1);
+    fb.I64ConstU(abi::kVaSize);
+    fb.I64LtU();
+    fb.I32And();
+    fb.If(BlockType::Empty);
+        fb.LocalGet(1);
+        fb.I64Const(abi::kPageShift);
+        fb.I64ShrU();
+        fb.I64Const(3);
+        fb.I64Shl();
+        fb.I64Load(3, 0, kMemPt);
+        fb.LocalTee(loc_pte);
+        fb.I32WrapI64();
+        fb.I32ConstU(perm);
+        fb.I32And();
+        fb.I32ConstU(perm);
+        fb.I32Eq();
+        fb.If(BlockType::Empty);
+            fb.LocalGet(loc_pte);
+            fb.I64ConstU(abi::kPteAddrMask);
+            fb.I64And();
+            fb.LocalGet(loc_off);
+            fb.I64Or();
+            fb.LocalSet(loc_off);
+            for (u32 i = 0; i < 2; ++i) {
+                fb.LocalGet(loc_off);
+                if (is_write) fb.LocalGet(2 + i);
+                access(i * bytesize);
+            }
+            fb.Return();
+        fb.End();
+    fb.End();
+
+    for (u32 i = 0; i < 2; ++i) {
+        fb.LocalGet(0);
+        fb.LocalGet(1);
+        if (i > 0) {
+            fb.I64ConstU(bytesize);
+            fb.I64Add();
+        }
+        if (is_write) fb.LocalGet(2 + i);
+        fb.Call(fn_single);
+    }
+    return fb.Finish();
+}
+
 // (ctx, x0..x3, sp) -> halt_reason: refills the yield counter that ran out and calls the yield hook
 std::vector<u8> BuildYieldHelper() {
     FuncBuilder fb(kNumMvParams);
@@ -705,6 +783,7 @@ private:
     static constexpr u32 kReturnLabel = ~0u - 1;
     static constexpr u32 kUnwindLabel = ~0u - 2;
     static constexpr u32 kNoReg = 64;
+    static constexpr u32 kNoGroup = ~0u;
 
     // ---- Control flow ----
 
@@ -947,12 +1026,14 @@ private:
         bool in_context = false;       // ... in its context slot and not in reg_local_
         bool skipped = false;          // Nobody needs it
         bool folded = false;           // Emitted where it is used
+        bool emitted = false;          // Already emitted, together with an earlier memory access
         bool pseudo_used = false;      // A pseudo-operation of it is used
         bool whole = false;            // Vector register read: a user needs more than the lowest lane
         bool keep = false;             // Register access: read again from reg_local_ later
         bool store = false;            // Register write: needed in the context
         bool cached = false;           // Register read: reg_local_ holds the value
         u32 flags = 0;                 // Index into flag_states_ before the instruction
+        u32 mem_group = kNoGroup;           // Load or store: index into mem_groups_
     };
 
     // Where NZCV comes from at a point of the current block
@@ -967,9 +1048,22 @@ private:
         u32 depth = 0;
     };
 
+    // Accesses of one block at constant offsets from the same address. They look the page up once, if all of
+    // them are on one page, which is most of the time.
+    struct MemGroup {
+        IRInst* base = nullptr;
+        i64 begin = 0;                 // Bytes from `base`
+        i64 end = 0;
+        u32 count = 0;
+        u32 last_pos = 0;
+        bool writes = false;
+        u32 host = kNoLocal;           // Address of `base` + `begin` in memory 0, or 0 to go the slow way
+    };
+
     std::vector<InstInfo> infos_;      // By position in the block, which is also the name of the instruction
     std::vector<IRInst*> insts_;
     std::vector<FlagState> flag_states_;
+    std::vector<MemGroup> mem_groups_;
     IRValue check_bit_;
     u32 end_flags_ = 0;                // Flag state at the end of the block
     u32 cur_pos_ = 0;
@@ -1914,6 +2008,324 @@ private:
         }
     }
 
+    // ---- Memory ----
+
+    struct MemAccess {
+        u32 size = 0;                  // 0 if the instruction is no plain load or store
+        bool is_write = false;
+    };
+
+    static MemAccess GetMemAccess(const IRInst& inst) {
+        MemAccess access;
+        switch (inst.GetOpcode()) {
+        case IROp::A64ReadMemory8:    access = {1, false}; break;
+        case IROp::A64ReadMemory16:   access = {2, false}; break;
+        case IROp::A64ReadMemory32:   access = {4, false}; break;
+        case IROp::A64ReadMemory64:   access = {8, false}; break;
+        case IROp::A64ReadMemory128:  access = {16, false}; break;
+        case IROp::A64WriteMemory8:   access = {1, true}; break;
+        case IROp::A64WriteMemory16:  access = {2, true}; break;
+        case IROp::A64WriteMemory32:  access = {4, true}; break;
+        case IROp::A64WriteMemory64:  access = {8, true}; break;
+        case IROp::A64WriteMemory128: access = {16, true}; break;
+        default:                      return {};
+        }
+        return IsOrderedAccType(inst.GetArg(access.is_write ? 3 : 2).GetAccType()) ? MemAccess{} : access;
+    }
+
+    // Splits an address into an instruction and a constant offset
+    static std::pair<IRInst*, i64> SplitAddress(const IRValue& address) {
+        i64 offset = 0;
+        IRValue v = address;
+        while (!v.IsImmediate()) {
+            IRInst* inst = v.GetInstRecursive();
+            const bool is_add = inst->GetOpcode() == IROp::Add64;
+            if ((!is_add && inst->GetOpcode() != IROp::Sub64) || !IsPlainAddSub(*inst) ||
+                !inst->GetArg(1).IsImmediate()) {
+                return {inst, offset};
+            }
+            const i64 value = static_cast<i64>(inst->GetArg(1).GetU64());
+            if (value > static_cast<i64>(abi::kVaSize) || value < -static_cast<i64>(abi::kVaSize)) return {inst, offset};
+            offset += is_add ? value : -value;
+            v = inst->GetArg(0);
+        }
+        return {nullptr, 0};
+    }
+
+    void FindMemGroups() {
+        // The farther the accesses are apart, the more likely it is that a page ends in between
+        constexpr i64 kMaxSpan = 1024;
+        mem_groups_.clear();
+        if (!optimize_ || opts_.memory_mode != abi::MemoryMode::PageTable) return;
+        for (u32 pos = 1; pos < insts_.size(); ++pos) {
+            const IRInst& inst = *insts_[pos];
+            const MemAccess access = GetMemAccess(inst);
+            if (access.size == 0) continue;
+            const auto [base, offset] = SplitAddress(inst.GetArg(1));
+            if (base == nullptr) continue;
+            u32 g = static_cast<u32>(mem_groups_.size());
+            while (g > 0 && mem_groups_[g - 1].base != base) --g;
+            const i64 end = offset + access.size;
+            if (g > 0) {
+                MemGroup& group = mem_groups_[g - 1];
+                const i64 new_begin = std::min(group.begin, offset);
+                const i64 new_end = std::max(group.end, end);
+                if (new_end - new_begin <= kMaxSpan) {
+                    group.begin = new_begin;
+                    group.end = new_end;
+                    group.writes |= access.is_write;
+                    group.last_pos = pos;
+                    ++group.count;
+                    infos_[pos].mem_group = g - 1;
+                    continue;
+                }
+            }
+            infos_[pos].mem_group = static_cast<u32>(mem_groups_.size());
+            mem_groups_.push_back({base, offset, end, 1, pos, access.is_write, kNoLocal});
+        }
+        for (u32 pos = 1; pos < insts_.size(); ++pos) {
+            u32& group = infos_[pos].mem_group;
+            if (group != kNoGroup && mem_groups_[group].count < 2) group = kNoGroup;
+        }
+    }
+
+    void EmitMemGroupLookup(MemGroup& group) {
+        group.host = AllocPoolLocal(ValType::I64, group.last_pos);
+        // A page that is not backed yet moves when something writes to it, and the pointer must stay valid
+        const u32 wanted = static_cast<u32>(abi::kPteValid | abi::kPteRead | (group.writes ? abi::kPteWrite : 0));
+        const u32 checked = wanted | static_cast<u32>(abi::kPteDemandZero);
+
+        EmitInstValue(group.base);
+        if (group.begin != 0) {
+            fb_.I64Const(group.begin);
+            fb_.I64Add();
+        }
+        fb_.LocalTee(loc_tmp64_a_);
+        fb_.I64ConstU(abi::kVaSize);
+        fb_.I64LtU();
+        PushIf(BlockType::I64);
+            fb_.LocalGet(loc_tmp64_a_);
+            fb_.I64Const(abi::kPageShift);
+            fb_.I64ShrU();
+            fb_.I64Const(3);
+            fb_.I64Shl();
+            fb_.I64Load(3, 0, kMemPt);
+            fb_.LocalTee(loc_tmp64_b_);
+            fb_.I64ConstU(abi::kPteAddrMask);
+            fb_.I64And();
+            fb_.LocalGet(loc_tmp64_a_);
+            fb_.I64ConstU(abi::kPageMask);
+            fb_.I64And();
+            fb_.LocalTee(loc_tmp64_a_);
+            fb_.I64Or();
+            fb_.I64Const(0);
+            fb_.LocalGet(loc_tmp64_b_);
+            fb_.I32WrapI64();
+            fb_.I32ConstU(checked);
+            fb_.I32And();
+            fb_.I32ConstU(wanted);
+            fb_.I32Eq();
+            fb_.LocalGet(loc_tmp64_a_);
+            fb_.I64ConstU(abi::kPageSize - static_cast<u64>(group.end - group.begin));
+            fb_.I64LeU();
+            fb_.I32And();
+            fb_.Select();
+        PushElse();
+            fb_.I64Const(0);
+        PopEnd();
+        fb_.LocalSet(group.host);
+    }
+
+    u32 PtReadHelper(u32 bytesize) const {
+        switch (bytesize) {
+        case 1:  return helpers_.fn_pt_ld8;
+        case 2:  return helpers_.fn_pt_ld16;
+        case 4:  return helpers_.fn_pt_ld32;
+        case 8:  return helpers_.fn_pt_ld64;
+        default: return helpers_.fn_pt_ld128;
+        }
+    }
+
+    u32 PtWriteHelper(u32 bytesize) const {
+        switch (bytesize) {
+        case 1:  return helpers_.fn_pt_st8;
+        case 2:  return helpers_.fn_pt_st16;
+        case 4:  return helpers_.fn_pt_st32;
+        case 8:  return helpers_.fn_pt_st64;
+        default: return helpers_.fn_pt_st128;
+        }
+    }
+
+    static ValType AccessType(u32 bytesize) {
+        switch (bytesize) {
+        case 8:  return ValType::I64;
+        case 16: return ValType::V128;
+        default: return ValType::I32;
+        }
+    }
+
+    void EmitValOfType(const IRValue& v, ValType type) {
+        switch (type) {
+        case ValType::I64:  EmitValI64(v); break;
+        case ValType::V128: EmitValV128(v); break;
+        default:            EmitValI32(v); break;
+        }
+    }
+
+    // One access of a group, with the page that was looked up or with a call
+    void EmitGroupAccess(const MemGroup& group, u32 pos, bool fast) {
+        IRInst& inst = *insts_[pos];
+        const MemAccess access = GetMemAccess(inst);
+        const i64 from_base = SplitAddress(inst.GetArg(1)).second;
+        const u64 offset = static_cast<u64>(from_base - group.begin);
+        if (fast) {
+            fb_.LocalGet(group.host);
+        } else {
+            fb_.LocalGet(kParamCtx);
+            EmitInstValue(group.base);
+            if (from_base != 0) {
+                fb_.I64Const(from_base);
+                fb_.I64Add();
+            }
+        }
+        if (access.is_write) {
+            EmitValOfType(inst.GetArg(2), AccessType(access.size));
+            if (!fast) {
+                fb_.Call(PtWriteHelper(access.size));
+                return;
+            }
+            switch (access.size) {
+            case 1:  fb_.I32Store8(0, offset, kMemRam); break;
+            case 2:  fb_.I32Store16(0, offset, kMemRam); break;
+            case 4:  fb_.I32Store(0, offset, kMemRam); break;
+            case 8:  fb_.I64Store(0, offset, kMemRam); break;
+            default: fb_.SimdMem(SimdOp::V128Store, 0, offset, kMemRam); break;
+            }
+            return;
+        }
+        if (!fast) {
+            fb_.Call(PtReadHelper(access.size));
+        } else {
+            switch (access.size) {
+            case 1:  fb_.I32Load8U(0, offset, kMemRam); break;
+            case 2:  fb_.I32Load16U(0, offset, kMemRam); break;
+            case 4:  fb_.I32Load(0, offset, kMemRam); break;
+            case 8:  fb_.I64Load(0, offset, kMemRam); break;
+            default: fb_.SimdMem(SimdOp::V128Load, 0, offset, kMemRam); break;
+            }
+        }
+        fb_.LocalSet(GetOrAllocLocal(&inst));
+    }
+
+    // Finds the accesses of the group at cur_pos_ that can follow it directly, with everything in between
+    // moved behind them
+    void FindMemRun(std::vector<u32>& run) {
+        run.assign(1, cur_pos_);
+        const u32 group = infos_[cur_pos_].mem_group;
+        RegSet written = 0;
+        const auto is_ready = [&](const IRValue& v) {
+            if (v.IsImmediate()) return true;
+            const u32 pos = v.GetInstRecursive()->GetName();
+            return (pos < cur_pos_ && !infos_[pos].folded) || infos_[pos].emitted;
+        };
+        for (u32 pos = cur_pos_ + 1; pos <= mem_groups_[group].last_pos; ++pos) {
+            IRInst& inst = *insts_[pos];
+            InstInfo& info = infos_[pos];
+            if (info.skipped || info.folded || IsPseudo(inst.GetOpcode())) continue;
+            if (info.mem_group == group) {
+                if (GetMemAccess(inst).is_write && !is_ready(inst.GetArg(2))) return;
+                run.push_back(pos);
+                continue;
+            }
+            const RegAccess access = GetRegAccess(inst);
+            switch (access.kind) {
+            case RegAccess::Kind::Read:
+                // Stores of registers come with their reads, which can as well happen earlier
+                if (written & RegBit(access.reg)) return;
+                EmitRegRead(inst, access.reg);
+                info.emitted = true;
+                break;
+            case RegAccess::Kind::Write:
+                written |= RegBit(access.reg);
+                break;
+            case RegAccess::Kind::Clobber:
+                return;
+            case RegAccess::Kind::None:
+                if (inst.MayHaveSideEffects() || inst.IsMemoryRead()) return;
+                break;
+            }
+        }
+    }
+
+    // Without lookups in place, calls of helpers that access two values save space and time
+    void EmitMemRunCalls(const MemGroup& group, const std::vector<u32>& run) {
+        for (size_t i = 0; i < run.size(); ++i) {
+            IRInst& first = *insts_[run[i]];
+            const MemAccess access = GetMemAccess(first);
+            const i64 offset = SplitAddress(first.GetArg(1)).second;
+            bool is_pair = i + 1 < run.size() && access.size >= 4;
+            if (is_pair) {
+                const IRInst& second = *insts_[run[i + 1]];
+                const MemAccess next = GetMemAccess(second);
+                is_pair = next.size == access.size && next.is_write == access.is_write &&
+                          SplitAddress(second.GetArg(1)).second == offset + access.size;
+            }
+            if (!is_pair) {
+                EmitGroupAccess(group, run[i], false);
+                continue;
+            }
+            IRInst& second = *insts_[run[++i]];
+            const u32 index = static_cast<u32>(std::countr_zero(access.size)) - 2;
+            fb_.LocalGet(kParamCtx);
+            EmitInstValue(group.base);
+            if (offset != 0) {
+                fb_.I64Const(offset);
+                fb_.I64Add();
+            }
+            if (access.is_write) {
+                EmitValOfType(first.GetArg(2), AccessType(access.size));
+                EmitValOfType(second.GetArg(2), AccessType(access.size));
+                fb_.Call(helpers_.fn_pt_st_pair[index]);
+            } else {
+                fb_.Call(helpers_.fn_pt_ld_pair[index]);
+                fb_.LocalSet(GetOrAllocLocal(&second));
+                fb_.LocalSet(GetOrAllocLocal(&first));
+            }
+        }
+    }
+
+    // Emits the access at cur_pos_ and those that can follow it, behind a single branch
+    void EmitMemRun() {
+        MemGroup& group = mem_groups_[infos_[cur_pos_].mem_group];
+        if (!inline_pt_fastpath_) {
+            std::vector<u32> run;
+            FindMemRun(run);
+            EmitMemRunCalls(group, run);
+            for (u32 pos : run) infos_[pos].emitted = true;
+            return;
+        }
+        if (group.host == kNoLocal) EmitMemGroupLookup(group);
+        std::vector<u32> run;
+        FindMemRun(run);
+        // Values computed in place would be computed in both arms
+        if (GetMemAccess(*insts_[cur_pos_]).is_write) {
+            const IRValue data = insts_[cur_pos_]->GetArg(2);
+            if (!data.IsImmediate() && Info(data.GetInstRecursive()).folded) {
+                InstInfo& info = Info(data.GetInstRecursive());
+                info.folded = false;
+                EmitInst(*data.GetInstRecursive());
+            }
+        }
+        fb_.LocalGet(group.host);
+        fb_.I64Eqz();
+        PushIf();
+            for (u32 pos : run) EmitGroupAccess(group, pos, false);
+        PushElse();
+            for (u32 pos : run) EmitGroupAccess(group, pos, true);
+        PopEnd();
+        for (u32 pos : run) infos_[pos].emitted = true;
+    }
+
     // Memory access lowering (Direct & PageTable modes)
     void EmitMemRead(const IRValue& va_val, u32 bytesize, u32 dst_loc, bool ordered = false) {
         if (opts_.memory_mode == abi::MemoryMode::Direct) {
@@ -1938,11 +2350,7 @@ private:
             const BlockType bt = (bytesize == 16) ? BlockType::V128
                                  : (bytesize == 8) ? BlockType::I64
                                                    : BlockType::I32;
-            const u32 helper_fn = (bytesize == 1) ? helpers_.fn_pt_ld8
-                                : (bytesize == 2) ? helpers_.fn_pt_ld16
-                                : (bytesize == 4) ? helpers_.fn_pt_ld32
-                                : (bytesize == 8) ? helpers_.fn_pt_ld64
-                                                  : helpers_.fn_pt_ld128;
+            const u32 helper_fn = PtReadHelper(bytesize);
 
             EmitValI64(va_val);
             fb_.LocalSet(loc_tmp64_a_);
@@ -2036,11 +2444,7 @@ private:
 
         if (inline_pt_fastpath_ && (bytesize == 1 || bytesize == 2 || bytesize == 4 || bytesize == 8 || bytesize == 16)) {
             const u64 align_bounds_mask = (~(abi::kVaSize - 1ULL)) | static_cast<u64>(bytesize - 1u);
-            const u32 helper_fn = (bytesize == 1) ? helpers_.fn_pt_st8
-                                : (bytesize == 2) ? helpers_.fn_pt_st16
-                                : (bytesize == 4) ? helpers_.fn_pt_st32
-                                : (bytesize == 8) ? helpers_.fn_pt_st64
-                                                  : helpers_.fn_pt_st128;
+            const u32 helper_fn = PtWriteHelper(bytesize);
 
             EmitValI64(va_val);
             fb_.LocalSet(loc_tmp64_a_);
@@ -2576,6 +2980,8 @@ private:
         bool needs_check_bit =
             std::holds_alternative<Dynarmic::IR::Term::RecursiveWrapper<Dynarmic::IR::Term::CheckBit>>(terminal);
 
+        FindMemGroups();
+
         RegSet live = flow.live_out | kParamRegs;
         RegSet observed = flow.observed_out;
         bool flags_needed = flow.flags_live_out;
@@ -2667,6 +3073,7 @@ private:
                 }
                 continue;
             }
+            if (info.mem_group != kNoGroup) Use(IRValue{mem_groups_[info.mem_group].base}, pos);
             for (size_t i = 0; i < inst.NumArgs(); ++i) {
                 const IRValue arg = inst.GetArg(i);
                 Use(arg, eval);
@@ -2710,7 +3117,12 @@ private:
         AnalyzeBlock(lb, flow);
         for (cur_pos_ = 1; cur_pos_ < insts_.size(); ++cur_pos_) {
             const InstInfo& info = infos_[cur_pos_];
-            if (!info.skipped && !info.folded) EmitInst(*insts_[cur_pos_]);
+            if (info.skipped || info.folded || info.emitted) continue;
+            if (info.mem_group != kNoGroup) {
+                EmitMemRun();
+            } else {
+                EmitInst(*insts_[cur_pos_]);
+            }
         }
         EmitBlockTerminal(lb);
     }
@@ -6520,6 +6932,13 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     const u32 ty_i64_i64_r64 = mod.AddType({{ValType::I64, ValType::I64}, {ValType::I64}});
     const u32 ty_i64_i64_r32 = mod.AddType({{ValType::I64, ValType::I64}, {ValType::I32}});
     const u32 ty_i64_i64_i64_v = mod.AddType({{ValType::I64, ValType::I64, ValType::I64}, {}});
+    std::array<u32, 3> ty_read_pair{};
+    std::array<u32, 3> ty_write_pair{};
+    for (u32 i = 0; i < 3; ++i) {
+        const ValType t = PairType(4u << i);
+        ty_read_pair[i] = mod.AddType({{ValType::I64, ValType::I64}, {t, t}});
+        ty_write_pair[i] = mod.AddType({{ValType::I64, ValType::I64, t, t}, {}});
+    }
     const u32 ty_mv_r32      = mod.AddType({
         {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64}, {ValType::I32}});
     const u32 ty_i32_r32     = mod.AddType({{ValType::I32}, {ValType::I32}});
@@ -6580,14 +6999,18 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     helpers.fn_pt_st128   = helper_base + 13;
     helpers.fn_landing_pad = helper_base + 14;
     helpers.fn_yield       = helper_base + 15;
+    for (u32 i = 0; i < 3; ++i) {
+        helpers.fn_pt_ld_pair[i] = helper_base + 16 + i;
+        helpers.fn_pt_st_pair[i] = helper_base + 19 + i;
+    }
     helpers.shard_begin   = shard_begin;
     helpers.shard_end     = shard_end;
 
     // 4. Emit every guest multi-value function in [shard_begin, shard_end)
     // Oversized functions (> kSplitBlockThreshold blocks, > kSplitIrThreshold IR insts, or > 4 MiB WASM)
-    // are split into tail-called chunk functions placed immediately after the 16 internal helpers so
+    // are split into tail-called chunk functions placed immediately after the 22 internal helpers so
     // every single WASM function stays well under V8's 7,654,321-byte limit without shifting indices.
-    constexpr u32 kNumInternalHelpers = 16;
+    constexpr u32 kNumInternalHelpers = 22;
     constexpr u32 kSplitBlockThreshold = 1024;
     constexpr u32 kSplitIrThreshold = 12000;
     constexpr size_t kHardMaxWasmFuncBytes = 4u * 1024u * 1024u;
@@ -6654,7 +7077,7 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
         }
     }
 
-    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 15)
+    // 5. Emit internal pure-WASM helper functions (indices helper_base + 0 .. helper_base + 21)
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiU64Helper());
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiS64Helper(helpers.fn_mulhi_u64));
     mod.AddFunction(ty_i32_r32,     BuildF16ToF32Helper());
@@ -6671,6 +7094,10 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16));
     mod.AddFunction(ty_mv_guest, BuildLandingPadHelper(ty_mv_guest));
     mod.AddFunction(ty_mv_r32,   BuildYieldHelper());
+    const std::array<u32, 3> single_reads = {helpers.fn_pt_ld32, helpers.fn_pt_ld64, helpers.fn_pt_ld128};
+    const std::array<u32, 3> single_writes = {helpers.fn_pt_st32, helpers.fn_pt_st64, helpers.fn_pt_st128};
+    for (u32 i = 0; i < 3; ++i) mod.AddFunction(ty_read_pair[i], BuildPtPairHelper(4u << i, false, single_reads[i]));
+    for (u32 i = 0; i < 3; ++i) mod.AddFunction(ty_write_pair[i], BuildPtPairHelper(4u << i, true, single_writes[i]));
 
     // 5b. Emit internal split-chunk and BR-dispatch helper functions at exact pre-assigned indices
     for (auto& ef : extra_funcs) {

@@ -246,7 +246,7 @@ public:
 private:
     // Private PTE flag (bit 4, ignored by WASM64 fast-path which only checks bits 0..3):
     // marks a demand-zero copy-on-write page backed by zero_page_pa_ (read-only in PT until first write).
-    static constexpr u64 kPteDemandZero = 1ULL << 4;
+    static constexpr u64 kPteDemandZero = abi::kPteDemandZero;
 
     static u64 PermToPteBits(MemoryPermission perm);
     static bool IsPageAligned(u64 v) { return (v & abi::kPageMask) == 0; }
