@@ -17,11 +17,11 @@ export const COMPAT_LIST = {
     "010003F003A34000", // Pokemon: Let's Go, Pikachu!
     "0100187003A36000", // Pokemon: Let's Go, Eevee!
     "010042D022AEA000", // Seedsow Lullaby Demo
+    "0100152000022000", // Mario Kart 8 Deluxe
   ],
 
   // Playable with graphical glitches
   glitches: [
-    "0100152000022000", // Mario Kart 8 Deluxe
   ],
 
   // Broken or does not reach gameplay
