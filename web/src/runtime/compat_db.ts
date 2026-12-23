@@ -40,27 +40,40 @@ function normalizeTitleId(titleId: string): string {
   return titleId.trim().replace(/^0x/i, '').toUpperCase();
 }
 
-const WEBGL2_TITLE_IDS = new Set(WEBGL2_COMPAT_LIST.map(normalizeTitleId));
+export interface CompatDb {
+  lookupTitleCompat(titleId: string | null | undefined): CompatEntry | null;
+  isWebgl2Compatible(titleId: string | null | undefined): boolean;
+  lookupCompatBadge(titleId: string | null | undefined): CompatBadge | null;
+}
 
-const COMPAT_BY_TITLE_ID = new Map<string, CompatStatus>();
-for (const status of Object.keys(COMPAT_LIST) as CompatStatus[]) {
-  for (const tid of COMPAT_LIST[status]) {
-    COMPAT_BY_TITLE_ID.set(normalizeTitleId(tid), status);
+export function createCompatDb(
+  list: Readonly<Record<CompatStatus, readonly string[]>>,
+  webgl2List: readonly string[],
+): CompatDb {
+  const webgl2Ids = new Set(webgl2List.map(normalizeTitleId));
+  const statusById = new Map<string, CompatStatus>();
+  for (const status of Object.keys(list) as CompatStatus[]) {
+    for (const tid of list[status]) {
+      statusById.set(normalizeTitleId(tid), status);
+    }
   }
+
+  const lookupTitleCompat: CompatDb['lookupTitleCompat'] = (titleId) => {
+    if (!titleId) return null;
+    const status = statusById.get(normalizeTitleId(titleId));
+    return status ? COMPAT_META[status] : null;
+  };
+  const isWebgl2Compatible: CompatDb['isWebgl2Compatible'] = (titleId) =>
+    Boolean(titleId) && webgl2Ids.has(normalizeTitleId(titleId as string));
+  const lookupCompatBadge: CompatDb['lookupCompatBadge'] = (titleId) => {
+    const status = lookupTitleCompat(titleId)?.status ?? null;
+    if (status === 'glitches' || status === 'broken') return status;
+    return isWebgl2Compatible(titleId) ? 'webgl2' : status;
+  };
+  return { lookupTitleCompat, isWebgl2Compatible, lookupCompatBadge };
 }
 
-export function lookupTitleCompat(titleId: string | null | undefined): CompatEntry | null {
-  if (!titleId) return null;
-  const status = COMPAT_BY_TITLE_ID.get(normalizeTitleId(titleId));
-  return status ? COMPAT_META[status] : null;
-}
-
-export function isWebgl2Compatible(titleId: string | null | undefined): boolean {
-  return Boolean(titleId) && WEBGL2_TITLE_IDS.has(normalizeTitleId(titleId as string));
-}
-
-export function lookupCompatBadge(titleId: string | null | undefined): CompatBadge | null {
-  const status = lookupTitleCompat(titleId)?.status ?? null;
-  if (status === 'glitches' || status === 'broken') return status;
-  return isWebgl2Compatible(titleId) ? 'webgl2' : status;
-}
+export const { lookupTitleCompat, isWebgl2Compatible, lookupCompatBadge } = createCompatDb(
+  COMPAT_LIST,
+  WEBGL2_COMPAT_LIST,
+);

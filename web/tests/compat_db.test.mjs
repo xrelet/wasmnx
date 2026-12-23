@@ -1,51 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { isWebgl2Compatible, lookupCompatBadge, lookupTitleCompat } from '../src/runtime/compat_db.ts';
+import { createCompatDb } from '../src/runtime/compat_db.ts';
 
-test('lookupTitleCompat classifies playable, glitches, broken, and untested title IDs', () => {
-  for (const tid of [
-    '01009AA000FAA000',
-    '0100554023408000',
-    '0100A55003B5C000',
-    '0100E3C016D4E000',
-    '01002b30028f6000',
-    '010003F003A34000',
-    '0100187003A36000',
-    '010042D022AEA000',
-  ]) {
-    const entry = lookupTitleCompat(tid);
-    assert.ok(entry, `expected playable entry for ${tid}`);
-    assert.equal(entry.status, 'playable');
+// Made-up entries, so that editing compat_list.js never needs a change here.
+const PLAYABLE = '0100AAAAAAAA0000';
+const PLAYABLE_WEBGL2 = '0100BBBBBBBB0000';
+const GLITCHES = '0100CCCCCCCC0000';
+const BROKEN = '0100DDDDDDDD0000';
+const UNLISTED = '0100EEEEEEEE0000';
+
+const db = createCompatDb(
+  { playable: [PLAYABLE, PLAYABLE_WEBGL2], glitches: [GLITCHES], broken: [BROKEN] },
+  [PLAYABLE_WEBGL2, GLITCHES],
+);
+
+test('lookupTitleCompat finds listed titles in any notation', () => {
+  assert.equal(db.lookupTitleCompat(PLAYABLE)?.status, 'playable');
+  assert.equal(db.lookupTitleCompat(GLITCHES.toLowerCase())?.status, 'glitches');
+  assert.equal(db.lookupTitleCompat(` 0x${BROKEN.toLowerCase()} `)?.status, 'broken');
+  for (const missing of [UNLISTED, '', null, undefined]) {
+    assert.equal(db.lookupTitleCompat(missing), null);
   }
-
-  for (const tid of [
-    '0100C2500FC20000',
-    '0100F43008C44000',
-  ]) {
-    const entry = lookupTitleCompat(`0x${tid.toLowerCase()}`);
-    assert.ok(entry, `expected broken entry for ${tid}`);
-    assert.equal(entry.status, 'broken');
-  }
-
-  assert.equal(lookupTitleCompat('0100000000001000'), null);
-  assert.equal(lookupTitleCompat('0100DEADBEEF0000'), null);
-  assert.equal(lookupTitleCompat(''), null);
-  assert.equal(lookupTitleCompat(null), null);
 });
 
-test('isWebgl2Compatible matches listed title IDs in any notation', () => {
-  assert.equal(isWebgl2Compatible('01009AA000FAA000'), true);
-  assert.equal(isWebgl2Compatible('0x01002b30028f6000'), true);
-  assert.equal(isWebgl2Compatible('0100152000022000'), false);
-  assert.equal(isWebgl2Compatible(''), false);
-  assert.equal(isWebgl2Compatible(null), false);
+test('isWebgl2Compatible matches listed titles in any notation', () => {
+  assert.equal(db.isWebgl2Compatible(`0x${PLAYABLE_WEBGL2.toLowerCase()}`), true);
+  for (const missing of [PLAYABLE, '', null]) {
+    assert.equal(db.isWebgl2Compatible(missing), false);
+  }
 });
 
 test('lookupCompatBadge gives each title a single badge', () => {
-  assert.equal(lookupCompatBadge('01002B30028F6000'), 'webgl2');
-  assert.equal(lookupCompatBadge('0100A55003B5C000'), 'playable');
-  assert.equal(lookupCompatBadge('0100152000022000'), 'playable');
-  assert.equal(lookupCompatBadge('0100C2500FC20000'), 'broken');
-  assert.equal(lookupCompatBadge('0100DEADBEEF0000'), null);
+  assert.equal(db.lookupCompatBadge(PLAYABLE), 'playable');
+  assert.equal(db.lookupCompatBadge(PLAYABLE_WEBGL2), 'webgl2');
+  assert.equal(db.lookupCompatBadge(GLITCHES), 'glitches');
+  assert.equal(db.lookupCompatBadge(BROKEN), 'broken');
+  assert.equal(db.lookupCompatBadge(UNLISTED), null);
 });
