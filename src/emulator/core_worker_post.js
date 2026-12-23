@@ -552,6 +552,32 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       armWakeWatcher();
     };
 
+    const maybePark = (ctxBig) => {
+      if (isStopped()) {
+        writeHaltReason(ctxBig, 1);
+        return undefined;
+      }
+      if (readHaltReason(ctxBig) === 3) {
+        const tIdx = findThreadIdx(ctxBig);
+        return suspendWithPromise(
+          () =>
+            new Promise((resolve) => {
+              if (tIdx < 0) {
+                resolve();
+                return;
+              }
+              parkedResolvers.set(tIdx, resolve);
+              schedulePump();
+            }),
+          ctxBig,
+        );
+      }
+      if (shouldYieldSlice() || shouldPreempt(ctxBig)) {
+        return yieldLocal(ctxBig);
+      }
+      return undefined;
+    };
+
     // Waits for a present or readback after a hook, or lets another thread run when it is time.
     const afterHook = (ctxBig, hookId) => {
       if (isStopped()) {
@@ -619,34 +645,6 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           return undefined;
         }
 
-        const maybePark = () => {
-          if (isStopped()) {
-            writeHaltReason(ctxBig, 1);
-            return undefined;
-          }
-          const hr = readHaltReason(ctxBig);
-          if (hr === 3) {
-            const tIdx = findThreadIdx(ctxBig);
-            return suspendWithPromise(
-              () =>
-                new Promise((resolve) => {
-                  if (tIdx >= 0) {
-                    parkedResolvers.set(tIdx, resolve);
-                  } else {
-                    resolve();
-                    return;
-                  }
-                  schedulePump();
-                }),
-              ctxBig,
-            );
-          }
-          if (shouldYieldSlice() || shouldPreempt(ctxBig)) {
-            return yieldLocal(ctxBig);
-          }
-          return undefined;
-        };
-
         if (imm === 0x21 || imm === 0x22) {
           const hasDynUnload =
             typeof mod._wasmnx_emu_pending_unloaded_module_count === 'function' &&
@@ -676,11 +674,11 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
                   checkUnload: hasDynUnload,
                 }, ctxBig),
               ctxBig,
-            ).then(() => maybePark());
+            ).then(() => maybePark(ctxBig));
           }
         }
 
-        return maybePark();
+        return maybePark(ctxBig);
       }),
       resolve_pc: mod._wasmnx_host_resolve_pc,
       interpose: new Suspending((ctxBig, hookId) => {

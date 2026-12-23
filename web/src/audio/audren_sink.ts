@@ -427,17 +427,18 @@ export class AudrenSink {
     this.#ctrl[1] = 0;
   }
 
-  getStats(): AudrenStats {
+  get bufferedFrames(): number {
     const readIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 0) : this.#ctrl[0]!;
     const writeIdx = this.#sharedRingActive ? Atomics.load(this.#ctrl, 1) : this.#ctrl[1]!;
-    let bufferedFrames = writeIdx - readIdx;
-    if (bufferedFrames < 0) {
-      bufferedFrames += this.#capacityFrames;
-    }
+    const frames = writeIdx - readIdx;
+    return frames < 0 ? frames + this.#capacityFrames : frames;
+  }
+
+  getStats(): AudrenStats {
     return {
       running: this.#context?.state === 'running',
       sampleRate: this.#context?.sampleRate ?? DEFAULT_SAMPLE_RATE,
-      bufferedFrames,
+      bufferedFrames: this.bufferedFrames,
       capacityFrames: this.#capacityFrames,
       underruns: this.#sharedRingActive ? Atomics.load(this.#ctrl, 3) : this.#ctrl[3]!,
       sharedRingActive: this.#sharedRingActive,

@@ -8576,7 +8576,7 @@ export class EmulatorHost {
     }
 
     if (slot.id === this.#foregroundSlotId || slot.isOverlay) {
-      emu._wasmnx_emu_set_audio_buffered?.(this.#audio.getStats().bufferedFrames);
+      emu._wasmnx_emu_set_audio_buffered?.(this.#audio.bufferedFrames);
     }
     emu._wasmnx_emu_signal_vsync();
     emu._wasmnx_emu_poll_scheduler(1);
