@@ -19,6 +19,7 @@
 #include "gpu/nvn/gpu_cmd_writer.hpp"
 #include "gpu/nvn/nvn_mem.hpp"
 #include "gpu/nvn/nvn_types.hpp"
+#include "gpu/nvn/slice_cache.hpp"
 #include "gpu/shader/translation_cache.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
 #include "gpu/texture/block_linear.hpp"
@@ -109,20 +110,6 @@ struct NvnCommandList {
     bool has_ctrl_idx = false;
 };
 
-struct NvnSliceKey {
-    u64 offset = 0;
-    u64 size = 0;
-    bool operator==(const NvnSliceKey& o) const { return offset == o.offset && size == o.size; }
-};
-
-struct NvnSliceKeyHash {
-    std::size_t operator()(const NvnSliceKey& k) const noexcept {
-        std::size_t h = std::hash<u64>{}(k.offset);
-        h ^= std::hash<u64>{}(k.size) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        return h;
-    }
-};
-
 struct NvnPoolInfo {
     u32 pool_id = 0;
     VAddr guest_pool_obj = 0;
@@ -138,29 +125,10 @@ struct NvnPoolInfo {
     bool in_dirty_list = false;
     u64 cpu_flush_epoch = 0;
     struct DirtyRange { u64 offset; u64 size; };
-    struct UploadedSliceState {
-        u64 submit_seq = 0;
-        u64 content_hash = 0;
-        u64 flush_epoch = 0;
-    };
     std::vector<DirtyRange> dirty_ranges;
     std::vector<DirtyRange> gpu_written_ranges;
     std::unordered_set<u64> uploaded_initial_slices;
-    std::unordered_map<NvnSliceKey, UploadedSliceState, NvnSliceKeyHash> uploaded_cpu_slices;
-
-    void InvalidateCpuSlices(u64 offset, u64 len) {
-        if (uploaded_cpu_slices.empty() || len == 0) return;
-        const u64 end = offset + len;
-        for (auto it = uploaded_cpu_slices.begin(); it != uploaded_cpu_slices.end();) {
-            const u64 s_start = it->first.offset;
-            const u64 s_end = s_start + it->first.size;
-            if (s_start < end && offset < s_end) {
-                it = uploaded_cpu_slices.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    SliceCache uploaded_cpu_slices;
 
     bool OverlapsGpuWritten(u64 offset, u64 len) const {
         const u64 end = offset + len;

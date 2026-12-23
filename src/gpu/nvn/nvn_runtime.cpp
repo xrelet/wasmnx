@@ -132,7 +132,7 @@ void NvnRuntime::MarkRangeDirtyFromHost(VAddr guest_va, u64 size) {
             if (hi > lo) {
                 pool.dirty_ranges.push_back({lo - pool.cpu_va, hi - lo});
                 pool.uploaded_initial_slices.clear();
-                pool.InvalidateCpuSlices(lo - pool.cpu_va, hi - lo);
+                pool.uploaded_cpu_slices.Invalidate(lo - pool.cpu_va, hi - lo);
                 pool.cpu_flush_epoch += 1;
                 MarkPoolDirty(pool);
             }
@@ -743,7 +743,7 @@ void NvnRuntime::MemoryPoolFlushMappedRange(const GuestMemCallbacks& mem, VAddr 
         const u64 clamped = std::min(size, it->second.size - offset);
         it->second.dirty_ranges.push_back({offset, clamped});
         it->second.cpu_flush_epoch += 1;
-        it->second.InvalidateCpuSlices(offset, clamped);
+        it->second.uploaded_cpu_slices.Invalidate(offset, clamped);
         MarkPoolDirty(it->second);
         const u64 flush_end = offset + clamped;
         if (auto tpit = textures_by_pool_.find(pool_id); tpit != textures_by_pool_.end()) {
@@ -3657,18 +3657,17 @@ void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const R
         auto pit = pools_.find(res.pool_id);
         if (pit != pools_.end() && res.cpu_va != 0) {
             auto& pool = pit->second;
-            const NvnSliceKey skey{res.offset, upload_sz};
-            auto sit = pool.uploaded_cpu_slices.find(skey);
+            SliceCache::Entry* known = pool.uploaded_cpu_slices.Find(res.offset, upload_sz);
             // Fast path 1: already verified/uploaded during this QueueSubmitCommands.
-            if (sit != pool.uploaded_cpu_slices.end() && sit->second.submit_seq == submit_seq_) {
+            if (known && known->submit_seq == submit_seq_) {
                 return;
             }
             // Fast path 2: large static CPU_CACHED slice with no FlushMappedRange since last upload.
-            if (sit != pool.uploaded_cpu_slices.end() &&
+            if (known &&
                 (pool.flags & kNvnPoolCpuCached) != 0 &&
                 upload_sz > 65536ULL &&
-                sit->second.flush_epoch == pool.cpu_flush_epoch) {
-                sit->second.submit_seq = submit_seq_;
+                known->flush_epoch == pool.cpu_flush_epoch) {
+                known->submit_seq = submit_seq_;
                 return;
             }
             // Content-hash dedup (reads guest RAM once; skips upload & copies straight to staging on miss).
@@ -3679,9 +3678,9 @@ void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const R
                 }
                 if (mem.ReadBytes(res.cpu_va, slice_scratch_.data(), static_cast<size_t>(upload_sz))) {
                     const u64 h = HashBytesFast64(slice_scratch_.data(), static_cast<size_t>(upload_sz));
-                    if (sit != pool.uploaded_cpu_slices.end() && sit->second.content_hash == h) {
-                        sit->second.submit_seq = submit_seq_;
-                        sit->second.flush_epoch = pool.cpu_flush_epoch;
+                    if (known && known->content_hash == h) {
+                        known->submit_seq = submit_seq_;
+                        known->flush_epoch = pool.cpu_flush_epoch;
                         return;
                     }
                     PAddr ram_off = 0;
@@ -3696,15 +3695,12 @@ void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const R
                             mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
                     }
                     cmd_writer_.EmitUploadBufferData(res.pool_id, res.offset, upload_sz, ram_off);
-                    pool.InvalidateCpuSlices(res.offset, upload_sz);
-                    if (pool.uploaded_cpu_slices.size() >= 4096) {
-                        pool.uploaded_cpu_slices.clear();
-                    }
-                    pool.uploaded_cpu_slices[skey] = {submit_seq_, h, pool.cpu_flush_epoch};
+                    pool.uploaded_cpu_slices.Store(res.offset, upload_sz,
+                                                   {submit_seq_, h, pool.cpu_flush_epoch});
                     return;
                 }
             }
-            pool.InvalidateCpuSlices(res.offset, upload_sz);
+            pool.uploaded_cpu_slices.Invalidate(res.offset, upload_sz);
         }
         const PAddr ram_off = StageOrResolveGuestRange(
             mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
@@ -3741,7 +3737,7 @@ void NvnRuntime::FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem) {
                     mem, pool.cpu_va != 0 ? pool.cpu_va + dr.offset : 0, dr.size,
                     pool.guest_ram_offset + dr.offset, /*force_snapshot*/ dr.size <= (1ULL << 20));
                 cmd_writer_.EmitUploadBufferData(pid, dr.offset, dr.size, ram_off);
-                pool.InvalidateCpuSlices(dr.offset, dr.size);
+                pool.uploaded_cpu_slices.Invalidate(dr.offset, dr.size);
             }
             pool.dirty_ranges.clear();
         }
@@ -4120,7 +4116,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         EnsureBufferSliceUploaded(mem, *res, upload_sz);
                         if (auto pit = pools_.find(res->pool_id); pit != pools_.end()) {
                             pit->second.MarkGpuWritten(res->offset, upload_sz);
-                            pit->second.InvalidateCpuSlices(res->offset, upload_sz);
+                            pit->second.uploaded_cpu_slices.Invalidate(res->offset, upload_sz);
                         }
                     }
                     cmd_writer_.EmitBindBuffer(GpuCmdOp::BindStorageBuffer, cmd.u0, cmd.u1, res->pool_id, res->offset, sz);
@@ -4139,7 +4135,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                             EnsureBufferSliceUploaded(mem, *res, upload_sz);
                             if (auto pit = pools_.find(res->pool_id); pit != pools_.end()) {
                                 pit->second.MarkGpuWritten(res->offset, upload_sz);
-                                pit->second.InvalidateCpuSlices(res->offset, upload_sz);
+                                pit->second.uploaded_cpu_slices.Invalidate(res->offset, upload_sz);
                             }
                         }
                         cmd_writer_.EmitBindBuffer(GpuCmdOp::BindStorageBuffer, cmd.u0, cmd.u1 + i, res->pool_id, res->offset, sz);
@@ -4442,7 +4438,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     cmd_writer_.EmitCopyBufferToBuffer(src->pool_id, src->offset, dst->pool_id, dst->offset, cmd.a2);
                     if (auto dpit = pools_.find(dst->pool_id); dpit != pools_.end()) {
                         dpit->second.MarkGpuWritten(dst->offset, sz);
-                        dpit->second.InvalidateCpuSlices(dst->offset, sz);
+                        dpit->second.uploaded_cpu_slices.Invalidate(dst->offset, sz);
                     }
                     if (src->cpu_va != 0 && dst->cpu_va != 0 && sz > 0 && sz <= (16ULL << 20)) {
                         const auto spit = pools_.find(src->pool_id);
@@ -4625,7 +4621,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                         const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, cmd.bytes.size(), res->ram_offset, /*force_snapshot*/ true);
                         cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, cmd.bytes.size(), ram_off);
                         if (auto pit = pools_.find(res->pool_id); pit != pools_.end()) {
-                            pit->second.InvalidateCpuSlices(res->offset, cmd.bytes.size());
+                            pit->second.uploaded_cpu_slices.Invalidate(res->offset, cmd.bytes.size());
                         }
                     }
                 }

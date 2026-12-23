@@ -14,6 +14,7 @@
 #include "gpu/nvn/nvn_dispatcher.hpp"
 #include "gpu/nvn/nvn_mem.hpp"
 #include "gpu/nvn/nvn_types.hpp"
+#include "gpu/nvn/slice_cache.hpp"
 #include "gpu/shader/maxwell_decoder.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
 #include "gpu/texture/bcn_encoder.hpp"
@@ -2980,11 +2981,52 @@ void TestShaderTranslationCache() {
     EXPECT_TRUE(next.Find(key_of({1}), GpuShaderStage::Fragment) && !next.Find(key_of({2}), GpuShaderStage::Fragment));
 }
 
+void TestSliceCache() {
+    SliceCache cache;
+    // Compare with a plain list while slices of all sizes come, go and overlap
+    struct Slice { u64 offset, size, hash; };
+    std::vector<Slice> expected;
+    auto drop_overlaps = [&](u64 offset, u64 size) {
+        std::erase_if(expected, [&](const Slice& s) { return s.offset < offset + size && offset < s.offset + s.size; });
+    };
+    u64 seed = 1;
+    auto next = [&](u64 bound) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (seed >> 33) % bound;
+    };
+    for (u64 step = 0; step < 20000; ++step) {
+        const u64 size = 1 + next(1ULL << (1 + next(12)));
+        const u64 offset = next(1 << 16);
+        drop_overlaps(offset, size);
+        if (next(4) == 0) {
+            cache.Invalidate(offset, size);
+        } else {
+            cache.Store(offset, size, {0, step, 0});
+            expected.push_back({offset, size, step});
+        }
+        if (step % 64 != 0) continue;
+        bool same = cache.Size() == expected.size();
+        for (const Slice& s : expected) {
+            const auto* known = cache.Find(s.offset, s.size);
+            same = same && known && known->content_hash == s.hash;
+        }
+        EXPECT_TRUE(same);
+    }
+
+    // A full cache drops what has not been used lately and keeps the rest
+    SliceCache full;
+    for (u64 i = 0; i < SliceCache::kMaxEntries; ++i) full.Store(i * 16, 16, {i % 2 == 0 ? 1000ULL : 1ULL, 0, 0});
+    full.Store(1ULL << 30, 16, {1000, 0, 0});
+    EXPECT_TRUE(full.Size() == SliceCache::kMaxEntries / 2 + 1);
+    EXPECT_TRUE(full.Find(0, 16) && !full.Find(16, 16) && full.Find(1ULL << 30, 16));
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-wgsl") == 0) g_dump_wgsl = true;
     }
     TestShaderTranslationCache();
+    TestSliceCache();
     TestBlockLinear();
     TestMaxwellToWgsl();
     TestNvnFullLifecycle();
