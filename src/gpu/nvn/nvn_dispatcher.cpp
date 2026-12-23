@@ -481,6 +481,8 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferCopyBufferToBuffer", CommandBufferCopyBufferToBuffer);
     NVN_FN("nvnCommandBufferCopyBufferToTexture", CommandBufferCopyBufferToTexture);
     NVN_FN("nvnCommandBufferCopyTextureToTexture", CommandBufferCopyTextureToTexture);
+    NVN_FN("nvnCommandBufferDownsample", CommandBufferDownsample);
+    NVN_FN("nvnCommandBufferDownsampleTextureView", CommandBufferDownsampleTextureView);
     NVN_FN("nvnCommandBufferCopyTextureToBuffer", CommandBufferCopyTextureToBuffer);
     NVN_FN("nvnCommandBufferClearBuffer", CommandBufferClearBuffer);
     NVN_FN("nvnCommandBufferUpdateUniformBuffer", CommandBufferUpdateUniformBuffer);
@@ -511,6 +513,7 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnCommandBufferSetRenderEnableConditional", CommandBufferSetRenderEnableConditional);
     NVN_FN("nvnCommandBufferReportValue", CommandBufferReportValue);
     NVN_FN("nvnCommandBufferReportCounter", CommandBufferReportCounter);
+    NVN_FN("nvnCommandBufferResetCounter", CommandBufferResetCounter);
     NVN_FN("nvnCommandBufferSetCopyRowStride", CommandBufferSetCopyRowStride);
     NVN_FN("nvnCommandBufferSetCopyImageStride", CommandBufferSetCopyImageStride);
     NVN_FN("nvnCommandBufferGetCopyRowStride", CommandBufferGetCopyRowStride);

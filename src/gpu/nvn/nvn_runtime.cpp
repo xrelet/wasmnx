@@ -280,13 +280,30 @@ u32 NvnRuntime::ResolveBoundTextureId(u32 tex_id) {
         }
     }
     SyncTextureAliases(tex_id);
+    SyncSampleAliases(tex_id);
     return tex_id;
+}
+
+static bool SharesSampleMemory(const NvnTextureInfo& a, const NvnTextureInfo& b) {
+    const auto is_flat = [](const NvnTextureInfo& t) {
+        return (t.nvn_target == kNvnTarget2D || t.nvn_target == kNvnTarget2DMultisample) && t.base_tex_id == 0 &&
+               t.levels == 1 && !t.is_pitch;
+    };
+    if (!is_flat(a) || !is_flat(b) || a.pool_offset != b.pool_offset || a.nvn_format != b.nvn_format ||
+        GetNvnFormatInfo(a.nvn_format).IsDepthStencil()) {
+        return false;
+    }
+    u32 ax = 1, ay = 1, bx = 1, by = 1;
+    GetSampleGrid(a.samples, ax, ay);
+    GetSampleGrid(b.samples, bx, by);
+    return (ax != bx || ay != by) && a.width * ax == b.width * bx && a.height * ay == b.height * by;
 }
 
 void NvnRuntime::RefreshAliasPeers(u32 tex_id, NvnTextureInfo& t) {
     if (t.alias_scan_gen == texture_set_gen_) return;
     t.alias_scan_gen = texture_set_gen_;
     t.alias_peers.clear();
+    t.sample_peers.clear();
     if (t.base_tex_id != 0 || t.pool_id == 0) return;
     auto pit = textures_by_pool_.find(t.pool_id);
     if (pit == textures_by_pool_.end()) return;
@@ -299,6 +316,8 @@ void NvnRuntime::RefreshAliasPeers(u32 tex_id, NvnTextureInfo& t) {
             p.height == t.height && p.depth == t.depth && p.levels == t.levels && p.layers == t.layers &&
             p.nvn_format == t.nvn_format && p.nvn_target == t.nvn_target && p.is_pitch == t.is_pitch) {
             t.alias_peers.push_back(pid);
+        } else if (SharesSampleMemory(p, t)) {
+            t.sample_peers.push_back(pid);
         }
     }
 }
@@ -360,6 +379,38 @@ void NvnRuntime::SyncTextureAliases(u32 tex_id) {
         }
     }
     t.alias_synced_seq = canon.last_render_seq;
+}
+
+void NvnRuntime::SyncSampleAliases(u32 tex_id) {
+    auto it = textures_.find(tex_id);
+    if (it == textures_.end()) return;
+    NvnTextureInfo& t = it->second;
+    RefreshAliasPeers(tex_id, t);
+    NvnTextureInfo* newest = nullptr;
+    u64 newest_seq = std::max(t.last_render_seq, t.sample_synced_seq);
+    for (const u32 pid : t.sample_peers) {
+        auto pt = textures_.find(pid);
+        if (pt == textures_.end() || !pt->second.gpu_rendered || pt->second.last_render_seq <= newest_seq) continue;
+        newest = &pt->second;
+        newest_seq = pt->second.last_render_seq;
+    }
+    if (newest == nullptr) return;
+    // Host targets keep one sample per pixel, so the picture is scaled to the size of the other view.
+    EnsureHostTextureCreated(*newest);
+    EnsureHostTextureCreated(t);
+    t.dirty_upload = false;
+    t.initial_pool_upload = false;
+    t.gpu_rendered = true;
+    t.sample_synced_seq = newest_seq;
+    GpuCmdCopyTextureToTexture cpy{};
+    cpy.src_tex = newest->tex_id;
+    cpy.dst_tex = tex_id;
+    cpy.width = newest->width;
+    cpy.height = newest->height;
+    cpy.depth = 1;
+    cpy.dst_width = static_cast<u16>(t.width);
+    cpy.dst_height = static_cast<u16>(t.height);
+    cmd_writer_.EmitCopyTextureToTexture(cpy, kGpuCopyFlagLinearFilter);
 }
 
 void NvnRuntime::RegisterTextureInPoolIndex(u32 pool_id, u32 tex_id) {
@@ -1178,6 +1229,7 @@ i32 NvnRuntime::TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, V
     info.guest_ram_offset = ram_off;
     info.storage_size = storage_size;
     info.width = uw;
+    info.samples = samples;
     info.height = uh;
     info.depth = ud;
     info.levels = ulevels;
@@ -1356,6 +1408,7 @@ u32 NvnRuntime::EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture) 
     const i32 target = mem.Read<i32>(texture + nvn_off::kTexTarget);
     const i32 d = mem.Read<i32>(texture + nvn_off::kTexDepth);
     const i32 levels = mem.Read<i32>(texture + nvn_off::kTexLevels);
+    const i32 samples = mem.Read<i32>(texture + nvn_off::kTexSamples);
     const i32 stride = mem.Read<i32>(texture + nvn_off::kTexStride);
     const u32 gob_y = mem.Read<u8>(texture + nvn_off::kTexGobY);
     const u32 gob_z = mem.Read<u8>(texture + nvn_off::kTexGobZ);
@@ -1396,6 +1449,7 @@ u32 NvnRuntime::EnsureTextureAlive(const GuestMemCallbacks& mem, VAddr texture) 
     info.guest_ram_offset = ram_off;
     info.storage_size = storage_size;
     info.width = uw;
+    info.samples = samples;
     info.height = uh;
     info.depth = ud;
     info.levels = ulevels;
@@ -3116,6 +3170,15 @@ void NvnRuntime::CommandBufferReportCounter(const GuestMemCallbacks& mem, VAddr 
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::CommandBufferResetCounter(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 counter) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::ResetCounter;
+    c.u0 = static_cast<u32>(counter);
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferSetRenderEnable(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording) return;
@@ -3342,6 +3405,38 @@ void NvnRuntime::CommandBufferCopyTextureToTexture(
         static_cast<u32>(mem.Read<i32>(dst_region + 12)),
         static_cast<u32>(mem.Read<i32>(dst_region + 16)),
         static_cast<u32>(flags),
+    };
+    cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferDownsample(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr dst_tex) {
+    CommandBufferDownsampleTextureView(mem, cmd_buf, src_tex, 0, dst_tex, 0);
+}
+
+void NvnRuntime::CommandBufferDownsampleTextureView(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex,
+                                                    VAddr src_view, VAddr dst_tex, VAddr dst_view) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording || src_tex == 0 || dst_tex == 0) return;
+    const auto view_mip = [&](VAddr view) {
+        return view != 0 ? static_cast<u32>((mem.Read<u64>(view) >> 32) & 0xFFu) : 0u;
+    };
+    const auto view_layer = [&](VAddr view) {
+        return view != 0 ? static_cast<u32>(mem.Read<u64>(view) & 0xFFFFu) : 0u;
+    };
+    const auto extent = [&](VAddr tex, u64 field, u32 mip) {
+        return std::max(1u, static_cast<u32>(mem.Read<i32>(tex + field)) >> std::min(mip, 15u));
+    };
+    const u32 src_mip = view_mip(src_view), dst_mip = view_mip(dst_view);
+    RecordedCommand c{};
+    c.op = RecordedOp::CopyTextureToTexture;
+    c.u0 = EnsureTextureAlive(mem, src_tex);
+    c.u1 = EnsureTextureAlive(mem, dst_tex);
+    c.words = {
+        0, 0, 0, 0, 0, 0,
+        extent(src_tex, nvn_off::kTexWidth, src_mip), extent(src_tex, nvn_off::kTexHeight, src_mip), 1,
+        src_mip, view_layer(src_view), dst_mip, view_layer(dst_view),
+        extent(dst_tex, nvn_off::kTexWidth, dst_mip), extent(dst_tex, nvn_off::kTexHeight, dst_mip),
+        static_cast<u32>(kNvnCopyFlagLinearFilter),
     };
     cb->active_list->commands.push_back(std::move(c));
 }
@@ -4041,6 +4136,11 @@ bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode,
     }
 }
 
+// The host can't tell how much of a draw was visible, so all of it counts as visible.
+static void CountSamplesPassed(NvnQueueState& st) {
+    st.samples_passed += static_cast<u64>(std::max(1.0f, std::abs(st.vp_w * st.vp_h)));
+}
+
 void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth) {
     if (depth > 16) return;
     NvnQueueState& st = queue.state;
@@ -4370,6 +4470,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             }
             case RecordedOp::SetRenderTargets: {
+                // The previous targets may have been drawn to after another view of their memory was updated
+                for (const u32 old_id : st.last_rt.color_tex_ids) {
+                    if (auto oit = textures_.find(old_id); oit != textures_.end() && !oit->second.sample_peers.empty()) {
+                        oit->second.last_render_seq = ++render_seq_;
+                    }
+                }
                 GpuCmdSetRenderTargets pkt{};
                 pkt.color_count = cmd.u0;
                 pkt.depth_tex_id = cmd.u1;
@@ -4386,7 +4492,10 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     if (24 + i < cmd.words.size()) {
                         pkt.color_view_layers[i] = static_cast<u16>(cmd.words[24 + i] & 0xFFFFu);
                     }
-                    if (pkt.color_tex_ids[i] != 0) pkt.color_tex_ids[i] = CanonicalAliasId(pkt.color_tex_ids[i]);
+                    if (pkt.color_tex_ids[i] != 0) {
+                        pkt.color_tex_ids[i] = CanonicalAliasId(pkt.color_tex_ids[i]);
+                        SyncSampleAliases(pkt.color_tex_ids[i]);
+                    }
                     if (auto tit = textures_.find(pkt.color_tex_ids[i]); tit != textures_.end()) {
                         MarkTextureGpuRendered(tit->second);
                     }
@@ -4444,8 +4553,13 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (cmd.u0 == kNvnCounterTimestamp || cmd.u0 == kNvnCounterTimestampTop) {
                     WriteReport(mem, cmd.a0, 0);
                 } else {
+                    // Games also read this count themselves, and take zero for an object that is hidden
+                    if (cmd.u0 == kNvnCounterSamplesPassed) WriteReport(mem, cmd.a0, st.samples_passed);
                     unmeasured_reports_.insert(cmd.a0);
                 }
+                break;
+            case RecordedOp::ResetCounter:
+                if (cmd.u0 == kNvnCounterSamplesPassed) st.samples_passed = 0;
                 break;
             case RecordedOp::ClearColor:
                 if (!st.render_enable) break;
@@ -4506,6 +4620,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             case RecordedOp::DrawArrays: {
                 if (st.rasterizer_discard || !st.render_enable || st.cull_mode == 3u) break;
+                CountSamplesPassed(st);
                 FlushDirtyPoolsAndTextures(mem);
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
                 if (NeedsExpandedIndices(topo)) {
@@ -4521,6 +4636,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
             }
             case RecordedOp::DrawElements: {
                 if (st.rasterizer_discard || !st.render_enable || st.cull_mode == 3u) break;
+                CountSamplesPassed(st);
                 FlushDirtyPoolsAndTextures(mem);
                 const GpuTopology topo = NvnPrimitiveToGpuTopology(static_cast<i32>(cmd.u0));
                 if (auto res = ResolveGpuAddress(cmd.a0)) {

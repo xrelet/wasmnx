@@ -60,6 +60,7 @@ enum class RecordedOp : u16 {
     SetRenderEnableConditional,
     ReportValue,
     ReportCounter,
+    ResetCounter,
     ClearColor,
     ClearDepthStencil,
     DrawArrays,
@@ -205,6 +206,10 @@ struct NvnTextureInfo {
     u64 alias_synced_seq = 0;
     u64 alias_scan_gen = ~0ULL;
     std::vector<u32> alias_peers;
+    // The same memory seen with another sample count: a 4 sample target is also a texture of twice the size.
+    std::vector<u32> sample_peers;
+    u64 sample_synced_seq = 0;
+    i32 samples = 0;
     u32 base_tex_id = 0;
     u32 view_min_layer = 0;
     u32 registered_count = 0;
@@ -319,6 +324,7 @@ struct NvnQueueState {
     bool scissor_dirty = true;
     bool rasterizer_discard = false;
     bool render_enable = true;
+    u64 samples_passed = 0;
     GpuCmdSetRenderTargets last_rt{};
     bool has_last_rt = false;
     u32 last_topology = static_cast<u32>(GpuTopology::TriangleList);
@@ -665,6 +671,9 @@ public:
     void CommandBufferSetRenderEnableConditional(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, u64 addr);
     void CommandBufferReportValue(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 value, u64 addr);
     void CommandBufferReportCounter(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 counter, u64 addr);
+    void CommandBufferResetCounter(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 counter);
+    void CommandBufferDownsample(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr dst_tex);
+    void CommandBufferDownsampleTextureView(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr src_view, VAddr dst_tex, VAddr dst_view);
     void CommandBufferClearColor(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 index, VAddr color, i32 mask);
     void CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask);
     void CommandBufferClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
@@ -800,6 +809,7 @@ private:
     void RefreshAliasPeers(u32 tex_id, NvnTextureInfo& t);
     u32 CanonicalAliasId(u32 tex_id);
     void SyncTextureAliases(u32 tex_id);
+    void SyncSampleAliases(u32 tex_id);
     void RecordClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region,
                             const std::array<f32, 4>& color, i32 mask);
     void FlushDirtyPoolsAndTextures(const GuestMemCallbacks& mem);

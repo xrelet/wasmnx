@@ -2952,6 +2952,136 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     }
 }
 
+// A 4 sample target and an ordinary texture of twice the size can be two views of the same memory.
+void TestNvnSampleAliasesAndCounters() {
+    std::cout << "[TEST] NVN multisample aliases, downsample and sample counters...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    const VAddr storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr tb = kRamBase + 0x3000;
+    const VAddr tex_ms = kRamBase + 0x3100;
+    const VAddr tex_wide = kRamBase + 0x3200;
+    const VAddr tex_other = kRamBase + 0x3300;
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr rt_arr = kRamBase + 0x4300;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr tpool = kRamBase + 0x4600;
+    const VAddr spool = kRamBase + 0x4700;
+    const VAddr ctrl = kRamBase + 0x5000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    const auto init_tex = [&](VAddr obj, i32 w, i32 h, i32 samples, u64 offset) {
+        rt.TextureBuilderSetDefaults(mem, tb);
+        rt.TextureBuilderSetDevice(mem, tb, dev);
+        rt.TextureBuilderSetTarget(mem, tb, samples > 1 ? kNvnTarget2DMultisample : kNvnTarget2D);
+        rt.TextureBuilderSetSize2D(mem, tb, w, h);
+        rt.TextureBuilderSetSamples(mem, tb, samples);
+        rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+        rt.TextureBuilderSetStorage(mem, tb, pool, offset);
+        EXPECT_EQ(rt.TextureInitialize(mem, obj, tb), 1);
+        return mem.Read<u32>(obj + nvn_off::kTexHostId);
+    };
+    const u32 id_ms = init_tex(tex_ms, 64, 32, 4, 0x40000);
+    const u32 id_wide = init_tex(tex_wide, 128, 64, 0, 0x40000);
+    const u32 id_other = init_tex(tex_other, 64, 32, 0, 0x80000);
+
+    EXPECT_EQ(rt.TexturePoolInitialize(mem, tpool, pool, 0x10000, 16), 1);
+    EXPECT_EQ(rt.SamplerPoolInitialize(mem, spool, pool, 0x12000, 16), 1);
+    rt.TexturePoolRegisterTexture(mem, tpool, 1, tex_wide, 0);
+    const u64 wide_handle = rt.DeviceGetTextureHandle(1, 0);
+
+    const auto submit = [&](auto&& record) {
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        record();
+        mem.Write<u64>(sub_arr, rt.CommandBufferEndRecording(mem, cb));
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        std::vector<GpuCmdCopyTextureToTexture> copies;
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::CopyTextureToTexture) {
+                std::memcpy(&copies.emplace_back(), stream.data() + off, sizeof(GpuCmdCopyTextureToTexture));
+            }
+            off += hdr.byte_size;
+        }
+        return copies;
+    };
+    const auto bind_wide = [&] {
+        rt.CommandBufferSetTexturePool(mem, cb, tpool);
+        rt.CommandBufferSetSamplerPool(mem, cb, spool);
+        rt.CommandBufferBindTexture(mem, cb, kNvnStageFragment, 0, wide_handle);
+    };
+
+    // What is drawn into the multisample view shows up in the wide one, once per change.
+    const auto synced = submit([&] {
+        mem.Write<u64>(rt_arr, tex_ms);
+        rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_arr, 0, 0, 0);
+        bind_wide();
+        bind_wide();
+    });
+    EXPECT_EQ(synced.size(), size_t{1});
+    if (synced.size() == 1) {
+        EXPECT_TRUE(synced[0].src_tex == id_ms && synced[0].dst_tex == id_wide);
+        EXPECT_TRUE(synced[0].width == 64 && synced[0].height == 32);
+        EXPECT_TRUE(synced[0].dst_width == 128 && synced[0].dst_height == 64);
+    }
+    EXPECT_EQ(submit(bind_wide).size(), size_t{0});
+    // Draws after that copy count once the target is replaced.
+    const auto resynced = submit([&] {
+        mem.Write<u64>(rt_arr, tex_other);
+        rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_arr, 0, 0, 0);
+        bind_wide();
+    });
+    EXPECT_EQ(resynced.size(), size_t{1});
+
+    const auto resolved = submit([&] { rt.CommandBufferDownsample(mem, cb, tex_ms, tex_other); });
+    EXPECT_EQ(resolved.size(), size_t{1});
+    if (resolved.size() == 1) {
+        EXPECT_TRUE(resolved[0].src_tex == id_ms && resolved[0].dst_tex == id_other);
+        EXPECT_TRUE(resolved[0].width == 64 && resolved[0].height == 32 && resolved[0].dst_width == 0);
+    }
+
+    // A game that reads the count itself must not find zero after a draw.
+    constexpr u64 kReport = 0xC0000;
+    const u64 report = rt.MemoryPoolGetBufferAddress(mem, pool) + kReport;
+    const auto measure = [&](bool draw) {
+        submit([&] {
+            rt.CommandBufferResetCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed));
+            if (draw) rt.CommandBufferDrawArrays(mem, cb, 4 /* triangles */, 0, 3, 0, 1);
+            rt.CommandBufferReportCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed), report);
+        });
+        return mem.Read<u64>(storage + kReport);
+    };
+    EXPECT_TRUE(measure(true) > 0);
+    EXPECT_EQ(measure(false), 0ull);
+}
+
 // Some engines clear a target only on its first bind: a report in memory says whether that happened.
 void TestNvnConditionalClear() {
     std::cout << "[TEST] NVN conditional clears and reports...\n";
@@ -3197,6 +3327,7 @@ int main(int argc, char** argv) {
     TestNvnClearTextureBlendColorAndSwizzleAliases();
     TestNvnMipChainUploadAndPolygonOffset();
     TestNvnConditionalClear();
+    TestNvnSampleAliasesAndCounters();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

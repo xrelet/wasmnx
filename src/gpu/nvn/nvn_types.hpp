@@ -406,6 +406,7 @@ inline constexpr std::array<i32, 105> kNvnDeviceInfoValues = {
 // Reports are {u64 value, u64 timestamp}. A render condition compares the values of two in a row.
 inline constexpr u64 kNvnReportSize = 16;
 inline constexpr u32 kNvnCounterTimestamp = 0;
+inline constexpr u32 kNvnCounterSamplesPassed = 1;
 inline constexpr u32 kNvnCounterTimestampTop = 16;
 inline constexpr i32 kNvnRenderIfEqual = 0;
 inline constexpr i32 kNvnRenderIfNotEqual = 1;
