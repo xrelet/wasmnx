@@ -163,6 +163,8 @@ async function runGuestNso(emuFactory, name, nsoBytes) {
     svc: emu._wasmnx_host_svc,
     resolve_pc: emu._wasmnx_host_resolve_pc,
     interpose: emu._wasmnx_host_interpose,
+    interpose_direct: emu._wasmnx_host_interpose_direct,
+    interpose_after: () => {},
     mem_read_slow: emu._wasmnx_host_mem_read_slow,
     mem_write_slow: emu._wasmnx_host_mem_write_slow,
     mem_read_128: emu._wasmnx_host_mem_read_128,

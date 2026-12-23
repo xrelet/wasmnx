@@ -552,6 +552,44 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       armWakeWatcher();
     };
 
+    // Waits for a present or readback after a hook, or lets another thread run when it is time.
+    const afterHook = (ctxBig, hookId) => {
+      if (isStopped()) {
+        writeHaltReason(ctxBig, 1);
+        return undefined;
+      }
+      const hasReadback =
+        typeof mod._wasmnx_emu_gpu_readback_count === 'function' &&
+        mod._wasmnx_emu_gpu_readback_count() > 0;
+      const isPresent = presentHookIds.has(hookId);
+      if (hasReadback || isPresent) {
+        return suspendWithPromise(
+          () =>
+            sendRpc({
+              type: isPresent ? 'present' : 'rpc',
+              op: hasReadback ? 'gpu-readback' : 'present',
+              hasReadback,
+              isPresent,
+            }, ctxBig),
+          ctxBig,
+        ).then(() => {
+          if (isStopped()) {
+            writeHaltReason(ctxBig, 1);
+            return undefined;
+          }
+          if (shouldYieldSlice()) {
+            return yieldLocal(ctxBig);
+          }
+          return undefined;
+        });
+      }
+      const sliceOver = performance.now() - sliceStartMs >= 8;
+      if (sliceOver || isPaused() || isBarrier() || shouldPreempt(ctxBig)) {
+        return yieldLocal(ctxBig);
+      }
+      return undefined;
+    };
+
     // Build direct WASM-to-WASM envImports + JSPI Suspending wrappers for svc & interpose
     const Suspending = wa.Suspending;
     dispatchTable = new WebAssembly.Table({ initial: initMsg.totalSlots, element: 'anyfunc' });
@@ -659,40 +697,10 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           return undefined;
         }
         mod._wasmnx_host_interpose(ctxBig, hookId);
-        if (isStopped()) {
-          writeHaltReason(ctxBig, 1);
-          return undefined;
-        }
-        const hasReadback =
-          typeof mod._wasmnx_emu_gpu_readback_count === 'function' &&
-          mod._wasmnx_emu_gpu_readback_count() > 0;
-        const isPresent = presentHookIds.has(hookId);
-        if (hasReadback || isPresent) {
-          return suspendWithPromise(
-            () =>
-              sendRpc({
-                type: isPresent ? 'present' : 'rpc',
-                op: hasReadback ? 'gpu-readback' : 'present',
-                hasReadback,
-                isPresent,
-              }, ctxBig),
-            ctxBig,
-          ).then(() => {
-            if (isStopped()) {
-              writeHaltReason(ctxBig, 1);
-              return undefined;
-            }
-            if (shouldYieldSlice()) {
-              return yieldLocal(ctxBig);
-            }
-            return undefined;
-          });
-        }
-        if (shouldYieldSlice() || shouldPreempt(ctxBig)) {
-          return yieldLocal(ctxBig);
-        }
-        return undefined;
+        return afterHook(ctxBig, hookId);
       }),
+      interpose_direct: mod._wasmnx_host_interpose_direct,
+      interpose_after: new Suspending((ctxBig, hookId) => afterHook(ctxBig, hookId)),
       mem_read_slow: mod._wasmnx_host_mem_read_slow,
       mem_write_slow: mod._wasmnx_host_mem_write_slow,
       mem_read_128: mod._wasmnx_host_mem_read_128,

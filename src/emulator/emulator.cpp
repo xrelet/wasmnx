@@ -1670,7 +1670,12 @@ TrampolineModule WasmNxEmulator::BuildInterposeTrampolines() {
         {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64},
         {ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64}});
 
-    const u32 fn_interpose = mod.ImportFunc(abi::kImportModule, "interpose", ty_interpose);
+    // Type 3: interpose_direct(ctx: i64, hook_id: i32) -> needs_host
+    const u32 ty_direct = mod.AddType({{ValType::I64, ValType::I32}, {ValType::I32}});
+
+    // Hooks run without leaving WASM. The suspending host import only follows when there is work for it.
+    const u32 fn_direct = mod.ImportFunc(abi::kImportModule, "interpose_direct", ty_direct);
+    const u32 fn_after = mod.ImportFunc(abi::kImportModule, "interpose_after", ty_interpose);
     const u32 fn_fallback = mod.ImportFunc(abi::kImportModule, "fallback_block", ty_fallback);
     mod.ImportMemory64(abi::kImportModule, abi::kImportRam, 1, true, 262144, true);
 
@@ -1694,7 +1699,12 @@ TrampolineModule WasmNxEmulator::BuildInterposeTrampolines() {
         } else {
             cb.LocalGet(0);
             cb.I32Const(static_cast<i32>(hook_id));
-            cb.Call(fn_interpose);
+            cb.Call(fn_direct);
+            cb.If();
+            cb.LocalGet(0);
+            cb.I32Const(static_cast<i32>(hook_id));
+            cb.Call(fn_after);
+            cb.End();
         }
 
         auto reload = [&](u32 off) {

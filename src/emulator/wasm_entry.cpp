@@ -26,6 +26,7 @@ wasmnx::runtime::HostPadStates g_pad_states{};
 wasmnx::runtime::HostMotionState g_motion_state{};
 std::array<wasmnx::runtime::HidVibrationValue, 2> g_vibration{};
 wasmnx::emulator::TrampolineModule g_trampolines;
+std::array<wasmnx::u32, 3> g_present_hook_ids{};
 std::string g_trampolines_json;
 std::array<std::vector<wasmnx::u8>, 2> g_last_gpu_streams;
 std::atomic<uint32_t> g_last_gpu_bank{0};
@@ -1161,6 +1162,7 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_build_trampolines() {
         const wasmnx::u32 present_hook_id = g_emu->Gpu().GetHookId("nvnQueuePresentTexture");
         const wasmnx::u32 egl_swap_hook_id = wasmnx::interpose::FindEglGlesHookId("eglSwapBuffers").value_or(0);
         const wasmnx::u32 vk_present_hook_id = wasmnx::interpose::FindVulkanHookId("vkQueuePresentKHR").value_or(0);
+        g_present_hook_ids = {present_hook_id, egl_swap_hook_id, vk_present_hook_id};
         g_trampolines_json = "{\"next_free_slot\":";
         g_trampolines_json += std::to_string(g_trampolines.next_free_slot);
         g_trampolines_json += ",\"present_hook_id\":";
@@ -1595,6 +1597,17 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_host_interpose(wasmnx::abi::CpuContext* ctx, ui
         g_emu->Kernel().AppendLog("[host] unknown interpose exception");
         if (ctx) ctx->halt_reason = static_cast<wasmnx::u32>(wasmnx::abi::HaltReason::Break);
     }
+}
+
+// Runs a hook called from a trampoline. Returns whether the host has to follow up: to wait for a present or
+// a GPU readback, and every so often to let other threads of this core run.
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_host_interpose_direct(wasmnx::abi::CpuContext* ctx, uint32_t hook_id) {
+    constexpr uint32_t kHostCheckInterval = 32;
+    static thread_local uint32_t calls = 0;
+    wasmnx_host_interpose(ctx, hook_id);
+    if (++calls % kHostCheckInterval == 0) return 1;
+    const bool is_present = std::ranges::find(g_present_hook_ids, hook_id) != g_present_hook_ids.end();
+    return is_present || wasmnx_emu_gpu_readback_count() > 0 ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_host_mem_read_slow(wasmnx::abi::CpuContext* ctx, uint64_t va, uint32_t size) {

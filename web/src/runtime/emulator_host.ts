@@ -657,6 +657,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_host_svc: WebAssembly.ImportValue;
   _wasmnx_host_resolve_pc: WebAssembly.ImportValue;
   _wasmnx_host_interpose: WebAssembly.ImportValue;
+  _wasmnx_host_interpose_direct: WebAssembly.ImportValue;
   _wasmnx_host_mem_read_slow: WebAssembly.ImportValue;
   _wasmnx_host_mem_write_slow: WebAssembly.ImportValue;
   _wasmnx_host_mem_read_128: WebAssembly.ImportValue;
@@ -7472,6 +7473,8 @@ export class EmulatorHost {
       svc: emu._wasmnx_host_svc,
       resolve_pc: emu._wasmnx_host_resolve_pc,
       interpose: emu._wasmnx_host_interpose,
+      interpose_direct: emu._wasmnx_host_interpose_direct,
+      interpose_after: () => {},
       mem_read_slow: emu._wasmnx_host_mem_read_slow,
       mem_write_slow: emu._wasmnx_host_mem_write_slow,
       mem_read_128: emu._wasmnx_host_mem_read_128,
@@ -7606,23 +7609,13 @@ export class EmulatorHost {
         return maybePark();
       });
 
-      envImports.interpose = suspending((ctxBig, hookId) => {
+      // Waits for a present or readback after a hook, or lets the browser run when it is time.
+      const afterHook = (ctxBig: bigint, hookId: number): Promise<void> | undefined => {
         const markStopOnResume = (): void => {
           if (slot.stopRequested && !slot.emuDisposed) {
             getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
           }
         };
-        if (hookId === 0xffff) {
-          if (slot.stopRequested) {
-            markStopOnResume();
-            return undefined;
-          }
-          if (performance.now() - slot.sliceStartMs >= 8) {
-            return this.#yieldToBrowser(slot).then(markStopOnResume);
-          }
-          return undefined;
-        }
-        (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
         if (slot.stopRequested) {
           markStopOnResume();
           return undefined;
@@ -7640,7 +7633,7 @@ export class EmulatorHost {
                 this.#scheduleSlotPump(slot);
               }).then(markStopOnResume);
             }
-            if (this.#shouldYieldSlice(slot)) {
+            if (performance.now() - slot.sliceStartMs >= 8) {
               return this.#yieldToBrowser(slot).then(markStopOnResume);
             }
             return undefined;
@@ -7653,10 +7646,31 @@ export class EmulatorHost {
             this.#scheduleSlotPump(slot);
           }).then(markStopOnResume);
         }
-        if (this.#shouldYieldSlice(slot)) {
+        if (performance.now() - slot.sliceStartMs >= 8) {
           return this.#yieldToBrowser(slot).then(markStopOnResume);
         }
         return undefined;
+      };
+      envImports.interpose_after = suspending(afterHook);
+
+      envImports.interpose = suspending((ctxBig, hookId) => {
+        const markStopOnResume = (): void => {
+          if (slot.stopRequested && !slot.emuDisposed) {
+            getDv().setUint32(Number(ctxBig) + CPU_CTX_OFFSETS.HALT_REASON, 1, true);
+          }
+        };
+        if (hookId === 0xffff) {
+          if (slot.stopRequested) {
+            markStopOnResume();
+            return undefined;
+          }
+          if (performance.now() - slot.sliceStartMs >= 8) {
+            return this.#yieldToBrowser(slot).then(markStopOnResume);
+          }
+          return undefined;
+        }
+        (emu._wasmnx_host_interpose as (c: bigint, h: number) => void)(ctxBig, hookId);
+        return afterHook(ctxBig, hookId);
       });
     }
 
