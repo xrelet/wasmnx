@@ -34,6 +34,7 @@ if(TARGET shader_wgsl)
     list(APPEND translator_sources
         ${CMAKE_CURRENT_SOURCE_DIR}/shader/translation_cache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/nvn/nvn_runtime.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/shader/wgsl_compiler.cpp
     )
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${translator_sources})
     set(translator_hashes "")

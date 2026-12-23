@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { LdnServerStore, normalizeServerUrl } from '../src/net/ldn_servers.ts';
 import { CHAT_MAX_TEXT, RoomChat } from '../src/net/room_chat.ts';
+import { RoomNotices } from '../src/net/room_notices.ts';
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -103,4 +104,29 @@ test('chat input from peers is bounded', () => {
   advance(60_000);
   a.say('x'.repeat(CHAT_MAX_TEXT * 2));
   assert.equal(b.snapshot().messages.at(-1).text.length, CHAT_MAX_TEXT);
+});
+
+test('room notices show for a few seconds, click once per message, and remember their settings', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const storage = memoryStorage();
+  let clicks = 0;
+  const notices = new RoomNotices(storage, () => (clicks += 1));
+  notices.online('Luigi');
+  notices.message('Luigi', 'hello');
+  assert.deepEqual(
+    notices.snapshot().notices.map(({ name, text }) => [name, text]),
+    [['Luigi', null], ['Luigi', 'hello']],
+  );
+  assert.equal(clicks, 1);
+  t.mock.timers.tick(6000);
+  assert.deepEqual(notices.snapshot().notices, []);
+  notices.configure({ overlay: false });
+  notices.message('Luigi', 'hidden');
+  assert.deepEqual(notices.snapshot().notices, []);
+  assert.equal(clicks, 2);
+  notices.configure({ sound: false });
+  notices.message('Luigi', 'silent');
+  assert.equal(clicks, 2);
+  const { overlay, sound } = new RoomNotices(storage, () => {}).snapshot();
+  assert.deepEqual({ overlay, sound }, { overlay: false, sound: false });
 });

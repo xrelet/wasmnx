@@ -13,6 +13,8 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       'Every settings page opens on top of a running game.',
       'Each game can have its own CPU cores, console mode, and controls.',
       'Local wireless play works between browsers, with room chat and self-hosted room servers. Turn it on in Experimental.',
+      'Room chat messages can appear over the game with a soft click, and you are told when a friend comes online.',
+      'Switch controllers used directly reconnect on their own when they stop responding.',
       'Touch controls and a fullscreen play mode for phones and tablets.',
       'Shaders are kept between runs, so scenes you have played before load with less stutter.',
       'Games run faster and take more memory only when they need it.',

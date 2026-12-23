@@ -5396,6 +5396,28 @@ void TestFriendList() {
     CHECK(list(20108, 0, {}, 0x220) == 1);
     CHECK(list(20108, 0, {.presence = 2}, 0x220 * 4) == 1);
     CHECK(list(10101, 0, {}, 0x200 * 4) == 2);
+
+    // Records by id, in the layouts of both system versions. The overlay applet names a friend with them.
+    CHECK(guest.mem->Write<u64>(guest.scratch, 8));
+    for (const auto [command, size] : {std::pair<u32, u64>{10102, 0x200}, {20109, 0x220}}) {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(friends,
+                           IpcRequestBuilder().SetCommand(command).Push(uid).AddSendStatic(guest.scratch, 8, 0)
+                               .AddRecvBuffer(guest.scratch + 0x1000, size),
+                           r));
+        CHECK(r.result.IsSuccess());
+        CHECK(guest.mem->ReadBytes(guest.scratch + 0x1000, record.data(), 0x40));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(record.data() + 0x18), "Bo") == 0);
+    }
+    {
+        ParsedIpcResponse r{};
+        CHECK(guest.SendOn(friends,
+                           IpcRequestBuilder().SetCommand(10110).Push(uid).Push<u64>(8).AddRecvBuffer(guest.scratch, 0x4000),
+                           r));
+        i32 size = 0;
+        CHECK(r.result.IsSuccess() && r.ReadOut(0, size) && size > 0);
+        CHECK(guest.mem->ReadOr<u16>(guest.scratch) == 0xD8FF);
+    }
     DefaultFriendList().Set({});
 }
 

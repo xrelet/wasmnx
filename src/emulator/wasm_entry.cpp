@@ -1142,6 +1142,19 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_push_ovln_message(uint32_t tag) {
     if (g_emu) g_emu->Services().PushOvlnMessage(tag);
 }
 
+// Asks the overlay applet for its "friend is online" notification.
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_notify_friend_online(const uint8_t* uid, uint64_t friend_id) {
+    if (!g_emu) return;
+    constexpr uint32_t kFriendOnlineTag = 7002;
+    // The applet ignores friends who were away for less than half an hour.
+    constexpr uint32_t kSecondsAway = 3600;
+    std::array<wasmnx::u8, 0x20> payload{};
+    std::memcpy(payload.data(), uid, 16);
+    std::memcpy(payload.data() + 0x10, &friend_id, sizeof(friend_id));
+    std::memcpy(payload.data() + 0x18, &kSecondsAway, sizeof(kSecondsAway));
+    g_emu->Services().PushOvlnMessage(kFriendOnlineTag, payload);
+}
+
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_requested_launch_title_id() {
     return g_emu ? g_emu->Services().RequestedLaunchTitleId() : 0;
 }

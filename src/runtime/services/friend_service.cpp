@@ -5,7 +5,9 @@
 #include <cstring>
 #include <ctime>
 #include <optional>
+#include <span>
 
+#include "runtime/services/default_avatar_jpeg.hpp"
 #include "runtime/services/services.hpp"
 
 namespace wasmnx::runtime {
@@ -146,22 +148,10 @@ public:
                 return WriteList(ctx, MakeRecord);
             case 20108:  // GetFriendList of system version 20 and later
                 return WriteList(ctx, MakeRecordV2);
-            case 20109: {  // Friend records by id(Uid, X ids) -> B records
-                Uid user{};
-                ctx.req.ReadArg(0, user);
-                const auto ids = ctx.ReadInAutoBuffer(0);
-                std::vector<u8> out;
-                for (std::size_t off = 0; off + sizeof(u64) <= ids.size(); off += sizeof(u64)) {
-                    u64 id = 0;
-                    std::memcpy(&id, ids.data() + off, sizeof(id));
-                    const auto f = FindFriend(id);
-                    const auto record = f ? MakeRecordV2(user, *f) : std::array<u8, 0x220>{};
-                    out.insert(out.end(), record.begin(), record.end());
-                }
-                const u64 size = std::min<u64>(out.size(), ctx.OutAutoBufferSize(0));
-                if (size > 0) ctx.WriteOutAutoBuffer(out.data(), static_cast<std::size_t>(size), 0);
-                return svc_result::kSuccess;
-            }
+            case 10102:  // UpdateFriendInfo(Uid, X ids) -> B FriendImpl[]
+                return WriteRecordsById(ctx, MakeRecord);
+            case 20109:  // UpdateFriendInfo of system version 20 and later
+                return WriteRecordsById(ctx, MakeRecordV2);
             case 20102:    // GetFriendDetailedInfo(Uid, id) -> C 0x800
             case 20107: {  // The same, system version 20 and later
                 Uid user{};
@@ -199,7 +189,14 @@ public:
             case 10420:  // CheckBlockedUserListAvailability -> bool
                 ctx.resp.Push<u8>(1);
                 return svc_result::kSuccess;
-            case 10110:  // GetFriendProfileImage -> i32 size, B jpeg
+            case 10110: {  // GetFriendProfileImage(Uid, id) -> i32 size, B jpeg
+                // The overlay applet drops its notification without a picture
+                const std::span<const u8> image{kDefaultAvatarJpeg};
+                const u64 capacity = ctx.OutAutoBufferSize(0);
+                if (capacity >= image.size()) ctx.WriteOutAutoBuffer(image.data(), image.size(), 0);
+                ctx.resp.Push<i32>(static_cast<i32>(capacity >= image.size() ? image.size() : 0));
+                return svc_result::kSuccess;
+            }
             case 10400:  // GetBlockedUserListIds -> i32
             case 20101:  // GetNewlyFriendCount -> i32
             case 22010:  // GetReceivedFriendInvitationCount -> i32
@@ -237,6 +234,24 @@ private:
         }
         if (!out.empty()) ctx.WriteOutAutoBuffer(out.data(), out.size(), 0);
         ctx.resp.Push<i32>(static_cast<i32>(count));
+        return svc_result::kSuccess;
+    }
+
+    template <typename Make>
+    static Result WriteRecordsById(IpcContext& ctx, Make make) {
+        Uid user{};
+        ctx.req.ReadArg(0, user);
+        const auto ids = ctx.ReadInAutoBuffer(0);
+        std::vector<u8> out;
+        for (std::size_t off = 0; off + sizeof(u64) <= ids.size(); off += sizeof(u64)) {
+            u64 id = 0;
+            std::memcpy(&id, ids.data() + off, sizeof(id));
+            const auto f = FindFriend(id);
+            const auto record = f ? make(user, *f) : decltype(make(user, *f)){};
+            out.insert(out.end(), record.begin(), record.end());
+        }
+        const u64 size = std::min<u64>(out.size(), ctx.OutAutoBufferSize(0));
+        if (size > 0) ctx.WriteOutAutoBuffer(out.data(), static_cast<std::size_t>(size), 0);
         return svc_result::kSuccess;
     }
 

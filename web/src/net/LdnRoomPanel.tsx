@@ -4,6 +4,7 @@ import { ipToString } from './ldn_frame.ts';
 import { normalizeServerUrl, serverLabel } from './ldn_servers.ts';
 import { LdnSession, describeLdnError, type LdnTransportKind } from './ldn_session.ts';
 import { CHAT_MAX_TEXT, type RoomChatSnapshot } from './room_chat.ts';
+import { roomNotices } from './room_notices.ts';
 import { normalizeRoomCode, randomRoomCode } from './transport.ts';
 import { useLdnServers } from './useLdnServers.ts';
 import './ldn_room_panel.css';
@@ -16,7 +17,7 @@ export interface RoomFriend {
 
 interface LdnRoomPanelProps {
   // Room members also appear as online friends in the system's own friend list.
-  host: LdnEmuSource & { setRoomFriends(friends: readonly RoomFriend[]): void };
+  host: LdnEmuSource & { setRoomFriends(friends: readonly RoomFriend[]): void; notifyFriendOnline(id: number): boolean };
   // Shown to the other players in the room.
   playerName: string;
   gameName: string | null;
@@ -140,6 +141,7 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
   }, [session, playerName, gameName, titleId]);
 
   const peers = snap?.peers;
+  const announced = useRef(new Set<string>());
   useEffect(() => {
     host.setRoomFriends(
       (peers ?? []).flatMap(({ id, ip }) => {
@@ -147,10 +149,27 @@ export function LdnRoomPanel({ host, playerName, gameName, titleId }: LdnRoomPan
         return ip ? [{ id: ip, name: profile?.name || 'Player', titleId: profile?.titleId ?? null }] : [];
       }),
     );
+    const online = new Set<string>();
+    for (const { id, ip } of peers ?? []) {
+      const profile = chat.profiles.get(id);
+      if (!ip || !profile?.name) continue;
+      online.add(id);
+      if (announced.current.has(id)) continue;
+      // The system's own notification needs the overlay applet, which Low-End mode leaves out.
+      if (!host.notifyFriendOnline(ip)) roomNotices.online(profile.name);
+    }
+    announced.current = online;
   }, [host, peers, chat.profiles]);
   useEffect(() => () => host.setRoomFriends([]), [host]);
 
   const lastMessage = chat.messages[chat.messages.length - 1]?.id ?? 0;
+  const shown = useRef(0);
+  useEffect(() => {
+    for (const { id, peerId, name, text } of chat.messages) {
+      if (id > shown.current) roomNotices.message(peerId === null ? 'You' : name || 'Player', text);
+    }
+    shown.current = lastMessage;
+  }, [lastMessage]);
   useEffect(() => {
     if (!open) return;
     setSeen(lastMessage);

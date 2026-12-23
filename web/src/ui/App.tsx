@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { VirtualPadState } from '../input/hid_driver';
 import { LdnRoomPanel } from '../net/LdnRoomPanel';
+import { RoomNoticeOverlay } from '../net/RoomNoticeOverlay';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
 import { CompatGate } from './CompatGate';
 import { ConsoleWorkspace, type WorkspaceSection } from './ConsoleWorkspace';
@@ -333,8 +334,9 @@ export function App() {
             playMode={viewport.playMode}
             touchControls={showTouchControls}
             frameOverlay={
-              playing && (
-                <>
+              <>
+                {flags.enabled.localPlay && <RoomNoticeOverlay />}
+                {playing && (
                   <PlayToolbar
                     isFullscreen={viewport.playMode === 'fullscreen'}
                     fullscreenSupported={viewport.elementFullscreen}
@@ -345,11 +347,11 @@ export function App() {
                     onRequestFullscreen={() => void viewport.requestElementFullscreen()}
                     onToggleTouchControls={toggleTouchControls}
                   />
-                  {showTouchControls && (
-                    <TouchController haptics onInput={handleVirtualPad} />
-                  )}
-                </>
-              )
+                )}
+                {playing && showTouchControls && (
+                  <TouchController haptics onInput={handleVirtualPad} />
+                )}
+              </>
             }
           >
             {isRunning && touchCapable && !playing && (

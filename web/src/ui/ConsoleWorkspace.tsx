@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { formatGpuAdapterLabel } from '../gpu/adapter_label';
 import type { HidDriver } from '../input/hid_driver';
 import { LdnServerSettings } from '../net/LdnServerSettings';
+import { RoomNoticeSettings } from '../net/RoomNoticeOverlay';
 import { encodeProfileAvatarJpeg } from '../runtime/avatar_encoder';
 import {
   COMPAT_BADGES,
@@ -2030,6 +2031,7 @@ export function ConsoleWorkspace({
                   </label>
                 </div>
               </div>
+              {flags.enabled.localPlay && <RoomNoticeSettings />}
               {flags.enabled.localPlay && <LdnServerSettings />}
             </div>
           )}

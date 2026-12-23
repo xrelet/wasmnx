@@ -595,6 +595,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_overlay_status?(): number;
   _wasmnx_emu_home_button_block_mask?(): number;
   _wasmnx_emu_push_ovln_message?(tag: number): void;
+  _wasmnx_emu_notify_friend_online?(uid: bigint, friendId: bigint): void;
   _wasmnx_emu_module_count(): number;
   _wasmnx_emu_module_base_va(idx: number): bigint;
   _wasmnx_emu_module_name(idx: number): bigint;
@@ -1320,6 +1321,18 @@ export class EmulatorHost {
     }
   }
 
+  /** Shows the system's friend notification. False when its overlay applet is not running. */
+  notifyFriendOnline(friendId: number): boolean {
+    const ov = this.#slots.get('overlay');
+    const uid = this.#resolveSaveAccountUid();
+    if (!ov || ov.stopRequested || ov.exited || !uid || !ov.emu._wasmnx_emu_notify_friend_online) return false;
+    const uidPtr = this.#allocBytes(ov.emu, uidHexToBytes(uid));
+    ov.emu._wasmnx_emu_notify_friend_online(BigInt(uidPtr), BigInt(friendId));
+    ov.emu._free(uidPtr);
+    this.#showOverlayToast(ov, 6000);
+    return true;
+  }
+
   #pushRoomFriends(emu: WasmNxEmulatorModule): void {
     if (!emu._wasmnx_emu_set_friends) return;
     const recordSize = 0x38;
@@ -1795,14 +1808,18 @@ export class EmulatorHost {
     if (ov && !ov.stopRequested && !ov.exited) {
       // nn::ovln::FormatForOverlay: 2000 = HomeButtonIsNotPermittedDataTag,
       // 2001 = HomeButtonLongPressedIsNotPermittedDataTag
-      this.#overlayToastUntilMs = performance.now() + 3600;
-      if (!this.#overlayComposited) {
-        this.#overlayComposited = true;
-        this.#gpu?.setOverlaySlot('overlay', true);
-      }
       ov.emu._wasmnx_emu_push_ovln_message?.(isLongPress ? 2001 : 2000);
-      this.#pumpOverlay(ov);
+      this.#showOverlayToast(ov, 3600);
     }
+  }
+
+  #showOverlayToast(ov: GuestProcessSlot, durationMs: number): void {
+    this.#overlayToastUntilMs = Math.max(this.#overlayToastUntilMs, performance.now() + durationMs);
+    if (!this.#overlayComposited) {
+      this.#overlayComposited = true;
+      this.#gpu?.setOverlaySlot('overlay', true);
+    }
+    this.#pumpOverlay(ov);
   }
 
   #resolveSaveAccountUid(explicitUid?: string | null): string | null {
