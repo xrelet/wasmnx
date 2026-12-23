@@ -575,6 +575,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_pop_pending_applet?(): number;
   _wasmnx_emu_pending_applet_mode?(): number;
   _wasmnx_emu_pending_applet_suspend_caller?(): number;
+  _wasmnx_emu_take_wound_state(): number;
+  _wasmnx_emu_wound_state_ptr(): bigint;
+  _wasmnx_emu_restore_wound_state(ptr: bigint, len: number): number;
   _wasmnx_emu_focus_suspend_mask?(): number;
   _wasmnx_emu_set_capture_image?(kind: number, ptr: bigint, size: number): void;
   _wasmnx_emu_pending_applet_in_data_count?(): number;
@@ -712,7 +715,15 @@ type BootTarget =
       callerProgramId?: bigint;
       libraryAppletMode?: number;
       suspendCallerOutOfFocus?: boolean;
+      unwind?: AppletUnwind;
     };
+
+/** Relaunches an applet that closed itself to run another one, with that applet's result. */
+interface AppletUnwind {
+  state: Uint8Array;
+  result: number;
+  outData: Uint8Array[];
+}
 
 function initialGuestRamBytes(slotId: ProcessSlotId, target: BootTarget): bigint {
   if (slotId === 'overlay') return GUEST_RAM_BYTES_OVERLAY;
@@ -755,6 +766,10 @@ interface GuestProcessSlot {
   callerSlotId: ProcessSlotId | null;
   libraryAppletMode: number;
   suspendCallerOutOfFocus: boolean;
+  callerAppletId: number | undefined;
+  callerProgramId: bigint | undefined;
+  /** Set once the applet has wound itself up: it only waits to be relaunched with this state. */
+  woundState: Uint8Array | null;
   bcnInPtr: number;
   bcnInCap: number;
   bcnOutPtr: number;
@@ -1247,14 +1262,8 @@ export class EmulatorHost {
       const caller = this.#slots.get(callerSlotId);
       if (caller && !caller.stopRequested && !caller.exited) {
         const retBuf = buildWebCommonReturnValue(exitReason, lastUrl || session.initialUrl);
-        caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
-        const ptr = this.#allocBytes(caller.emu, retBuf);
-        try {
-          caller.emu._wasmnx_emu_push_completion_out_data?.(BigInt(ptr), retBuf.byteLength);
-        } finally {
-          caller.emu._free(ptr);
-        }
-        caller.emu._wasmnx_emu_complete_library_applet?.(0);
+        if (this.#relaunchWoundCaller(caller, 0, [retBuf])) return;
+        this.#completeAppletOn(caller.emu, 0, [retBuf]);
         this.#foregroundSlotId = caller.id;
         this.#gpu?.setForegroundSlot(caller.id);
         this.#gpu?.compositeNow();
@@ -3151,6 +3160,7 @@ export class EmulatorHost {
       libraryAppletMode?: number;
       suspendCallerOutOfFocus?: boolean;
       keepExistingSlots?: boolean;
+      unwind?: AppletUnwind;
     },
   ): Promise<void> {
     if (
@@ -3275,6 +3285,7 @@ export class EmulatorHost {
           callerProgramId: options?.callerProgramId,
           libraryAppletMode: options?.libraryAppletMode ?? 0,
           suspendCallerOutOfFocus: options?.suspendCallerOutOfFocus ?? false,
+          unwind: options?.unwind,
         },
         gen,
         startedAtMs,
@@ -5600,11 +5611,59 @@ export class EmulatorHost {
     }
   }
 
+  /** Hands a finished applet's output to the accessor its caller is waiting on. */
+  #completeAppletOn(emu: WasmNxEmulatorModule, result: number, outData: Uint8Array[]): void {
+    emu._wasmnx_emu_clear_pending_completion_out_data?.();
+    for (const buf of outData) {
+      if (buf.byteLength === 0) continue;
+      const ptr = this.#allocBytes(emu, buf);
+      try {
+        emu._wasmnx_emu_push_completion_out_data?.(BigInt(ptr), buf.byteLength);
+      } finally {
+        emu._free(ptr);
+      }
+    }
+    emu._wasmnx_emu_complete_library_applet?.(result >>> 0);
+  }
+
+  #restoreWoundApplet(emu: WasmNxEmulatorModule, unwind: AppletUnwind): void {
+    const ptr = this.#allocBytes(emu, unwind.state);
+    try {
+      if (emu._wasmnx_emu_restore_wound_state(BigInt(ptr), unwind.state.byteLength) !== 1) {
+        throw new Error('The saved applet state could not be restored.');
+      }
+    } finally {
+      emu._free(ptr);
+    }
+    this.#completeAppletOn(emu, unwind.result, unwind.outData);
+  }
+
+  /** Starts `caller` again if it closed itself to run the applet that just finished. */
+  #relaunchWoundCaller(caller: GuestProcessSlot, result: number, outData: Uint8Array[]): boolean {
+    const state = caller.woundState;
+    if (!state) return false;
+    caller.woundState = null;
+    this.#partialAppletSlotId = null;
+    this.#gpu?.setPartialSlot(null, false);
+    this.#foregroundSlotId = caller.id;
+    this.#appendLog('SYS', 'info', `Relaunching ${caller.name} with its saved state.`);
+    void this.bootFirmwareApplet(caller.programId, caller.name, {
+      callerSlotId: caller.callerSlotId,
+      callerAppletId: caller.callerAppletId,
+      callerProgramId: caller.callerProgramId,
+      libraryAppletMode: caller.libraryAppletMode,
+      suspendCallerOutOfFocus: caller.suspendCallerOutOfFocus,
+      keepExistingSlots: true,
+      unwind: { state, result, outData },
+    });
+    return true;
+  }
+
   #resumeCallerAfterAppletAbort(callerSlotId: ProcessSlotId): void {
     const caller = this.#slots.get(callerSlotId);
     if (!caller || caller.stopRequested || caller.exited) return;
-    caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
-    caller.emu._wasmnx_emu_complete_library_applet?.(0);
+    if (this.#relaunchWoundCaller(caller, 0, [])) return;
+    this.#completeAppletOn(caller.emu, 0, []);
     this.#partialAppletSlotId = null;
     this.#gpu?.setPartialSlot(null, false);
     this.#foregroundSlotId = caller.id;
@@ -5727,18 +5786,9 @@ export class EmulatorHost {
           }, 1500);
           return;
         }
+        if (this.#relaunchWoundCaller(caller, result, outBuffers)) return;
         this.#pushCaptureImagesToSlot(caller);
-        caller.emu._wasmnx_emu_clear_pending_completion_out_data?.();
-        for (const buf of outBuffers) {
-          if (buf.byteLength === 0) continue;
-          const ptr = this.#allocBytes(caller.emu, buf);
-          try {
-            caller.emu._wasmnx_emu_push_completion_out_data?.(BigInt(ptr), buf.byteLength);
-          } finally {
-            caller.emu._free(ptr);
-          }
-        }
-        caller.emu._wasmnx_emu_complete_library_applet?.(result >>> 0);
+        this.#completeAppletOn(caller.emu, result, outBuffers);
         this.#partialAppletSlotId = null;
         this.#gpu?.setPartialSlot(null, false);
         this.#foregroundSlotId = caller.id;
@@ -6262,6 +6312,9 @@ export class EmulatorHost {
       libraryAppletMode: target.kind === 'applet' ? (target.libraryAppletMode ?? 0) : 0,
       suspendCallerOutOfFocus:
         target.kind === 'applet' ? Boolean(target.suspendCallerOutOfFocus) : false,
+      callerAppletId: target.kind === 'applet' ? target.callerAppletId : undefined,
+      callerProgramId: target.kind === 'applet' ? target.callerProgramId : undefined,
+      woundState: null,
       bcnInPtr: 0,
       bcnInCap: 0,
       bcnOutPtr: 0,
@@ -6575,6 +6628,8 @@ export class EmulatorHost {
             }
           }
         }
+
+        if (target.unwind) this.#restoreWoundApplet(emu, target.unwind);
 
         if (slotId === 'qlaunch' || slotId === 'applet') {
           updateProgress({
@@ -7865,7 +7920,8 @@ export class EmulatorHost {
       this.#destroySlot(slot.id);
     }
 
-    if (!this.#getForegroundSlot()) {
+    // A boot that replaces this slot leaves no foreground until the new process takes over.
+    if (!this.#getForegroundSlot() && !this.#bootProgress.active) {
       this.#cleanupAfterCrash({ preserveError: true, preserveFatal: true });
     }
     this.#emitTelemetry();
@@ -8547,6 +8603,11 @@ export class EmulatorHost {
       if (appletId !== 0) {
         const appletMode = emu._wasmnx_emu_pending_applet_mode?.() ?? 0;
         const suspendCaller = (emu._wasmnx_emu_pending_applet_suspend_caller?.() ?? 0) !== 0;
+        const woundBytes = emu._wasmnx_emu_take_wound_state();
+        if (woundBytes > 0) {
+          const ptr = Number(emu._wasmnx_emu_wound_state_ptr());
+          slot.woundState = new Uint8Array(emu.wasmMemory.buffer, ptr, woundBytes).slice();
+        }
         const targetApplet = HORIZON_APPLET_ID_MAP[appletId];
         const inData: Uint8Array[] = [];
         if (
@@ -8584,13 +8645,13 @@ export class EmulatorHost {
             keepExistingSlots: true,
           });
         } else {
-          emu._wasmnx_emu_clear_pending_completion_out_data?.();
-          emu._wasmnx_emu_complete_library_applet?.(0);
           this.#appendLog(
             'SYS',
             'warn',
             `Requested library applet id=0x${appletId.toString(16)} is unavailable; returned immediately.`,
           );
+          if (this.#relaunchWoundCaller(slot, 0, [])) return;
+          this.#completeAppletOn(emu, 0, []);
         }
       }
     }

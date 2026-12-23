@@ -41,6 +41,7 @@ std::vector<wasmnx::u8> g_last_applet_out_data;
 std::vector<wasmnx::u8> g_last_applet_interactive_out_data;
 std::vector<wasmnx::u8> g_last_caller_interactive_in_data;
 wasmnx::runtime::PendingLibraryAppletRequest g_pending_applet_req;
+std::vector<wasmnx::u8> g_wound_state;
 std::vector<std::vector<wasmnx::u8>> g_pending_completion_out_data;
 std::vector<std::pair<std::string, std::vector<wasmnx::u8>>> g_extracted_applet_nsos;
 std::string g_firmware_applets_json;
@@ -965,6 +966,62 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_pending_applet_mode() {
 
 EMSCRIPTEN_KEEPALIVE int wasmnx_emu_pending_applet_suspend_caller() {
     return g_pending_applet_req.suspend_caller_out_of_focus ? 1 : 0;
+}
+
+// Packs what the caller of a winding applet request needs back when it is relaunched.
+// Returns 0 when the pending request does not wind its caller.
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_wound_state() {
+    g_wound_state.clear();
+    if (!g_emu || !g_pending_applet_req.winds_caller) return 0;
+    const auto state = g_emu->Services().TakeWoundAppletState(g_pending_applet_req);
+    auto put = [](uint32_t v) {
+        const auto* p = reinterpret_cast<const wasmnx::u8*>(&v);
+        g_wound_state.insert(g_wound_state.end(), p, p + sizeof(v));
+    };
+    auto put_list = [&put](const std::vector<std::vector<wasmnx::u8>>& list) {
+        put(static_cast<uint32_t>(list.size()));
+        for (const auto& buf : list) {
+            put(static_cast<uint32_t>(buf.size()));
+            g_wound_state.insert(g_wound_state.end(), buf.begin(), buf.end());
+        }
+    };
+    put(state.applet_id);
+    put(state.mode);
+    put_list(state.in_data);
+    put_list(state.context);
+    return static_cast<uint32_t>(g_wound_state.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_wound_state_ptr() {
+    return g_wound_state.data();
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_restore_wound_state(const uint8_t* data, uint32_t len) {
+    if (!g_emu || !data) return 0;
+    uint32_t off = 0;
+    auto get = [&](uint32_t& v) {
+        if (len - off < sizeof(v)) return false;
+        std::memcpy(&v, data + off, sizeof(v));
+        off += sizeof(v);
+        return true;
+    };
+    auto get_list = [&](std::vector<std::vector<wasmnx::u8>>& list) {
+        uint32_t count = 0;
+        if (!get(count)) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t size = 0;
+            if (!get(size) || len - off < size) return false;
+            list.emplace_back(data + off, data + off + size);
+            off += size;
+        }
+        return true;
+    };
+    wasmnx::runtime::WoundAppletState state{};
+    if (!get(state.applet_id) || !get(state.mode) || !get_list(state.in_data) || !get_list(state.context)) {
+        return 0;
+    }
+    g_emu->Services().RestoreWoundApplet(std::move(state));
+    return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_focus_suspend_mask() {

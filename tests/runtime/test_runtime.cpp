@@ -3785,6 +3785,65 @@ void TestCaptureBuffersObserverThumbnailsAndRomFsIndex() {
     CHECK(pending.has_value());
     CHECK(pending->applet_id == 0x11u && pending->mode == 1u && pending->suspend_caller_out_of_focus);
 
+    // An applet that winds itself up saves its context, and gets it back with the child's output
+    auto make_storage = [&](u32 value) {
+        CHECK(SendIpc(kernel, ctx, creator_h, IpcRequestBuilder().SetCommand(10).Push<i64>(4), resp));
+        const Handle storage_h = resp.move_handles.at(0);
+        CHECK(SendIpc(kernel, ctx, storage_h, IpcRequestBuilder().SetCommand(0), resp));
+        const Handle accessor_h = resp.move_handles.at(0);
+        CHECK(mem.WriteBytes(cap_va, &value, sizeof(value)));
+        CHECK(SendIpc(kernel, ctx, accessor_h,
+                      IpcRequestBuilder().SetCommand(10).Push<i64>(0).AddSendBuffer(cap_va, 4), resp));
+        CHECK(resp.result.IsSuccess());
+        return storage_h;
+    };
+    auto read_storage = [&](Handle storage_h) {
+        CHECK(SendIpc(kernel, ctx, storage_h, IpcRequestBuilder().SetCommand(0), resp));
+        const Handle accessor_h = resp.move_handles.at(0);
+        CHECK(SendIpc(kernel, ctx, accessor_h,
+                      IpcRequestBuilder().SetCommand(11).Push<i64>(0).AddRecvBuffer(cap_va, 4), resp));
+        CHECK(resp.result.IsSuccess());
+        u32 value = 0;
+        CHECK(mem.ReadBytes(cap_va, &value, sizeof(value)));
+        return value;
+    };
+    CHECK(SendIpc(kernel, ctx, lib_proxy, IpcRequestBuilder().SetCommand(10), resp));
+    const Handle winding_h = resp.move_handles.at(0);
+    u32 reason = 9;
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(0), resp));
+    CHECK(resp.ReadOut(0, reason) && reason == 0u);
+    CHECK(SendIpc(kernel, ctx, creator_h, IpcRequestBuilder().SetCommand(0).Push<u32>(0x10).Push<u32>(0), resp));
+    const Handle child_h = resp.move_handles.at(0);
+    const Handle child_in_h = make_storage(0xAAAAu);
+    CHECK(SendIpc(kernel, ctx, child_h, IpcRequestBuilder().SetCommand(100).AddMoveHandle(child_in_h), resp));
+    const Handle context_h = make_storage(0xC0DEu);
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(21).AddMoveHandle(context_h), resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(40).AddMoveHandle(child_h), resp));
+    CHECK(resp.result.IsSuccess());
+    CHECK(!services.PopPendingLibraryAppletRequest());  // only reserved so far
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(30), resp) && resp.result.IsSuccess());
+    pending = services.PopPendingLibraryAppletRequest();
+    CHECK(pending && pending->applet_id == 0x10u && pending->winds_caller && pending->in_data_buffers.size() == 1);
+
+    auto wound = services.TakeWoundAppletState(*pending);
+    CHECK(wound.in_data.empty() && wound.context.size() == 1);
+    services.RestoreWoundApplet(std::move(wound));
+    services.CompleteActiveLibraryApplet(0, {{0x34, 0x12, 0, 0}});
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(0), resp));
+    CHECK(resp.ReadOut(0, reason) && reason == 1u);
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(22), resp) && resp.result.IsSuccess());
+    CHECK(read_storage(resp.move_handles.at(0)) == 0xC0DEu);
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(22), resp));
+    CHECK(resp.result == am_result::kNoDataInChannel);
+    CHECK(SendIpc(kernel, ctx, winding_h, IpcRequestBuilder().SetCommand(11), resp) && resp.result.IsSuccess());
+    const Handle calling_h = resp.move_handles.at(0);
+    u8 completed = 0;
+    CHECK(SendIpc(kernel, ctx, calling_h, IpcRequestBuilder().SetCommand(1), resp));
+    CHECK(resp.ReadOut(0, completed) && completed == 1);
+    CHECK(SendIpc(kernel, ctx, calling_h, IpcRequestBuilder().SetCommand(101), resp) && resp.result.IsSuccess());
+    CHECK(read_storage(resp.move_handles.at(0)) == 0x1234u);
+
     // 3. appletAE cmd 450 (ISystemProcessCommonFunctions) -> cmd 1 (IApplicationObserver)
     services.SetRunningApplication(0x01009AA000FAA000ULL, true);
     CHECK(SendIpc(kernel, ctx, ae_h, IpcRequestBuilder().SetCommand(450), resp));

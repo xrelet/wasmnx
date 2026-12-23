@@ -817,6 +817,72 @@ public:
 
     const char* Name() const override { return "ILibraryAppletAccessor"; }
 
+    PendingLibraryAppletRequest MakeRequest() const {
+        PendingLibraryAppletRequest req{};
+        req.applet_id = applet_id_;
+        req.mode = mode_;
+        req.suspend_caller_out_of_focus = suspend_caller_out_of_focus_;
+        req.in_data_buffers = pushed_in_data_;
+        return req;
+    }
+
+    // Routes the applet's output and completion to this accessor.
+    void BeginWait() {
+        const bool lle = services_.LleLibraryAppletsAvailable() && applet_id_ != 0;
+        {
+            std::lock_guard lock(wait_->mutex);
+            wait_->started = true;
+            if (lle) {
+                wait_->completed = false;
+                wait_->out_data_ever_pushed = false;
+                wait_->fallback_popped = false;
+                wait_->result = 0;
+                wait_->out_data.clear();
+                wait_->interactive_out_data.clear();
+                if (wait_->state_event.writable) wait_->state_event.writable->Clear();
+                if (wait_->out_data_event.writable) wait_->out_data_event.writable->Clear();
+                if (wait_->interactive_out_event.writable) {
+                    wait_->interactive_out_event.writable->Clear();
+                }
+            } else {
+                wait_->completed = true;
+                if (wait_->state_event.writable) wait_->state_event.writable->Signal();
+                if (wait_->out_data_event.writable) wait_->out_data_event.writable->Signal();
+            }
+        }
+        if (lle) {
+            std::weak_ptr<SharedWaitState> weak_wait = wait_;
+            services_.SetActiveLibraryAppletCompleter(
+                [weak_wait](u32 res, std::vector<std::vector<u8>> out_bufs) {
+                    auto w = weak_wait.lock();
+                    if (!w) return;
+                    std::lock_guard lock(w->mutex);
+                    w->result = res;
+                    for (auto& b : out_bufs) {
+                        w->out_data.push_back(std::move(b));
+                        w->out_data_ever_pushed = true;
+                    }
+                    w->completed = true;
+                    if (!w->out_data.empty() && w->out_data_event.writable) {
+                        w->out_data_event.writable->Signal();
+                    }
+                    if (w->state_event.writable) {
+                        w->state_event.writable->Signal();
+                    }
+                });
+            services_.SetActiveLibraryAppletInteractiveOutSink(
+                [weak_wait](std::vector<u8> data) {
+                    auto w = weak_wait.lock();
+                    if (!w) return;
+                    std::lock_guard lock(w->mutex);
+                    w->interactive_out_data.push_back(std::move(data));
+                    if (w->interactive_out_event.writable) {
+                        w->interactive_out_event.writable->Signal();
+                    }
+                });
+        }
+    }
+
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0:  // GetAppletStateChangedEvent
@@ -827,65 +893,8 @@ public:
                 return svc_result::kSuccess;
             }
             case 10: {  // Start
-                PendingLibraryAppletRequest req{};
-                req.applet_id = applet_id_;
-                req.mode = mode_;
-                req.suspend_caller_out_of_focus = suspend_caller_out_of_focus_;
-                req.in_data_buffers = pushed_in_data_;
-                const bool lle = services_.LleLibraryAppletsAvailable() && applet_id_ != 0;
-                {
-                    std::lock_guard lock(wait_->mutex);
-                    wait_->started = true;
-                    if (lle) {
-                        wait_->completed = false;
-                        wait_->out_data_ever_pushed = false;
-                        wait_->fallback_popped = false;
-                        wait_->result = 0;
-                        wait_->out_data.clear();
-                        wait_->interactive_out_data.clear();
-                        if (wait_->state_event.writable) wait_->state_event.writable->Clear();
-                        if (wait_->out_data_event.writable) wait_->out_data_event.writable->Clear();
-                        if (wait_->interactive_out_event.writable) {
-                            wait_->interactive_out_event.writable->Clear();
-                        }
-                    } else {
-                        wait_->completed = true;
-                        if (wait_->state_event.writable) wait_->state_event.writable->Signal();
-                        if (wait_->out_data_event.writable) wait_->out_data_event.writable->Signal();
-                    }
-                }
-                if (lle) {
-                    std::weak_ptr<SharedWaitState> weak_wait = wait_;
-                    services_.SetActiveLibraryAppletCompleter(
-                        [weak_wait](u32 res, std::vector<std::vector<u8>> out_bufs) {
-                            auto w = weak_wait.lock();
-                            if (!w) return;
-                            std::lock_guard lock(w->mutex);
-                            w->result = res;
-                            for (auto& b : out_bufs) {
-                                w->out_data.push_back(std::move(b));
-                                w->out_data_ever_pushed = true;
-                            }
-                            w->completed = true;
-                            if (!w->out_data.empty() && w->out_data_event.writable) {
-                                w->out_data_event.writable->Signal();
-                            }
-                            if (w->state_event.writable) {
-                                w->state_event.writable->Signal();
-                            }
-                        });
-                    services_.SetActiveLibraryAppletInteractiveOutSink(
-                        [weak_wait](std::vector<u8> data) {
-                            auto w = weak_wait.lock();
-                            if (!w) return;
-                            std::lock_guard lock(w->mutex);
-                            w->interactive_out_data.push_back(std::move(data));
-                            if (w->interactive_out_event.writable) {
-                                w->interactive_out_event.writable->Signal();
-                            }
-                        });
-                }
-                services_.EnqueuePendingLibraryAppletRequest(std::move(req));
+                BeginWait();
+                services_.EnqueuePendingLibraryAppletRequest(MakeRequest());
                 return svc_result::kSuccess;
             }
             case 20:    // RequestExit
@@ -918,7 +927,9 @@ public:
             case 100: {  // PushInData(IStorage)
                 if (auto bytes = ExtractStorageBytes(ctx, 0)) {
                     pushed_in_data_.push_back(*bytes);
-                    services_.PushLibraryAppletInData(std::move(*bytes));
+                    if (!services_.LleLibraryAppletsAvailable()) {
+                        services_.PushLibraryAppletInData(std::move(*bytes));
+                    }
                 }
                 return svc_result::kSuccess;
             }
@@ -1085,20 +1096,45 @@ public:
     Result HandleCommand(IpcContext& ctx) override {
         switch (ctx.req.command_id) {
             case 0: {  // GetLaunchReason -> AppletProcessLaunchReason (4 bytes)
-                ctx.resp.Push<u32>(0);
+                ctx.resp.Push<u32>(services_.UnwoundLibraryApplet() ? 1u : 0u);
                 return svc_result::kSuccess;
             }
             case 11: {  // OpenCallingLibraryApplet -> ILibraryAppletAccessor
+                if (auto applet = services_.UnwoundLibraryApplet()) {
+                    return ctx.PushInterface(std::move(applet));
+                }
                 return ctx.PushInterface(std::make_shared<LibraryAppletAccessorService>(services_));
             }
-            case 21:  // PushContext
+            case 21: {  // PushContext(IStorage)
+                auto bytes = ExtractStorageBytes(ctx, 0);
+                if (!bytes) return am_result::kInvalidParameters;
+                services_.PushWindingContext(std::move(*bytes));
+                return svc_result::kSuccess;
+            }
+            case 22: {  // PopContext -> IStorage
+                auto data = services_.PopWindingContext();
+                if (!data) return am_result::kNoDataInChannel;
+                return ctx.PushInterface(std::make_shared<AppletStorageService>(std::move(*data)));
+            }
             case 23:  // CancelWindingReservation
-            case 30:  // WindAndDoReserved
-            case 40:  // ReserveToStartAndWaitAndUnwindThis
+                reserved_.reset();
+                return svc_result::kSuccess;
+            case 30: {  // WindAndDoReserved: the host closes this process and starts the reserved applet
+                if (!reserved_) return svc_result::kSuccess;
+                auto req = std::move(*reserved_);
+                reserved_.reset();
+                req.winds_caller = true;
+                services_.EnqueuePendingLibraryAppletRequest(std::move(req));
+                return svc_result::kSuccess;
+            }
+            case 40: {  // ReserveToStartAndWaitAndUnwindThis(ILibraryAppletAccessor)
+                auto applet = std::dynamic_pointer_cast<LibraryAppletAccessorService>(ctx.PopInInterface(0));
+                if (!applet) return am_result::kInvalidParameters;
+                reserved_ = applet->MakeRequest();
+                return svc_result::kSuccess;
+            }
             case 41:  // ReserveToStartAndWait
                 return svc_result::kSuccess;
-            case 22:  // PopContext
-                return am_result::kNoDataInChannel;
             default:
                 return svc_result::kSuccess;
         }
@@ -1106,6 +1142,7 @@ public:
 
 private:
     HorizonServices& services_;
+    std::optional<PendingLibraryAppletRequest> reserved_;
 };
 
 class HomeMenuFunctionsService final : public IService {
@@ -2189,6 +2226,21 @@ private:
 };
 
 }  // namespace
+
+void HorizonServices::RestoreWoundApplet(WoundAppletState state) {
+    auto applet = std::make_shared<LibraryAppletAccessorService>(*this, state.applet_id, state.mode);
+    applet->BeginWait();
+    ClearLibraryAppletInData();
+    std::lock_guard lock(applet_mutex_);
+    lib_applet_in_data_.assign(std::make_move_iterator(state.in_data.begin()),
+                               std::make_move_iterator(state.in_data.end()));
+    lib_applet_in_data_ever_seeded_ = true;
+    if (!lib_applet_in_data_.empty() && lib_applet_in_data_event_.writable) {
+        lib_applet_in_data_event_.writable->Signal();
+    }
+    winding_context_ = std::move(state.context);
+    unwound_lib_applet_ = std::move(applet);
+}
 
 void RegisterAmServices(HorizonKernel& kernel, HorizonServices& services) {
     kernel.RegisterService("appletOE", [&services]() { return std::make_shared<AppletOEService>(services); });

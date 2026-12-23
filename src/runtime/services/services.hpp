@@ -167,7 +167,17 @@ struct PendingLibraryAppletRequest {
     u32 applet_id = 0;
     u32 mode = 0;
     bool suspend_caller_out_of_focus = false;
+    // The caller has saved its context and ends here; it is relaunched when this applet completes.
+    bool winds_caller = false;
     std::vector<std::vector<u8>> in_data_buffers;
+};
+
+// What a library applet that wound itself up needs back when it is relaunched.
+struct WoundAppletState {
+    u32 applet_id = 0;  // the applet it was waiting for
+    u32 mode = 0;
+    std::vector<std::vector<u8>> in_data;
+    std::vector<std::vector<u8>> context;
 };
 
 // Host-level multi-process window events emitted by Horizon AM services
@@ -389,6 +399,17 @@ public:
     void EnqueuePendingLibraryAppletRequest(PendingLibraryAppletRequest req);
     const std::vector<PendingLibraryAppletRequest>& PendingLibraryAppletRequests() const { return pending_lib_applet_reqs_; }
     std::optional<PendingLibraryAppletRequest> PopPendingLibraryAppletRequest();
+
+    // Process winding: an applet stores its context, ends, and is relaunched after a child applet
+    void PushWindingContext(std::vector<u8> data);
+    std::optional<std::vector<u8>> PopWindingContext();
+    WoundAppletState TakeWoundAppletState(const PendingLibraryAppletRequest& req);
+    // The next library applet completion goes to the accessor from OpenCallingLibraryApplet.
+    void RestoreWoundApplet(WoundAppletState state);
+    std::shared_ptr<IService> UnwoundLibraryApplet() const {
+        std::lock_guard lock(applet_mutex_);
+        return unwound_lib_applet_;
+    }
 
     // Multi-process LLE library applet & window manager coordination
     void SetLleLibraryAppletsAvailable(bool available) {
@@ -1027,6 +1048,8 @@ private:
     KEventPair lib_applet_extra_storage_event_;
     std::atomic<u64> requested_launch_title_id_{0};
     std::vector<PendingLibraryAppletRequest> pending_lib_applet_reqs_;
+    std::vector<std::vector<u8>> winding_context_;  // last in, first out
+    std::shared_ptr<IService> unwound_lib_applet_;
     std::atomic<bool> lle_library_applets_available_{false};
     LibraryAppletCompletionCallback active_lib_applet_completer_;
     LibraryAppletInteractiveOutCallback active_lib_applet_interactive_out_sink_;

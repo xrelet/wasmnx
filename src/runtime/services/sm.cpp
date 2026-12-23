@@ -711,6 +711,30 @@ std::optional<PendingLibraryAppletRequest> HorizonServices::PopPendingLibraryApp
     return req;
 }
 
+void HorizonServices::PushWindingContext(std::vector<u8> data) {
+    std::lock_guard lock(applet_mutex_);
+    winding_context_.push_back(std::move(data));
+}
+
+std::optional<std::vector<u8>> HorizonServices::PopWindingContext() {
+    std::lock_guard lock(applet_mutex_);
+    if (winding_context_.empty()) return std::nullopt;
+    auto data = std::move(winding_context_.back());
+    winding_context_.pop_back();
+    return data;
+}
+
+WoundAppletState HorizonServices::TakeWoundAppletState(const PendingLibraryAppletRequest& req) {
+    std::lock_guard lock(applet_mutex_);
+    WoundAppletState state{};
+    state.applet_id = req.applet_id;
+    state.mode = req.mode;
+    state.in_data.assign(lib_applet_in_data_.begin(), lib_applet_in_data_.end());
+    state.context = std::move(winding_context_);
+    winding_context_.clear();
+    return state;
+}
+
 void HorizonServices::SetActiveLibraryAppletCompleter(LibraryAppletCompletionCallback cb) {
     std::lock_guard lock(applet_mutex_);
     active_lib_applet_completer_ = std::move(cb);
