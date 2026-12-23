@@ -44,6 +44,7 @@ import {
   type NvnSwizzleQuad,
   unpackNvnSwizzle,
 } from './tegra_swizzle.ts';
+import type { PipelineCache } from './pipeline_cache.ts';
 import { BindGroupCache, BindGroupDraft, BindKind } from './bind_group_cache.ts';
 import { VertexRepackCache, type VertexRepackSource } from './vertex_repack_cache.ts';
 
@@ -972,6 +973,23 @@ interface SamplerEntry {
   isComparison: boolean;
 }
 
+interface ShaderSource {
+  readonly wgsl: string;
+  /** Compiled on first use. */
+  readonly module: GPUShaderModule;
+}
+
+function lazyShader(device: GPUDevice, label: string, wgsl: string): ShaderSource {
+  let module: GPUShaderModule | null = null;
+  return {
+    wgsl,
+    get module(): GPUShaderModule {
+      module ??= device.createShaderModule({ label, code: wgsl });
+      return module;
+    },
+  };
+}
+
 interface ShaderEntry {
   id: number;
   stage: GpuShaderStage;
@@ -985,7 +1003,7 @@ interface ShaderEntry {
   stageInputs: WgslStageLocationInfo[];
   failed: boolean;
   reportedCompileError: boolean;
-  patchedVariants: Map<string, GPUShaderModule>;
+  patchedVariants: Map<string, ShaderSource>;
 }
 
 interface ByteRepackAttrib {
@@ -1688,6 +1706,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #renderPipelines = new Map<string, RenderPipelineEntry>();
   // Pipelines compiling off-thread (key -> request token) and keys whose compile failed.
   #pendingPipelines = new Map<string, number>();
+  #pipelineCaches = new Map<string, PipelineCache>();
   #pipelineToken = 0;
   #failedPipelineKeys = new Set<string>();
   // Present count, and per render target the last two Present counts it was drawn in.
@@ -1753,7 +1772,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #clearColorModules = new Map<number, GPUShaderModule>();
   #clearColorPipelines = new Map<string, GPURenderPipeline>();
   #clearColorParamsScratch = new Float32Array(4);
-  #dummyNoopFragmentModule: GPUShaderModule | null = null;
+  #noopFragment: ShaderSource | null = null;
   #dummyTexture2D: GPUTexture | null = null;
   #dummyTexture2DView: GPUTextureView | null = null;
   #dummyExtraTextures: GPUTexture[] = [];
@@ -2464,7 +2483,16 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#bcnEncoder = encoder;
   }
 
+  /** Compiles the pipelines `cache` knows in the background and records new ones into it. */
+  attachPipelineCache(slotId: string, cache: PipelineCache): Promise<number> {
+    this.#pipelineCaches.get(slotId)?.close();
+    this.#pipelineCaches.set(slotId, cache);
+    return this.#device ? cache.warm(this.#device) : Promise.resolve(0);
+  }
+
   resetSlot(slotId: string): void {
+    this.#pipelineCaches.get(slotId)?.close();
+    this.#pipelineCaches.delete(slotId);
     if (slotId === this.#activeSlotId) {
       this.#endActiveRenderPass();
       this.#flushDeferredDestroys();
@@ -5428,7 +5456,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     vs: ShaderEntry,
     fs: ShaderEntry | undefined,
     vertexFormatMismatches: ReadonlyArray<VertexFormatPatch>,
-  ): GPUShaderModule {
+  ): ShaderSource {
     const missing: WgslStageLocationInfo[] = [];
     const interpUpdates: Array<{ location: number; interpolateAttr: string }> = [];
     if (fs && vs.returnStructName && fs.stageInputs.length > 0) {
@@ -5447,7 +5475,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       }
     }
     if (missing.length === 0 && interpUpdates.length === 0 && vertexFormatMismatches.length === 0) {
-      return vs.module;
+      return vs;
     }
     const patchKey = [
       ...missing.map((m) => `+${m.location}:${m.wgslType}:${m.interpolateAttr}`),
@@ -5484,14 +5512,15 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       }
     }
     if (!didPatch) {
-      return vs.module;
+      return vs;
     }
-    const patchedMod = device.createShaderModule({
-      label: this.#slotLabel(`shader-${vs.id}-s0-compat-${patchKey}`),
-      code: patchedWgsl,
-    });
-    vs.patchedVariants.set(patchKey, patchedMod);
-    return patchedMod;
+    const patched = lazyShader(
+      device,
+      this.#slotLabel(`shader-${vs.id}-s0-compat-${patchKey}`),
+      patchedWgsl,
+    );
+    vs.patchedVariants.set(patchKey, patched);
+    return patched;
   }
 
   /**
@@ -6001,13 +6030,13 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     }
     vertexFormatMismatches.sort((a, b) => a.location - b.location);
 
-    const vsModule = this.#resolveCompatibleVertexModule(
+    const vsSource = this.#resolveCompatibleVertexModule(
       device,
       vs,
       fs,
       vertexFormatMismatches,
     );
-    const fsModule = fs
+    const fsSource = fs
       ? this.#resolveCompatibleFragmentModule(device, vs, fs, colorFormats)
       : undefined;
 
@@ -6021,50 +6050,28 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     }
 
     const hasColorTargets = targets.some((t) => t !== null);
-    let fragmentState: GPUFragmentState | undefined;
-    if (fs && fsModule) {
-      fragmentState = {
-        module: fsModule,
-        entryPoint: 'main',
-        targets,
-      };
+    let fragmentSource: ShaderSource | null = null;
+    let fragmentTargets = targets;
+    if (fsSource) {
+      fragmentSource = fsSource;
     } else if (hasColorTargets) {
-      if (!this.#dummyNoopFragmentModule) {
-        this.#dummyNoopFragmentModule = device.createShaderModule({
-          label: 'wasmnx-noop-fs',
-          code: '@fragment fn main() {}',
-        });
-      }
-      fragmentState = {
-        module: this.#dummyNoopFragmentModule,
-        entryPoint: 'main',
-        targets: targets.map((t) => (t ? { format: t.format, writeMask: 0 } : null)),
-      };
+      this.#noopFragment ??= lazyShader(device, 'wasmnx-noop-fs', '@fragment fn main() {}');
+      fragmentSource = this.#noopFragment;
+      fragmentTargets = targets.map((t) => (t ? { format: t.format, writeMask: 0 } : null));
     }
 
-    const desc: GPURenderPipelineDescriptor = {
-      label: this.#slotLabel(`rp-v${ps.vsId}-f${ps.fsId}`),
-      layout: 'auto',
-      vertex: {
-        module: vsModule,
-        entryPoint: 'main',
-        buffers: vertexBuffers,
-      },
-      fragment: fragmentState,
-      primitive,
-    };
-
+    let depthStencil: GPUDepthStencilState | undefined;
     if (depthFormat) {
-      desc.depthStencil = {
+      depthStencil = {
         format: depthFormat,
         depthWriteEnabled: ps.depthTest !== 0 && ps.depthWrite !== 0,
         depthCompare: ps.depthTest !== 0 ? mapCompareFunc(ps.depthFunc) : 'always',
       };
       // WebGPU only accepts a depth bias on triangle topologies.
       if (webgpuTopo === 'triangle-list' || webgpuTopo === 'triangle-strip') {
-        desc.depthStencil.depthBias = Math.round(ps.depthBias);
-        desc.depthStencil.depthBiasSlopeScale = ps.depthBiasSlope;
-        desc.depthStencil.depthBiasClamp = ps.depthBiasClamp;
+        depthStencil.depthBias = Math.round(ps.depthBias);
+        depthStencil.depthBiasSlopeScale = ps.depthBiasSlope;
+        depthStencil.depthBiasClamp = ps.depthBiasClamp;
       }
     }
 
@@ -6074,6 +6081,33 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     // Anything else (a first-time or one-off render) keeps the synchronous path so its output
     // is never lost.
     const bind = this.#createBindInfo(fs ? [vs, fs] : [vs]);
+    const store = (pipeline: GPURenderPipeline): RenderPipelineEntry =>
+      this.#storeRenderPipeline({ pipeline, bind, key, streamToSlot, slotLayouts, dummyVertexSlot });
+    const cache = this.#pipelineCaches.get(this.#activeSlotId);
+    const cacheKey = cache?.key({
+      vertexWgsl: vsSource.wgsl,
+      fragmentWgsl: fragmentSource?.wgsl ?? null,
+      buffers: vertexBuffers,
+      targets: fragmentTargets,
+      primitive,
+      depthStencil,
+    });
+    const ahead = cache && cacheKey !== undefined ? cache.take(cacheKey) : null;
+    if (ahead && !(ahead instanceof Promise)) return store(ahead);
+
+    const describe = (): GPURenderPipelineDescriptor => {
+      const desc: GPURenderPipelineDescriptor = {
+        label: this.#slotLabel(`rp-v${ps.vsId}-f${ps.fsId}`),
+        layout: 'auto',
+        vertex: { module: vsSource.module, entryPoint: 'main', buffers: vertexBuffers },
+        primitive,
+      };
+      if (fragmentSource) {
+        desc.fragment = { module: fragmentSource.module, entryPoint: 'main', targets: fragmentTargets };
+      }
+      if (depthStencil) desc.depthStencil = depthStencil;
+      return desc;
+    };
     const asyncCompile =
       typeof device.createRenderPipelineAsync === 'function' &&
       resolved.colorTextures.every((t) => !t || this.#renderedRecently(t)) &&
@@ -6082,11 +6116,14 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       const token = ++this.#pipelineToken;
       this.#pendingPipelines.set(key, token);
       this.#incompleteSlots.add(this.#activeSlotId);
-      device.createRenderPipelineAsync(desc).then(
+      const compile = async (): Promise<GPURenderPipeline> =>
+        (await ahead) ?? device.createRenderPipelineAsync(describe());
+      compile().then(
         (pipeline) => {
+          if (cacheKey !== undefined) cache?.record(cacheKey);
           if (this.#pendingPipelines.get(key) !== token) return;
           this.#pendingPipelines.delete(key);
-          this.#storeRenderPipeline({ pipeline, bind, key, streamToSlot, slotLayouts, dummyVertexSlot });
+          store(pipeline);
         },
         (err: unknown) => {
           if (this.#pendingPipelines.get(key) !== token) return;
@@ -6100,8 +6137,9 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       return null;
     }
 
-    const pipeline = device.createRenderPipeline(desc);
-    return this.#storeRenderPipeline({ pipeline, bind, key, streamToSlot, slotLayouts, dummyVertexSlot });
+    const pipeline = device.createRenderPipeline(describe());
+    if (cacheKey !== undefined) cache?.record(cacheKey);
+    return store(pipeline);
   }
 
   #storeRenderPipeline(entry: RenderPipelineEntry): RenderPipelineEntry {
@@ -6203,7 +6241,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     vs: ShaderEntry,
     fs: ShaderEntry,
     colorFormats: ReadonlyArray<GPUTextureFormat | null>,
-  ): GPUShaderModule {
+  ): ShaderSource {
     const collisions = computeStageBindingCollisions(vs, fs);
     const hasCollisions = collisions.group0.size > 0 || collisions.group1.size > 0;
     const intLocations = new Map<number, 'u32' | 'i32'>();
@@ -6214,7 +6252,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       else if (format.endsWith('sint')) intLocations.set(out.location, 'i32');
     }
     if (!hasCollisions && intLocations.size === 0) {
-      return fs.module;
+      return fs;
     }
     const g0Key = Array.from(collisions.group0).sort((a, b) => a - b).join(',');
     const g1Key = Array.from(collisions.group1).sort((a, b) => a - b).join(',');
@@ -6235,14 +6273,15 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
           intLocations,
         ) ?? patchedWgsl;
     }
-    const patchedMod = device.createShaderModule({
-      label: this.#slotLabel(
+    const patched = lazyShader(
+      device,
+      this.#slotLabel(
         `shader-${fs.id}-s1${hasCollisions ? `-remap-${g0Key}-${g1Key}` : ''}${intKey ? `-int-${intKey}` : ''}`,
       ),
-      code: patchedWgsl,
-    });
-    fs.patchedVariants.set(patchKey, patchedMod);
-    return patchedMod;
+      patchedWgsl,
+    );
+    fs.patchedVariants.set(patchKey, patched);
+    return patched;
   }
 
   #createBindInfo(shaders: readonly ShaderEntry[]): PipelineBindInfo {
@@ -8994,7 +9033,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#defaultSampler = null;
     this.#dummyComparisonSampler = null;
     this.#videoBlitModule = null;
-    this.#dummyNoopFragmentModule = null;
+    this.#noopFragment = null;
     this.#depthResolveModule = null;
     this.#depthResolvePipeline = null;
     this.#clearRenderPipelines();

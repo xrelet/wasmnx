@@ -51,6 +51,7 @@ std::string g_firmware_display_version;
 std::array<uint32_t, 21> g_exported_font_table{};
 std::vector<wasmnx::u8> g_last_sysdata_romfs;
 std::vector<wasmnx::u8> g_last_savedata_archive;
+std::vector<wasmnx::u8> g_new_shader_cache_entries;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
 std::string g_last_settings_json;
@@ -247,6 +248,24 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_import_savedata(const uint8_t* ptr, uint32_t
         RecordUnknownException("wasmnx_emu_import_savedata");
         return 0;
     }
+}
+
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_shader_cache_version() {
+    return wasmnx::gpu::ShaderTranslationCache::Version();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_load_shader_cache(const uint8_t* ptr, uint32_t len) {
+    if (g_emu && ptr) g_emu->Gpu().Runtime().TranslationCache().Load({ptr, len});
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_shader_cache() {
+    g_new_shader_cache_entries.clear();
+    if (g_emu) g_new_shader_cache_entries = g_emu->Gpu().Runtime().TranslationCache().TakePending();
+    return static_cast<uint32_t>(g_new_shader_cache_entries.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_shader_cache_ptr() {
+    return g_new_shader_cache_entries.data();
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_ram_base_ptr() {

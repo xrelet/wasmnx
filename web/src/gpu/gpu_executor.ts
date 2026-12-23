@@ -1,3 +1,5 @@
+import type { PipelineCache } from './pipeline_cache.ts';
+
 export type GpuBackendKind = 'webgpu' | 'webgl2';
 export type AstcRecompressMode = 'off' | 'bc3' | 'bc7';
 export type BcnEncodeFn = (
@@ -53,6 +55,7 @@ export interface GpuExecutor {
   setPartialSlot(slotId: string | null, visible: boolean): void;
   setOverlaySlot(slotId: string | null, visible: boolean): void;
   setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void;
+  attachPipelineCache?(slotId: string, cache: PipelineCache): Promise<number>;
   resetSlot(slotId: string): void;
   compositeNow(): void;
   resetGuestResources(): void;

@@ -12,25 +12,6 @@ namespace wasmnx::gpu {
 
 namespace {
 
-// FNV-1a 64-bit hash for shader caching
-u64 HashShaderKey(GpuShaderStage stage, std::span<const u8> bytes, bool flip_y, bool depth_m1_1,
-                  u32 wx, u32 wy, u32 wz) {
-    u64 h = 14695981039346656037ULL;
-    auto mix = [&](u64 v) {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    mix(static_cast<u64>(stage));
-    mix(flip_y ? 1ULL : 0ULL);
-    mix(depth_m1_1 ? 1ULL : 0ULL);
-    mix((static_cast<u64>(wx) << 32) | (static_cast<u64>(wy) << 16) | wz);
-    for (u8 b : bytes) {
-        h ^= b;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 i32 NormalizePoolFlags(i32 flags) {
     i32 cpu = (flags & kNvnPoolCpuUncached) ? kNvnPoolCpuUncached
             : (flags & kNvnPoolCpuCached)   ? kNvnPoolCpuCached
@@ -2092,17 +2073,16 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
                                      std::optional<bool> flip_y_override) {
     const bool flip_y = flip_y_override.value_or(window_origin_mode_ == 0);
     const bool depth_m1_1 = (depth_mode_ == 0);
-    u64 key = HashShaderKey(stage, shader_bytes, flip_y, depth_m1_1,
-                            compute_info.workgroup_x, compute_info.workgroup_y, compute_info.workgroup_z);
-    if (!cb1_bytes.empty()) {
-        u64 h = 14695981039346656037ULL;
-        const size_t sample_len = std::min<size_t>(cb1_bytes.size(), 4096);
-        for (size_t i = 0; i < sample_len; ++i) {
-            h ^= cb1_bytes[i];
-            h *= 1099511628211ULL;
-        }
-        key ^= (h ^ (static_cast<u64>(cb1_bytes.size()) << 32));
+    ShaderKeyHasher hasher;
+    hasher.Add(static_cast<u64>(stage));
+    hasher.Add((flip_y ? 1u : 0u) | (depth_m1_1 ? 2u : 0u));
+    for (u32 v : {compute_info.workgroup_x, compute_info.workgroup_y, compute_info.workgroup_z,
+                  compute_info.shared_memory_size, compute_info.local_memory_size}) {
+        hasher.Add(v);
     }
+    hasher.Add(shader_bytes);
+    hasher.Add(cb1_bytes);
+    const ShaderKey key = hasher.Finish();
     auto it = shader_hash_to_id_.find(key);
     if (it != shader_hash_to_id_.end()) {
         return it->second;
@@ -2118,7 +2098,9 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     CompiledWgslShader compiled{};
     std::string yuzu_err;
 #ifdef WASMNX_HAS_YUZU_SHADER_WGSL
-    if (stage == GpuShaderStage::Vertex || stage == GpuShaderStage::Fragment || stage == GpuShaderStage::Compute) {
+    if (auto cached = translation_cache_.Find(key, stage)) {
+        compiled = std::move(*cached);
+    } else if (stage == GpuShaderStage::Vertex || stage == GpuShaderStage::Fragment || stage == GpuShaderStage::Compute) {
         try {
             MaxwellShaderOptions yuzu_opts{};
             yuzu_opts.workgroup_size = {compute_info.workgroup_x, compute_info.workgroup_y, compute_info.workgroup_z};
@@ -2141,6 +2123,7 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
                     tb.is_bindless = true;
                     compiled.textures.push_back(tb);
                 }
+                translation_cache_.Add(key, compiled);
             }
         } catch (const std::exception& e) {
             compiled.success = false;
@@ -2231,6 +2214,11 @@ i32 NvnRuntime::ProgramSetShaders(const GuestMemCallbacks& mem, VAddr program, i
 
         std::vector<u8> shader_bytes(read_len, 0);
         mem.ReadBytes(read_va, shader_bytes.data(), read_len);
+        // Whatever follows the program in its pool differs between runs
+        if (const size_t size = FindMaxwellProgramSize(shader_bytes, NvnStageToGpuStage(nvn_stage)); size != 0) {
+            shader_bytes.resize(size);
+            shader_bytes.shrink_to_fit();
+        }
 
         std::vector<u8> cb1_bytes;
         if (const_size != 0) {

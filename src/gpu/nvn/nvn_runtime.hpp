@@ -19,6 +19,7 @@
 #include "gpu/nvn/gpu_cmd_writer.hpp"
 #include "gpu/nvn/nvn_mem.hpp"
 #include "gpu/nvn/nvn_types.hpp"
+#include "gpu/shader/translation_cache.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
 #include "gpu/texture/block_linear.hpp"
 
@@ -375,6 +376,8 @@ struct NvnWindowHost {
 class NvnRuntime {
 public:
     NvnRuntime() = default;
+
+    ShaderTranslationCache& TranslationCache() { return translation_cache_; }
 
     // Access serialized GpuCmdStream for WebGPU consumption
     GpuCmdWriter& CmdWriter() { return cmd_writer_; }
@@ -937,7 +940,8 @@ private:
         std::vector<u8> shader_bytes;
         std::vector<u8> cb1_bytes;
     };
-    std::unordered_map<u64, u32> shader_hash_to_id_;
+    std::unordered_map<ShaderKey, u32, ShaderKeyHash> shader_hash_to_id_;
+    ShaderTranslationCache translation_cache_;
     std::unordered_map<u32, CompiledWgslShader> compiled_shaders_;
     std::unordered_map<u32, VertexShaderSource> vs_sources_;
     std::unordered_map<u32, u32> vs_neg_y_variants_;

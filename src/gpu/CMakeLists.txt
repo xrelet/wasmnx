@@ -3,6 +3,7 @@ add_library(wasmnx_gpu STATIC
     texture/bcn_encoder.cpp
     shader/maxwell_decoder.cpp
     shader/wgsl_compiler.cpp
+    shader/translation_cache.cpp
     nvn/nvn_runtime.cpp
     nvn/nvn_dispatcher.cpp
     gles/glsl_to_wgsl.cpp
@@ -20,6 +21,30 @@ target_link_libraries(wasmnx_gpu PRIVATE wasmnx_bcn)
 if(TARGET shader_wgsl)
     target_link_libraries(wasmnx_gpu PUBLIC shader_wgsl)
     target_compile_definitions(wasmnx_gpu PRIVATE WASMNX_HAS_YUZU_SHADER_WGSL=1)
+
+    # Cached translations are only valid for the translator that wrote them.
+    file(GLOB_RECURSE translator_sources CONFIGURE_DEPENDS
+        ${PROJECT_SOURCE_DIR}/src/shader_wgsl/*.cpp
+        ${PROJECT_SOURCE_DIR}/src/shader_wgsl/*.hpp
+        ${PROJECT_SOURCE_DIR}/third_party/shader_recompiler/*.cpp
+        ${PROJECT_SOURCE_DIR}/third_party/shader_recompiler/*.h
+        ${PROJECT_SOURCE_DIR}/third_party/shader_recompiler/*.hpp
+        ${PROJECT_SOURCE_DIR}/third_party/shader_recompiler/*.inc
+    )
+    list(APPEND translator_sources
+        ${CMAKE_CURRENT_SOURCE_DIR}/shader/translation_cache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn/nvn_runtime.cpp
+    )
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${translator_sources})
+    set(translator_hashes "")
+    foreach(source ${translator_sources})
+        file(SHA256 ${source} source_hash)
+        string(APPEND translator_hashes ${source_hash})
+    endforeach()
+    string(SHA256 translator_version "${translator_hashes}")
+    string(SUBSTRING ${translator_version} 0 16 translator_version)
+    set_source_files_properties(shader/translation_cache.cpp PROPERTIES
+        COMPILE_DEFINITIONS WASMNX_SHADER_TRANSLATOR_VERSION="${translator_version}")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

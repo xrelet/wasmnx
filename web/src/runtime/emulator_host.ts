@@ -15,6 +15,8 @@ import {
   type AotCacheEntryMeta,
   type AotStorageBackend,
 } from './aot_cache';
+import { ShaderCacheStore, type ShaderCacheKind } from './shader_cache';
+import { PipelineCache } from '../gpu/pipeline_cache';
 import {
   KeyVault,
   isLikelyTitleKeysText,
@@ -429,6 +431,10 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_export_savedata_size?(): number;
   _wasmnx_emu_export_savedata_ptr?(): bigint;
   _wasmnx_emu_import_savedata?(ptr: bigint, len: number): number;
+  _wasmnx_emu_shader_cache_version(): bigint;
+  _wasmnx_emu_load_shader_cache(ptr: bigint, len: number): void;
+  _wasmnx_emu_take_shader_cache(): number;
+  _wasmnx_emu_shader_cache_ptr(): bigint;
   _wasmnx_emu_main_ctx_ptr(): bigint;
   _wasmnx_emu_entry_pc(): bigint;
   _wasmnx_emu_load_nso(namePtr: bigint, dataPtr: bigint, size: bigint, stackSize: bigint): number;
@@ -726,6 +732,13 @@ interface LoadedDynamicNroEntry {
   instances: WebAssembly.Instance[];
 }
 
+interface SlotShaderCache {
+  titleId: string;
+  version: string;
+  pipelines: PipelineCache | null;
+  flushTimer: number;
+}
+
 interface GuestProcessSlot {
   id: ProcessSlotId;
   name: string;
@@ -782,6 +795,7 @@ interface GuestProcessSlot {
   pendingLaunchTitleId: bigint;
   saveDirtyPending: boolean;
   saveFlushTimer: number;
+  shaderCache: SlotShaderCache | null;
   saveInFlight: boolean;
   overlayVisible: boolean;
   overlayWatchingHome: boolean;
@@ -791,6 +805,8 @@ interface GuestProcessSlot {
   deferredGpuDrains: number;
   videoBridge: NvdecWebCodecsBridge;
 }
+
+const SHADER_CACHE_FLUSH_MS = 10_000;
 
 const COMPILE_STAGE_WEIGHTS: Record<BootModuleStage, number> = {
   queued: 0,
@@ -945,6 +961,7 @@ export class EmulatorHost {
   #initPercent = 12;
   #gpuInitSeq = 0;
   #aotCache = new AotCache();
+  #shaderCacheStore = new ShaderCacheStore();
   #vault = new KeyVault();
   #titleLibrary = new TitleLibrary();
   #saveStore = new SaveDataStore();
@@ -1497,6 +1514,7 @@ export class EmulatorHost {
           this.#visibilityHandler = () => {
             if (document.visibilityState === 'hidden') {
               this.#flushAllSavesNow();
+              for (const slot of this.#slots.values()) this.#flushShaderCache(slot);
             }
           };
           document.addEventListener('visibilitychange', this.#visibilityHandler);
@@ -2681,6 +2699,7 @@ export class EmulatorHost {
 
   async clearAotCache(): Promise<void> {
     await this.#aotCache.clear();
+    await this.#shaderCacheStore.clear();
     this.#aotCachedEntries = [];
     this.#appendLog('AOT', 'info', 'Cleared persistent AOT module cache.');
     this.#emitTelemetry();
@@ -4989,6 +5008,68 @@ export class EmulatorHost {
     }
   }
 
+  /** Hands the emulator and the GPU what this title's earlier runs compiled. */
+  async #openShaderCache(slot: GuestProcessSlot): Promise<void> {
+    const titleId = slot.programId.toString(16).toUpperCase().padStart(16, '0');
+    const { emu } = slot;
+    const version = emu.UTF8ToString(Number(emu._wasmnx_emu_shader_cache_version()));
+    try {
+      const [wgsl, recorded] = await Promise.all([
+        this.#shaderCacheStore.read(titleId, 'wgsl', version),
+        this.#shaderCacheStore.read(titleId, 'pipelines', version),
+      ]);
+      if (slot.stopRequested) return;
+      if (wgsl && wgsl.byteLength > 0) {
+        const ptr = this.#allocBytes(emu, wgsl);
+        emu._wasmnx_emu_load_shader_cache(BigInt(ptr), wgsl.byteLength);
+        emu._free(ptr);
+      }
+
+      let pipelines: PipelineCache | null = null;
+      if (this.#gpu?.attachPipelineCache) {
+        pipelines = new PipelineCache();
+        if (recorded) pipelines.load(new TextDecoder().decode(recorded));
+        const known = pipelines.size;
+        const startedAt = performance.now();
+        void this.#gpu.attachPipelineCache(slot.id, pipelines).then((compiled) => {
+          if (known === 0 || slot.stopRequested) return;
+          const seconds = ((performance.now() - startedAt) / 1000).toFixed(1);
+          this.#appendLog(
+            'GPU',
+            'info',
+            `Prepared ${compiled} of ${known} pipelines from earlier runs of ${slot.name} in ${seconds} s.`,
+          );
+        });
+      }
+      slot.shaderCache = {
+        titleId,
+        version,
+        pipelines,
+        flushTimer: window.setInterval(() => this.#flushShaderCache(slot), SHADER_CACHE_FLUSH_MS),
+      };
+    } catch (err) {
+      this.#appendLog('GPU', 'warn', `Shader cache skipped for ${slot.name}: ${this.#formatError(err)}`);
+    }
+  }
+
+  #flushShaderCache(slot: GuestProcessSlot): void {
+    const cache = slot.shaderCache;
+    if (!cache) return;
+    const { emu } = slot;
+    const write = (kind: ShaderCacheKind, bytes: Uint8Array): void => {
+      this.#shaderCacheStore.append(cache.titleId, kind, cache.version, bytes).catch((err: unknown) => {
+        this.#appendLog('GPU', 'warn', `Could not store shaders of ${slot.name}: ${this.#formatError(err)}`);
+      });
+    };
+    const size = emu._wasmnx_emu_take_shader_cache();
+    if (size > 0) {
+      const ptr = Number(emu._wasmnx_emu_shader_cache_ptr());
+      write('wgsl', new Uint8Array(emu.wasmMemory.buffer, ptr, size).slice());
+    }
+    const recorded = cache.pipelines?.takePending();
+    if (recorded) write('pipelines', new TextEncoder().encode(recorded));
+  }
+
   #scheduleSaveFlush(slot: GuestProcessSlot): void {
     if (!slot.saveStorageKey || slot.isOverlay) return;
     slot.saveDirtyPending = true;
@@ -5468,6 +5549,11 @@ export class EmulatorHost {
     if (slot.saveFlushTimer !== 0) {
       window.clearTimeout(slot.saveFlushTimer);
       slot.saveFlushTimer = 0;
+    }
+    if (slot.shaderCache) {
+      window.clearInterval(slot.shaderCache.flushTimer);
+      this.#flushShaderCache(slot);
+      slot.shaderCache = null;
     }
     slot.stopRequested = true;
     slot.activeBlobs = [];
@@ -6225,6 +6311,7 @@ export class EmulatorHost {
       pendingLaunchTitleId: 0n,
       saveDirtyPending: false,
       saveFlushTimer: 0,
+      shaderCache: null,
       saveInFlight: false,
       overlayVisible: slotId !== 'overlay',
       overlayWatchingHome: false,
@@ -6605,6 +6692,7 @@ export class EmulatorHost {
 
       // Restore persisted SaveData from IndexedDB before guest starts reading saves!
       await this.#importSaveDataForSlot(slot);
+      await this.#openShaderCache(slot);
       if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
 
       // Apply NACP StartupUserAccount (0x3025) & LogoHandling (0x30F1) flags, and if resident

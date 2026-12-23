@@ -2905,10 +2905,58 @@ void TestNvnMipChainUploadAndPolygonOffset() {
 
 }  // namespace
 
+void TestShaderTranslationCache() {
+    const auto word = [](std::vector<u8>& out, u64 v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>(v >> (i * 8)));
+    };
+    constexpr u64 kEnd = 0xE2400FFFFF87000FULL;
+    std::vector<u8> code(kMaxwellSphSize, 0);
+    word(code, kEnd);  // A scheduling word, not an instruction
+    word(code, 1);
+    word(code, kEnd);
+    const size_t program_size = code.size();
+    word(code, 0x1234);
+    EXPECT_EQ(FindMaxwellProgramSize(code, GpuShaderStage::Vertex), program_size);
+    EXPECT_EQ(FindMaxwellProgramSize(std::span(code).first(program_size - 8), GpuShaderStage::Vertex), 0u);
+
+    const auto key_of = [](std::initializer_list<u8> bytes) {
+        ShaderKeyHasher h;
+        h.Add(std::span<const u8>(bytes.begin(), bytes.size()));
+        return h.Finish();
+    };
+    EXPECT_TRUE(key_of({1, 2}) == key_of({1, 2}));
+    EXPECT_TRUE(!(key_of({1, 2}) == key_of({1, 2, 0})));
+
+    CompiledWgslShader shader{};
+    shader.wgsl = "fn a() {}";
+    shader.used_cbuf_mask = 5;
+    shader.used_ssbo_mask = 2;
+    shader.textures.resize(2);
+    shader.textures[1].cbuf_offset = 0x28;
+    ShaderTranslationCache first;
+    first.Add(key_of({1}), shader);
+    shader.wgsl = "fn b() {}!";
+    first.Add(key_of({2}), shader);
+    const std::vector<u8> stored = first.TakePending();
+    EXPECT_TRUE(first.TakePending().empty());
+
+    ShaderTranslationCache next;
+    next.Load(stored);
+    const auto a = next.Find(key_of({1}), GpuShaderStage::Fragment);
+    const auto b = next.Find(key_of({2}), GpuShaderStage::Fragment);
+    EXPECT_TRUE(a && a->success && a->wgsl == "fn a() {}" && a->used_cbuf_mask == 5 && a->used_ssbo_mask == 2);
+    EXPECT_TRUE(a && a->textures.size() == 2 && a->textures[1].cbuf_offset == 0x28 && a->textures[1].is_bindless);
+    EXPECT_TRUE(b && b->wgsl == "fn b() {}!" && b->stage == GpuShaderStage::Fragment);
+    EXPECT_TRUE(!next.Find(key_of({3}), GpuShaderStage::Fragment));
+    next.Load(std::span(stored).first(stored.size() - 1));
+    EXPECT_TRUE(next.Find(key_of({1}), GpuShaderStage::Fragment) && !next.Find(key_of({2}), GpuShaderStage::Fragment));
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-wgsl") == 0) g_dump_wgsl = true;
     }
+    TestShaderTranslationCache();
     TestBlockLinear();
     TestMaxwellToWgsl();
     TestNvnFullLifecycle();
