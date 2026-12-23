@@ -24,6 +24,7 @@ import { PAD_FLAG_HOME, PadWord, STICK_MAX } from '../input/pad_state';
 import type { ControllerInfo } from '../input/switch_hid';
 import { canRumble } from '../input/rumble';
 import { gameOverrides } from '../runtime/game_overrides';
+import type { OperationModeSetting } from '../runtime/system_settings';
 import { MotionCard, RumbleCard } from './ControllerSensors';
 import { IconClose } from './Icons';
 import { useGameOverrides } from './useGameOverrides';
@@ -167,7 +168,7 @@ function InputPreview({ driver }: { driver: HidDriver }) {
 function controllerStatusText({ status, player }: ControllerInfo): string {
   if (status === 'connecting') return 'Connecting';
   if (status === 'ready') {
-    return player === 0 ? 'Connected.' : `Player ${player + 1}. Games only read player 1 for now.`;
+    return `Connected as player ${player + 1}.`;
   }
   const linux = /Linux/.test(navigator.platform) && !/Android/.test(navigator.userAgent);
   return `Could not connect. Close other apps that use it, then connect it again.${
@@ -291,9 +292,16 @@ function GameControlsCard({ settings }: { settings: Settings }) {
 export interface ControllerSettingsProps {
   driver: HidDriver;
   lowEndMode: boolean;
+  operationMode: OperationModeSetting;
+  onSetOperationMode: (mode: OperationModeSetting) => void;
 }
 
-export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsProps) {
+export function ControllerSettings({
+  driver,
+  lowEndMode,
+  operationMode,
+  onSetOperationMode,
+}: ControllerSettingsProps) {
   const settings = useControllerSettings(driver);
   const gamepads = useGamepads();
   const controllers = useWebHidControllers(driver);
@@ -310,11 +318,6 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
     source === 'auto' ? table : source === 'webhid' ? null : source;
   const activePad = selectGamepad(gamepads, settings.preferredGamepad);
   const standardPad = activePad?.mapping !== '';
-
-  useEffect(() => {
-    driver.setGuestInputPaused(true);
-    return () => driver.setGuestInputPaused(false);
-  }, [driver]);
 
   useEffect(() => setCapture(null), [shownTable]);
   useEffect(() => () => gameOverrides.setEdited(null), []);
@@ -463,15 +466,27 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
             </button>
           ))}
         </div>
-        <InputPreview driver={driver} />
-        <p class="sys-note">Press something to test it. Games get no input while this page is open.</p>
-      </div>
-
-      {source === 'webhid' && <WebHidCard driver={driver} controllers={controllers} />}
-
-      <div class="sys-card">
-        <h3 class="sys-heading">Options</h3>
         <div class="sys-field-list">
+          <div class="sys-field-row">
+            <div class="sys-toggle-copy">
+              <span class="sys-field-label">Console Mode</span>
+              <span class="sys-field-desc">Switches right away, also while a game runs.</span>
+            </div>
+            <div class="segmented" role="group" aria-label="Console mode">
+              {(['docked', 'handheld'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  id={`ctl-mode-${mode}`}
+                  class={`seg-btn ${operationMode === mode ? 'is-active' : ''}`.trim()}
+                  aria-pressed={operationMode === mode}
+                  onClick={() => onSetOperationMode(mode)}
+                >
+                  {mode === 'docked' ? 'Docked' : 'Handheld'}
+                </button>
+              ))}
+            </div>
+          </div>
           <div class="sys-field-row">
             <div class="sys-toggle-copy">
               <label class="sys-field-label" htmlFor="ctl-type">
@@ -499,6 +514,16 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
               ))}
             </select>
           </div>
+        </div>
+        <InputPreview driver={driver} />
+        <p class="sys-note">Press something to test it. Games get no input while this page is open.</p>
+      </div>
+
+      {source === 'webhid' && <WebHidCard driver={driver} controllers={controllers} />}
+
+      <div class="sys-card">
+        <h3 class="sys-heading">Options</h3>
+        <div class="sys-field-list">
           {usesGamepad && (
             <div class="sys-field-row">
               <label class="sys-field-label" htmlFor="ctl-gamepad">

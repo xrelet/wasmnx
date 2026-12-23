@@ -8,6 +8,7 @@ import {
   lookupCompatBadge,
   type CompatBadge as CompatBadgeKind,
 } from '../runtime/compat_db';
+import { CHANGELOG } from '../runtime/changelog';
 import { featureFlags } from '../runtime/feature_flags';
 import { gameOverrides, type GameRef } from '../runtime/game_overrides';
 import {
@@ -87,6 +88,9 @@ const SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
   { id: 'about', label: 'About' },
   { id: 'experimental', label: 'Experimental' },
 ];
+
+/** Sections with options that need the console to be stopped. */
+const LOCKABLE_SECTIONS: ReadonlySet<WorkspaceSection> = new Set(['keys', 'saves', 'settings', 'about']);
 
 export function getTitleMonogram(name: string, titleId: string): string {
   const words = name
@@ -195,6 +199,9 @@ export interface ConsoleWorkspaceProps {
   onInstallPwa: () => void;
   onUpdateSettings: (patch: SystemSettingsPatch) => void;
   onResetSettings: () => void;
+  onStartTour: () => void;
+  inspectorEnabled: boolean;
+  onSetInspectorEnabled: (enabled: boolean) => void;
 }
 
 function CompatBadgeIcon({ kind }: { kind: CompatBadgeKind }) {
@@ -311,6 +318,9 @@ export function ConsoleWorkspace({
   onInstallPwa,
   onUpdateSettings,
   onResetSettings,
+  onStartTour,
+  inspectorEnabled,
+  onSetInspectorEnabled,
 }: ConsoleWorkspaceProps) {
   const { vault, library, saves, settings, gpu, gpuBackend, bootProgress, aotCachedCount } =
     telemetry;
@@ -349,6 +359,14 @@ export function ConsoleWorkspace({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mode, onClose]);
+
+  // Typing here or testing a controller must not reach the game.
+  const holdsInput = mode === 'modal' || section === 'controls';
+  useEffect(() => {
+    if (!holdsInput) return;
+    hidDriver.setGuestInputPaused(true);
+    return () => hidDriver.setGuestInputPaused(false);
+  }, [holdsInput, hidDriver]);
 
   useEffect(() => {
     if (section !== 'settings') return;
@@ -391,6 +409,8 @@ export function ConsoleWorkspace({
     settings.browserDetected.colorSetId === 1 ? 'Basic Black' : 'Basic White';
   const liveConsoleEpochMs = clockNowMs + settings.resolved.rtcOffsetSeconds * 1000;
   const bootActive = bootProgress.active;
+  // Changing these under a running console would break it or be overwritten by it.
+  const locked = telemetry.runMode !== 'idle' || bootActive;
   const lowEndMode = settings.resolved.lowEndMode;
   const hasAnyKeys = vault.keysPersisted || vault.titleKeyCount > 0;
   const canLaunchApplets = vault.keysPersisted && vault.firmwarePersisted;
@@ -602,6 +622,11 @@ export function ConsoleWorkspace({
         </aside>
 
         <div class="sysmodal-pane" ref={paneRef}>
+          {locked && LOCKABLE_SECTIONS.has(section) && (
+            <p class="sys-note is-emphasis" id="locked-note" role="note">
+              Grayed out options can't change while the console is running. Stop it first.
+            </p>
+          )}
           {section === 'library' && (
             <div class="sys-stack" id="launcher-vgc-section">
               <div class="sys-row-head">
@@ -658,7 +683,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-modal-clear-library"
-                      disabled={library.scanning}
+                      disabled={locked || library.scanning}
                       onClick={onClearLibrary}
                     >
                       Clear
@@ -1233,7 +1258,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-modal-forget-keys"
-                      disabled={!hasAnyKeys}
+                      disabled={locked || !hasAnyKeys}
                       onClick={onForgetKeys}
                     >
                       Forget
@@ -1291,6 +1316,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn btn-primary"
                       id="btn-modal-add-fw"
+                      disabled={locked}
                       onClick={onAddFirmware}
                     >
                       {vault.firmwarePersisted ? 'Replace Firmware' : 'Add Firmware'}
@@ -1299,7 +1325,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-modal-remove-fw"
-                      disabled={!vault.firmwarePersisted}
+                      disabled={locked || !vault.firmwarePersisted}
                       onClick={onForgetFirmware}
                     >
                       Remove
@@ -1325,7 +1351,7 @@ export function ConsoleWorkspace({
                     type="button"
                     class="btn"
                     id="btn-modal-clear-cache"
-                    disabled={aotCachedCount === 0}
+                    disabled={locked || aotCachedCount === 0}
                     onClick={onClearAotCache}
                   >
                     Clear Cache
@@ -1434,6 +1460,7 @@ export function ConsoleWorkspace({
                     type="button"
                     class="btn btn-primary btn-with-icon"
                     id="btn-save-import-zip"
+                    disabled={locked}
                     onClick={() => onImportSaveZip()}
                   >
                     <IconImport size={15} />
@@ -1443,6 +1470,7 @@ export function ConsoleWorkspace({
                     type="button"
                     class="btn btn-with-icon"
                     id="btn-save-import-folder"
+                    disabled={locked}
                     onClick={() => onImportSaveFolder()}
                   >
                     <IconFolder size={15} />
@@ -1545,6 +1573,7 @@ export function ConsoleWorkspace({
                             type="button"
                             class="btn"
                             id={`btn-replace-save-${save.storageKey.replace(/:/g, '-')}`}
+                            disabled={locked}
                             onClick={() => onImportSaveZip(save.storageKey)}
                           >
                             Replace
@@ -1553,6 +1582,7 @@ export function ConsoleWorkspace({
                             type="button"
                             class="btn"
                             id={`btn-delete-save-${save.storageKey.replace(/:/g, '-')}`}
+                            disabled={locked}
                             onClick={() => onDeleteSave(save.storageKey)}
                           >
                             Delete
@@ -1594,6 +1624,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-open-setup-wizard"
+                      disabled={locked}
                       onClick={() => {
                         closeIfModal();
                         onOpenSetupWizard();
@@ -1605,6 +1636,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-modal-reset-settings"
+                      disabled={locked}
                       onClick={onResetSettings}
                     >
                       Reset Defaults
@@ -1623,6 +1655,7 @@ export function ConsoleWorkspace({
                     <input
                       type="checkbox"
                       id="chk-low-end-mode"
+                      disabled={locked}
                       checked={settings.stored.lowEndMode}
                       onChange={(event) => {
                         onUpdateSettings({
@@ -1714,6 +1747,7 @@ export function ConsoleWorkspace({
                       type="button"
                       class="btn"
                       id="btn-modal-change-backend"
+                      disabled={locked}
                       onClick={() => {
                         closeIfModal();
                         onOpenCompatGate();
@@ -1917,11 +1951,38 @@ export function ConsoleWorkspace({
                   </label>
                 </div>
               </div>
+
+              <div class="sys-card">
+                <h3 class="sys-heading">Developer</h3>
+                <div class="sys-field-list">
+                  <label class="sys-toggle-row" htmlFor="chk-inspector">
+                    <div class="sys-toggle-copy">
+                      <span class="sys-field-label">Inspector</span>
+                      <span class="sys-field-desc">
+                        Adds a button to the top bar for logs, GPU stats, and loaded modules.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      id="chk-inspector"
+                      checked={inspectorEnabled}
+                      onChange={(event) =>
+                        onSetInspectorEnabled((event.currentTarget as HTMLInputElement).checked)
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
             </div>
           )}
 
           {section === 'controls' && (
-            <ControllerSettings driver={hidDriver} lowEndMode={lowEndMode} />
+            <ControllerSettings
+              driver={hidDriver}
+              lowEndMode={lowEndMode}
+              operationMode={settings.resolved.operationMode}
+              onSetOperationMode={(operationMode) => onUpdateSettings({ operationMode })}
+            />
           )}
 
           {section === 'experimental' && (
@@ -2033,6 +2094,20 @@ export function ConsoleWorkspace({
                 </div>
               </div>
 
+              <div class="sys-card" id="about-changelog">
+                <h2 class="sys-heading">What's New</h2>
+                {CHANGELOG.map((entry, idx) => (
+                  <details key={entry.title} class="changelog-entry" open={idx === 0}>
+                    <summary>{entry.title}</summary>
+                    <ul>
+                      {entry.changes.map((change) => (
+                        <li key={change}>{change}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ))}
+              </div>
+
               <div class="sys-card">
                 <div class="sys-row-head">
                   <h2 class="sys-heading">Runtime</h2>
@@ -2050,6 +2125,7 @@ export function ConsoleWorkspace({
                     <button
                       type="button"
                       class="btn"
+                      disabled={locked}
                       onClick={onOpenCompatGate}
                     >
                       Compatibility
@@ -2057,9 +2133,19 @@ export function ConsoleWorkspace({
                     <button
                       type="button"
                       class="btn"
+                      disabled={locked}
                       onClick={onOpenSetupWizard}
                     >
                       Setup
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      id="btn-start-tour"
+                      disabled={locked}
+                      onClick={onStartTour}
+                    >
+                      Take the Tour
                     </button>
                   </div>
                 </div>

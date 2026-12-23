@@ -4,6 +4,8 @@ import { LdnRoomPanel } from '../net/LdnRoomPanel';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
 import { CompatGate } from './CompatGate';
 import { ConsoleWorkspace, type WorkspaceSection } from './ConsoleWorkspace';
+import { markTourSeen, TOUR_STEPS, unseenTourSteps, type TourStep } from '../runtime/tour';
+import { Tour } from './Tour';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
 import { IconGamepad } from './Icons';
 import { prefersTouchControls, ScreenWakeLock } from './immersive';
@@ -25,6 +27,24 @@ import { useViewportControls } from './useViewportControls';
 
 const TOUCH_CONTROLS_KEY = 'wasmnx.touchControls';
 
+const INSPECTOR_KEY = 'wasmnx.inspector';
+
+function browserStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readInspectorPreference(): boolean {
+  try {
+    return localStorage.getItem(INSPECTOR_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
 function readTouchControlsPreference(): boolean {
   try {
     return localStorage.getItem(TOUCH_CONTROLS_KEY) !== 'off';
@@ -39,6 +59,10 @@ export function App() {
   const [touchControlsOn, setTouchControlsOn] = useState<boolean>(readTouchControlsPreference);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
 
+  const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(readInspectorPreference);
+  const [tourSteps, setTourSteps] = useState<readonly TourStep[]>(() =>
+    unseenTourSteps(browserStorage()),
+  );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('console');
   const [pageSection, setPageSection] = useState<WorkspaceSection>('library');
@@ -185,12 +209,28 @@ export function App() {
     [showHomePage],
   );
 
+  const closeTour = useCallback(() => {
+    markTourSeen(browserStorage());
+    setTourSteps([]);
+    setPageSection('library');
+  }, []);
+
+  const setInspector = useCallback((enabled: boolean) => {
+    setInspectorEnabled(enabled);
+    if (!enabled) setDrawerOpen(false);
+    try {
+      localStorage.setItem(INSPECTOR_KEY, enabled ? 'on' : 'off');
+    } catch {
+      // Storage is optional.
+    }
+  }, []);
+
   const handleViewErrorLogs = useCallback(() => {
     setDrawerOpen(true);
     setActiveTab('console');
   }, []);
 
-  const sharedHostActions = {
+  const workspaceSharedProps = {
     onSelectFolder: files.openGameFolderPicker,
     onRemountFolder: () => void host.remountSavedFolder(),
     onRescanFolder: () => void host.rescanMountedFolder(),
@@ -211,10 +251,6 @@ export function App() {
     onOpenCompatGate: gpu.openCompatGate,
     onUpdateSettings: (patch: SystemSettingsPatch) => host.updateSystemSettings(patch),
     onResetSettings: () => host.resetSystemSettings(),
-  };
-
-  const workspaceSharedProps = {
-    ...sharedHostActions,
     telemetry,
     hidDriver: host.hidDriver,
     saveNotice: files.saveNotice,
@@ -240,6 +276,9 @@ export function App() {
     pwaCanInstall: storagePwa.pwaCanInstall,
     pwaInstalled: storagePwa.pwaInstalled,
     onInstallPwa: storagePwa.installPwa,
+    onStartTour: () => setTourSteps(TOUR_STEPS),
+    inspectorEnabled,
+    onSetInspectorEnabled: setInspector,
   };
 
   return (
@@ -254,6 +293,7 @@ export function App() {
         pageSection={pageSection}
         modalSection={modalSection}
         drawerOpen={drawerOpen}
+        showInspector={inspectorEnabled || drawerOpen}
         fileInputs={files.fileInputs}
         onOpenFiles={files.openFiles}
         onOpenSection={openSection}
@@ -358,7 +398,7 @@ export function App() {
 
         {drawerOpen && (
           <InspectorDrawer
-            {...sharedHostActions}
+            onOpenCompatGate={gpu.openCompatGate}
             activeTab={activeTab}
             onSelectTab={setActiveTab}
             telemetry={telemetry}
@@ -381,6 +421,10 @@ export function App() {
           onClose={() => setModalSection(null)}
           {...workspaceSharedProps}
         />
+      )}
+
+      {tourSteps.length > 0 && showHomePage && wizardAutoChecked && !wizardOpen && !gpu.compatGateOpen && (
+        <Tour steps={tourSteps} onShowSection={setPageSection} onClose={closeTour} />
       )}
 
       {wizardOpen && !gpu.compatGateOpen && (

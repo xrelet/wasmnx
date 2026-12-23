@@ -1,0 +1,28 @@
+export interface ChangelogEntry {
+  readonly title: string;
+  readonly changes: readonly string[];
+}
+
+// Newest first. Rename the first entry to its version when that version is released.
+export const CHANGELOG: readonly ChangelogEntry[] = [
+  {
+    title: 'Latest',
+    changes: [
+      'Controls has a new dashboard with input source, console mode, controller type, button mapping, motion controls, and HD rumble.',
+      'Joy-Con and Pro Controllers can connect directly through WebHID, and each controller is its own player.',
+      'Every settings page opens on top of a running game.',
+      'Each game can have its own CPU cores, console mode, and controls.',
+      'Local wireless play works between browsers, with room chat and self-hosted room servers. Turn it on in Experimental.',
+      'Touch controls and a fullscreen play mode for phones and tablets.',
+      'Shaders are kept between runs, so scenes you have played before load with less stutter.',
+      'Games run faster and take more memory only when they need it.',
+      'Games run at the frame rate they ask for on any display.',
+      'Many fixes for textures, shadows, videos, music, and games that used to crash at launch.',
+      'The Inspector is off by default. Turn it on in Console Settings.',
+    ],
+  },
+  {
+    title: '0.1.0',
+    changes: ['First release.'],
+  },
+];

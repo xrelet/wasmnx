@@ -65,6 +65,8 @@ export interface TopBarProps {
   pageSection: WorkspaceSection;
   modalSection: WorkspaceSection | null;
   drawerOpen: boolean;
+  /** The Inspector is opt-in, but stays reachable while it is open. */
+  showInspector: boolean;
   fileInputs: EmulatorFileInputs;
   onOpenFiles: () => void;
   onOpenSection: (section: WorkspaceSection) => void;
@@ -88,6 +90,7 @@ export function TopBar({
   pageSection,
   modalSection,
   drawerOpen,
+  showInspector,
   fileInputs,
   onOpenFiles,
   onOpenSection,
@@ -284,20 +287,22 @@ export function TopBar({
           <IconSettings size={18} />
         </button>
 
-        <button
-          type="button"
-          class={`icon-btn ${drawerOpen ? 'is-active' : ''}`.trim()}
-          id="btn-toggle-drawer"
-          disabled={isInitializing}
-          aria-label={drawerOpen ? 'Close Inspector' : 'Open Inspector'}
-          aria-expanded={drawerOpen}
-          aria-controls="inspector-drawer"
-          data-tooltip={drawerOpen ? 'Close Inspector' : 'Inspector'}
-          title="Runtime Console Logs & GPU Inspector"
-          onClick={onToggleDrawer}
-        >
-          <IconInspector size={18} />
-        </button>
+        {showInspector && (
+          <button
+            type="button"
+            class={`icon-btn ${drawerOpen ? 'is-active' : ''}`.trim()}
+            id="btn-toggle-drawer"
+            disabled={isInitializing}
+            aria-label={drawerOpen ? 'Close Inspector' : 'Open Inspector'}
+            aria-expanded={drawerOpen}
+            aria-controls="inspector-drawer"
+            data-tooltip={drawerOpen ? 'Close Inspector' : 'Inspector'}
+            title="Runtime Console Logs & GPU Inspector"
+            onClick={onToggleDrawer}
+          >
+            <IconInspector size={18} />
+          </button>
+        )}
       </nav>
 
       <input
