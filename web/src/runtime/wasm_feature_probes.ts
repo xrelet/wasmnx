@@ -193,6 +193,15 @@ export const WASM_JSPI_PROBE_BYTES = wasmModule(
   code([0x10, 0x00]),
 );
 
+// The same with a tail call to e.f.
+export const WASM_JSPI_TAIL_CALL_PROBE_BYTES = wasmModule(
+  section(1, [0x01, 0x60, 0x00, 0x01, 0x7f]),
+  section(2, [0x01, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00]),
+  FUNC_ONE,
+  section(7, [0x01, 0x01, 0x67, 0x00, 0x01]),
+  code([0x12, 0x00]),
+);
+
 export const WASM_FEATURE_SPECS: readonly WasmFeatureSpec[] = [
   {
     id: 'memory64',
@@ -392,6 +401,25 @@ export function probeWasmJspi(): boolean {
     }
     return isPromiseLike;
   });
+}
+
+/** False in WebKit before 325568@main, which can't suspend after a tail call to another module. */
+export async function canSuspendAcrossTailCalls(): Promise<boolean> {
+  const wa = WebAssembly as unknown as WasmJspiNamespace;
+  if (typeof wa.Suspending !== 'function' || typeof wa.promising !== 'function') {
+    return true;
+  }
+  try {
+    const inner = new WebAssembly.Instance(new WebAssembly.Module(WASM_JSPI_PROBE_BYTES), {
+      e: { f: new wa.Suspending(() => Promise.resolve(42)) as WebAssembly.ImportValue },
+    });
+    const outer = new WebAssembly.Instance(new WebAssembly.Module(WASM_JSPI_TAIL_CALL_PROBE_BYTES), {
+      e: { f: inner.exports.g as WebAssembly.ImportValue },
+    });
+    return (await wa.promising(outer.exports.g as () => number)()) === 42;
+  } catch {
+    return false;
+  }
 }
 
 function probeFeature(id: WasmFeatureId): boolean {

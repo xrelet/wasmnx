@@ -1,4 +1,29 @@
+import { canSuspendAcrossTailCalls } from './wasm_feature_probes.ts';
+
 export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v19';
+
+/** How games are compiled for this browser. Code for another target has its own cache version. */
+export interface CodegenTarget {
+  tailCallOtherModules: boolean;
+  cacheVersion: string;
+}
+
+const DEFAULT_TARGET: CodegenTarget = {
+  tailCallOtherModules: true,
+  cacheVersion: RECOMPILER_CACHE_VERSION,
+};
+
+const PLAIN_CALLS_TARGET: CodegenTarget = {
+  tailCallOtherModules: false,
+  cacheVersion: `${RECOMPILER_CACHE_VERSION}-plain-calls`,
+};
+
+let codegenTarget: Promise<CodegenTarget> | null = null;
+
+export function getCodegenTarget(): Promise<CodegenTarget> {
+  codegenTarget ??= canSuspendAcrossTailCalls().then((ok) => (ok ? DEFAULT_TARGET : PLAIN_CALLS_TARGET));
+  return codegenTarget;
+}
 
 export interface AotCacheEntryMeta {
   cacheKey: string;

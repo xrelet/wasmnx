@@ -264,6 +264,7 @@ RecompileResult RecompileLoadedModuleImpl(loader::LoadedModule& mod,
     emit_opts.shard_index = opts.shard_index;
     emit_opts.shard_count = opts.shard_count;
     emit_opts.run_optimizations = opts.run_optimizations;
+    emit_opts.tail_call_other_modules = opts.tail_call_other_modules;
 
     u32 shard_begin = 0;
     u32 shard_end = static_cast<u32>(lifted.functions.size());

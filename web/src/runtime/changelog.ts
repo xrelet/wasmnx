@@ -10,6 +10,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     changes: [
       'Room connections recover on their own when you switch between Wi-Fi and mobile data.',
       'The room panel shows players who are still connecting, and says when a network blocks the connection.',
+      'Games and the Home Menu no longer stop with a "JSPI stack scan failed" error on iPhone, iPad and Safari.',
       'More accurate graphics in games with complex effects, such as Splatoon 3 and Mario Kart 8 Deluxe.',
     ],
   },

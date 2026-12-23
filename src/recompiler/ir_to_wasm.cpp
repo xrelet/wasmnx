@@ -90,8 +90,27 @@ struct ModuleHelpers {
     u32 shard_end = 0;
 };
 
+// Calls to a function of another module at the end of a function. See EmitOptions::tail_call_other_modules.
+void EmitFinalHostCall(FuncBuilder& fb, HostImport import, bool tail_call) {
+    if (tail_call) {
+        fb.ReturnCall(static_cast<u32>(import));
+        return;
+    }
+    fb.Call(static_cast<u32>(import));
+    fb.Return();
+}
+
+void EmitFinalGuestCall(FuncBuilder& fb, u32 ty_guest_func, bool tail_call) {
+    if (tail_call) {
+        fb.ReturnCallIndirect(ty_guest_func, 0);
+        return;
+    }
+    fb.CallIndirect(ty_guest_func, 0);
+    fb.Return();
+}
+
 // Compact pure-WASM64 PageTable load helper (used on cold paths and unaligned / cross-page fallback)
-std::vector<u8> BuildPtReadHelper(u32 bytesize) {
+std::vector<u8> BuildPtReadHelper(u32 bytesize, bool tail_call) {
     // params: 0 = ctx (i64), 1 = va (i64)
     FuncBuilder fb(2);
     const u32 loc_pte = fb.AddLocal(ValType::I64);
@@ -146,10 +165,10 @@ std::vector<u8> BuildPtReadHelper(u32 bytesize) {
     fb.LocalGet(0);
     fb.LocalGet(1);
     if (bytesize == 16) {
-        fb.ReturnCall(static_cast<u32>(HostImport::MemRead128));
+        EmitFinalHostCall(fb, HostImport::MemRead128, tail_call);
     } else if (bytesize == 8) {
         fb.I32ConstU(8);
-        fb.ReturnCall(static_cast<u32>(HostImport::MemReadSlow));
+        EmitFinalHostCall(fb, HostImport::MemReadSlow, tail_call);
     } else {
         fb.I32ConstU(bytesize);
         fb.Call(static_cast<u32>(HostImport::MemReadSlow));
@@ -159,7 +178,7 @@ std::vector<u8> BuildPtReadHelper(u32 bytesize) {
 }
 
 // Compact pure-WASM64 PageTable store helper (tail-call slow path on demand-zero/page-crossing)
-std::vector<u8> BuildPtWriteHelper(u32 bytesize) {
+std::vector<u8> BuildPtWriteHelper(u32 bytesize, bool tail_call) {
     // params: 0 = ctx (i64), 1 = va (i64), 2 = val (i32/i64/v128)
     FuncBuilder fb(3);
     const u32 loc_pte = fb.AddLocal(ValType::I64);
@@ -214,14 +233,14 @@ std::vector<u8> BuildPtWriteHelper(u32 bytesize) {
     fb.LocalGet(1);
     if (bytesize == 16) {
         fb.LocalGet(2);
-        fb.ReturnCall(static_cast<u32>(HostImport::MemWrite128));
+        EmitFinalHostCall(fb, HostImport::MemWrite128, tail_call);
     } else {
         fb.LocalGet(2);
         if (bytesize < 8) {
             fb.I64ExtendI32U();
         }
         fb.I32ConstU(bytesize);
-        fb.ReturnCall(static_cast<u32>(HostImport::MemWriteSlow));
+        EmitFinalHostCall(fb, HostImport::MemWriteSlow, tail_call);
     }
     return fb.Finish();
 }
@@ -515,7 +534,7 @@ std::vector<u8> BuildCallFnTrampoline(u32 ty_mv_guest) {
 
 // Build universal thin entry wrapper: run(ctx: i64) -> () dispatching via resolve_pc(ctx->pc)
 // Tail-calls the landing pad at ctx->pc, or returns the hot registers if there is no code for it
-std::vector<u8> BuildLandingPadHelper(u32 ty_mv_guest) {
+std::vector<u8> BuildLandingPadHelper(u32 ty_mv_guest, bool tail_call) {
     FuncBuilder fb(kNumMvParams);
     const u32 loc_slot = fb.AddLocal(ValType::I32);
     for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
@@ -526,7 +545,7 @@ std::vector<u8> BuildLandingPadHelper(u32 ty_mv_guest) {
     fb.If(BlockType::Empty);
         for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
         fb.LocalGet(loc_slot);
-        fb.ReturnCallIndirect(ty_mv_guest, 0);
+        EmitFinalGuestCall(fb, ty_mv_guest, tail_call);
     fb.End();
     fb.Return();
     return fb.Finish();
@@ -1154,7 +1173,7 @@ private:
         fb_.LocalGet(kParamCtx);
         fb_.I64Load(3, abi::kOffPc, kMemRam);
         fb_.Call(HostFn(HostImport::ResolvePc));
-        fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
+        EmitFinalGuestCall(fb_, helpers_.ty_guest_func, opts_.tail_call_other_modules);
     }
 
     // Flat layout: BR to any block of this function, or else to another function
@@ -6685,7 +6704,7 @@ private:
                                 EmitPushCallArgs();
                                 fb_.I64ConstU(target);
                                 fb_.Call(HostFn(HostImport::ResolvePc));
-                                fb_.ReturnCallIndirect(helpers_.ty_guest_func, 0);
+                                EmitFinalGuestCall(fb_, helpers_.ty_guest_func, opts_.tail_call_other_modules);
                             }
                         }
                     }
@@ -6762,6 +6781,7 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
                              bool is_root,
                              abi::MemoryMode memory_mode,
                              u32 ty_mv_guest,
+                             bool tail_call,
                              u32& next_extra_func_idx,
                              std::vector<ExtraWasmFunc>& out_funcs) {
     constexpr size_t kMaxLeavesPerDispatchFn = 512;
@@ -6811,15 +6831,15 @@ u32 BuildSplitBrDispatchNode(const std::vector<std::pair<VAddr, u32>>& sorted_bl
         for (u32 p = 0; p < kNumMvParams; ++p) fb.LocalGet(p);
         fb.LocalGet(loc_pc);
         fb.Call(static_cast<u32>(HostImport::ResolvePc));
-        fb.ReturnCallIndirect(ty_mv_guest, 0);
+        EmitFinalGuestCall(fb, ty_mv_guest, tail_call);
     };
 
     if (hi - lo > kMaxLeavesPerDispatchFn) {
         const size_t mid = lo + (hi - lo) / 2;
         const u32 left_fn = BuildSplitBrDispatchNode(
-            sorted_blocks, chunk_ctx, lo, mid, false, memory_mode, ty_mv_guest, next_extra_func_idx, out_funcs);
+            sorted_blocks, chunk_ctx, lo, mid, false, memory_mode, ty_mv_guest, tail_call, next_extra_func_idx, out_funcs);
         const u32 right_fn = BuildSplitBrDispatchNode(
-            sorted_blocks, chunk_ctx, mid, hi, false, memory_mode, ty_mv_guest, next_extra_func_idx, out_funcs);
+            sorted_blocks, chunk_ctx, mid, hi, false, memory_mode, ty_mv_guest, tail_call, next_extra_func_idx, out_funcs);
 
         FuncBuilder fb(kNumMvParams);
         const u32 loc_pc = fb.AddLocal(ValType::I64);
@@ -6992,7 +7012,8 @@ std::vector<u8> EmitSplitFunction(const LiftedModule& lifted,
         if (has_br && num_blocks > 1) {
             ctx.has_br_dispatch = true;
             ctx.br_dispatch_wasm_idx = BuildSplitBrDispatchNode(
-                sorted_all, ctx, 0, sorted_all.size(), true, options.memory_mode, ty_mv_guest, local_next_idx, br_funcs);
+                sorted_all, ctx, 0, sorted_all.size(), true, options.memory_mode, ty_mv_guest,
+                options.tail_call_other_modules, local_next_idx, br_funcs);
         }
 
         std::vector<ExtraWasmFunc> chunk_funcs;
@@ -7215,17 +7236,17 @@ wasm::ModuleWriter EmitWasmModuleWriterImpl(LiftedModule& lifted,
     mod.AddFunction(ty_i64_i64_r64, BuildMulHiS64Helper(helpers.fn_mulhi_u64));
     mod.AddFunction(ty_i32_r32,     BuildF16ToF32Helper());
     mod.AddFunction(ty_i32_r32,     BuildF32ToF16Helper());
-    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(1));
-    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(2));
-    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(4));
-    mod.AddFunction(ty_i64_i64_r64,    BuildPtReadHelper(8));
-    mod.AddFunction(ty_i64_i64_rv128,  BuildPtReadHelper(16));
-    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(1));
-    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(2));
-    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(4));
-    mod.AddFunction(ty_i64_i64_i64_v,  BuildPtWriteHelper(8));
-    mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16));
-    mod.AddFunction(ty_mv_guest, BuildLandingPadHelper(ty_mv_guest));
+    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(1, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(2, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_r32,    BuildPtReadHelper(4, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_r64,    BuildPtReadHelper(8, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_rv128,  BuildPtReadHelper(16, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(1, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(2, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_i32_v,  BuildPtWriteHelper(4, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_i64_v,  BuildPtWriteHelper(8, options.tail_call_other_modules));
+    mod.AddFunction(ty_i64_i64_v128_v, BuildPtWriteHelper(16, options.tail_call_other_modules));
+    mod.AddFunction(ty_mv_guest, BuildLandingPadHelper(ty_mv_guest, options.tail_call_other_modules));
     mod.AddFunction(ty_mv_r32,   BuildYieldHelper());
     const std::array<u32, 3> single_reads = {helpers.fn_pt_ld32, helpers.fn_pt_ld64, helpers.fn_pt_ld128};
     const std::array<u32, 3> single_writes = {helpers.fn_pt_st32, helpers.fn_pt_st64, helpers.fn_pt_st128};

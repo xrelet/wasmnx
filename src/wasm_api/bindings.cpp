@@ -84,6 +84,9 @@ recompiler::RecompileOptions ParseJsOptions(const val& js_opts) {
     if (js_opts.hasOwnProperty("runOptimizations")) {
         opts.run_optimizations = js_opts["runOptimizations"].as<bool>();
     }
+    if (js_opts.hasOwnProperty("tailCallOtherModules")) {
+        opts.tail_call_other_modules = js_opts["tailCallOtherModules"].as<bool>();
+    }
     if (js_opts.hasOwnProperty("interposeNvn")) {
         opts.interpose.interpose_nvn = js_opts["interposeNvn"].as<bool>();
     }

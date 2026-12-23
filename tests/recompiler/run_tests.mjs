@@ -127,6 +127,7 @@ class WasmNxTestVM {
             vec_helper: (ctx, op) => { throw new Error(`Unexpected vec_helper op ${op}`); },
         };
 
+        this.env = env;
         this.instance = new WebAssembly.Instance(this.module, { env });
         this.exports = this.instance.exports;
 
@@ -656,6 +657,26 @@ function runSuiteOnVM(vm, label) {
     return passed;
 }
 
+// A tail call into another module that pauses on an async SVC there, as a thread does when it waits
+async function checkSuspendAcrossModules(wasmBytes, flatImage, label) {
+    const vm = new WasmNxTestVM(wasmBytes, flatImage, { baseVaddr: 0x8000000n, memoryMode: "pagetable" });
+    const svc = new WebAssembly.Suspending(async (ctx, imm) => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        vm.handleSvc(ctx, imm);
+    });
+    const other = new WebAssembly.Instance(vm.module, { env: { ...vm.env, svc } });
+    const target = vm.meta.functions.find((f) => f.symbol === "test_svc_and_tls");
+    vm.dispatch.set(vm.pcToSlot.get(BigInt(target.vaddr)), other.exports[target.dispatch_export]);
+
+    vm.resetCpu();
+    [10n, 20n, 30n, 40n, BigInt(target.vaddr)].forEach((value, i) => vm.setX(i, value));
+    await WebAssembly.promising(vm.exports.test_indirect_tail_br)(vm.ctxAddr);
+    // x0 = 12 * 2 + 0x26, x1 = 24 + 0x1000
+    assert.equal(vm.getX(0), 62n + 4120n);
+    assert.equal(vm.getSp(), vm.stackTop);
+    console.log(`  [PASS] (${label}) pause after a tail call into another module`);
+}
+
 async function main() {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wasmnx-test-"));
     try {
@@ -710,6 +731,23 @@ async function main() {
             baseVaddr: 0x100000n, memoryMode: "direct",
         });
         const p2 = runSuiteOnVM(vmDirect, "native/direct");
+
+        console.log("=== Step 5b: Execute PageTable WASM64 without tail calls between modules ===");
+        const wasmPlainPath = path.join(tmpDir, "guest_plain.wasm");
+        execFileSync(NATIVE_CLI, [
+            nsoPath, "-o", wasmPlainPath,
+            "--mode", "pagetable", "--base", "0x8000000", "--no-cross-module-tail-calls",
+        ], { stdio: "inherit" });
+        const p4 = runSuiteOnVM(new WasmNxTestVM(fs.readFileSync(wasmPlainPath), flatImage, {
+            baseVaddr: 0x8000000n, memoryMode: "pagetable",
+        }), "native/plain-calls");
+        if (typeof WebAssembly.Suspending === "function") {
+            await checkSuspendAcrossModules(fs.readFileSync(wasmPlainPath), flatImage, "native/plain-calls");
+            // JavaScriptCore without the fix for webkit.org/b/329633 is why the option exists
+            if (!process.versions.bun) {
+                await checkSuspendAcrossModules(fs.readFileSync(wasmPtPath), flatImage, "native/pagetable");
+            }
+        }
 
         console.log("=== Step 6: Recompile NSO0 + Raw AArch64 via Emscripten WASM64 module ===");
         const { default: createWasmNxRecompiler } = await import(pathToFileURL(WASM_RECOMP_MJS).href);
@@ -897,7 +935,7 @@ async function main() {
             console.log("  [PASS] (emscripten-wasm64/compact) wrapper-free consuming pipeline + compact metadata");
         }
 
-        console.log(`\nALL ${p1 + p2 + p3 + 3} TESTS PASSED IN NODE 24 V8!`);
+        console.log(`\nALL ${p1 + p2 + p3 + p4 + 3} TESTS PASSED IN NODE 24 V8!`);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

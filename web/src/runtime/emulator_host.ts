@@ -11,7 +11,7 @@ import type { RoomFriend } from '../net/LdnRoomPanel';
 import { featureFlags } from './feature_flags';
 import {
   AotCache,
-  RECOMPILER_CACHE_VERSION,
+  getCodegenTarget,
   type AotCacheEntryMeta,
   type AotStorageBackend,
 } from './aot_cache';
@@ -4676,7 +4676,6 @@ export class EmulatorHost {
           fileName,
           nsoBytes: copy,
           baseVaddr,
-          recompilerVersion: RECOMPILER_CACHE_VERSION,
           shardIndex,
           shardCount,
         },
@@ -6204,6 +6203,7 @@ export class EmulatorHost {
       rawCopy: ArrayBuffer;
     }
     const queue: PrewarmItem[] = [];
+    const { cacheVersion } = await getCodegenTarget();
     let alreadyCached = 0;
 
     for (const app of appletList) {
@@ -6222,7 +6222,7 @@ export class EmulatorHost {
         const headerSlice = new Uint8Array(emu.wasmMemory.buffer, ptr, 0x100);
         const parsedHdr = parseNsoHeader(headerSlice);
         if (parsedHdr?.buildIdHex) {
-          const hit = await this.#aotCache.get(parsedHdr.buildIdHex, RECOMPILER_CACHE_VERSION);
+          const hit = await this.#aotCache.get(parsedHdr.buildIdHex, cacheVersion);
           if (hit) {
             alreadyCached += 1;
             continue;

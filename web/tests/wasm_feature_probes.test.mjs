@@ -7,8 +7,10 @@ import {
   WASM_BIGINT_PROBE_BYTES,
   WASM_FEATURE_SPECS,
   WASM_JSPI_PROBE_BYTES,
+  WASM_JSPI_TAIL_CALL_PROBE_BYTES,
   WASM_SIMD_PROBE_BYTES,
   WASM_VALIDATE_PROBES,
+  canSuspendAcrossTailCalls,
   missingRequiredWasmFeatures,
   probeWasmFeatures,
 } from '../src/runtime/wasm_feature_probes.ts';
@@ -19,7 +21,12 @@ const ALL_MODULES = {
   simd128: WASM_SIMD_PROBE_BYTES,
   bigInt: WASM_BIGINT_PROBE_BYTES,
   jspi: WASM_JSPI_PROBE_BYTES,
+  jspiTailCall: WASM_JSPI_TAIL_CALL_PROBE_BYTES,
 };
+
+test('V8 can suspend after a tail call to another module', async () => {
+  assert.equal(await canSuspendAcrossTailCalls(), true);
+});
 
 test('every probe module is a small, valid WebAssembly binary in Node 24', () => {
   for (const [id, bytes] of Object.entries(ALL_MODULES)) {

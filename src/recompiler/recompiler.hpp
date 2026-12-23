@@ -23,6 +23,7 @@ struct RecompileOptions {
     bool export_symbol_names = true;
     bool emit_thin_entry_wrappers = true;
     bool run_optimizations = true;
+    bool tail_call_other_modules = true;
     bool embed_metadata_section = true;
     bool compact_metadata = false;
     u32 shard_index = 0;

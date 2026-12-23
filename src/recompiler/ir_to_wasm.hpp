@@ -51,6 +51,9 @@ struct EmitOptions {
     // Without this every block reads and writes the CPU context for every register it uses, which tests
     // compare the optimized code with
     bool run_optimizations = true;
+    // Without this, calls that may reach another module at the end of a function are plain calls. WebKit
+    // before 325568@main can't suspend a stack with a tail call between modules (webkit.org/b/329633).
+    bool tail_call_other_modules = true;
 };
 
 inline void ComputeShardFuncRange(u32 total_funcs,

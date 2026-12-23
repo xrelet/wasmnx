@@ -155,6 +155,8 @@ int main(int argc, char** argv) {
             opts.interpose.offset_hooks[off] = hid;
         } else if (arg == "--no-opt") {
             opts.run_optimizations = false;
+        } else if (arg == "--no-cross-module-tail-calls") {
+            opts.tail_call_other_modules = false;
         } else if (arg == "--stats") {
             print_stats = true;
         } else if (!arg.empty() && arg[0] != '-') {

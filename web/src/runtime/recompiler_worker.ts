@@ -1,4 +1,4 @@
-import { AotCache, RECOMPILER_CACHE_VERSION } from './aot_cache';
+import { AotCache, getCodegenTarget, type CodegenTarget } from './aot_cache';
 import { NRO_MAGIC, parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
 
 export type RecompileStage = 'cache-check' | 'loading-compiler' | 'compiling' | 'caching';
@@ -17,7 +17,6 @@ export interface RecompileNsoRequest {
   nsoBytes: ArrayBuffer;
   baseVaddr?: string;
   interposeLibc?: boolean;
-  recompilerVersion?: string;
   shardIndex?: number;
   shardCount?: number;
 }
@@ -58,6 +57,7 @@ interface EmscriptenRecompilerModule {
       interposeNvn?: boolean;
       interposeLibc?: boolean;
       runOptimizations?: boolean;
+      tailCallOtherModules?: boolean;
       exportSymbolNames?: boolean;
       emitThinEntryWrappers?: boolean;
       embedMetadataSection?: boolean;
@@ -135,6 +135,7 @@ function invokeRecompiler(
   shardIndex: number,
   shardCount: number,
   isNro: boolean,
+  target: CodegenTarget,
 ): { wasm: Uint8Array; metadataJson: string } {
   if (typeof mod.recompile_nso === 'function') {
     const res = mod.recompile_nso(nsoBytes, {
@@ -143,6 +144,7 @@ function invokeRecompiler(
       interposeNvn: true,
       interposeLibc,
       runOptimizations: true,
+      tailCallOtherModules: target.tailCallOtherModules,
       exportSymbolNames: false,
       emitThinEntryWrappers: false,
       embedMetadataSection: false,
@@ -176,7 +178,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const bytes = new Uint8Array(req.nsoBytes);
   const header = parseNsoHeader(bytes);
   const baseVaddr = req.baseVaddr ?? '0x8000000';
-  const version = req.recompilerVersion ?? RECOMPILER_CACHE_VERSION;
+  const target = await getCodegenTarget();
   const shardCount = Math.max(1, Math.trunc(req.shardCount ?? 1));
   const shardIndex = Math.max(0, Math.min(shardCount - 1, Math.trunc(req.shardIndex ?? 0)));
 
@@ -201,7 +203,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const shardSuffix = shardCount > 1 ? `s${shardIndex}of${shardCount}` : '';
   const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}${shardSuffix}`;
   const backend = await cache.init();
-  const cached = await cache.get(cacheKeyHex, version);
+  const cached = await cache.get(cacheKeyHex, target.cacheVersion);
   if (cached && cached.meta.metadataJson) {
     if (cached.wasmBytes.byteLength > MAX_SAFE_WASM_MODULE_BYTES && shardCount === 1) {
       const needed = Math.min(12, Math.max(2, Math.ceil(cached.wasmBytes.byteLength / (400 * 1024 * 1024))));
@@ -256,6 +258,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       shardIndex,
       shardCount,
       header.magic === NRO_MAGIC,
+      target,
     );
     if (emitted.byteLength > MAX_SAFE_WASM_MODULE_BYTES) {
       const needed = Math.min(
@@ -280,7 +283,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
     }
     postProgress(req.id, req.fileName, 'caching');
     try {
-      await cache.put(cacheKeyHex, emitted, req.fileName, version, metadataJson);
+      await cache.put(cacheKeyHex, emitted, req.fileName, target.cacheVersion, metadataJson);
     } catch {
       // Cache persistence is best-effort and should not abort an otherwise valid build.
     }
