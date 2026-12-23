@@ -139,6 +139,7 @@ interface PendingReply {
 
 class SwitchController {
   readonly device: HidDevice;
+  readonly wired: boolean;
   status: ControllerStatus = 'connecting';
   kind: ControllerKind | null;
   player = -1;
@@ -167,10 +168,7 @@ class SwitchController {
     this.#owner = owner;
     this.#keepTrying = keepTrying;
     this.kind = kindFromProduct(device.productId);
-  }
-
-  get wired(): boolean {
-    return this.device.collections.some((collection) =>
+    this.wired = device.collections.some((collection) =>
       collection.outputReports?.some((report) => report.reportId === REPORT_USB_COMMAND),
     );
   }

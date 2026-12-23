@@ -356,6 +356,9 @@ export class HidDriver {
   getLastSnapshot(): HidInputSnapshot {
     const merged = this.pads.merged;
     const connected = this.#gamepad !== null || this.webHid.connected;
+    let gamepadName = 'None';
+    if (this.#gamepad) gamepadName = this.#gamepad.id || 'Standard Gamepad';
+    else if (connected) gamepadName = 'Nintendo controller (WebHID)';
     return {
       buttons: merged[PadWord.Buttons]!,
       stickLX: merged[PadWord.LX]!,
@@ -363,12 +366,7 @@ export class HidDriver {
       stickRX: merged[PadWord.RX]!,
       stickRY: merged[PadWord.RY]!,
       gamepadConnected: connected,
-      gamepadName:
-        this.#gamepad !== null
-          ? this.#gamepad.id || 'Standard Gamepad'
-          : connected
-            ? 'Nintendo controller (WebHID)'
-            : 'None',
+      gamepadName,
       homePressed: this.homePressed,
     };
   }

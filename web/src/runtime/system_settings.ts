@@ -406,14 +406,14 @@ export function inferSwitchRegion(language: SwitchLanguageCode, timezone: string
   return 1;
 }
 
-export function computeTimezoneOffsetSeconds(timezone: string, referenceDate = new Date()): number {
-  const cleanTz = timezone.trim();
-  if (!cleanTz || cleanTz.toUpperCase() === 'UTC' || cleanTz === 'Etc/UTC') {
-    return 0;
-  }
-  try {
-    const fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone: cleanTz,
+// Telemetry asks for the offset several times a second, and a formatter is slow to create.
+const timezoneFormats = new Map<string, Intl.DateTimeFormat>();
+
+function getTimezoneFormat(timeZone: string): Intl.DateTimeFormat {
+  let format = timezoneFormats.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-US', {
+      timeZone,
       hour12: false,
       year: 'numeric',
       month: '2-digit',
@@ -422,7 +422,18 @@ export function computeTimezoneOffsetSeconds(timezone: string, referenceDate = n
       minute: '2-digit',
       second: '2-digit',
     });
-    const parts = fmt.formatToParts(referenceDate);
+    timezoneFormats.set(timeZone, format);
+  }
+  return format;
+}
+
+export function computeTimezoneOffsetSeconds(timezone: string, referenceDate = new Date()): number {
+  const cleanTz = timezone.trim();
+  if (!cleanTz || cleanTz.toUpperCase() === 'UTC' || cleanTz === 'Etc/UTC') {
+    return 0;
+  }
+  try {
+    const parts = getTimezoneFormat(cleanTz).formatToParts(referenceDate);
     const getNum = (type: string): number => {
       const p = parts.find((item) => item.type === type);
       return p ? Number.parseInt(p.value, 10) : 0;

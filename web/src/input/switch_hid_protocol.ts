@@ -146,6 +146,12 @@ function stickAxis(raw: number, cal: StickCalibration, axis: 0 | 1, deadzone: nu
   return Math.round(Math.max(-1, Math.min(1, scaled)) * STICK_MAX);
 }
 
+const OWN_BUTTONS: Readonly<Record<ControllerKind, number>> = {
+  pro: -1,
+  left: LEFT_BUTTONS,
+  right: ~LEFT_BUTTONS,
+};
+
 /**
  * Writes an input report into a lane at words[base]. Runs for every report, so it allocates nothing.
  * A Joy-Con only touches its own half, which lets a left and a right one share a lane.
@@ -163,7 +169,7 @@ export function writeInputReport(
   const shared = data.getUint8(3);
   const pressed =
     RIGHT_TABLE[data.getUint8(2)]! | SHARED_TABLE[shared]! | LEFT_TABLE[data.getUint8(4)]!;
-  const own = kind === 'pro' ? -1 : kind === 'left' ? LEFT_BUTTONS : ~LEFT_BUTTONS;
+  const own = OWN_BUTTONS[kind];
   words[base + PadWord.Buttons] = (words[base + PadWord.Buttons]! & ~own) | (pressed & own);
   if (kind !== 'right') {
     const mid = data.getUint8(6);
