@@ -50,6 +50,7 @@ import {
 } from './tegra_swizzle.ts';
 import type { PipelineCache } from './pipeline_cache.ts';
 import { BindGroupCache, BindGroupDraft, BindKind } from './bind_group_cache.ts';
+import { FrameTrace, type FrameTraceResult } from './frame_trace.ts';
 import { VertexRepackCache, type VertexRepackSource } from './vertex_repack_cache.ts';
 
 export type {
@@ -1772,6 +1773,7 @@ export class WebGpuExecutor implements GpuExecutor {
   // Slots whose current frame lacks draws that still wait for a pipeline, and since when each has
   // been showing its last complete frame instead.
   #incompleteSlots = new Set<string>();
+  #trace: FrameTrace | null = null;
   #heldSince = new Map<string, number>();
   #passHistory = new WeakMap<TextureEntry, [number, number]>();
   // Uncompressed per-mip stand-ins for block-compressed textures that the guest renders into
@@ -2767,6 +2769,13 @@ export class WebGpuExecutor implements GpuExecutor {
     return buffer;
   }
 
+  /** Records the next whole frame of the slot in the foreground. */
+  traceFrame(): Promise<FrameTraceResult> {
+    return new Promise((resolve) => {
+      this.#trace = new FrameTrace(resolve);
+    });
+  }
+
   getFallbackShaders(): readonly FallbackShader[] {
     return this.#fallbackShaders;
   }
@@ -2839,12 +2848,17 @@ export class WebGpuExecutor implements GpuExecutor {
         if (this.#streamAborted || this.#deviceLost) {
           break;
         }
-        this.#dispatchPacket(device, view, guestRam, cursor);
+        if (this.#trace) this.#tracePacket(device, view, guestRam, cursor, this.#trace);
+        else this.#dispatchPacket(device, view, guestRam, cursor);
       }
       if (!this.#streamAborted && !this.#deviceLost) {
         this.#flushPendingClears(device);
         this.#endActiveRenderPass();
         this.#submitPendingWork(device);
+        if (this.#trace?.finished) {
+          void this.#trace.collect(device);
+          this.#trace = null;
+        }
       } else {
         this.#repackCache.clear();
       }
@@ -2866,6 +2880,113 @@ export class WebGpuExecutor implements GpuExecutor {
 
     this.#packetsLastStream = reader.packetCount;
     return reader.packetCount;
+  }
+
+  #tracePacket(
+    device: GPUDevice,
+    view: DataView,
+    guestRam: Uint8Array,
+    pkt: StreamPacketCursor,
+    trace: FrameTrace,
+  ): void {
+    const mine = this.#activeSlotId === this.#foregroundSlotId && !trace.finished;
+    const before = this.#totalDraws;
+    this.#dispatchPacket(device, view, guestRam, pkt);
+    if (!mine) return;
+    if (pkt.op === GpuCmdOp.Present) {
+      const texId = view.getUint32(pkt.offset + GPU_CMD_OFFSETS.Present.texId, true);
+      if (trace.recording) {
+        trace.event(`present ${texId}`);
+        this.#traceTexture(trace, texId);
+        trace.finished = true;
+      }
+      trace.recording = true;
+      return;
+    }
+    if (!trace.recording) return;
+    this.#traceCommand(view, pkt, trace, this.#totalDraws !== before);
+  }
+
+  #traceTexture(trace: FrameTrace, id: number): void {
+    const tex = this.#textures.get(id);
+    if (!tex) return;
+    const info = `${tex.width}x${tex.height}x${tex.layers} mips ${tex.levels} ${tex.webgpuFormat} guest format ${tex.guestFormat}`;
+    trace.touch({ id, texture: tex.texture, info });
+  }
+
+  #traceCommand(view: DataView, pkt: StreamPacketCursor, trace: FrameTrace, drawn: boolean): void {
+    const base = pkt.offset;
+    const ps = this.#pipelineState;
+    switch (pkt.op) {
+      case GpuCmdOp.SetRenderTargets: {
+        const rt = this.#rtState;
+        const colors = rt.colorTexIds.slice(0, rt.colorCount);
+        for (const id of [...colors, rt.depthTexId]) this.#traceTexture(trace, id);
+        const views = colors.map((id, i) => `${id}.${rt.colorViewMips[i]}.${rt.colorViewLayers[i]}`);
+        trace.event(`targets ${views.join(',')} depth ${rt.depthTexId}`);
+        return;
+      }
+      case GpuCmdOp.DrawArrays:
+      case GpuCmdOp.DrawElements: {
+        const o = pkt.op === GpuCmdOp.DrawArrays ? GPU_CMD_OFFSETS.DrawArrays : GPU_CMD_OFFSETS.DrawElements;
+        const count = view.getUint32(base + o.count, true);
+        const instances = view.getUint32(base + o.instanceCount, true);
+        const fs = this.#shaders.get(ps.fsId);
+        const sampled = new Set<number>();
+        for (const info of fs?.bindings ?? []) {
+          if (info.kind !== 'texture') continue;
+          const bound = this.#textureSamplers.get((GpuShaderStage.Fragment << 8) | (info.binding >> 1));
+          if (bound) sampled.add(bound.texId);
+        }
+        for (const id of sampled) this.#traceTexture(trace, id);
+        const outcome = drawn ? 'draw' : `skip(${this.#skipReason()})`;
+        const { x, y, w, h, active } = this.#scissor;
+        trace.event(
+          `${outcome} v${ps.vsId} f${ps.fsId} n${count}x${instances} blend ${ps.blendEnable} depth ${ps.depthTest}/${ps.depthFunc}/${ps.depthWrite} scissor ${active ? [x, y, w, h].join(',') : 'off'} tex ${[...sampled].join(',')}`,
+        );
+        return;
+      }
+      case GpuCmdOp.DispatchCompute: {
+        const o = GPU_CMD_OFFSETS.DispatchCompute;
+        const csId = view.getUint32(base + o.csId, true);
+        const groups = [o.groupsX, o.groupsY, o.groupsZ].map((at) => view.getUint32(base + at, true));
+        const failed = this.#shaders.get(csId)?.failed ?? true;
+        trace.event(`${failed ? 'skip(shader) ' : ''}compute c${csId} ${groups.join('x')}`);
+        return;
+      }
+      case GpuCmdOp.ClearColor: {
+        const o = GPU_CMD_OFFSETS.ClearColor;
+        const color = [o.r, o.g, o.b, o.a].map((at) => view.getFloat32(base + at, true).toFixed(3));
+        trace.event(`clear ${view.getUint32(base + o.rtIndex, true)} ${color.join(',')}`);
+        return;
+      }
+      case GpuCmdOp.CopyTextureToTexture: {
+        const o = GPU_CMD_OFFSETS.CopyTextureToTexture;
+        const src = view.getUint32(base + o.srcTex, true);
+        const dst = view.getUint32(base + o.dstTex, true);
+        this.#traceTexture(trace, src);
+        this.#traceTexture(trace, dst);
+        trace.event(`copy ${src} to ${dst}`);
+        return;
+      }
+      case GpuCmdOp.ClearDepthStencil:
+        trace.event('clear depth');
+        return;
+      case GpuCmdOp.CopyBufferToTexture:
+        trace.event('copy buffer to texture');
+    }
+  }
+
+  #skipReason(): string {
+    const { vsId, fsId } = this.#pipelineState;
+    const vs = this.#shaders.get(vsId);
+    if (!vs || vs.failed) return 'vertex shader';
+    if (this.#shaders.get(fsId)?.failed) return 'fragment shader';
+    if (!this.#resolveActiveAttachments().hasAny) return 'no target';
+    for (const key of this.#pendingPipelines.keys()) {
+      if (key.startsWith(`${this.#activeSlotId}|${vsId}|${fsId}|`)) return 'compiling';
+    }
+    return 'pipeline';
   }
 
   /** Packets that repeat per draw. The rest live in a separate method because their rare and

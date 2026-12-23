@@ -751,13 +751,16 @@ interface LoadedDynamicNroEntry {
 }
 
 /** Dev server only: writes a title's shaders and pipelines to dev_captures, in order. */
+const FRAME_TRACE_INTERVAL_MS = 15_000;
+const FRAME_TRACE_LIMIT = 12;
+
 class ShaderDumpWriter {
   #session: string;
   #queue: Promise<void> = Promise.resolve();
   #failed = false;
 
-  constructor(title: string) {
-    this.#session = `${title.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48)}_shaders`;
+  constructor(title: string, kind: 'shaders' | 'frames') {
+    this.#session = `${title.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48)}_${kind}`;
   }
 
   write(filename: string, bytes: Uint8Array, append: boolean): void {
@@ -1081,6 +1084,7 @@ export class EmulatorHost {
   #devAutoSendNso = false;
   #devNsoUploadBusy = false;
   #gpuReportTimer = 0;
+  #frameTraceTimer = 0;
   #devLastNsoUpload: string | null = null;
   #rafId = 0;
   #idleTickTimer = 0;
@@ -2958,6 +2962,28 @@ export class EmulatorHost {
     if (!import.meta.env?.DEV) return;
     window.clearTimeout(this.#gpuReportTimer);
     this.#gpuReportTimer = window.setTimeout(() => void this.#saveGpuReport(reason), delayMs);
+  }
+
+  // Dev server only: one frame in detail every so often, to see from the files why a picture is wrong.
+  #scheduleFrameTraces(): void {
+    window.clearInterval(this.#frameTraceTimer);
+    if (!import.meta.env?.DEV) return;
+    const writer = new ShaderDumpWriter(this.#devCaptureTitle || 'title', 'frames');
+    let count = 0;
+    this.#frameTraceTimer = window.setInterval(() => {
+      if (!(this.#gpu instanceof WebGpuExecutor) || this.#runMode !== 'guest' || count >= FRAME_TRACE_LIMIT) {
+        window.clearInterval(this.#frameTraceTimer);
+        return;
+      }
+      count += 1;
+      const name = String(count).padStart(2, '0');
+      const time = new Date().toISOString();
+      void this.#gpu.traceFrame().then(({ pictures, ...frame }) => {
+        const text = JSON.stringify({ time, stats: this.#gpu?.getStats(), logs: this.#logs.slice(-40), ...frame });
+        writer.write(`${name}.json`, new TextEncoder().encode(text), false);
+        writer.write(`${name}.rgba16f`, pictures, false);
+      });
+    }, FRAME_TRACE_INTERVAL_MS);
   }
 
   async #saveGpuReport(reason: string): Promise<void> {
@@ -5165,7 +5191,7 @@ export class EmulatorHost {
       }
       let dump: ShaderDumpWriter | null = null;
       if (import.meta.env?.DEV) {
-        dump = new ShaderDumpWriter(slot.name);
+        dump = new ShaderDumpWriter(slot.name, 'shaders');
         dump.write('maxwell.bin', new Uint8Array(), false);
         dump.write('pipelines.txt', recorded ?? new Uint8Array(), false);
         emu._wasmnx_emu_enable_shader_dump();
@@ -9183,6 +9209,7 @@ export class EmulatorHost {
     if (!this.#firstPresentLogged && this.#runMode === 'guest' && this.#bootStartedAtMs > 0) {
       this.#firstPresentLogged = true;
       this.#recordPhaseTiming('first_present', performance.now() - this.#bootStartedAtMs);
+      this.#scheduleFrameTraces();
     }
   }
 
