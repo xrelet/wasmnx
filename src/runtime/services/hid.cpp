@@ -253,9 +253,19 @@ static_assert(kNpadGcTriggerRingOff == 0x4228);
 constexpr u32 kDeviceTypeFullKey       = 1u << 0;
 constexpr u32 kDeviceTypeHandheldLeft  = 1u << 2;
 constexpr u32 kDeviceTypeHandheldRight = 1u << 3;
+constexpr u32 kDeviceTypeJoyLeft       = 1u << 4;
+constexpr u32 kDeviceTypeJoyRight      = 1u << 5;
+
+constexpr u32 kNpadStyleFullKey  = 1u << 0;  // Pro Controller
+constexpr u32 kNpadStyleHandheld = 1u << 1;
+constexpr u32 kNpadStyleJoyDual  = 1u << 2;
+constexpr u32 kNpadStyleJoyLeft  = 1u << 3;
+constexpr u32 kNpadStyleJoyRight = 1u << 4;
 
 constexpr u32 kNpadAttrConnectedWired = 0x03u;  // IsConnected | IsWired
 constexpr u32 kNpadAttrJoyDual        = 0x17u;  // IsConnected | IsWired | IsLeftConnected | IsRightConnected
+constexpr u32 kNpadAttrJoyLeft       = 0x07u;  // IsConnected | IsWired | IsLeftConnected
+constexpr u32 kNpadAttrJoyRight      = 0x13u;  // IsConnected | IsWired | IsRightConnected
 constexpr u32 kNpadAttrHandheldRails  = 0x3Fu;  // IsConnected | IsWired | IsLeftConnected | IsLeftWired | IsRightConnected | IsRightWired
 
 constexpr u64 kNpadSysPropHandheldRail =
@@ -272,6 +282,123 @@ constexpr u64 kNpadSysPropStandard =
 
 constexpr u8 kAppletFooterHandheldDual  = 4;   // AppletFooterUiType::HandheldJoyConLeftJoyConRight
 constexpr u8 kAppletFooterProController = 12;  // AppletFooterUiType::SwitchProController
+constexpr u8 kAppletFooterJoyDual            = 5;
+constexpr u8 kAppletFooterJoyLeftHorizontal  = 8;
+constexpr u8 kAppletFooterJoyLeftVertical    = 9;
+constexpr u8 kAppletFooterJoyRightHorizontal = 10;
+constexpr u8 kAppletFooterJoyRightVertical   = 11;
+
+constexpr u32 kHoldTypeHorizontal = 1;
+
+struct NpadStyleInfo {
+    u32 device_type;
+    u32 attributes;
+    u64 system_properties;
+    u8 footer;
+};
+
+NpadStyleInfo DescribeNpadStyle(u32 style, u32 hold_type) {
+    constexpr u64 kSlSrOriented = 1ULL << 12;
+    constexpr u64 kPlusAvailable = 1ULL << 13;
+    constexpr u64 kMinusAvailable = 1ULL << 14;
+    const bool horizontal = hold_type == kHoldTypeHorizontal;
+    const u64 orientation = horizontal ? kSlSrOriented : 0u;
+    switch (style) {
+        case kNpadStyleHandheld:
+            return {kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight, kNpadAttrHandheldRails,
+                    kNpadSysPropStandard | kNpadSysPropHandheldRail, kAppletFooterHandheldDual};
+        case kNpadStyleJoyDual:
+            return {kDeviceTypeJoyLeft | kDeviceTypeJoyRight, kNpadAttrJoyDual, kNpadSysPropStandard,
+                    kAppletFooterJoyDual};
+        case kNpadStyleJoyLeft:
+            return {kDeviceTypeJoyLeft, kNpadAttrJoyLeft, orientation | kMinusAvailable,
+                    horizontal ? kAppletFooterJoyLeftHorizontal : kAppletFooterJoyLeftVertical};
+        case kNpadStyleJoyRight:
+            return {kDeviceTypeJoyRight, kNpadAttrJoyRight, orientation | kPlusAvailable,
+                    horizontal ? kAppletFooterJoyRightHorizontal : kAppletFooterJoyRightVertical};
+        default:
+            return {kDeviceTypeFullKey, kNpadAttrConnectedWired, kNpadSysPropStandard, kAppletFooterProController};
+    }
+}
+
+// The style a controller shows up as: the chosen one if the game takes it, or the closest it does take.
+u32 ResolveNpadStyle(HostControllerType type, u32 supported) {
+    u32 wanted = 0;
+    switch (type) {
+        case HostControllerType::Pro: wanted = kNpadStyleFullKey; break;
+        case HostControllerType::JoyDual: wanted = kNpadStyleJoyDual; break;
+        case HostControllerType::JoyLeft: wanted = kNpadStyleJoyLeft; break;
+        case HostControllerType::JoyRight: wanted = kNpadStyleJoyRight; break;
+        default: break;
+    }
+    for (const u32 style : {wanted, kNpadStyleFullKey, kNpadStyleJoyDual, kNpadStyleJoyRight, kNpadStyleJoyLeft}) {
+        if ((style & supported) != 0) return style;
+    }
+    return kNpadStyleFullKey;
+}
+
+// Plays a full controller on one Joy-Con. The left stick or the D-pad moves, the face buttons go by position.
+// Games turn sideways input themselves, so it is reported the way the upright Joy-Con sees it.
+HidPadInput ToSingleJoyCon(const HidPadInput& in, bool left, bool horizontal) {
+    enum : u32 { A, B, X, Y, StickL, StickR, L, R, ZL, ZR, Plus, Minus, Left, Up, Right, Down };
+    constexpr u64 kSideButtons = 0xFULL << 24;
+    constexpr i32 kFull = 32767;
+    HidPadInput out{};
+    out.buttons = in.buttons & kSideButtons;
+    const auto map = [&](u32 from, u32 to) {
+        if ((in.buttons >> from) & 1u) out.buttons |= 1ULL << to;
+    };
+    const auto map_face = [&](u32 right, u32 bottom, u32 top, u32 left_button) {
+        map(A, right);
+        map(B, bottom);
+        map(X, top);
+        map(Y, left_button);
+    };
+    const auto held = [&](u32 button) { return static_cast<i32>((in.buttons >> button) & 1u); };
+
+    i32 x = in.lstick_x;
+    i32 y = in.lstick_y;
+    if (x == 0 && y == 0) {
+        x = (held(Right) - held(Left)) * kFull;
+        y = (held(Up) - held(Down)) * kFull;
+    }
+    if (x == 0 && y == 0) {
+        x = in.rstick_x;
+        y = in.rstick_y;
+    }
+
+    map(StickL, left ? StickL : StickR);
+    map(StickR, left ? StickL : StickR);
+    map(Plus, left ? Minus : Plus);
+    map(Minus, left ? Minus : Plus);
+    if (horizontal) {
+        map(L, left ? 24u : 26u);  // SL
+        map(R, left ? 25u : 27u);  // SR
+        map(ZL, left ? L : R);
+        map(ZR, left ? ZL : ZR);
+        if (left) {
+            map_face(Down, Left, Right, Up);
+        } else {
+            map_face(X, A, Y, B);
+        }
+        const i32 player_x = x;
+        x = left ? y : -y;
+        y = left ? -player_x : player_x;
+    } else {
+        map(L, left ? L : R);
+        map(R, left ? L : R);
+        map(ZL, left ? ZL : ZR);
+        map(ZR, left ? ZL : ZR);
+        if (left) {
+            map_face(Right, Down, Up, Left);
+        } else {
+            map_face(A, B, X, Y);
+        }
+    }
+    (left ? out.lstick_x : out.rstick_x) = x;
+    (left ? out.lstick_y : out.rstick_y) = y;
+    return out;
+}
 
 constexpr u32 kTouchAttrStart = 1u << 0;
 constexpr u32 kTouchAttrEnd   = 1u << 1;
@@ -321,32 +448,54 @@ void WriteNpadConditionLocked(KSharedMemory& shmem,
     shmem.WriteHost(kHidNpadConditionOffset, &cond, sizeof(cond));
 }
 
+struct NpadRing {
+    u64 offset;
+    u32 styles;  // The styles that report through it
+};
+constexpr std::array<NpadRing, 6> kNpadRings{{
+    {kNpadFullKeyRingOff, kNpadStyleFullKey},
+    {kNpadHandheldRingOff, kNpadStyleHandheld},
+    {kNpadJoyDualRingOff, kNpadStyleJoyDual | kNpadStyleFullKey},
+    {kNpadJoyLeftRingOff, kNpadStyleJoyLeft},
+    {kNpadJoyRightRingOff, kNpadStyleJoyRight},
+    {kNpadSystemExtRingOff, ~0u},
+}};
+
+// FullKey, Handheld, JoyDual left and right, JoyLeft, JoyRight
+constexpr std::array<u32, 6> kSixAxisRingStyles{
+    kNpadStyleFullKey,
+    kNpadStyleHandheld,
+    kNpadStyleJoyDual | kNpadStyleHandheld,
+    kNpadStyleJoyDual | kNpadStyleHandheld,
+    kNpadStyleJoyLeft,
+    kNpadStyleJoyRight,
+};
+
 // Writes one sample to every ring the slot's style reads. Attributes follow the connection state.
-void AppendNpadSample(KSharedMemory& shmem, u32 idx, bool connected, HidNpadCommonState state) {
+// `history` is how many consecutive samples the slot has written since its style last changed.
+void AppendNpadSample(KSharedMemory& shmem, u32 idx, u32 style, bool connected, u64 history,
+                      HidNpadCommonState state) {
     const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
-    auto append = [&](u64 ring_off, u32 attributes) {
+    for (const NpadRing& ring : kNpadRings) {
+        if ((ring.styles & style) == 0) continue;
+        // A Pro Controller also fills the ring of a Joy-Con pair
+        const bool as_pair = ring.offset == kNpadJoyDualRingOff;
+        const u32 attributes = as_pair ? kNpadAttrJoyDual : DescribeNpadStyle(style, 0).attributes;
         state.attributes = connected ? attributes : 0u;
-        AppendLifoSample(shmem, base + ring_off, state.sampling_number, &state, sizeof(state));
-    };
-    if (idx == 8u) {
-        append(kNpadHandheldRingOff, kNpadAttrHandheldRails);
-        append(kNpadSystemExtRingOff, kNpadAttrHandheldRails);
-    } else {
-        append(kNpadFullKeyRingOff, kNpadAttrConnectedWired);
-        append(kNpadSystemExtRingOff, kNpadAttrConnectedWired);
-        append(kNpadJoyDualRingOff, kNpadAttrJoyDual);
+        AppendLifoSample(shmem, base + ring.offset, state.sampling_number, &state, sizeof(state),
+                         std::min(history, kHidLifoMaxCount));
     }
 }
 
 // Writes one motion sample to every sensor ring the slot's style reads.
-void AppendSixAxisSample(KSharedMemory& shmem, u32 idx, bool connected, HidSixAxisSensorState state) {
+void AppendSixAxisSample(KSharedMemory& shmem, u32 idx, u32 style, bool connected, u64 history,
+                         HidSixAxisSensorState state) {
     state.attributes = connected ? 1u : 0u;
     const u64 rings = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride + kNpadSixAxisBaseOff;
-    const u32 first = idx == 8u ? 1u : 0u;  // Handheld, JoyDual left, JoyDual right or FullKey
-    const u32 last = idx == 8u ? 3u : 0u;
-    for (u32 ring = first; ring <= last; ++ring) {
+    for (u32 ring = 0; ring < kSixAxisRingStyles.size(); ++ring) {
+        if ((kSixAxisRingStyles[ring] & style) == 0) continue;
         AppendLifoSample(shmem, rings + ring * sizeof(HidSixAxisRingLifo), state.sampling_number, &state,
-                         sizeof(state));
+                         sizeof(state), std::min(history, kHidLifoMaxCount));
     }
 }
 
@@ -370,51 +519,24 @@ u64 StickDirectionButtons(i32 x, i32 y, u32 first_bit) {
     return mask;
 }
 
-void WriteNpadSlotMetadataLocked(KSharedMemory& shmem,
-                                 u32 idx,
-                                 bool connected,
-                                 u32 joy_assignment_mode,
-                                 std::array<u64, 10>& sample_counters,
-                                 bool write_ring_sample) {
-    if (idx >= 10u) return;
+void WriteNpadMetadata(KSharedMemory& shmem, u32 idx, u32 style, bool connected, u32 joy_assignment_mode,
+                       u32 hold_type) {
     const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
-
     HidNpadColorHeader ch{};
     HidNpadTailMeta meta{};
     if (connected) {
-        if (idx == 8u) {
-            ch.style_set = 1u << 1;  // NpadStyleHandheld
-            ch.joy_assignment_mode = 0u;
-            meta.device_type = kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight;
-            meta.system_properties = kNpadSysPropStandard | kNpadSysPropHandheldRail;
-            meta.battery_level_joy_dual = 4;
-            meta.battery_level_joy_left = 4;
-            meta.battery_level_joy_right = 4;
-            meta.applet_footer_ui_type = kAppletFooterHandheldDual;
-        } else {
-            ch.style_set = 1u << 0;  // NpadStyleFullKey (Pro Controller)
-            ch.joy_assignment_mode = joy_assignment_mode;
-            meta.device_type = kDeviceTypeFullKey;
-            meta.system_properties = kNpadSysPropStandard;
-            meta.battery_level_joy_dual = 4;
-            meta.battery_level_joy_left = 4;
-            meta.battery_level_joy_right = 4;
-            meta.applet_footer_ui_type = kAppletFooterProController;
-        }
+        const NpadStyleInfo info = DescribeNpadStyle(style, hold_type);
+        ch.style_set = style;
+        ch.joy_assignment_mode = style == kNpadStyleHandheld ? 0u : joy_assignment_mode;
+        meta.device_type = info.device_type;
+        meta.system_properties = info.system_properties;
+        meta.battery_level_joy_dual = 4;
+        meta.battery_level_joy_left = 4;
+        meta.battery_level_joy_right = 4;
+        meta.applet_footer_ui_type = info.footer;
     }
     shmem.WriteHost(base, &ch, sizeof(ch));
     shmem.WriteHost(base + kNpadTailMetaOff, &meta, sizeof(meta));
-
-    if (!write_ring_sample) return;
-
-    HidNpadCommonState state{};
-    state.sampling_number = ++sample_counters[idx];
-    AppendNpadSample(shmem, idx, connected, state);
-    if (idx != 8u && !connected) {
-        // These rings only change on disconnect, so their older entries are not consecutive samples.
-        AppendLifoSample(shmem, base + kNpadJoyLeftRingOff, state.sampling_number, &state, sizeof(state), 1);
-        AppendLifoSample(shmem, base + kNpadJoyRightRingOff, state.sampling_number, &state, sizeof(state), 1);
-    }
 }
 
 void InitHidSharedMemory(KSharedMemory& shmem, const std::array<bool, 9>& npad_connected) {
@@ -465,28 +587,8 @@ void InitHidSharedMemory(KSharedMemory& shmem, const std::array<bool, 9>& npad_c
     for (u32 idx = 0; idx < 10; ++idx) {
         const bool connected = (idx < 9u) ? npad_connected[idx] : false;
         const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
-        HidNpadColorHeader ch{};
-        HidNpadTailMeta meta{};
-        if (connected) {
-            if (idx == 8u) {
-                ch.style_set = 1u << 1;  // NpadStyleHandheld
-                meta.device_type = kDeviceTypeHandheldLeft | kDeviceTypeHandheldRight;
-                meta.system_properties = kNpadSysPropStandard | kNpadSysPropHandheldRail;
-                meta.battery_level_joy_dual = 4;
-                meta.battery_level_joy_left = 4;
-                meta.battery_level_joy_right = 4;
-                meta.applet_footer_ui_type = kAppletFooterHandheldDual;
-            } else {
-                ch.style_set = 1u << 0;  // NpadStyleFullKey (Pro Controller)
-                meta.device_type = kDeviceTypeFullKey;
-                meta.system_properties = kNpadSysPropStandard;
-                meta.battery_level_joy_dual = 4;
-                meta.battery_level_joy_left = 4;
-                meta.battery_level_joy_right = 4;
-                meta.applet_footer_ui_type = kAppletFooterProController;
-            }
-        }
-        shmem.WriteHost(base, &ch, sizeof(ch));
+        WriteNpadMetadata(shmem, idx, idx == 8u ? kNpadStyleHandheld : kNpadStyleFullKey, connected, 0u,
+                          kHoldTypeHorizontal);
 
         // FW 19+/23.6.0 AtomicStorage<T> uses bit 0 of the outer sampling_number as a seqlock
         // write-in-progress bit (tbnz w1, #0 -> retry). Committed entries MUST have an EVEN outer
@@ -538,9 +640,6 @@ void InitHidSharedMemory(KSharedMemory& shmem, const std::array<bool, 9>& npad_c
             shmem.WriteHost(off, &hdr, sizeof(hdr));
             shmem.WriteHost(off + sizeof(HidRingLifoHeader), &sa, sizeof(sa));
         }
-
-        // Write DeviceType, SystemProperties, BatteryLevels, AppletFooterUiType
-        shmem.WriteHost(base + kNpadTailMetaOff, &meta, sizeof(meta));
 
         // Initialize GcTrigger RingLifo header
         shmem.WriteHost(base + kNpadGcTriggerRingOff, &hdr, sizeof(hdr));
@@ -629,11 +728,11 @@ public:
                 return svc_result::kSuccess;
 
             case 100: {  // SetSupportedNpadStyleSet
-                supported_style_set_ = ctx.req.ReadArgOr<u32>(0, 0x3F);
+                services_.SetSupportedNpadStyles(ctx.req.ReadArgOr<u32>(0, 0x3F));
                 return svc_result::kSuccess;
             }
             case 101: {  // GetSupportedNpadStyleSet
-                ctx.resp.Push<u32>(supported_style_set_);
+                ctx.resp.Push<u32>(services_.SupportedNpadStyles());
                 return svc_result::kSuccess;
             }
             case 106: {  // AcquireNpadStyleSetUpdateEventHandle(u32 npad_id, u64 aruid, u64 unknown) -> CopyHandle
@@ -788,13 +887,79 @@ public:
 
 private:
     HorizonServices& services_;
-    u32 supported_style_set_ = 0x3Fu;
     // One per npad: games poll them one after another, and a shared one would be cleared by the first.
     std::array<KEventPair, 9> style_update_events_;
     KEventPair palma_event_;
 };
 
 }  // namespace
+
+void HorizonServices::WriteNpadSlotLocked(u32 idx, bool connected, u32 joy_assignment_mode, bool write_ring_sample) {
+    if (!hid_shmem_ || idx >= npad_connected_.size()) return;
+    const u32 style = NpadStyleLocked(idx);
+    WriteNpadMetadata(*hid_shmem_, idx, style, connected, joy_assignment_mode, npad_joy_hold_type_);
+    if (!write_ring_sample) return;
+
+    HidNpadCommonState state{};
+    state.sampling_number = ++hid_sample_counters_[idx];
+    AppendNpadSample(*hid_shmem_, idx, style, connected, state.sampling_number - npad_history_start_[idx], state);
+    // Rings of other styles only change here, so their older entries are not consecutive samples.
+    const u64 base = kHidNpadsOffset + static_cast<u64>(idx) * kHidNpadStride;
+    for (const NpadRing& ring : kNpadRings) {
+        if ((ring.styles & style) != 0) continue;
+        AppendLifoSample(*hid_shmem_, base + ring.offset, state.sampling_number, &state, sizeof(state), 1);
+    }
+}
+
+u32 HorizonServices::NpadStyleLocked(u32 npad_index) const {
+    return npad_index == 8u ? kNpadStyleHandheld : npad_style_;
+}
+
+u32 HorizonServices::ConnectedNpadStyle(u32 npad_index) const {
+    std::lock_guard lock(hid_mutex_);
+    if (npad_index >= npad_connected_.size() || !npad_connected_[npad_index]) return 0;
+    return NpadStyleLocked(npad_index);
+}
+
+u8 HorizonServices::NpadFooterUiType(u32 npad_index) const {
+    std::lock_guard lock(hid_mutex_);
+    if (npad_index >= npad_connected_.size() || !npad_connected_[npad_index]) return 0;
+    return DescribeNpadStyle(NpadStyleLocked(npad_index), npad_joy_hold_type_).footer;
+}
+
+u32 HorizonServices::SupportedNpadStyles() const {
+    std::lock_guard lock(hid_mutex_);
+    return npad_supported_styles_;
+}
+
+void HorizonServices::SetSupportedNpadStyles(u32 styles) {
+    bool changed = false;
+    {
+        std::lock_guard lock(hid_mutex_);
+        npad_supported_styles_ = styles;
+        changed = UpdateNpadStyleLocked();
+    }
+    if (!changed) return;
+    SignalHidStyleUpdateEvents();
+    SignalHidFooterUpdateEvents();
+}
+
+bool HorizonServices::UpdateNpadStyleLocked() {
+    const u32 style = ResolveNpadStyle(controller_type_, npad_supported_styles_);
+    if (style == npad_style_) return false;
+    npad_style_ = style;
+    for (u32 idx = 0; idx < 8u; ++idx) {
+        npad_history_start_[idx] = hid_sample_counters_[idx];
+        six_axis_history_start_[idx] = hid_six_axis_counters_[idx];
+        WriteNpadSlotLocked(idx, npad_connected_[idx], npad_connected_[idx] ? npad_joy_assignment_mode_[idx] : 0u,
+                            true);
+        if (!hid_shmem_) continue;
+        HidSixAxisSensorState still{};
+        still.sampling_number = hid_six_axis_counters_[idx];
+        AppendSixAxisSample(*hid_shmem_, idx, ~style & ~kNpadStyleHandheld, false, 1, still);
+    }
+    return true;
+}
 
 void HorizonServices::SyncHidConnectionForOperationMode() {
     bool changed = false;
@@ -815,7 +980,7 @@ void HorizonServices::SyncHidConnectionForOperationMode() {
             if (npad_connected_[i]) {
                 npad_connected_[i] = false;
                 changed = true;
-                if (hid_shmem_) WriteNpadSlotMetadataLocked(*hid_shmem_, i, false, 0u, hid_sample_counters_, true);
+                if (hid_shmem_) WriteNpadSlotLocked(i, false, 0u, true);
             }
         }
         // The other controllers join again behind the first with their next sample.
@@ -823,10 +988,8 @@ void HorizonServices::SyncHidConnectionForOperationMode() {
         controller_present_.fill(false);
         controller_npads_[0] = docked ? 0 : 8;
         if (hid_shmem_) {
-            WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, npad_connected_[0], npad_joy_assignment_mode_[0],
-                                        hid_sample_counters_, true);
-            WriteNpadSlotMetadataLocked(*hid_shmem_, 8u, npad_connected_[8], npad_joy_assignment_mode_[8],
-                                        hid_sample_counters_, true);
+            WriteNpadSlotLocked(0u, npad_connected_[0], npad_joy_assignment_mode_[0], true);
+            WriteNpadSlotLocked(8u, npad_connected_[8], npad_joy_assignment_mode_[8], true);
             WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
@@ -882,7 +1045,7 @@ void HorizonServices::DisconnectNpad(u32 npad_id) {
         npad_connected_[idx] = false;
         ReleaseNpadLocked(idx);
         if (hid_shmem_) {
-            WriteNpadSlotMetadataLocked(*hid_shmem_, idx, false, 0u, hid_sample_counters_, true);
+            WriteNpadSlotLocked(idx, false, 0u, true);
             WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
@@ -912,9 +1075,7 @@ void HorizonServices::StopLrAssignmentMode() {
             npad_connected_[default_idx] = true;
             controller_npads_[0] = static_cast<i8>(default_idx);
             if (hid_shmem_) {
-                WriteNpadSlotMetadataLocked(*hid_shmem_, default_idx, true,
-                                            npad_joy_assignment_mode_[default_idx],
-                                            hid_sample_counters_, true);
+                WriteNpadSlotLocked(default_idx, true, npad_joy_assignment_mode_[default_idx], true);
                 WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
             }
             reconnected = true;
@@ -937,6 +1098,9 @@ void HorizonServices::SetNpadJoyHoldType(u32 hold_type) {
     if (hid_shmem_) {
         WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
     }
+    for (u32 idx = 0; idx < 8u; ++idx) {
+        if (npad_connected_[idx]) WriteNpadSlotLocked(idx, true, npad_joy_assignment_mode_[idx], false);
+    }
 }
 
 u32 HorizonServices::NpadJoyHoldType() const {
@@ -952,7 +1116,7 @@ void HorizonServices::SetNpadJoyAssignmentMode(u32 npad_id, u32 mode) {
         std::lock_guard lock(hid_mutex_);
         npad_joy_assignment_mode_[idx] = mode;
         if (hid_shmem_ && npad_connected_[idx]) {
-            WriteNpadSlotMetadataLocked(*hid_shmem_, idx, true, mode, hid_sample_counters_, false);
+            WriteNpadSlotLocked(idx, true, mode, false);
         }
     }
     SignalHidStyleUpdateEvents();
@@ -966,7 +1130,7 @@ void HorizonServices::MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2) {
         if (idx1) {
             npad_joy_assignment_mode_[*idx1] = 0u;
             if (hid_shmem_ && npad_connected_[*idx1]) {
-                WriteNpadSlotMetadataLocked(*hid_shmem_, *idx1, true, 0u, hid_sample_counters_, false);
+                WriteNpadSlotLocked(*idx1, true, 0u, false);
             }
         }
         if (idx2 && (!idx1 || *idx2 != *idx1)) {
@@ -974,7 +1138,7 @@ void HorizonServices::MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2) {
             ReleaseNpadLocked(*idx2);
             npad_joy_assignment_mode_[*idx2] = 0u;
             if (hid_shmem_) {
-                WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, false, 0u, hid_sample_counters_, true);
+                WriteNpadSlotLocked(*idx2, false, 0u, true);
             }
         }
         if (hid_shmem_) {
@@ -1001,10 +1165,8 @@ void HorizonServices::SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2) {
         }
         std::swap(npad_joy_assignment_mode_[*idx1], npad_joy_assignment_mode_[*idx2]);
         if (hid_shmem_) {
-            WriteNpadSlotMetadataLocked(*hid_shmem_, *idx1, npad_connected_[*idx1],
-                                        npad_joy_assignment_mode_[*idx1], hid_sample_counters_, true);
-            WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, npad_connected_[*idx2],
-                                        npad_joy_assignment_mode_[*idx2], hid_sample_counters_, true);
+            WriteNpadSlotLocked(*idx1, npad_connected_[*idx1], npad_joy_assignment_mode_[*idx1], true);
+            WriteNpadSlotLocked(*idx2, npad_connected_[*idx2], npad_joy_assignment_mode_[*idx2], true);
             WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
         }
     }
@@ -1127,9 +1289,13 @@ void HorizonServices::SetPadInput(u32 npad_index, const HidPadInput& input) {
     AppendPadInputLocked(npad_index, input);
 }
 
-void HorizonServices::AppendPadInputLocked(u32 npad_index, const HidPadInput& input) {
-    if (!hid_shmem_ || npad_index >= 10u) return;
-    const bool connected = npad_index < 9u && npad_connected_[npad_index];
+void HorizonServices::AppendPadInputLocked(u32 npad_index, const HidPadInput& pad) {
+    if (!hid_shmem_ || npad_index >= npad_connected_.size()) return;
+    const bool connected = npad_connected_[npad_index];
+    const u32 style = NpadStyleLocked(npad_index);
+    const bool single = style == kNpadStyleJoyLeft || style == kNpadStyleJoyRight;
+    const HidPadInput input =
+        single ? ToSingleJoyCon(pad, style == kNpadStyleJoyLeft, npad_joy_hold_type_ == kHoldTypeHorizontal) : pad;
     HidNpadCommonState state{};
     state.sampling_number = ++hid_sample_counters_[npad_index];
     state.buttons = input.buttons | StickDirectionButtons(input.lstick_x, input.lstick_y, 16) |
@@ -1138,7 +1304,8 @@ void HorizonServices::AppendPadInputLocked(u32 npad_index, const HidPadInput& in
     state.lstick_y = input.lstick_y;
     state.rstick_x = input.rstick_x;
     state.rstick_y = input.rstick_y;
-    AppendNpadSample(*hid_shmem_, npad_index, connected, state);
+    AppendNpadSample(*hid_shmem_, npad_index, style, connected,
+                     state.sampling_number - npad_history_start_[npad_index], state);
 }
 
 void HorizonServices::ReleaseNpadLocked(u32 npad_index) {
@@ -1150,9 +1317,7 @@ void HorizonServices::ReleaseNpadLocked(u32 npad_index) {
 void HorizonServices::SetNpadConnectedLocked(u32 npad_index, bool connected) {
     npad_connected_[npad_index] = connected;
     if (!hid_shmem_) return;
-    WriteNpadSlotMetadataLocked(*hid_shmem_, npad_index, connected,
-                                connected ? npad_joy_assignment_mode_[npad_index] : 0u, hid_sample_counters_,
-                                !connected);
+    WriteNpadSlotLocked(npad_index, connected, connected ? npad_joy_assignment_mode_[npad_index] : 0u, !connected);
     WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
 }
 
@@ -1207,6 +1372,11 @@ void HorizonServices::PublishPadStates(const HostPadStates& states) {
     {
         std::lock_guard lock(hid_mutex_);
         if (!hid_shmem_) return;
+        const auto type = static_cast<HostControllerType>((states[0].flags >> 4) & 7u);
+        if (type != HostControllerType::Unchanged) {
+            controller_type_ = type;
+            changed = UpdateNpadStyleLocked();
+        }
         for (u32 c = 0; c < kHostPadPlayers; ++c) {
             changed |= UpdateControllerLocked(c, states[c]);
         }
@@ -1257,7 +1427,8 @@ void HorizonServices::AppendMotionLocked() {
         const auto owner = std::find(controller_npads_.begin(), controller_npads_.end(), static_cast<i8>(idx));
         if (owner != controller_npads_.end() && owner != controller_npads_.begin()) continue;
         state.sampling_number = ++hid_six_axis_counters_[idx];
-        AppendSixAxisSample(*hid_shmem_, idx, npad_connected_[idx], state);
+        AppendSixAxisSample(*hid_shmem_, idx, NpadStyleLocked(idx), npad_connected_[idx],
+                            state.sampling_number - six_axis_history_start_[idx], state);
     }
 }
 

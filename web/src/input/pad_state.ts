@@ -9,6 +9,8 @@ export const PadWord = { Buttons: 0, LX: 1, LY: 2, RX: 3, RY: 4, Flags: 5 } as c
 
 export const PAD_FLAG_CONNECTED = 1 << 0;
 export const PAD_FLAG_HOME = 1 << 1;
+/** Bits 4 to 6 of player 1's flags hold the controller type, counted from 1. */
+export const PAD_TYPE_SHIFT = 4;
 
 // Later lanes win when several sources move the same stick.
 export const PadLane = { Keyboard: 0, Touch: 1, Pad: 2 } as const;
@@ -29,6 +31,7 @@ export class PadState {
   readonly lanes = new Int32Array(PAD_PLAYERS * LANE_COUNT * PAD_WORDS);
   /** Merged state, PAD_WORDS per player. */
   readonly merged = new Int32Array(PAD_PLAYERS * PAD_WORDS);
+  #typeFlags = 0;
   #target: PadTarget | null = null;
   #heap: Int32Array | null = null;
 
@@ -41,11 +44,17 @@ export class PadState {
     this.lanes.fill(0, base, base + PAD_WORDS);
   }
 
+  /** Sets what the controllers show up as, as an index into CONTROLLER_TYPES. */
+  setControllerType(index: number): void {
+    this.#typeFlags = (index + 1) << PAD_TYPE_SHIFT;
+    this.commit(0, true);
+  }
+
   /** Merges a player's lanes. With publish set, a change becomes a guest sample right away. */
   commit(player: number, publish: boolean): boolean {
     const lanes = this.lanes;
     let buttons = 0;
-    let flags = 0;
+    let flags = player === 0 ? this.#typeFlags : 0;
     let lx = 0;
     let ly = 0;
     let rx = 0;

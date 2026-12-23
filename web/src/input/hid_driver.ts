@@ -1,6 +1,7 @@
 // Keyboard, Gamepad API, touch and WebHID input for the guest.
 
 import {
+  CONTROLLER_TYPES,
   compileGamepad,
   compileKeys,
   ControllerSettingsStore,
@@ -378,6 +379,7 @@ export class HidDriver {
   #compile(settings: ControllerSettings): void {
     this.#keyMasks = compileKeys(settings.keys);
     this.#gamepadMasks = compileGamepad(settings.gamepad);
+    this.pads.setControllerType(CONTROLLER_TYPES.indexOf(settings.type));
     this.webHid.deadzone = settings.deadzone;
     this.webHid.motionEnabled = settings.controllerMotion;
     this.#rumble.strength = settings.rumble;

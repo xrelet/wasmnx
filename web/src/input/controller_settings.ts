@@ -3,6 +3,10 @@
 export type InputSource = 'auto' | 'keyboard' | 'gamepad' | 'webhid';
 export const INPUT_SOURCES: readonly InputSource[] = ['auto', 'keyboard', 'gamepad', 'webhid'];
 
+/** What the controllers show up as in docked mode, in HostControllerType order. */
+export const CONTROLLER_TYPES = ['auto', 'pro', 'joycons', 'joycon-left', 'joycon-right'] as const;
+export type ControllerType = (typeof CONTROLLER_TYPES)[number];
+
 /** Bindable inputs. The first 16 are in HID button bit order. */
 export const SWITCH_INPUTS = [
   'A',
@@ -104,6 +108,7 @@ export interface PreferredGamepad {
 
 export interface ControllerSettings {
   readonly source: InputSource;
+  readonly type: ControllerType;
   readonly keys: KeyBindings;
   readonly gamepad: GamepadBindings;
   readonly deadzone: number;
@@ -121,6 +126,7 @@ export interface ControllerSettings {
 
 export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
   source: 'auto',
+  type: 'auto',
   keys: DEFAULT_KEYS,
   gamepad: DEFAULT_GAMEPAD,
   deadzone: DEFAULT_DEADZONE,
@@ -132,12 +138,12 @@ export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
 };
 
 /** The settings a game can have its own version of. The rest belongs to the hardware or the player. */
-const GAME_CONTROL_FIELDS = ['source', 'keys', 'gamepad', 'deadzone', 'dpadMovesStick'] as const;
+const GAME_CONTROL_FIELDS = ['source', 'type', 'keys', 'gamepad', 'deadzone', 'dpadMovesStick'] as const;
 export type GameControls = Pick<ControllerSettings, (typeof GAME_CONTROL_FIELDS)[number]>;
 
 export function pickGameControls(settings: ControllerSettings): GameControls {
-  const { source, keys, gamepad, deadzone, dpadMovesStick } = settings;
-  return { source, keys, gamepad, deadzone, dpadMovesStick };
+  const { source, type, keys, gamepad, deadzone, dpadMovesStick } = settings;
+  return { source, type, keys, gamepad, deadzone, dpadMovesStick };
 }
 
 /** Puts a key into a slot of an input. A key drives one input, so it leaves its previous one. */
@@ -244,6 +250,7 @@ export function parseControllerSettings(raw: unknown): ControllerSettings {
   const preferred = raw.preferredGamepad;
   return {
     source: INPUT_SOURCES.find((source) => source === raw.source) ?? 'auto',
+    type: CONTROLLER_TYPES.find((type) => type === raw.type) ?? 'auto',
     keys: parseKeys(raw.keys),
     gamepad: parseGamepad(raw.gamepad),
     deadzone:

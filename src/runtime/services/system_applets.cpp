@@ -1349,13 +1349,7 @@ public:
 
     Result HandleCommand(IpcContext& ctx) override {
         auto footer_ui_for_npad = [&](u32 npad_id) -> u8 {
-            if (npad_id == 0x20u) {
-                return services_.IsNpadConnected(8u) ? 4u : 0u;  // Handheld
-            }
-            if (npad_id < 8u) {
-                return services_.IsNpadConnected(npad_id) ? 12u : 0u;  // FullKey Pro
-            }
-            return 0u;
+            return services_.NpadFooterUiType(npad_id == 0x20u ? 8u : npad_id);
         };
 
         switch (ctx.req.command_id) {
@@ -1416,13 +1410,7 @@ public:
             }
             case 307: {  // GetNpadSystemExtStyle(u32 npad_id) -> u64
                 const u32 npad_id = ctx.req.ReadArgOr<u32>(0, 0);
-                u64 style = 0u;
-                if (npad_id == 0x20u && services_.IsNpadConnected(8u)) {
-                    style = 1ULL << 1;  // NpadStyleHandheld
-                } else if (npad_id < 8u && services_.IsNpadConnected(npad_id)) {
-                    style = 1ULL << 0;  // NpadStyleFullKey
-                }
-                ctx.resp.Push<u64>(style);
+                ctx.resp.Push<u64>(services_.ConnectedNpadStyle(npad_id == 0x20u ? 8u : npad_id));
                 return svc_result::kSuccess;
             }
             case 309:  // GetNpadFullKeyGripColor -> u32 left, u32 right

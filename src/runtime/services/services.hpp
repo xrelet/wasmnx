@@ -66,6 +66,16 @@ struct HidPadInput {
     i32 rstick_y = 0;
 };
 
+// What the player's controllers show up as in docked mode.
+enum class HostControllerType : u8 {
+    Unchanged = 0,
+    Automatic = 1,  // The first type the game supports
+    Pro = 2,
+    JoyDual = 3,
+    JoyLeft = 4,
+    JoyRight = 5,
+};
+
 // Input state of one player, written by the page and read by PublishPadStates.
 // web/src/input/pad_state.ts mirrors this layout.
 struct HostPadState {
@@ -74,7 +84,7 @@ struct HostPadState {
     i32 lstick_y = 0;
     i32 rstick_x = 0;
     i32 rstick_y = 0;
-    u32 flags = 0;     // bit 0 = connected, bit 1 = HOME held
+    u32 flags = 0;     // bit 0 = connected, bit 1 = HOME held, bits 4-6 = HostControllerType (player 1 only)
     u32 reserved[2]{};
 };
 static_assert(sizeof(HostPadState) == 0x20);
@@ -775,6 +785,12 @@ public:
     void SetTouchInput(bool active, u32 x, u32 y);
     void SyncHidConnectionForOperationMode();
     bool IsNpadConnected(u32 npad_index) const;
+    // The NpadStyleSet bit of a connected npad, 0 if nothing is connected.
+    u32 ConnectedNpadStyle(u32 npad_index) const;
+    // The AppletFooterUiType that draws a connected npad, 0 if nothing is connected.
+    u8 NpadFooterUiType(u32 npad_index) const;
+    u32 SupportedNpadStyles() const;
+    void SetSupportedNpadStyles(u32 styles);
     void DisconnectNpad(u32 npad_id);
     void StartLrAssignmentMode();
     void StopLrAssignmentMode();
@@ -952,7 +968,16 @@ private:
                                                       kNoNpad, kNoNpad, kNoNpad, kNoNpad};
     std::array<bool, kHostPadPlayers> controller_present_{};
     std::array<u32, kHostPadPlayers> controller_buttons_{};
-    void AppendPadInputLocked(u32 npad_index, const HidPadInput& input);
+    HostControllerType controller_type_ = HostControllerType::Automatic;
+    u32 npad_supported_styles_ = 0x3Fu;
+    u32 npad_style_ = 1u;  // Style of the npads 0-7
+    // The last sample before each npad's style changed. Its rings have no older history.
+    std::array<u64, 10> npad_history_start_{};
+    std::array<u64, 9> six_axis_history_start_{};
+    u32 NpadStyleLocked(u32 npad_index) const;
+    bool UpdateNpadStyleLocked();
+    void WriteNpadSlotLocked(u32 idx, bool connected, u32 joy_assignment_mode, bool write_ring_sample);
+    void AppendPadInputLocked(u32 npad_index, const HidPadInput& pad);
     void ReleaseNpadLocked(u32 npad_index);
     void SetNpadConnectedLocked(u32 npad_index, bool connected);
     bool JoinFreeNpadLocked(u32 controller);

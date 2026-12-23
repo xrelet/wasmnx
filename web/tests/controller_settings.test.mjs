@@ -6,6 +6,7 @@ import {
   assignKey,
   compileGamepad,
   compileKeys,
+  CONTROLLER_TYPES,
   ControllerSettingsStore,
   DEFAULT_CONTROLLER_SETTINGS,
   DEFAULT_GAMEPAD,
@@ -15,10 +16,12 @@ import {
   inputLabel,
   isAssignableKey,
   keyLabel,
+  parseControllerSettings,
+  pickGameControls,
   SWITCH_INPUTS,
 } from '../src/input/controller_settings.ts';
 import { HidButton, HidDriver, selectGamepad } from '../src/input/hid_driver.ts';
-import { PAD_WORDS, PadWord } from '../src/input/pad_state.ts';
+import { PAD_TYPE_SHIFT, PAD_WORDS, PadWord } from '../src/input/pad_state.ts';
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -236,6 +239,18 @@ test('pausing guest input keeps the preview live and the guest neutral', () => {
   assert.equal(driver.getLastSnapshot().buttons, HidButton.A | HidButton.B);
   driver.setGuestInputPaused(false);
   assert.equal(heap[0], HidButton.A | HidButton.B);
+});
+
+test('the controller type reaches the guest and can differ per game', () => {
+  const settings = parseControllerSettings({ type: 'joycon-right' });
+  const store = new ControllerSettingsStore(memoryStorage({ 'wasmnx.controllers': JSON.stringify(settings) }));
+  const driver = new HidDriver(store, null);
+  const heap = new Int32Array(64);
+  driver.bindTarget({ memory: { buffer: heap.buffer }, ptr: 0, publish() {} });
+  // Counted from 1, because 0 leaves the guest's type alone.
+  assert.equal(heap[PadWord.Flags] >> PAD_TYPE_SHIFT, CONTROLLER_TYPES.indexOf('joycon-right') + 1);
+  assert.equal(pickGameControls(settings).type, 'joycon-right');
+  assert.equal(parseControllerSettings({ type: 'other' }).type, 'auto');
 });
 
 test('every gamepad is its own player until it disconnects', () => {

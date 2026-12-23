@@ -5569,7 +5569,75 @@ static void TestControllerAssignment() {
     std::printf("  PASS\n");
 }
 
+static void TestControllerTypes() {
+    std::printf("[TEST] Controllers take a type the game supports...\n");
+    GuestMemory mem(16 * 1024 * 1024);
+    HorizonKernel kernel(mem);
+    HorizonServices services(kernel);
+    services.SetOperationMode(1);
+    const auto shmem = services.HidSharedMemory();
+    const auto word = [&](u64 offset) {
+        u64 value = 0;
+        CHECK(shmem->ReadHost(0x9A00 + offset, &value, sizeof(value)));
+        return value;
+    };
+    constexpr u64 kFullKey = 0x28, kJoyDual = 0x6C8, kJoyLeft = 0xA18, kJoyRight = 0xD68;
+    struct Sample {
+        u64 buttons;
+        i32 lx, ly, rx, ry;
+        u32 attributes;
+        u64 count;
+    };
+    const auto newest = [&](u64 ring) {
+        const u64 entry = ring + 0x20 + word(ring + 0x10) * 0x30;
+        const u64 left = word(entry + 0x18), right = word(entry + 0x20);
+        return Sample{word(entry + 0x10), static_cast<i32>(left), static_cast<i32>(left >> 32),
+                      static_cast<i32>(right), static_cast<i32>(right >> 32), static_cast<u32>(word(entry + 0x28)),
+                      word(ring + 0x18)};
+    };
+    const auto style = [&] { return static_cast<u32>(word(0)); };
+    const auto flags = [](HostControllerType type) { return 1u | (static_cast<u32>(type) << 4); };
+    HostPadStates pads{};
+    pads[0] = HostPadState{1, 0, 32767, 0, 0, flags(HostControllerType::Automatic), {}};  // A, stick up
+    services.PublishPadStates(pads);
+    CHECK(style() == 1u && services.ConnectedNpadStyle(0) == 1u && services.ConnectedNpadStyle(8) == 0u);
+    CHECK(newest(kFullKey).buttons == (1u | (1u << 17)));
+
+    // Let's Go takes single Joy-Con only. Sideways, A is the X button and up is the stick's left.
+    services.SetSupportedNpadStyles(0x3Au);
+    CHECK(style() == 0x10u && services.ConnectedNpadStyle(0) == 0x10u);
+    CHECK(newest(kFullKey).attributes == 0u && newest(kFullKey).count == 1u);
+    services.PublishPadStates(pads);
+    Sample right = newest(kJoyRight);
+    CHECK(right.buttons == ((1u << 2) | (1u << 20)) && right.rx == -32767 && right.ry == 0);
+    CHECK(right.attributes == 0x13u && right.count == 2u);
+    services.SetNpadJoyHoldType(0);
+    services.PublishPadStates(pads);
+    right = newest(kJoyRight);
+    CHECK(right.buttons == (1u | (1u << 21)) && right.rx == 0 && right.ry == 32767);
+
+    // The left one, sideways: A is Down, and the D-pad moves the stick.
+    services.SetNpadJoyHoldType(1);
+    pads[0] = HostPadState{1u | (1u << 14), 0, 0, 0, 0, flags(HostControllerType::JoyLeft), {}};
+    services.PublishPadStates(pads);
+    CHECK(style() == 8u);
+    const Sample left = newest(kJoyLeft);
+    CHECK(left.buttons == ((1u << 15) | (1u << 19)) && left.lx == 0 && left.ly == -32767 && left.attributes == 7u);
+    CHECK(newest(kJoyRight).attributes == 0u);
+
+    // A pair gets the whole controller. An unsupported choice falls back.
+    services.SetSupportedNpadStyles(0x1Fu);
+    pads[0] = HostPadState{0x401, 5, 6, 7, 8, flags(HostControllerType::JoyDual), {}};
+    services.PublishPadStates(pads);
+    CHECK(style() == 4u && newest(kJoyDual).buttons == 0x401u && newest(kJoyDual).ry == 8);
+    CHECK(newest(kJoyDual).attributes == 0x17u);
+    services.SetSupportedNpadStyles(0x3u);
+    CHECK(style() == 1u);
+    std::printf("  PASS\n");
+}
+
 int main() {
+    TestControllerTypes();
     TestControllerAssignment();
     TestGuestMemoryAndAliasing();
     TestGuestMemoryGrows();

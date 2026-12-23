@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   assignGamepadButton,
   assignKey,
+  CONTROLLER_TYPES,
   DEFAULT_CONTROLLER_SETTINGS,
   GAMEPAD_INPUTS,
   gamepadButtonLabel,
@@ -14,6 +15,7 @@ import {
   pickGameControls,
   SWITCH_INPUTS,
   type ControllerSettings as Settings,
+  type ControllerType,
   type InputSource,
   type SwitchInput,
 } from '../input/controller_settings';
@@ -34,6 +36,14 @@ const SOURCE_META: Record<InputSource, { label: string; description: string }> =
     label: 'WebHID',
     description: 'Joy-Con and Pro Controller, read directly for calibrated sticks.',
   },
+};
+
+const TYPE_LABELS: Record<ControllerType, string> = {
+  auto: 'Automatic',
+  pro: 'Pro Controller',
+  joycons: 'Pair of Joy-Con',
+  'joycon-left': 'Joy-Con (L)',
+  'joycon-right': 'Joy-Con (R)',
 };
 
 const PREVIEW_BUTTONS: ReadonlyArray<readonly [number, string]> = [
@@ -462,6 +472,33 @@ export function ControllerSettings({ driver, lowEndMode }: ControllerSettingsPro
       <div class="sys-card">
         <h3 class="sys-heading">Options</h3>
         <div class="sys-field-list">
+          <div class="sys-field-row">
+            <div class="sys-toggle-copy">
+              <label class="sys-field-label" htmlFor="ctl-type">
+                Controller Type
+              </label>
+              <span class="sys-field-desc" id="ctl-type-desc">
+                What games see in docked mode. If a game doesn't support your choice, it gets one it does.
+              </span>
+            </div>
+            <select
+              id="ctl-type"
+              class="setting-select"
+              aria-describedby="ctl-type-desc"
+              value={settings.type}
+              onChange={(event) =>
+                driver.settings.update({
+                  type: (event.currentTarget as HTMLSelectElement).value as ControllerType,
+                })
+              }
+            >
+              {CONTROLLER_TYPES.map((type) => (
+                <option key={type} value={type}>
+                  {TYPE_LABELS[type]}
+                </option>
+              ))}
+            </select>
+          </div>
           {usesGamepad && (
             <div class="sys-field-row">
               <label class="sys-field-label" htmlFor="ctl-gamepad">
