@@ -72,7 +72,7 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
                       VAddr func_start_va, VAddr func_limit_va,
                       VAddr block_start_va, VAddr block_end_va,
                       std::optional<u32> cmp_bound,
-                      std::vector<VAddr>& out_targets) {
+                      std::vector<VAddr>& out_targets, bool& out_all_valid) {
     struct TableLoadInfo {
         bool valid = false;
         VAddr table_va = 0;
@@ -446,9 +446,13 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
             if (expr.valid && expr.table_va >= base_vaddr && expr.elem_size > 0) {
                 const u64 table_off = expr.table_va - base_vaddr;
                 const u32 max_entries = cmp_bound.value_or(2048u);
+                out_all_valid = cmp_bound.has_value();
                 for (u32 i = 0; i < max_entries; ++i) {
                     const u64 elem_off = table_off + static_cast<u64>(i) * expr.elem_size;
-                    if (elem_off + expr.elem_size > mod.image.size()) break;
+                    if (elem_off + expr.elem_size > mod.image.size()) {
+                        out_all_valid = false;
+                        break;
+                    }
 
                     i64 raw = 0;
                     if (expr.elem_size == 1) {
@@ -471,6 +475,7 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
                     const u64 disp = (expr.shift < 64u) ? (static_cast<u64>(raw) << expr.shift) : 0ULL;
                     const VAddr target = expr.base_va + disp;
                     if ((target & 3u) != 0 || target < func_start_va || target >= func_limit_va) {
+                        out_all_valid = false;
                         if (!cmp_bound.has_value()) break;
                         continue;
                     }
@@ -509,6 +514,338 @@ std::optional<u32> ExtractSwitchCmpBound(const loader::LoadedModule& mod, VAddr 
     }
     return bound;
 }
+
+// True if the jump table used by the block [start_va, end_va) is indexed by the register that the block
+// before it, [pred_start_va, pred_end_va), compared with #(bound - 1) right before a B.HI or B.LS.
+bool IsJumpTableIndexChecked(const loader::LoadedModule& mod, VAddr base_vaddr,
+                             VAddr pred_start_va, VAddr pred_end_va,
+                             VAddr start_va, VAddr end_va, u32 bound) {
+    auto read = [&](VAddr pc) {
+        u32 insn = 0;
+        ReadU32Image(mod, pc - base_vaddr, insn);
+        return insn;
+    };
+    if (pred_end_va < pred_start_va + 8) return false;
+    const u32 branch = read(pred_end_va - 4);
+    if ((branch & 0xFF00001Eu) != 0x54000008u) return false;  // B.HI / B.LS
+    const VAddr taken_va = pred_end_va - 4 + static_cast<u64>(SignExtendBits((branch >> 5) & 0x7FFFFu, 19) * 4);
+    const bool is_ls = (branch & 1u) != 0;
+    if (start_va != (is_ls ? taken_va : pred_end_va) || taken_va == pred_end_va) return false;
+
+    // Walk back to the CMP over instructions that leave flags alone and write one general register
+    std::array<u32, 32> copy_of;
+    for (u32 r = 0; r < 32; ++r) copy_of[r] = r;
+    auto track = [&](u32 insn) {
+        const u32 rd = insn & 0x1Fu;
+        if (rd == 31) return;
+        const u32 rm = (insn >> 16) & 0x1Fu;
+        const bool is_mov = (insn & 0x7FE0FFE0u) == 0x2A0003E0u;  // MOV (register), W or X
+        const u32 source = is_mov && rm != 31 ? copy_of[rm] : 32;
+        copy_of[rd] = source;
+    };
+    auto writes_only_rd = [](u32 insn) {
+        return (insn & 0x1F000000u) == 0x10000000u ||   // ADR, ADRP
+               (insn & 0x3F800000u) == 0x11000000u ||   // ADD, SUB (immediate) without flags
+               (insn & 0x3F000000u) == 0x0B000000u ||   // ADD (register) without flags
+               (insn & 0x1F800000u) == 0x12800000u ||   // MOVN, MOVZ, MOVK
+               (insn & 0x1F800000u) == 0x13000000u ||   // SBFM, BFM, UBFM
+               (insn & 0x7F000000u) == 0x2A000000u ||   // ORR, ORN (register)
+               (insn & 0x3F400000u) == 0x39400000u;     // LDR (unsigned immediate)
+    };
+    VAddr cmp_pc = pred_end_va - 8;
+    while (cmp_pc >= pred_start_va && writes_only_rd(read(cmp_pc))) cmp_pc -= 4;
+    if (cmp_pc < pred_start_va) return false;
+    const u32 cmp = read(cmp_pc);
+    if ((cmp & 0x7FC0001Fu) != 0x7100001Fu || ((cmp >> 10) & 0xFFFu) + 1 != bound) return false;
+    const u32 index_reg = (cmp >> 5) & 0x1Fu;
+
+    for (VAddr pc = cmp_pc + 4; pc < pred_end_va - 4; pc += 4) track(read(pc));
+    for (VAddr pc = start_va; pc < end_va; pc += 4) {
+        const u32 insn = read(pc);
+        if ((insn & 0x3F200C00u) == 0x38200800u) {  // Load (register offset): the table access
+            return copy_of[(insn >> 16) & 0x1Fu] == index_reg;
+        }
+        if (!writes_only_rd(insn)) return false;
+        track(insn);
+    }
+    return false;
+}
+
+// A block runs from a branch target to the next branch, so a target in the middle of it starts another
+// block with the same tail. End the first one there, so that every instruction is lifted once.
+void SplitOverlappingBlocks(LiftedFunction& fn, const Dynarmic::A64::MemoryReadCodeFuncType& read_code,
+                            const Dynarmic::A64::TranslationOptions& tr_opts) {
+    std::vector<VAddr> starts;
+    starts.reserve(fn.blocks.size());
+    for (const auto& lb : fn.blocks) starts.push_back(lb.pc);
+    std::sort(starts.begin(), starts.end());
+
+    for (auto& lb : fn.blocks) {
+        const auto next = std::upper_bound(starts.begin(), starts.end(), lb.pc);
+        if (next == starts.end() || *next >= lb.end_pc) continue;
+        const VAddr stop_pc = *next;
+        // A branch to itself in place of the first instruction of the next block makes the translator
+        // end this one with a link to it
+        auto read_until_stop = [&](VAddr va) -> std::optional<u32> {
+            constexpr u32 kBranchToSelf = 0x14000000u;
+            return va == stop_pc ? std::optional<u32>{kBranchToSelf} : read_code(va);
+        };
+        LiftedBlock head;
+        head.pc = lb.pc;
+        head.end_pc = stop_pc;
+        head.ir_block = std::make_unique<Dynarmic::IR::Block>(Dynarmic::A64::Translate(
+            Dynarmic::A64::LocationDescriptor{lb.pc, Dynarmic::FP::FPCR{}}, read_until_stop, tr_opts));
+        lb = std::move(head);
+    }
+}
+
+// Forgets the targets of every BR whose jump table index is not known to be in bounds
+void KeepProvenJumpTables(const loader::LoadedModule& mod, VAddr base_vaddr, LiftedFunction& fn,
+                          const std::unordered_map<VAddr, u32>& br_bounds) {
+    std::vector<LiftedBlock*> pending;
+    for (auto& lb : fn.blocks) {
+        if (!lb.br_targets.empty()) pending.push_back(&lb);
+    }
+    if (pending.empty()) return;
+
+    std::unordered_map<VAddr, std::vector<const LiftedBlock*>> preds;
+    for (const auto& lb : fn.blocks) {
+        std::vector<VAddr> targets = lb.br_targets;
+        if (lb.is_svc) {
+            targets.push_back(lb.has_push_rsb ? lb.rsb_return_pc : lb.end_pc);
+        } else if (lb.is_isb_or_fpcr) {
+            targets.push_back(lb.end_pc);
+        } else if (lb.has_push_rsb) {
+            targets.push_back(lb.rsb_return_pc);
+        } else {
+            CollectTerminalTargets(lb.ir_block->GetTerminal(), targets);
+        }
+        for (VAddr target : targets) preds[target].push_back(&lb);
+    }
+    for (LiftedBlock* lb : pending) {
+        const auto& from = preds[lb->pc];
+        const bool proven = lb->pc != fn.vaddr && from.size() == 1 &&
+                            IsJumpTableIndexChecked(mod, base_vaddr, from[0]->pc, from[0]->end_pc,
+                                                    lb->pc, lb->end_pc, br_bounds.at(lb->pc));
+        if (!proven) lb->br_targets.clear();
+    }
+}
+
+bool IsCall(u32 insn) {
+    return (insn & 0xFC000000u) == 0x94000000u ||  // BL
+           (insn & 0xFFFFFC1Fu) == 0xD63F0000u;    // BLR
+}
+
+bool ReadsFlags(u32 insn) {
+    return (insn & 0xFF000000u) == 0x54000000u ||  // B.cond
+           (insn & 0x1FE00000u) == 0x1A800000u ||  // CSEL, CSINC, CSINV, CSNEG
+           (insn & 0x1FE00000u) == 0x1A400000u ||  // CCMP, CCMN
+           (insn & 0x1FE00000u) == 0x1A000000u ||  // ADC, SBC, ADCS, SBCS
+           (insn & 0xFF200400u) == 0x1E200400u ||  // FCCMP, FCSEL
+           (insn & 0xFFFFFFE0u) == 0xD53B4200u ||  // MRS Xt, NZCV
+           (insn & 0xFFFFFF1Fu) == 0xD500401Fu;    // CFINV, XAFLAG, AXFLAG
+}
+
+bool WritesFlags(u32 insn) {
+    return (insn & 0x3F800000u) == 0x31000000u ||  // ADDS, SUBS (immediate)
+           (insn & 0x3F000000u) == 0x2B000000u ||  // ADDS, SUBS (register)
+           (insn & 0x7F800000u) == 0x72000000u ||  // ANDS (immediate)
+           (insn & 0x7F000000u) == 0x6A000000u ||  // ANDS, BICS (register)
+           (insn & 0xFF20FC07u) == 0x1E202000u ||  // FCMP, FCMPE
+           (insn & 0xFFFFFFE0u) == 0xD51B4200u;    // MSR NZCV, Xt
+}
+
+// The procedure call standard leaves NZCV undefined across calls, so code normally never reads the flags
+// that a call returns with. Finds the exceptions among direct calls, for example behind one that never
+// returns, and sets LiftedFunction::returns_flags to false for every function whose flags nobody can read.
+// Calls through a register or to another module can only rely on the standard.
+class ReturnedFlags {
+public:
+    ReturnedFlags(const loader::LoadedModule& mod, LiftedModule& module)
+        : mod_(mod), module_(module), text_start_(module.base_vaddr + mod.text_offset),
+          text_end_(text_start_ + mod.text_size) {}
+
+    void Find() {
+        for (auto& fn : module_.functions) {
+            fn.returns_flags = false;
+            // Code that takes arguments in the flags may also return them
+            if (!fn.is_interposed && ReadsFlagsFirst(fn.vaddr, false)) {
+                for (auto& other : module_.functions) other.returns_flags = true;
+                return;
+            }
+        }
+        // From the end, so that code with one call after the other finds the answer at the next call
+        known_.assign((text_end_ - text_start_) / 4 + 1, Known::Nothing);
+        for (VAddr pc = text_end_ & ~VAddr{3}; pc > text_start_;) {
+            pc -= 4;
+            if (!IsCall(Read(pc))) continue;
+            const bool reads = ReadsFlagsFirst(pc + 4, true);
+            known_[(pc + 4 - text_start_) / 4] = reads ? Known::Reads : Known::Ignores;
+            if (reads) Mark(CallTarget(pc));
+        }
+        // The flags a marked function returns with may be those of the last function it calls
+        while (!marked_.empty()) {
+            LiftedFunction* fn = marked_.back();
+            marked_.pop_back();
+            if (!fn->is_interposed) MarkLastCallees(fn->vaddr);
+        }
+    }
+
+private:
+    // Straight code from one branch target to the next
+    struct Run {
+        VAddr begin = 0;
+        VAddr end = 0;
+        bool leaves = false;  // Ends with a return or a branch to another function
+        bool live = false;    // The flags at its start can be the ones that the function returns with
+    };
+
+    enum class Known : u8 { Nothing, Ignores, Reads };
+
+    u32 Read(VAddr pc) const {
+        u32 insn = 0;
+        if (pc >= text_start_ && pc + 4 <= text_end_) ReadU32Image(mod_, pc - module_.base_vaddr, insn);
+        return insn;
+    }
+
+    LiftedFunction* FunctionAt(VAddr pc) const {
+        const auto it = module_.vaddr_to_func.find(pc);
+        return it == module_.vaddr_to_func.end() ? nullptr : &module_.functions[it->second];
+    }
+
+    LiftedFunction* CallTarget(VAddr pc) const {
+        const u32 insn = Read(pc);
+        return (insn & 0xFC000000u) == 0x94000000u ? FunctionAt(BranchTarget(pc, insn)) : nullptr;
+    }
+
+    void Mark(LiftedFunction* fn) {
+        if (fn == nullptr || fn->returns_flags) return;
+        fn->returns_flags = true;
+        marked_.push_back(fn);
+    }
+
+    static VAddr BranchTarget(VAddr pc, u32 insn) {
+        i64 offset = 0;
+        if ((insn & 0x7C000000u) == 0x14000000u) {
+            offset = SignExtendBits(insn & 0x3FFFFFFu, 26);         // B, BL
+        } else if ((insn & 0x7E000000u) == 0x36000000u) {
+            offset = SignExtendBits((insn >> 5) & 0x3FFFu, 14);     // TBZ, TBNZ
+        } else {
+            offset = SignExtendBits((insn >> 5) & 0x7FFFFu, 19);    // B.cond, CBZ, CBNZ
+        }
+        return pc + static_cast<u64>(offset * 4);
+    }
+
+    static bool IsConditionalBranch(u32 insn) {
+        return (insn & 0xFF000000u) == 0x54000000u || (insn & 0x7C000000u) == 0x34000000u;
+    }
+    static bool IsBranch(u32 insn) { return (insn & 0xFC000000u) == 0x14000000u; }
+    // RET, or BR. Switch cases are not followed: compilers never keep flags across a call and a switch.
+    static bool IsReturn(u32 insn) {
+        return (insn & 0xFFFFFC1Fu) == 0xD65F0000u || (insn & 0xFFFFFC1Fu) == 0xD61F0000u;
+    }
+    static bool IsEnd(u32 insn) { return insn == 0 || (insn & 0xFFE0001Fu) == 0xD4200000u; }  // UDF, BRK
+
+    // Whether the code at `start` can read the flags before it writes them, or before it calls something
+    bool ReadsFlagsFirst(VAddr start, bool through_calls) {
+        pending_.assign(1, start);
+        seen_.clear();
+        seen_.insert(start);
+        while (!pending_.empty()) {
+            const VAddr first = pending_.back();
+            pending_.pop_back();
+            for (VAddr pc = first; pc == first || !seen_.contains(pc); pc += 4) {
+                const u32 insn = Read(pc);
+                if (pc != start && FunctionAt(pc) != nullptr) break;
+                if (IsEnd(insn) || IsReturn(insn)) break;
+                if (through_calls) {
+                    const Known known = known_[(pc - text_start_) / 4];
+                    if (known == Known::Reads) return true;
+                    if (known == Known::Ignores) break;
+                }
+                if (ReadsFlags(insn)) return true;
+                if (WritesFlags(insn) || (IsCall(insn) && !through_calls)) break;
+                if (IsBranch(insn) || IsConditionalBranch(insn)) {
+                    const VAddr target = BranchTarget(pc, insn);
+                    if (seen_.insert(target).second) pending_.push_back(target);
+                    if (IsBranch(insn)) break;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Marks every function that a function calls, or branches to, without writing the flags afterwards
+    void MarkLastCallees(VAddr entry) {
+        std::vector<Run> runs;
+        std::unordered_map<VAddr, u32> run_at;
+        const auto add_run = [&](VAddr pc) {
+            if (run_at.emplace(pc, static_cast<u32>(runs.size())).second) runs.push_back({pc, pc});
+        };
+        add_run(entry);
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const VAddr first = runs[i].begin;
+            VAddr pc = first;
+            bool leaves = false;
+            for (;; pc += 4) {
+                if (pc != first && run_at.contains(pc)) break;
+                if (pc != entry && FunctionAt(pc) != nullptr) {
+                    Mark(FunctionAt(pc));
+                    leaves = true;
+                    break;
+                }
+                const u32 insn = Read(pc);
+                if (IsEnd(insn)) break;
+                if (IsConditionalBranch(insn)) add_run(BranchTarget(pc, insn));
+                if (IsBranch(insn)) {
+                    add_run(BranchTarget(pc, insn));
+                    pc += 4;
+                    break;
+                }
+                if (IsReturn(insn)) {
+                    leaves = true;
+                    pc += 4;
+                    break;
+                }
+            }
+            runs[i].end = pc;
+            runs[i].leaves = leaves;
+        }
+        std::vector<u32> backwards(runs.size());
+        for (u32 i = 0; i < runs.size(); ++i) backwards[i] = i;
+        std::sort(backwards.begin(), backwards.end(), [&](u32 a, u32 b) { return runs[a].begin > runs[b].begin; });
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 i : backwards) {
+                Run& run = runs[i];
+                const auto next = run_at.find(run.end);
+                const bool falls_through = !run.leaves && next != run_at.end() && run.end != run.begin &&
+                                           !IsBranch(Read(run.end - 4));
+                bool live = run.leaves || (falls_through && runs[next->second].live);
+                for (VAddr pc = run.end; pc > run.begin;) {
+                    pc -= 4;
+                    const u32 insn = Read(pc);
+                    if (IsBranch(insn) || IsConditionalBranch(insn)) live |= runs[run_at.at(BranchTarget(pc, insn))].live;
+                    if (IsCall(insn) && live) Mark(CallTarget(pc));
+                    if (WritesFlags(insn)) live = false;
+                }
+                if (live != run.live) {
+                    run.live = live;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    const loader::LoadedModule& mod_;
+    LiftedModule& module_;
+    VAddr text_start_;
+    VAddr text_end_;
+    std::vector<LiftedFunction*> marked_;
+    std::vector<Known> known_;  // Per instruction: what the code from there on does with the flags
+    std::vector<VAddr> pending_;
+    std::unordered_set<VAddr> seen_;
+};
 
 }  // namespace
 
@@ -822,6 +1159,7 @@ LiftedModule DiscoverModuleFunctions(const loader::LoadedModule& mod,
         out.vaddr_to_func[fn.vaddr] = fn.func_index;
     }
 
+    if (options.run_optimizations) ReturnedFlags(mod, out).Find();
     return out;
 }
 
@@ -877,6 +1215,7 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
     const VAddr func_limit_va = options.base_vaddr + fn.limit_offset;
     std::deque<VAddr> worklist;
     std::unordered_map<VAddr, std::optional<u32>> pred_cmp_bound;
+    std::unordered_map<VAddr, u32> br_bounds;
     worklist.push_back(fn.vaddr);
 
     while (!worklist.empty() && fn.blocks.size() < options.max_blocks_per_function) {
@@ -959,31 +1298,45 @@ void LiftSingleFunction(const loader::LoadedModule& mod,
                     }
                 }
                 std::vector<VAddr> jt_targets;
+                bool all_valid = false;
                 AnalyzeJumpTable(mod, options.base_vaddr, fn.catch_begin ? fn.catch_begin : fn.vaddr, func_limit_va,
-                                 lb.pc, lb.end_pc, bound, jt_targets);
+                                 lb.pc, lb.end_pc, bound, jt_targets, all_valid);
                 for (VAddr t : jt_targets) {
                     enqueue_intra(t, std::nullopt);
                 }
+                if (all_valid && !jt_targets.empty()) {
+                    std::sort(jt_targets.begin(), jt_targets.end());
+                    jt_targets.erase(std::unique(jt_targets.begin(), jt_targets.end()), jt_targets.end());
+                    lb.br_targets = std::move(jt_targets);
+                    br_bounds[blk_pc] = *bound;
+                }
             }
-        }
-
-        // Run Dynarmic IR optimization passes (matches upstream A64AddressSpace ordering:
-        // DCE right after A64GetSetElimination removes dead GetNZCVFromOp pseudo-ops
-        // before ConstantPropagation can turn their parent op into Identity).
-        if (options.run_optimizations) {
-            Dynarmic::Optimization::PolyfillPass(*ir_block, polyfill_opts);
-            Dynarmic::Optimization::A64GetSetElimination(*ir_block);
-            Dynarmic::Optimization::DeadCodeElimination(*ir_block);
-            Dynarmic::Optimization::ConstantPropagation(*ir_block);
-            Dynarmic::Optimization::DeadCodeElimination(*ir_block);
-            Dynarmic::Optimization::IdentityRemovalPass(*ir_block);
-            Dynarmic::Optimization::NamingPass(*ir_block);
         }
 
         const u32 idx = static_cast<u32>(fn.blocks.size());
         fn.pc_to_block[blk_pc] = idx;
         lb.ir_block = std::move(ir_block);
         fn.blocks.push_back(std::move(lb));
+    }
+
+    SplitOverlappingBlocks(fn, read_code, tr_opts);
+    if (options.run_optimizations) {
+        KeepProvenJumpTables(mod, options.base_vaddr, fn, br_bounds);
+
+        // Run Dynarmic IR optimization passes (matches upstream A64AddressSpace ordering:
+        // DCE right after A64GetSetElimination removes dead GetNZCVFromOp pseudo-ops
+        // before ConstantPropagation can turn their parent op into Identity).
+        for (auto& lb : fn.blocks) {
+            Dynarmic::Optimization::PolyfillPass(*lb.ir_block, polyfill_opts);
+            Dynarmic::Optimization::A64GetSetElimination(*lb.ir_block);
+            Dynarmic::Optimization::DeadCodeElimination(*lb.ir_block);
+            Dynarmic::Optimization::ConstantPropagation(*lb.ir_block);
+            Dynarmic::Optimization::DeadCodeElimination(*lb.ir_block);
+            Dynarmic::Optimization::IdentityRemovalPass(*lb.ir_block);
+            Dynarmic::Optimization::NamingPass(*lb.ir_block);
+        }
+    } else {
+        for (auto& lb : fn.blocks) lb.br_targets.clear();
     }
     fn.lifted_block_count = static_cast<u32>(fn.blocks.size());
 }

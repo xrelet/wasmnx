@@ -29,6 +29,7 @@ const OFF_TPIDR       = 0x118;
 const OFF_TPIDRRO     = 0x120;
 const OFF_DCZID       = 0x148;
 const OFF_V           = 0x150;
+const OFF_YIELD_FUEL  = 0x380;
 
 const PTE_READ  = 1n << 0n;
 const PTE_WRITE = 1n << 1n;
@@ -247,6 +248,7 @@ class WasmNxTestVM {
         this.setSp(this.stackTop);
         this.setX(30, 0xDEAD0000n); // Sentinel return LR
         this.ramDV.setUint32(Number(this.ctxAddr) + OFF_DCZID, 4, true);
+        this.ramDV.setUint32(Number(this.ctxAddr) + OFF_YIELD_FUEL, 0x4000, true);
     }
 
     getX(r) { return this.ramDV.getBigUint64(Number(this.ctxAddr) + OFF_X + r * 8, true); }

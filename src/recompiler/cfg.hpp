@@ -25,6 +25,7 @@ struct LiftedBlock {
     bool is_svc = false;
     bool is_isb_or_fpcr = false;
     bool is_br = false;
+    std::vector<VAddr> br_targets;  // Every target of a BR through a jump table with a proven bound, else empty
 };
 
 struct LiftedFunction {
@@ -44,6 +45,7 @@ struct LiftedFunction {
 
     bool is_interposed = false;
     bool has_loop = false;       // Branches back to one of its own earlier blocks
+    bool returns_flags = true;   // A caller may read the NZCV that this function returns with
     u32 hook_id = 0;
     u32 lifted_block_count = 0;  // Preserved after streaming emission releases `blocks`
 
