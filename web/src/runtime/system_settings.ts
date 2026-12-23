@@ -572,32 +572,24 @@ function sanitizeStoredSettings(raw: unknown): StoredSystemSettings {
   }
   const obj = raw as Record<string, unknown>;
   const languageMode =
-    obj.languageMode === 'auto'
-      ? 'auto'
-      : typeof obj.languageMode === 'string' && VALID_LANGUAGE_SET.has(obj.languageMode)
-        ? (obj.languageMode as SwitchLanguageCode)
-        : def.languageMode;
+    typeof obj.languageMode === 'string' &&
+    (obj.languageMode === 'auto' || VALID_LANGUAGE_SET.has(obj.languageMode))
+      ? (obj.languageMode as 'auto' | SwitchLanguageCode)
+      : def.languageMode;
   const themeMode: ThemeModeSetting =
     obj.themeMode === 'auto' || obj.themeMode === 'light' || obj.themeMode === 'dark'
       ? obj.themeMode
       : def.themeMode;
   const regionMode: 'auto' | number =
-    obj.regionMode === 'auto'
-      ? 'auto'
-      : typeof obj.regionMode === 'number' &&
-          Number.isInteger(obj.regionMode) &&
-          obj.regionMode >= 0 &&
-          obj.regionMode <= 5
-        ? obj.regionMode
-        : def.regionMode;
-  const timezoneMode: 'auto' | string =
-    obj.timezoneMode === 'auto'
-      ? 'auto'
-      : typeof obj.timezoneMode === 'string' &&
-          obj.timezoneMode.trim().length > 0 &&
-          obj.timezoneMode.trim().length <= 35
-        ? obj.timezoneMode.trim()
-        : def.timezoneMode;
+    obj.regionMode === 'auto' ||
+    (typeof obj.regionMode === 'number' &&
+      Number.isInteger(obj.regionMode) &&
+      obj.regionMode >= 0 &&
+      obj.regionMode <= 5)
+      ? obj.regionMode
+      : def.regionMode;
+  const timezone = typeof obj.timezoneMode === 'string' ? obj.timezoneMode.trim() : '';
+  const timezoneMode = timezone && timezone.length <= 35 ? timezone : def.timezoneMode;
   const rtcMode: RtcModeSetting =
     obj.rtcMode === 'auto' || obj.rtcMode === 'custom' ? obj.rtcMode : def.rtcMode;
   const rtcOffsetSeconds =
@@ -737,12 +729,8 @@ export class SystemSettingsStore {
 
     const language: SwitchLanguageCode =
       this.#stored.languageMode === 'auto' ? browserLanguage : this.#stored.languageMode;
-    const colorSetId: 0 | 1 =
-      this.#stored.themeMode === 'auto'
-        ? browserColorSetId
-        : this.#stored.themeMode === 'dark'
-          ? 1
-          : 0;
+    let colorSetId: 0 | 1 = this.#stored.themeMode === 'dark' ? 1 : 0;
+    if (this.#stored.themeMode === 'auto') colorSetId = browserColorSetId;
     const timezone =
       this.#stored.timezoneMode === 'auto' ? browserTimezone : this.#stored.timezoneMode;
     const regionCode =

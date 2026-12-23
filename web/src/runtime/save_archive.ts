@@ -35,6 +35,11 @@ export const DEFAULT_ACCOUNT_UID = new Uint8Array([
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8');
 
+function byPath([a]: [string, Uint8Array], [b]: [string, Uint8Array]): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 export interface SaveTree {
   dirs: Set<string>;
   files: Map<string, Uint8Array>;
@@ -272,7 +277,7 @@ export function encodeWxSave(tree: SaveTree): Uint8Array {
     ensureParentDirs(dirs, norm);
     normalizedFiles.push([norm, data]);
   }
-  normalizedFiles.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  normalizedFiles.sort(byPath);
   const sortedDirs = Array.from(dirs).sort();
 
   const encodedDirs = sortedDirs.map((d) => TEXT_ENCODER.encode(d));
@@ -398,14 +403,8 @@ export function buildNxSaveMeta(opts: {
     0x4000n,
   );
   const defaultSaveSize = 16n * 1024n * 1024n; // 16 MiB
-  const saveDataSize =
-    nacpDataSize > 0n
-      ? nacpDataSize > minNeededSize
-        ? nacpDataSize
-        : minNeededSize
-      : minNeededSize > defaultSaveSize
-        ? minNeededSize
-        : defaultSaveSize;
+  const wantedSize = nacpDataSize > 0n ? nacpDataSize : defaultSaveSize;
+  const saveDataSize = wantedSize > minNeededSize ? wantedSize : minNeededSize;
   const journalSize = nacpJournalSize > 0n ? nacpJournalSize : 4n * 1024n * 1024n; // 4 MiB
 
   const timestamp = opts.timestampSeconds ?? BigInt(Math.floor(Date.now() / 1000));
@@ -586,7 +585,7 @@ function extractSaveExportPayload(
   });
 
   const sortedDirs = Array.from(new Set(exportDirs)).filter(Boolean).sort();
-  const sortedFiles = [...exportFiles].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const sortedFiles = [...exportFiles].sort(byPath);
 
   return {
     titleIdHex,

@@ -36,11 +36,7 @@ export function resolveBuildInfo(isServe, env = {}) {
   }
 
   const rawVer = (env.WASMNX_VERSION || readPackageVersion() || '').trim();
-  const ver = rawVer
-    ? /^[0-9]/.test(rawVer)
-      ? `v${rawVer}`
-      : rawVer
-    : '';
+  const ver = /^[0-9]/.test(rawVer) ? `v${rawVer}` : rawVer;
   const sha = (env.WASMNX_COMMIT_SHA || env.CF_PAGES_COMMIT_SHA || tryGit(['rev-parse', '--short', 'HEAD']))
     .trim()
     .slice(0, 7);
@@ -50,7 +46,7 @@ export function resolveBuildInfo(isServe, env = {}) {
     new Date().toISOString().slice(0, 10)
   ).trim();
 
-  const versionToken = ver || (sha ? sha : 'release');
+  const versionToken = ver || sha || 'release';
   const label = date ? `${versionToken} · ${date}` : versionToken;
   const titleParts = [];
   if (ver) titleParts.push(ver);

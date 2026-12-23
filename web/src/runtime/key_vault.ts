@@ -88,6 +88,11 @@ interface StoredProdKeysRecord {
   savedAtIso: string;
 }
 
+function prodKeysFileNames(record: StoredProdKeysRecord | null): string[] {
+  if (!record) return [];
+  return record.fileNames?.length ? [...record.fileNames] : [record.fileName];
+}
+
 interface StoredTitleKeysRecord {
   key: 'title-keys';
   fileName: string;
@@ -172,8 +177,8 @@ export function serializeTitleKeysMap(entries: ReadonlyMap<string, string>): str
   if (entries.size === 0) {
     return '';
   }
-  const sorted = Array.from(entries.entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `${sorted.map(([rid, key]) => `${rid} = ${key}`).join('\n')}\n`;
+  const rightsIds = [...entries.keys()].sort();
+  return `${rightsIds.map((id) => `${id} = ${entries.get(id)}`).join('\n')}\n`;
 }
 
 export function isLikelyTitleKeysText(rawText: string): boolean {
@@ -281,6 +286,8 @@ export function compactProdKeysText(rawText: string): ProdKeysCompactionResult {
   }
 
   const highestMasterKeyGen = masterKeyGens.length > 0 ? masterKeyGens[masterKeyGens.length - 1]! : null;
+  let consoleKeypairCount = consoleKeypairs.length;
+  if (consoleKeypairCount === 0 && parsed.has('eticket_rsa_kek')) consoleKeypairCount = extendedKeks.length;
   const kept: Array<[string, string]> = [];
   const keptNames = new Set<string>();
   const addIfPresent = (name: string): void => {
@@ -327,7 +334,7 @@ export function compactProdKeysText(rawText: string): ProdKeysCompactionResult {
       inputKeyCount,
       highestMasterKeyGen,
       derivedGenerationsEstimate: highestVectorGen + 1 + extraHighMasterGens.length,
-      consoleKeypairCount: consoleKeypairs.length > 0 ? consoleKeypairs.length : (parsed.has('eticket_rsa_kek') ? extendedKeks.length : 0),
+      consoleKeypairCount,
       compacted: true,
     };
   }
@@ -377,7 +384,7 @@ export function compactProdKeysText(rawText: string): ProdKeysCompactionResult {
     inputKeyCount,
     highestMasterKeyGen,
     derivedGenerationsEstimate: coveredGens.size,
-    consoleKeypairCount: consoleKeypairs.length > 0 ? consoleKeypairs.length : (parsed.has('eticket_rsa_kek') ? extendedKeks.length : 0),
+    consoleKeypairCount,
     compacted: false,
   };
 }
@@ -530,9 +537,7 @@ export class KeyVault {
       ? mergeProdKeysText(existing.compactedText, rawText)
       : incomingOnly;
 
-    const prevNames = existing
-      ? (existing.fileNames && existing.fileNames.length > 0 ? existing.fileNames : [existing.fileName])
-      : [];
+    const prevNames = prodKeysFileNames(existing);
     const fileNames = prevNames.includes(fileName) ? [...prevNames] : [...prevNames, fileName];
 
     const record: StoredProdKeysRecord = {
@@ -774,15 +779,12 @@ export class KeyVault {
               n.startsWith('eticket_extended_kek_'),
           ).length)
       : 0;
-    const prodKeysFileNames = prod
-      ? (prod.fileNames && prod.fileNames.length > 0 ? [...prod.fileNames] : [prod.fileName])
-      : [];
     return {
       storageBackend: this.#storageBackend,
       firmwareBackend: this.#firmwareBackend,
       keysPersisted: Boolean(prod && prod.rootKeyCount > 0),
       prodKeysFileName: prod?.fileName ?? null,
-      prodKeysFileNames,
+      prodKeysFileNames: prodKeysFileNames(prod),
       consoleKeypairCount,
       rootKeyCount: prod?.rootKeyCount ?? 0,
       rootKeyNames: prod ? [...prod.rootKeyNames] : [],

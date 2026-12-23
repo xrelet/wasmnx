@@ -409,11 +409,9 @@ export async function writeZipArchive(entries: readonly ZipWriteEntry[]): Promis
     const norm = normalizeZipEntryName(item.name);
     const isDir = Boolean(item.isDirectory || norm.isDirectory);
     if (!norm.name) continue;
-    const finalName = isDir
-      ? norm.name.endsWith('/')
-        ? norm.name
-        : `${norm.name}/`
-      : norm.name.replace(/\/+$/, '');
+    let finalName = norm.name;
+    if (!isDir) finalName = finalName.replace(/\/+$/, '');
+    else if (!finalName.endsWith('/')) finalName += '/';
     const nameBytes = TEXT_ENCODER.encode(finalName);
     const { dosTime, dosDate } = encodeDosDateTime(item.mtime ?? new Date());
 

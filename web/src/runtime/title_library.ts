@@ -526,11 +526,13 @@ function parseCnmtXmlMetadata(xmlText: string): {
   const verMatch = xmlText.match(/<Version>\s*(\d+)\s*<\/Version>/i);
   const typeMatch = xmlText.match(/<Type>\s*([A-Za-z]+)\s*<\/Type>/i);
   const typeLower = typeMatch?.[1]?.toLowerCase() ?? '';
+  // Null leaves the question to the title ID.
+  const otherType = typeLower === 'application' ? false : null;
   return {
     rawTitleId: idMatch?.[1] ? idMatch[1].toUpperCase() : null,
     version: verMatch?.[1] ? Number.parseInt(verMatch[1], 10) >>> 0 : null,
-    isUpdate: typeLower === 'patch' ? true : typeLower === 'application' ? false : null,
-    isDlc: typeLower === 'addoncontent' ? true : typeLower === 'application' ? false : null,
+    isUpdate: typeLower === 'patch' || otherType,
+    isDlc: typeLower === 'addoncontent' || otherType,
   };
 }
 
@@ -1191,11 +1193,12 @@ export class TitleLibrary {
     extractor: NspMetadataExtractor,
   ): Promise<ExtractedTitleMeta | null> {
     try {
-      const payload = candidate.header
-        ? await buildMetadataPfs0Slice(candidate.file, candidate.header)
-        : candidate.file.size <= FULL_NSP_EXTRACT_LIMIT_BYTES
-          ? new Uint8Array(await candidate.file.arrayBuffer())
-          : null;
+      let payload: Uint8Array | null = null;
+      if (candidate.header) {
+        payload = await buildMetadataPfs0Slice(candidate.file, candidate.header);
+      } else if (candidate.file.size <= FULL_NSP_EXTRACT_LIMIT_BYTES) {
+        payload = new Uint8Array(await candidate.file.arrayBuffer());
+      }
       if (!payload || payload.byteLength === 0) {
         return null;
       }

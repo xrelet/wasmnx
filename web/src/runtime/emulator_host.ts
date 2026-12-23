@@ -744,6 +744,17 @@ function initialGuestRamBytes(slotId: ProcessSlotId, target: BootTarget): bigint
   return target.kind === 'nso' ? GUEST_RAM_BYTES_NSO : GUEST_RAM_BYTES_NSP;
 }
 
+function describeExtraction(target: BootTarget): string {
+  switch (target.kind) {
+    case 'applet':
+      return `Extracting ${target.name} from Switch firmware archive...`;
+    case 'nsp':
+      return 'Decrypting NSP, NCA sections, ExeFS, and RomFS...';
+    case 'nso':
+      return `Loading NSO image ${target.name}...`;
+  }
+}
+
 interface LoadedDynamicNroEntry {
   baseVa: bigint;
   endVa: bigint;
@@ -909,7 +920,7 @@ function createIdleBootProgress(): BootProgressState {
   };
 }
 
-function formatVersionLabel(raw: string | null | undefined): string | null {
+export function formatVersionLabel(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) {
     return null;
@@ -918,6 +929,12 @@ function formatVersionLabel(raw: string | null | undefined): string | null {
     return `v${trimmed}`;
   }
   return trimmed;
+}
+
+function appletSlotFor(programId: bigint, callerSlotId?: ProcessSlotId | null): ProcessSlotId {
+  if (programId === HOME_MENU_PROGRAM_ID) return 'qlaunch';
+  if (programId === OVERLAY_DISP_PROGRAM_ID) return 'overlay';
+  return callerSlotId === 'applet' ? 'subapplet' : 'applet';
 }
 
 function formatGameSubtitle(
@@ -2268,11 +2285,8 @@ export class EmulatorHost {
     const nickname =
       matchedAcc?.nickname ??
       (parsed.accountUid ? `User ${parsed.accountUid.slice(-6)}` : resolvedSettings.nickname);
-    const accountId = parsed.accountUid
-      ? uidHexToBytes(parsed.accountUid)
-      : matchedAcc
-        ? uidHexToBytes(matchedAcc.uid)
-        : null;
+    const ownerUid = parsed.accountUid || matchedAcc?.uid;
+    const accountId = ownerUid ? uidHexToBytes(ownerUid) : null;
     const exported = await exportWxSaveToJksvZip(raw, {
       titleId: parsed.titleId,
       titleName: titleRec?.name ?? sysInfo?.name,
@@ -3348,14 +3362,7 @@ export class EmulatorHost {
       }
     }
 
-    const slotId: ProcessSlotId =
-      programId === HOME_MENU_PROGRAM_ID
-        ? 'qlaunch'
-        : programId === OVERLAY_DISP_PROGRAM_ID
-          ? 'overlay'
-          : options?.callerSlotId === 'applet'
-            ? 'subapplet'
-            : 'applet';
+    const slotId = appletSlotFor(programId, options?.callerSlotId);
 
     const keepExisting = options?.keepExistingSlots ?? Boolean(options?.callerSlotId);
     const immersive =
@@ -4267,11 +4274,11 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
 
     try {
-      const isXci = baseFile.name.toLowerCase().endsWith('.xci');
+      const baseLabel = baseFile.name.toLowerCase().endsWith('.xci') ? 'Base XCI' : 'Base NSP';
       this.#upsertModule({
         fileName: display.title,
         format: 'NSP',
-        buildIdHex: updateFile ? 'Base + Update' : isXci ? 'Base XCI' : 'Base NSP',
+        buildIdHex: updateFile ? 'Base + Update' : baseLabel,
         sizeBytes: baseFile.size + (updateFile?.size ?? 0),
         status: 'loading',
         compileMs: null,
@@ -5620,15 +5627,11 @@ export class EmulatorHost {
     this.#pushCaptureImagesToSlot(target);
     // When triggered by AM (IHomeMenuFunctions::RequestToGetForeground / LockForeground),
     // AM has already queued ChangeIntoForeground (1) + RequestToDisplay (51) on qlaunch.
-    const msgs =
-      targetId === 'qlaunch'
-        ? fromAmEvent
-          ? []
-          : [1]
-        : target.suspended
-          ? [1, 15]
-          : [15];
-    this.#resumeSlot(target, msgs);
+    if (targetId !== 'qlaunch') {
+      this.#resumeSlot(target, target.suspended ? [1, 15] : [15]);
+    } else {
+      this.#resumeSlot(target, fromAmEvent ? [] : [1]);
+    }
     this.#emitTelemetry();
   }
 
@@ -5921,9 +5924,11 @@ export class EmulatorHost {
         // qlaunch requests ChangeIntoForeground via IHomeMenuFunctions::LockForeground right after
         // ILibraryAppletAccessor::GetResult; Applications expect FocusStateChanged (and
         // ChangeIntoForeground when previously suspended).
-        const resumeMsgs =
-          caller.id === 'qlaunch' ? [] : caller.suspended ? [1, 15] : [15];
-        this.#resumeSlot(caller, resumeMsgs);
+        if (caller.id === 'qlaunch') {
+          this.#resumeSlot(caller, []);
+        } else {
+          this.#resumeSlot(caller, caller.suspended ? [1, 15] : [15]);
+        }
         this.#appendLog(
           'SYS',
           'info',
@@ -6591,12 +6596,7 @@ export class EmulatorHost {
 
       updateProgress({
         phase: 'decrypting',
-        detail:
-          target.kind === 'applet'
-            ? `Extracting ${target.name} from Switch firmware archive...`
-            : target.kind === 'nsp'
-              ? 'Decrypting NSP, NCA sections, ExeFS, and RomFS...'
-              : `Loading NSO image ${target.name}...`,
+        detail: describeExtraction(target),
         percent: 16,
       });
       if (!silent) await this.#nextPaint();
@@ -7635,11 +7635,11 @@ export class EmulatorHost {
       }
 
       slot.activeThreadCount = emu._wasmnx_emu_thread_count();
-      const runtimeLabel = multiCoreCoordinator
-        ? `WASM64+JSPI, ${multiCoreCoordinator.workerCount} CPU core${multiCoreCoordinator.workerCount === 1 ? '' : 's'}`
-        : singleThreadUseJspi
-          ? 'WASM64+JSPI'
-          : 'WASM64 sync';
+      let runtimeLabel = singleThreadUseJspi ? 'WASM64+JSPI' : 'WASM64 sync';
+      if (multiCoreCoordinator) {
+        const { workerCount } = multiCoreCoordinator;
+        runtimeLabel = `WASM64+JSPI, ${workerCount} CPU core${workerCount === 1 ? '' : 's'}`;
+      }
       this.#appendLog(
         'SYS',
         'info',
