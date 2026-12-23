@@ -1,4 +1,4 @@
-import { MAX_BODY_BYTES, resolveIceServers } from '../web/ldn_signal_core.mjs';
+import { handleSignalRequest, resolveIceServers } from '../web/ldn_signal_core.mjs';
 
 // Room server routes shared by the Cloudflare Worker and the Node server. `signal(body)` runs one
 // signaling request and resolves to {status, body}.
@@ -47,19 +47,8 @@ export function createLdnHandler({ signal, env = {}, fetchFn }) {
     }
     if (pathname === '/ldn/signal') {
       if (request.method !== 'POST') return json(405, { error: 'method' });
-      if (Number(request.headers.get('Content-Length') ?? '0') > MAX_BODY_BYTES) {
-        return json(413, { error: 'too-large' });
-      }
-      let body;
-      try {
-        const text = await request.text();
-        if (text.length > MAX_BODY_BYTES) return json(413, { error: 'too-large' });
-        body = JSON.parse(text);
-      } catch {
-        return json(400, { error: 'bad-request' });
-      }
-      const result = await signal(body);
-      return json(result.status, result.body);
+      const { status, body } = await handleSignalRequest(request, signal);
+      return json(status, body);
     }
     return json(404, { error: 'not-found' });
   };

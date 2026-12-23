@@ -89,6 +89,10 @@ function vacuum(state, now) {
   }
 }
 
+function pushMail(state, to, message) {
+  state.mail[to] = [...(state.mail[to] ?? []), message].slice(-MAILBOX_LIMIT);
+}
+
 // Pure state transition. Returns the new state (null when the room is empty) and the reply.
 export function applySignal(prev, req, now) {
   const state = prev ? structuredClone(prev) : emptyRoomState();
@@ -97,9 +101,7 @@ export function applySignal(prev, req, now) {
     delete state.peers[req.peer];
     delete state.mail[req.peer];
     for (const other of Object.keys(state.peers)) {
-      const box = state.mail[other] ?? [];
-      box.push({ from: req.peer, kind: 'bye', data: '', at: now });
-      state.mail[other] = box.slice(-MAILBOX_LIMIT);
+      pushMail(state, other, { from: req.peer, kind: 'bye', data: '', at: now });
     }
     const empty = Object.keys(state.peers).length === 0;
     return { state: empty ? null : state, reply: { you: null, peers: [], inbox: [] } };
@@ -113,9 +115,7 @@ export function applySignal(prev, req, now) {
   self.seen = now;
   for (const msg of req.out) {
     if (msg.to === req.peer || !state.peers[msg.to]) continue;
-    const box = state.mail[msg.to] ?? [];
-    box.push({ from: req.peer, kind: msg.kind, data: msg.data, at: now });
-    state.mail[msg.to] = box.slice(-MAILBOX_LIMIT);
+    pushMail(state, msg.to, { from: req.peer, kind: msg.kind, data: msg.data, at: now });
   }
   const inbox = (state.mail[req.peer] ?? []).map(({ from, kind, data }) => ({ from, kind, data }));
   delete state.mail[req.peer];
@@ -159,6 +159,21 @@ export class MemoryRoomStore {
   get size() {
     return this.#rooms.size;
   }
+}
+
+/** Reads a signaling request with a limit on its size and answers with what `signal(body)` returns. */
+export async function handleSignalRequest(request, signal) {
+  const tooLarge = { status: 413, body: { error: 'too-large' } };
+  if (Number(request.headers.get('Content-Length') ?? '0') > MAX_BODY_BYTES) return tooLarge;
+  let body;
+  try {
+    const text = await request.text();
+    if (text.length > MAX_BODY_BYTES) return tooLarge;
+    body = JSON.parse(text);
+  } catch {
+    return { status: 400, body: { error: 'bad-request' } };
+  }
+  return signal(body);
 }
 
 export async function handleSignal(store, body, now = Date.now()) {
@@ -223,7 +238,8 @@ export async function resolveIceServers(env = {}, fetchFn = globalThis.fetch) {
     );
     if (!res.ok) return DEFAULT_ICE_SERVERS;
     const body = await res.json();
-    const servers = Array.isArray(body.iceServers) ? body.iceServers : body.iceServers ? [body.iceServers] : [];
+    // One server comes as a plain object, several as a list.
+    const servers = [body.iceServers || []].flat();
     return servers.length > 0 ? [...DEFAULT_ICE_SERVERS, ...servers] : DEFAULT_ICE_SERVERS;
   } catch {
     return DEFAULT_ICE_SERVERS;
