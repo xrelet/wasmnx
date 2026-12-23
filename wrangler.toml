@@ -3,8 +3,8 @@ pages_build_output_dir = "web/dist"
 compatibility_date = "2026-01-01"
 
 # Local wireless rooms (functions/ldn/signal.js) live in the Durable Object of the ldn-server Worker.
-# Deploy that Worker first (see ldn-server/README.md), then uncomment:
-# [[durable_objects.bindings]]
-# name = "LDN_ROOM"
-# class_name = "LdnRoom"
-# script_name = "wasmnx-ldn"
+# Deploy that Worker first (see ldn-server/README.md), or remove this binding to go without rooms.
+[[durable_objects.bindings]]
+name = "LDN_ROOM"
+class_name = "LdnRoom"
+script_name = "wasmnx-ldn"
