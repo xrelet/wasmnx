@@ -750,33 +750,44 @@ interface LoadedDynamicNroEntry {
   instances: WebAssembly.Instance[];
 }
 
-/** Dev server only: writes a title's shaders and pipelines to dev_captures, in order. */
 const FRAME_TRACE_INTERVAL_MS = 15_000;
 const FRAME_TRACE_LIMIT = 12;
 
+function captureName(title: string): string {
+  return (title || 'title').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48);
+}
+
+/** Dev server only: saves one file to dev_captures/<session>. */
+async function postDevCapture(session: string, filename: string, body: BodyInit, append = false): Promise<void> {
+  const res = await fetch('/__dev/capture-nso', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Wasmnx-Session': session,
+      'X-Wasmnx-Filename': filename,
+      'X-Wasmnx-Append': append ? '1' : '0',
+    },
+    body,
+  });
+  if (res.ok) return;
+  const detail = (await res.text().catch(() => '')).slice(0, 120);
+  throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
+}
+
+/** Dev server only: writes a title's shaders and pipelines to dev_captures, in order. */
 class ShaderDumpWriter {
   #session: string;
   #queue: Promise<void> = Promise.resolve();
   #failed = false;
 
   constructor(title: string, kind: 'shaders' | 'frames') {
-    this.#session = `${title.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48)}_${kind}`;
+    this.#session = `${captureName(title)}_${kind}`;
   }
 
   write(filename: string, bytes: Uint8Array, append: boolean): void {
     this.#queue = this.#queue.then(async () => {
       if (this.#failed) return;
-      const res = await fetch('/__dev/capture-nso', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Wasmnx-Session': this.#session,
-          'X-Wasmnx-Filename': filename,
-          'X-Wasmnx-Append': append ? '1' : '0',
-        },
-        body: bytes as BodyInit,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await postDevCapture(this.#session, filename, bytes as BodyInit, append);
     }).catch((err: unknown) => {
       this.#failed = true;
       console.warn('[WasmNX] Shader dump stopped:', err);
@@ -2672,11 +2683,8 @@ export class EmulatorHost {
     this.#devLastNsoUpload = `Sending ${this.#devCapturedNsos.length} NSO(s)...`;
     this.#emitTelemetry();
 
-    const safeTitle = (this.#devCaptureTitle || 'title')
-      .replace(/[^A-Za-z0-9._-]+/g, '_')
-      .slice(0, 48);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const session = `${safeTitle}_${stamp}`;
+    const session = `${captureName(this.#devCaptureTitle)}_${stamp}`;
 
     try {
       const reportBody = JSON.stringify(
@@ -2684,7 +2692,7 @@ export class EmulatorHost {
           reason,
           title: this.#devCaptureTitle || null,
           session,
-          diagnostics: JSON.parse(this.exportDiagnosticsJson()),
+          diagnostics: this.#collectDiagnostics(),
           fallbackShaders: this.#gpu instanceof WebGpuExecutor ? this.#gpu.getFallbackShaders() : [],
           capturedModules: this.#devCapturedNsos.map((m) => ({
             index: m.index,
@@ -2697,29 +2705,10 @@ export class EmulatorHost {
         2,
       );
 
-      const postFile = async (filename: string, body: BodyInit): Promise<void> => {
-        const res = await fetch('/__dev/capture-nso', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Wasmnx-Session': session,
-            'X-Wasmnx-Filename': filename,
-          },
-          body,
-        });
-        if (!res.ok) {
-          const txt = await res.text().catch(() => '');
-          throw new Error(`HTTP ${res.status}${txt ? `: ${txt.slice(0, 120)}` : ''}`);
-        }
-      };
-
-      await postFile('report.json', reportBody);
+      await postDevCapture(session, 'report.json', reportBody);
       for (const mod of this.#devCapturedNsos) {
         const safeMod = mod.name.replace(/[^A-Za-z0-9._-]+/g, '_') || `mod_${mod.index}`;
-        const fname = `${mod.index}_${safeMod}.nso`;
-        const copy = new Uint8Array(mod.bytes.byteLength);
-        copy.set(mod.bytes);
-        await postFile(fname, copy);
+        await postDevCapture(session, `${mod.index}_${safeMod}.nso`, mod.bytes as BodyInit);
       }
 
       this.#devLastNsoUpload = `Saved ${this.#devCapturedNsos.length} NSO(s) to dev_captures/${session}`;
@@ -2737,8 +2726,12 @@ export class EmulatorHost {
   }
 
   exportDiagnosticsJson(): string {
+    return JSON.stringify(this.#collectDiagnostics(), null, 2);
+  }
+
+  #collectDiagnostics(): object {
     const snap = this.getTelemetry();
-    const safeReport = {
+    return {
       capturedAtIso: new Date().toISOString(),
       userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
       runMode: snap.runMode,
@@ -2764,7 +2757,6 @@ export class EmulatorHost {
       modules: this.#loadedModules,
       logs: this.#logs.slice(-250),
     };
-    return JSON.stringify(safeReport, null, 2);
   }
 
   clearError(): void {
@@ -2968,7 +2960,7 @@ export class EmulatorHost {
   #scheduleFrameTraces(): void {
     window.clearInterval(this.#frameTraceTimer);
     if (!import.meta.env?.DEV) return;
-    const writer = new ShaderDumpWriter(this.#devCaptureTitle || 'title', 'frames');
+    const writer = new ShaderDumpWriter(this.#devCaptureTitle, 'frames');
     let count = 0;
     this.#frameTraceTimer = window.setInterval(() => {
       if (!(this.#gpu instanceof WebGpuExecutor) || this.#runMode !== 'guest' || count >= FRAME_TRACE_LIMIT) {
@@ -2988,24 +2980,15 @@ export class EmulatorHost {
 
   async #saveGpuReport(reason: string): Promise<void> {
     if (!(this.#gpu instanceof WebGpuExecutor)) return;
-    const title = (this.#devCaptureTitle || 'title').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48);
-    const session = `${title}_gpu_${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    const session = `${captureName(this.#devCaptureTitle)}_gpu_${new Date().toISOString().replace(/[:.]/g, '-')}`;
     try {
-      const res = await fetch('/__dev/capture-nso', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Wasmnx-Session': session,
-          'X-Wasmnx-Filename': 'report.json',
-        },
-        body: JSON.stringify({
-          reason,
-          title: this.#devCaptureTitle || null,
-          diagnostics: JSON.parse(this.exportDiagnosticsJson()),
-          fallbackShaders: this.#gpu.getFallbackShaders(),
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const report = {
+        reason,
+        title: this.#devCaptureTitle || null,
+        diagnostics: this.#collectDiagnostics(),
+        fallbackShaders: this.#gpu.getFallbackShaders(),
+      };
+      await postDevCapture(session, 'report.json', JSON.stringify(report));
       this.#appendLog('DEV', 'info', `Saved a graphics report to dev_captures/${session}`);
     } catch (err) {
       this.#appendLog('DEV', 'warn', `Graphics report not saved: ${this.#formatError(err)}`);
