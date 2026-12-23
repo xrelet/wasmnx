@@ -1,7 +1,5 @@
 // Exact TypeScript mirror of src/common/abi.hpp and src/common/nso_format.hpp.
 
-import { probeWasm64SharedMemory } from './wasm_feature_probes.ts';
-
 export const VA_BITS = 35;
 export const VA_SIZE = 1n << 35n; // 32 GiB
 export const PAGE_SHIFT = 12;
@@ -184,7 +182,6 @@ export const HOOK_IDS = {
 export const NSO_MAGIC = 0x304f534e; // "NSO0"
 export const NRO_MAGIC = 0x304f524e; // "NRO0"
 export const MOD0_MAGIC = 0x30444f4d; // "MOD0"
-export const PFS0_MAGIC = 0x30534650; // "PFS0"
 export const NSO_HEADER_SIZE = 0x100;
 export const NRO_HEADER_SIZE = 0x80;
 export const MOD0_HEADER_SIZE = 0x1c;
@@ -206,12 +203,6 @@ export interface ParsedNsoHeader {
   text: NsoSegmentInfo;
   ro: NsoSegmentInfo;
   data: NsoSegmentInfo;
-}
-
-export interface ParsedPfs0Entry {
-  name: string;
-  offset: number;
-  size: number;
 }
 
 export function parseNroHeader(bytes: Uint8Array): ParsedNsoHeader | null {
@@ -336,187 +327,4 @@ export function nextModuleBase(baseVa: bigint, { text, ro, data, bssSize }: Pars
   );
   if (size === 0) return baseVa;
   return ((baseVa + BigInt(size) + PAGE_MASK) & ~PAGE_MASK) + PAGE_SIZE;
-}
-
-export function parsePfs0Header(bytes: Uint8Array): ParsedPfs0Entry[] | null {
-  if (bytes.byteLength < 16) {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(0, true) !== PFS0_MAGIC) {
-    return null;
-  }
-  const fileCount = view.getUint32(4, true);
-  const stringTableSize = view.getUint32(8, true);
-  const entryTableOffset = 16;
-  const stringTableOffset = entryTableOffset + fileCount * 24;
-  const dataOffset = stringTableOffset + stringTableSize;
-  if (dataOffset > bytes.byteLength) {
-    return null;
-  }
-
-  const decoder = new TextDecoder('utf-8');
-  const entries: ParsedPfs0Entry[] = [];
-  for (let i = 0; i < fileCount; i += 1) {
-    const base = entryTableOffset + i * 24;
-    const relOffset = Number(view.getBigUint64(base, true));
-    const size = Number(view.getBigUint64(base + 8, true));
-    const nameOffset = view.getUint32(base + 16, true);
-    let nameEnd = stringTableOffset + nameOffset;
-    while (nameEnd < dataOffset && bytes[nameEnd] !== 0) {
-      nameEnd += 1;
-    }
-    const name = decoder.decode(bytes.subarray(stringTableOffset + nameOffset, nameEnd));
-    entries.push({ name, offset: dataOffset + relOffset, size });
-  }
-  return entries;
-}
-
-interface Wasm64MemoryDescriptor {
-  initial: bigint;
-  maximum: bigint;
-  shared: boolean;
-  address: 'i64';
-}
-
-const WASM_PAGE_BYTES = 65536n;
-
-export class GuestMemorySpace {
-  #ramMemory: WebAssembly.Memory;
-  #ptMemory: WebAssembly.Memory;
-  #ramBytes: Uint8Array;
-  #ramView: DataView;
-  #ptTable: BigUint64Array;
-  #isWasm64: boolean;
-  #isShared: boolean;
-  #nextPhysOffset = Number(GUEST_PHYS_ALLOC_BASE);
-
-  constructor(initialRamMiB = 64, maxRamMiB = 1024) {
-    const initialRamPages = (BigInt(initialRamMiB) * 1024n * 1024n) / WASM_PAGE_BYTES;
-    const maxRamPages = (BigInt(maxRamMiB) * 1024n * 1024n) / WASM_PAGE_BYTES;
-    const ptPages = PAGE_TABLE_BYTES / WASM_PAGE_BYTES; // 1024 pages = 64 MiB
-
-    if (probeWasm64SharedMemory()) {
-      const ramDesc: Wasm64MemoryDescriptor = {
-        initial: initialRamPages,
-        maximum: maxRamPages,
-        shared: true,
-        address: 'i64',
-      };
-      const ptDesc: Wasm64MemoryDescriptor = {
-        initial: ptPages,
-        maximum: ptPages,
-        shared: true,
-        address: 'i64',
-      };
-      this.#ramMemory = new WebAssembly.Memory(ramDesc as unknown as WebAssembly.MemoryDescriptor);
-      this.#ptMemory = new WebAssembly.Memory(ptDesc as unknown as WebAssembly.MemoryDescriptor);
-      this.#isWasm64 = true;
-      this.#isShared = true;
-    } else if (typeof SharedArrayBuffer !== 'undefined') {
-      this.#ramMemory = new WebAssembly.Memory({
-        initial: Number(initialRamPages),
-        maximum: Number(maxRamPages),
-        shared: true,
-      });
-      this.#ptMemory = new WebAssembly.Memory({
-        initial: Number(ptPages),
-        maximum: Number(ptPages),
-        shared: true,
-      });
-      this.#isWasm64 = false;
-      this.#isShared = true;
-    } else {
-      this.#ramMemory = new WebAssembly.Memory({
-        initial: Number(initialRamPages),
-        maximum: Number(maxRamPages),
-      });
-      this.#ptMemory = new WebAssembly.Memory({
-        initial: Number(ptPages),
-        maximum: Number(ptPages),
-      });
-      this.#isWasm64 = false;
-      this.#isShared = false;
-    }
-
-    this.#ramBytes = new Uint8Array(this.#ramMemory.buffer);
-    this.#ramView = new DataView(this.#ramMemory.buffer);
-    this.#ptTable = new BigUint64Array(this.#ptMemory.buffer);
-  }
-
-  get ramMemory(): WebAssembly.Memory {
-    return this.#ramMemory;
-  }
-
-  get ptMemory(): WebAssembly.Memory {
-    return this.#ptMemory;
-  }
-
-  get ramBytes(): Uint8Array {
-    return this.#ramBytes;
-  }
-
-  get isWasm64(): boolean {
-    return this.#isWasm64;
-  }
-
-  get isShared(): boolean {
-    return this.#isShared;
-  }
-
-  get ramByteLength(): number {
-    return this.#ramMemory.buffer.byteLength;
-  }
-
-  getThreadContextOffset(threadSlot: number): bigint {
-    if (threadSlot < 0 || threadSlot >= MAX_THREADS) {
-      throw new RangeError(`Thread slot out of range: ${threadSlot}`);
-    }
-    return CPU_CONTEXT_POOL_BASE + BigInt(threadSlot) * CPU_CONTEXT_STRIDE;
-  }
-
-  initThreadContext(threadSlot: number, entryPc: bigint, stackTop: bigint, tlsBase: bigint): bigint {
-    const ctxOffset = this.getThreadContextOffset(threadSlot);
-    const base = Number(ctxOffset);
-    this.#ramBytes.fill(0, base, base + CPU_CTX_OFFSETS.SIZE);
-    this.#ramView.setBigUint64(base + CPU_CTX_OFFSETS.SP, stackTop, true);
-    this.#ramView.setBigUint64(base + CPU_CTX_OFFSETS.PC, entryPc, true);
-    this.#ramView.setBigUint64(base + CPU_CTX_OFFSETS.TPIDRRO, tlsBase, true);
-    this.#ramView.setUint32(base + CPU_CTX_OFFSETS.THREAD_ID, threadSlot, true);
-    this.#ramView.setBigUint64(base + CPU_CTX_OFFSETS.DCZID, 4n, true);
-    return ctxOffset;
-  }
-
-  allocPhysicalPages(byteSize: number): bigint {
-    const aligned = (byteSize + 0xfff) & ~0xfff;
-    const offset = this.#nextPhysOffset;
-    if (offset + aligned > this.#ramBytes.byteLength) {
-      throw new Error(`Guest RAM exhausted allocating ${aligned} bytes`);
-    }
-    this.#nextPhysOffset += aligned;
-    return BigInt(offset);
-  }
-
-  mapRange(va: bigint, physAddr: bigint, byteSize: bigint, flags: bigint): void {
-    const pages = (byteSize + PAGE_MASK) >> 12n;
-    const baseIndex = Number(va >> 12n);
-    for (let i = 0n; i < pages; i += 1n) {
-      const pte = ((physAddr + (i << 12n)) & PTE_ADDR_MASK) | flags | PTE_VALID;
-      this.#ptTable[baseIndex + Number(i)] = pte;
-    }
-  }
-
-  translate(va: bigint): { physAddr: bigint; flags: bigint } | null {
-    if (va >= VA_SIZE) {
-      return null;
-    }
-    const pte = this.#ptTable[Number(va >> 12n)]!;
-    if ((pte & PTE_VALID) === 0n) {
-      return null;
-    }
-    return {
-      physAddr: (pte & PTE_ADDR_MASK) | (va & PAGE_MASK),
-      flags: pte & PAGE_MASK,
-    };
-  }
 }

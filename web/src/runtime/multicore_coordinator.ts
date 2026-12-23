@@ -166,10 +166,6 @@ export class MultiCoreSlotCoordinator {
     return this.#workerCount;
   }
 
-  get isStopping(): boolean {
-    return this.#stopping;
-  }
-
   static async create(opts: MultiCoreCreateOptions): Promise<MultiCoreSlotCoordinator> {
     const { emu, ptMem, trampModule, trampMeta, nsoModules, dispatchManifest, entryModuleIndex, totalSlots } =
       opts;

@@ -87,23 +87,6 @@ export function ipToString(ip: number): string {
   return [ip >>> 24, (ip >>> 16) & 0xff, (ip >>> 8) & 0xff, ip & 0xff].join('.');
 }
 
-export function ipFromString(text: string): number | null {
-  const parts = text.trim().split('.');
-  if (parts.length !== 4) return null;
-  let ip = 0;
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const n = Number(part);
-    if (n > 255) return null;
-    ip = ip * 256 + n;
-  }
-  return ip >>> 0;
-}
-
-export function isLdnSubnetIp(ip: number): boolean {
-  return ((ip & LDN_NETMASK) >>> 0) === LDN_SUBNET;
-}
-
 function fnv1a(text: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i += 1) {

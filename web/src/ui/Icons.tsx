@@ -227,18 +227,6 @@ export function IconSaves(props: IconProps) {
   );
 }
 
-// Horizon OS All Software 2x2 tile grid
-export function IconAllSoftware(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <rect x="4" y="4" width="6.5" height="6.5" fill="currentColor" />
-      <rect x="13.5" y="4" width="6.5" height="6.5" fill="currentColor" />
-      <rect x="4" y="13.5" width="6.5" height="6.5" fill="currentColor" />
-      <rect x="13.5" y="13.5" width="6.5" height="6.5" fill="currentColor" />
-    </Svg>
-  );
-}
-
 export function IconSun(props: IconProps) {
   return (
     <Svg {...props}>

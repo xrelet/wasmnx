@@ -49,16 +49,6 @@ export interface LdnBridgeOptions {
   maxFramesPerPump?: number;
 }
 
-export const LDN_STATE_NAMES = [
-  'None',
-  'Initialized',
-  'AccessPointOpened',
-  'AccessPointCreated',
-  'StationOpened',
-  'StationConnected',
-  'Error',
-] as const;
-
 // Pumps frames between one emulator instance and a room transport. Outbound frames are routed
 // by destination IP (broadcast goes to every peer); inbound frames are copied into the
 // instance's input buffer as they arrive.

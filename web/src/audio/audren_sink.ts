@@ -159,10 +159,6 @@ export class AudrenSink {
     this.#ctrl[3] = 0;
   }
 
-  get sharedRingBuffers(): { ctrlBuffer: SharedArrayBuffer | ArrayBuffer; pcmBuffer: SharedArrayBuffer | ArrayBuffer } {
-    return { ctrlBuffer: this.#ctrlBuffer, pcmBuffer: this.#pcmBuffer };
-  }
-
   async #attachWorklet(ctx: AudioContext): Promise<boolean> {
     if (!ctx.audioWorklet || !this.#sharedRingActive) {
       return false;

@@ -440,7 +440,3 @@ function probeFeature(id: WasmFeatureId): boolean {
 export function probeWasmFeatures(): WasmFeatureResult[] {
   return WASM_FEATURE_SPECS.map((spec) => ({ ...spec, supported: probeFeature(spec.id) }));
 }
-
-export function missingRequiredWasmFeatures(results: readonly WasmFeatureResult[]): WasmFeatureResult[] {
-  return results.filter((r) => r.required && !r.supported);
-}

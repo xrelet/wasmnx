@@ -295,7 +295,7 @@ export interface LoadedModuleInfo {
   detail: string;
 }
 
-export type RunMode = 'idle' | 'self-test-static' | 'self-test-loop' | 'guest';
+export type RunMode = 'idle' | 'guest';
 
 export type BootPhase = 'reading' | 'decrypting' | 'compiling' | 'instantiating' | 'starting';
 
@@ -1107,11 +1107,9 @@ export class EmulatorHost {
   #idleTickTimer = 0;
   readonly #frameClock = new FrameClock();
   #vsyncTick: ((now: number) => void) | null = null;
-  #selfTestPhase = 0;
   #fps = 0;
   #fpsFrameAccum = 0;
   #fpsWindowStart = 0;
-  #lastFrameTime = 0;
   #gamepadHomeDownAtMs: number | null = null;
   #gamepadHomeLongFired = false;
 
@@ -1753,7 +1751,6 @@ export class EmulatorHost {
     this.#runMode = 'idle';
     this.#paused = false;
     this.#fps = 0;
-    this.#selfTestPhase = 0;
     this.#handlingFatalGpuError = false;
     void this.#audio.stop();
 
@@ -2939,7 +2936,6 @@ export class EmulatorHost {
     this.#runMode = 'idle';
     this.#paused = false;
     this.#fps = 0;
-    this.#selfTestPhase = 0;
     if (!options?.preserveError) {
       this.#errorMessage = null;
     }
@@ -3104,10 +3100,6 @@ export class EmulatorHost {
       void this.rescanMountedFolder();
     }
     return res.rootKeyCount;
-  }
-
-  getVgcTitles(): VgcTitleRecord[] {
-    return this.#titleLibrary.getTitles();
   }
 
   getMountedFolderName(): string | null {
@@ -8770,46 +8762,6 @@ export class EmulatorHost {
     slot.presents.present(slot.emu._wasmnx_emu_present_interval(), resume);
   }
 
-  runGpuSelfTest(animated = false): void {
-    if (!this.#gpu || !this.#gpu.isReady) {
-      const backendLabel = this.#gpuBackend === 'webgl2' ? 'WebGL2' : 'WebGPU';
-      this.#errorMessage = `${backendLabel} device is not ready. Open Compatibility Check to select a supported graphics backend.`;
-      this.#appendLog('GPU', 'error', this.#errorMessage);
-      this.#emitTelemetry();
-      return;
-    }
-
-    if (this.#bootProgress.active) {
-      this.#bootGeneration += 1;
-      this.#terminateWorkerPool();
-      this.#bootProgress = createIdleBootProgress();
-      this.#loadingMessage = null;
-    }
-
-    this.stopGuestThreads();
-    this.#errorMessage = null;
-    this.#paused = false;
-    this.#runMode = animated ? 'self-test-loop' : 'self-test-static';
-
-    try {
-      this.#gpu.setActiveSlot('default');
-      this.#gpu.setForegroundSlot('default');
-      this.#gpu.setOverlaySlot(null, false);
-      const stats = this.#gpu.runSelfTest(this.#selfTestPhase);
-      this.#countPresentedFrame();
-      this.#appendLog(
-        'GPU',
-        'info',
-        `Pipeline self-test presented frame #${stats.frameCount} (${stats.packetsLastStream} packets, ${stats.drawsLastFrame} draw, ${stats.renderPipelines} cached pipeline).`,
-      );
-    } catch (err) {
-      this.#errorMessage = this.#formatError(err);
-      this.#appendLog('GPU', 'error', `Self-test failed: ${this.#errorMessage}`);
-      this.#runMode = 'idle';
-    }
-    this.#emitTelemetry();
-  }
-
   get hidDriver(): HidDriver {
     return this.#hid;
   }
@@ -8873,7 +8825,6 @@ export class EmulatorHost {
     this.#runMode = 'idle';
     this.#paused = false;
     this.#fps = 0;
-    this.#selfTestPhase = 0;
     this.#errorMessage = null;
     this.#fatalError = null;
     this.#handlingFatalGpuError = false;
@@ -8985,13 +8936,9 @@ export class EmulatorHost {
       return;
     }
     this.#fpsWindowStart = performance.now();
-    this.#lastFrameTime = this.#fpsWindowStart;
 
     const tick = (now: number): void => {
       try {
-        const dtSec = Math.min(0.1, Math.max(0, (now - this.#lastFrameTime) / 1000));
-        this.#lastFrameTime = now;
-
         const guestActive = this.#runMode === 'guest' && !this.#paused;
         this.#hid.bindTarget(guestActive ? (this.#getInputTargetSlot()?.padTarget ?? null) : null);
         this.#hid.poll();
@@ -9044,18 +8991,6 @@ export class EmulatorHost {
             this.#tickActiveSlot(ov, this.#overlayOpen);
           }
           this.#mixAndFlushAudio(fg, ov, activeCaller);
-        } else if (this.#runMode === 'self-test-loop' && !this.#paused && this.#gpu?.isReady) {
-          this.#selfTestPhase = (this.#selfTestPhase + dtSec * 1.1) % (Math.PI * 2);
-          try {
-            this.#gpu.setActiveSlot('default');
-            this.#gpu.setForegroundSlot('default');
-            this.#gpu.runSelfTest(this.#selfTestPhase);
-            this.#countPresentedFrame();
-          } catch (err) {
-            this.#errorMessage = this.#formatError(err);
-            this.#runMode = 'idle';
-            this.#appendLog('GPU', 'error', this.#errorMessage);
-          }
         }
 
         const elapsed = now - this.#fpsWindowStart;
@@ -9093,8 +9028,7 @@ export class EmulatorHost {
     const tick = this.#vsyncTick;
     if (!tick) return;
     const perFrame =
-      (this.#runMode === 'guest' || this.#runMode === 'self-test-loop') &&
-      (!this.#paused || this.#hid.getLastSnapshot().gamepadConnected);
+      this.#runMode === 'guest' && (!this.#paused || this.#hid.getLastSnapshot().gamepadConnected);
     window.clearTimeout(this.#idleTickTimer);
     this.#idleTickTimer = 0;
     if (perFrame) {

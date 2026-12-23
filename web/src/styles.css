@@ -165,8 +165,7 @@ body {
   flex-shrink: 0;
 }
 
-.state-readout[data-state="running"],
-.state-readout[data-state="self-test"] {
+.state-readout[data-state="running"] {
   color: var(--status-ok);
   border-color: var(--border-control);
 }

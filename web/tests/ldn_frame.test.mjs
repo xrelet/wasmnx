@@ -6,10 +6,8 @@ import {
   FRAME_HEADER_SIZE,
   FrameType,
   encodeFrame,
-  ipFromString,
   ipToString,
   isBroadcastFrame,
-  isLdnSubnetIp,
   isReliableFrameType,
   pickVirtualIp,
   readFrameHeader,
@@ -52,12 +50,11 @@ test('readFrameHeader rejects truncated or foreign data', () => {
 
 test('virtual addresses stay on 10.114.0.0/16 and avoid collisions', () => {
   assert.equal(ipToString(0x0a720001), '10.114.0.1');
-  assert.equal(ipFromString('10.114.3.200'), 0x0a7203c8);
-  assert.equal(ipFromString('10.114.300.1'), null);
+  assert.equal(ipToString(0x0a7203c8), '10.114.3.200');
   const taken = new Set();
   for (let i = 0; i < 200; i += 1) {
     const ip = pickVirtualIp(randomPeerId(), taken);
-    assert.equal(isLdnSubnetIp(ip), true);
+    assert.equal(ip >>> 16, 0x0a72);
     const host = ip & 0xff;
     assert.ok(host >= 1 && host <= 254);
     assert.equal(taken.has(ip), false);

@@ -11,7 +11,6 @@ import {
   WASM_SIMD_PROBE_BYTES,
   WASM_VALIDATE_PROBES,
   canSuspendAcrossTailCalls,
-  missingRequiredWasmFeatures,
   probeWasmFeatures,
 } from '../src/runtime/wasm_feature_probes.ts';
 
@@ -78,7 +77,7 @@ test('probeWasmFeatures reports every required feature as supported on Node 24',
     results.map((r) => r.id),
     WASM_FEATURE_SPECS.map((s) => s.id),
   );
-  assert.deepEqual(missingRequiredWasmFeatures(results), []);
+  assert.deepEqual(results.filter((r) => r.required && !r.supported), []);
   const jspi = results.find((r) => r.id === 'jspi');
   assert.equal(jspi.required, false);
   assert.equal(jspi.supported, typeof WebAssembly.Suspending === 'function');

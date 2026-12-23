@@ -430,30 +430,3 @@ export class HidDriver {
     }
   }
 }
-
-const PRESSED_LABELS: ReadonlyArray<readonly [number, string]> = [
-  [HidButton.A, 'A'],
-  [HidButton.B, 'B'],
-  [HidButton.X, 'X'],
-  [HidButton.Y, 'Y'],
-  [HidButton.L, 'L'],
-  [HidButton.R, 'R'],
-  [HidButton.ZL, 'ZL'],
-  [HidButton.ZR, 'ZR'],
-  [HidButton.Plus, 'Plus'],
-  [HidButton.Minus, 'Minus'],
-  [HidButton.DpadUp, 'Up'],
-  [HidButton.DpadDown, 'Down'],
-  [HidButton.DpadLeft, 'Left'],
-  [HidButton.DpadRight, 'Right'],
-  [HidButton.StickL, 'L3'],
-  [HidButton.StickR, 'R3'],
-  [1 << 24, 'SL (left)'],
-  [1 << 25, 'SR (left)'],
-  [1 << 26, 'SL (right)'],
-  [1 << 27, 'SR (right)'],
-];
-
-export function formatPressedButtons(mask: number): string[] {
-  return PRESSED_LABELS.filter(([bit]) => (mask & bit) !== 0).map(([, label]) => label);
-}

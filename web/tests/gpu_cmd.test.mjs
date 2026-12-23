@@ -47,7 +47,6 @@ import {
   CPU_CTX_OFFSETS,
   FpHelperOp,
   GUEST_PHYS_ALLOC_BASE,
-  GuestMemorySpace,
   HEAP_REGION_BASE,
   HOST_IMPORT_NAMES,
   HaltReason,
@@ -62,7 +61,6 @@ import {
   PAGE_SIZE,
   PAGE_TABLE_BYTES,
   PAGE_TABLE_ENTRIES,
-  PFS0_MAGIC,
   PTE_ADDR_MASK,
   PTE_EXEC,
   PTE_READ,
@@ -73,7 +71,6 @@ import {
   VA_BITS,
   VA_SIZE,
   parseNsoHeader,
-  parsePfs0Header,
 } from '../src/runtime/memory_layout.ts';
 import { probeWasm64SharedMemory, probeWasmSimd } from '../src/runtime/wasm_feature_probes.ts';
 
@@ -1228,30 +1225,11 @@ test('abi.hpp constants, CpuContext offsets, and WASM64 shared memory parity', (
   assert.equal(probeWasm64SharedMemory(), true);
   assert.equal(probeWasmSimd(), true);
 
-  const mem = new GuestMemorySpace(4, 16);
-  assert.equal(mem.isWasm64, true);
-  assert.equal(mem.isShared, true);
-  assert.equal(mem.ptMemory.buffer.byteLength, Number(PAGE_TABLE_BYTES));
-
-  const phys = mem.allocPhysicalPages(0x2000);
-  mem.mapRange(CODE_REGION_BASE, phys, 0x2000n, PTE_READ | PTE_EXEC);
-  const translated = mem.translate(CODE_REGION_BASE + 0x1234n);
-  assert.ok(translated);
-  assert.equal(translated.physAddr, phys + 0x1234n);
-  assert.equal(translated.flags, PTE_READ | PTE_EXEC | PTE_VALID);
-
-  const ctxOff = mem.initThreadContext(2, CODE_REGION_BASE, STACK_REGION_BASE + 0x10000n, TLS_REGION_BASE);
-  assert.equal(ctxOff, CPU_CONTEXT_POOL_BASE + 2n * CPU_CONTEXT_STRIDE);
-  const ramView = new DataView(mem.ramMemory.buffer);
-  assert.equal(ramView.getBigUint64(Number(ctxOff) + CPU_CTX_OFFSETS.PC, true), CODE_REGION_BASE);
-  assert.equal(ramView.getUint32(Number(ctxOff) + CPU_CTX_OFFSETS.THREAD_ID, true), 2);
-  assert.equal(ramView.getBigUint64(Number(ctxOff) + CPU_CTX_OFFSETS.DCZID, true), 4n);
 });
 
-test('nso_format.hpp NSO0 and PFS0 header parsing', () => {
+test('nso_format.hpp NSO0 header parsing', () => {
   assert.equal(NSO_MAGIC, 0x304f534e);
   assert.equal(MOD0_MAGIC, 0x30444f4d);
-  assert.equal(PFS0_MAGIC, 0x30534650);
 
   const nso = new Uint8Array(NSO_HEADER_SIZE);
   const view = new DataView(nso.buffer);
@@ -1273,23 +1251,6 @@ test('nso_format.hpp NSO0 and PFS0 header parsing', () => {
   assert.equal(parsed.buildIdHex.length, 64);
   assert.ok(parsed.buildIdHex.startsWith('0001020304050607'));
 
-  // Minimal PFS0 container with 1 file "main.nca".
-  const nameBytes = new TextEncoder().encode('main.nca\0');
-  const pfs0 = new Uint8Array(16 + 24 + nameBytes.length + 16);
-  const pView = new DataView(pfs0.buffer);
-  pView.setUint32(0, PFS0_MAGIC, true);
-  pView.setUint32(4, 1, true);
-  pView.setUint32(8, nameBytes.length, true);
-  pView.setBigUint64(16, 0n, true);
-  pView.setBigUint64(24, 16n, true);
-  pView.setUint32(32, 0, true);
-  pfs0.set(nameBytes, 40);
-
-  const entries = parsePfs0Header(pfs0);
-  assert.ok(entries);
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].name, 'main.nca');
-  assert.equal(entries[0].size, 16);
 });
 
 test('Tegra block-linear GOB deswizzle and 16-bit pixel conversion', () => {

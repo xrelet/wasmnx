@@ -43,9 +43,6 @@ function resolveTopBarState(
   if (isGuestActive) {
     return { label: 'Running', attr: 'running' };
   }
-  if (telemetry.runMode === 'self-test-loop' || telemetry.runMode === 'self-test-static') {
-    return { label: 'Self-Test', attr: 'self-test' };
-  }
   return { label: 'Idle', attr: 'idle' };
 }
 
