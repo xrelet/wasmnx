@@ -450,17 +450,18 @@ std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
             push_common_args(3u, 0u);
             break;
         case 0x0100000000001003ULL: {  // controller
-            push_common_args(1u, 7u);
+            push_common_args(1u, 9u);
+            // The same arguments the Home Menu passes for its Controllers button.
             // ControllerSupportArgPrivate (0x14B)
             std::vector<u8> priv(0x14, 0);
             const u32 priv_sz = 0x14u;
             const u32 arg_sz = 0x430u;
-            const u32 style_set = 0x3Fu;
-            const u32 joy_hold_type = 0u;
+            const u32 style_set = 0u;
+            const u32 joy_hold_type = 1u;
             std::memcpy(priv.data() + 0x00, &priv_sz, sizeof(priv_sz));
             std::memcpy(priv.data() + 0x04, &arg_sz, sizeof(arg_sz));
-            priv[0x08] = 0u;  // is_home_menu = false (standard ControllerSupport)
-            priv[0x09] = 0u;  // flag_1
+            priv[0x08] = 1u;  // is_home_menu
+            priv[0x09] = 1u;  // flag_1
             priv[0x0A] = 0u;  // mode = ShowControllerSupport
             priv[0x0B] = 0u;  // caller = Application
             std::memcpy(priv.data() + 0x0C, &style_set, sizeof(style_set));
@@ -469,12 +470,12 @@ std::vector<std::vector<u8>> HorizonServices::BuildStandaloneAppletInData(
 
             // ControllerSupportArgNew (0x430B)
             std::vector<u8> arg(0x430, 0);
-            arg[0x00] = 1u;  // player_count_min
+            arg[0x00] = 0u;  // player_count_min
             arg[0x01] = 4u;  // player_count_max
-            arg[0x02] = 1u;  // enable_take_over_connection
-            arg[0x03] = 0u;  // enable_left_justify
+            arg[0x02] = 0u;  // enable_take_over_connection
+            arg[0x03] = 1u;  // enable_left_justify
             arg[0x04] = 1u;  // enable_permit_joy_dual
-            arg[0x05] = 1u;  // enable_single_mode
+            arg[0x05] = 0u;  // enable_single_mode
             out.push_back(std::move(arg));
             break;
         }

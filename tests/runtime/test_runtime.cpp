@@ -5422,7 +5422,6 @@ void TestPadStatePublishing() {
 
     constexpr u64 kEntries = 17;
     constexpr u64 kHandheldRing = 0x9A00 + 8 * 0x5000 + 0x378;
-    constexpr u64 kFullKeyRing = 0x9A00 + 0x28;
     const auto word = [&](u64 off) {
         u8* page = mem.RamData() + shmem->PhysicalPages()[off >> 12];
         return std::atomic_ref<u64>(*reinterpret_cast<u64*>(page + (off & 0xFFF))).load(std::memory_order_acquire);
@@ -5437,14 +5436,12 @@ void TestPadStatePublishing() {
     pads[0].lstick_x = 1234;
     pads[0].lstick_y = -4321;
     pads[0].flags = 3;
-    pads[1].buttons = 0x2;  // Player 2 has no connected npad
+    pads[1].buttons = 0x2;  // No controller there: the connected flag is missing
     services.PublishPadStates(pads);
-    for (const u64 ring : {kHandheldRing, kFullKeyRing}) {
-        const u64 entry = entry_off(ring, word(ring + 0x10));
-        CHECK(word(entry) == word(entry + 8) * 2);
-        CHECK(word(entry + 0x10) == 0x401);
-        CHECK(word(entry + 0x18) == pack(1234, -4321));
-    }
+    const u64 first = entry_off(kHandheldRing, word(kHandheldRing + 0x10));
+    CHECK(word(first) == word(first + 8) * 2);
+    CHECK(word(first + 0x10) == 0x401);
+    CHECK(word(first + 0x18) == pack(1234, -4321));
     const u64 player2 = 0x9A00 + 0x5000 + 0x28;
     CHECK(word(entry_off(player2, word(player2 + 0x10)) + 0x10) == 0);
 
@@ -5503,7 +5500,66 @@ void TestPadStatePublishing() {
     std::printf("  PASS\n");
 }
 
+static void TestControllerAssignment() {
+    std::printf("[TEST] Controllers join, leave and keep their player slot...\n");
+    GuestMemory mem(16 * 1024 * 1024);
+    HorizonKernel kernel(mem);
+    HorizonServices services(kernel);
+    services.SetOperationMode(1);
+    CHECK(services.ControllerAssignment() == 0xFFFFFFF0u);
+
+    constexpr u32 kLR = (1u << 6) | (1u << 7);
+    HostPadStates pads{};
+    pads[1].flags = 1;
+    pads[2].flags = 1;
+    services.PublishPadStates(pads);
+    CHECK(services.ControllerAssignment() == 0xFFFFF210u);
+    CHECK(services.IsNpadConnected(1) && services.IsNpadConnected(2));
+
+    // The controller applet clears the slots, then L + R picks the order.
+    services.StartLrAssignmentMode();
+    for (u32 npad = 0; npad < 3; ++npad) services.DisconnectNpad(npad);
+    CHECK(services.ControllerAssignment() == ~0u);
+    pads[2].buttons = 1;
+    services.PublishPadStates(pads);
+    CHECK(services.ControllerAssignment() == ~0u);
+    pads[2].buttons = kLR;
+    services.PublishPadStates(pads);
+    pads[0].buttons = kLR;
+    services.PublishPadStates(pads);
+    CHECK(services.ControllerAssignment() == 0xFFFFF0F1u);
+    services.StopLrAssignmentMode();
+
+    // Another guest takes over the same order.
+    HorizonKernel game_kernel(mem);
+    HorizonServices game(game_kernel);
+    game.SetOperationMode(1);
+    game.SetControllerAssignment(services.ControllerAssignment());
+    CHECK(game.ControllerAssignment() == 0xFFFFF0F1u);
+    CHECK(game.IsNpadConnected(0) && game.IsNpadConnected(1) && !game.IsNpadConnected(2));
+
+    // Unplugging frees the slot. A controller that was left out joins with any new button press.
+    pads[2] = HostPadState{};
+    pads[0].buttons = 0;
+    game.PublishPadStates(pads);
+    CHECK(!game.IsNpadConnected(0));
+    pads[1].buttons = 1;
+    game.PublishPadStates(pads);
+    CHECK(game.ControllerAssignment() == 0xFFFFFF01u);
+
+    // L + R takes a handheld controller off the console.
+    game.SetOperationMode(0);
+    CHECK(game.ControllerAssignment() == 0xFFFFFFF8u);
+    game.StartLrAssignmentMode();
+    pads = {};
+    pads[0].buttons = kLR;
+    game.PublishPadStates(pads);
+    CHECK(game.IsNpadConnected(0) && !game.IsNpadConnected(8));
+    std::printf("  PASS\n");
+}
+
 int main() {
+    TestControllerAssignment();
     TestGuestMemoryAndAliasing();
     TestGuestMemoryGrows();
     TestMotionAndVibration();

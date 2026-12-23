@@ -13,6 +13,7 @@ import { MotionInput, type MotionTarget } from './motion.ts';
 import {
   PAD_FLAG_CONNECTED,
   PAD_FLAG_HOME,
+  PAD_PLAYERS,
   PadLane,
   PadState,
   PadWord,
@@ -33,6 +34,9 @@ import { browserHid, SwitchHidManager, type HidApi } from './switch_hid.ts';
 export interface InputTarget extends PadTarget, MotionTarget {
   /** Address of the guest's vibration values. Reading them clears the strongest pulse so far. */
   takeVibration?(): bigint | number;
+  /** Player slot of every controller, packed. The controller applet can change it. */
+  assignment?(): number;
+  setAssignment?(packed: number): void;
 }
 
 export const HidButton = {
@@ -89,7 +93,6 @@ export interface HidInputSnapshot {
 
 const KEYBOARD_LANE = PadState.laneOffset(0, PadLane.Keyboard);
 const TOUCH_LANE = PadState.laneOffset(0, PadLane.Touch);
-const PAD_LANE = PadState.laneOffset(0, PadLane.Pad);
 
 const HOME_BIT = inputBit('Home');
 const LEFT_X = [inputBit('LeftStickLeft'), inputBit('LeftStickRight')] as const;
@@ -145,8 +148,11 @@ export class HidDriver {
   #attached = false;
   #paused = false;
   #target: InputTarget | null = null;
-  #gamepadName: string | null = null;
+  // The gamepad each player holds, by gamepad index. Player 1 has the preferred or first one.
+  #padIndices: Array<number | null> = Array.from({ length: PAD_PLAYERS }, () => null);
   #gamepad: Gamepad | null = null;
+  // Which player slot of the console every controller has, kept when input moves to another guest.
+  #assignment: number | null = null;
   #rumble = new RumblePlayer();
   #gamepadRumble: RumbleOutput = {
     play: (values) => this.#gamepad === null || playGamepadRumble(this.#gamepad, values),
@@ -236,6 +242,7 @@ export class HidDriver {
 
   /** Sends input to this guest from now on. Cheap to call every frame with the same target. */
   bindTarget(target: InputTarget | null): void {
+    if (target !== this.#target && this.#assignment !== null) target?.setAssignment?.(this.#assignment);
     this.#target = target;
     const active = this.#paused ? null : target;
     this.pads.bind(active);
@@ -287,14 +294,44 @@ export class HidDriver {
     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
       return;
     }
-    const pad = selectGamepad(navigator.getGamepads(), settings.preferredGamepad);
-    if (!pad) {
-      if (this.#gamepadName !== null) this.#releaseGamepad();
-      return;
+    const pads = navigator.getGamepads();
+    this.#gamepad = selectGamepad(pads, settings.preferredGamepad);
+    this.#assignPlayers(pads);
+    for (let player = 0; player < PAD_PLAYERS; player += 1) {
+      const index = this.#padIndices[player]!;
+      if (index !== null) this.#readGamepad(player, pads[index]!, settings.deadzone);
     }
-    this.#gamepadName = pad.id;
-    this.#gamepad = pad;
-    const { buttons, axes } = pad;
+  }
+
+  /** Remembers the player slots picked in the guest. Called every frame. */
+  trackAssignment(): void {
+    if (!this.#paused && this.#target?.assignment) this.#assignment = this.#target.assignment();
+  }
+
+  /** Gives every connected gamepad a player and keeps it there until it disconnects. */
+  #assignPlayers(pads: ReadonlyArray<Gamepad | null>): void {
+    const first = this.#gamepad?.index ?? null;
+    const players = this.#padIndices;
+    if (players[0] !== first) this.#setPlayerPad(0, first);
+    for (let player = 1; player < PAD_PLAYERS; player += 1) {
+      const index = players[player]!;
+      if (index !== null && (index === first || !pads[index]?.connected)) this.#setPlayerPad(player, null);
+    }
+    for (let i = 0; i < pads.length; i += 1) {
+      if (!pads[i]?.connected || players.includes(i)) continue;
+      const free = players.indexOf(null, 1);
+      if (free === -1) return;
+      players[free] = i;
+    }
+  }
+
+  #setPlayerPad(player: number, index: number | null): void {
+    this.#padIndices[player] = index;
+    this.pads.clearLane(player, PadLane.Pad);
+    this.pads.commit(player, false);
+  }
+
+  #readGamepad(player: number, { buttons, axes }: Gamepad, deadzone: number): void {
     const masks = this.#gamepadMasks;
     const count = Math.min(buttons.length, masks.length);
     let mask = 0;
@@ -302,20 +339,20 @@ export class HidDriver {
       if (buttons[i]!.pressed) mask |= masks[i]!;
     }
     const lanes = this.pads.lanes;
-    const { deadzone } = settings;
-    lanes[PAD_LANE + PadWord.Buttons] = mask & ALL_BUTTONS;
-    lanes[PAD_LANE + PadWord.LX] = padAxis(axes[0] ?? 0, deadzone);
-    lanes[PAD_LANE + PadWord.LY] = -padAxis(axes[1] ?? 0, deadzone);
-    lanes[PAD_LANE + PadWord.RX] = padAxis(axes[2] ?? 0, deadzone);
-    lanes[PAD_LANE + PadWord.RY] = -padAxis(axes[3] ?? 0, deadzone);
-    lanes[PAD_LANE + PadWord.Flags] =
+    const lane = PadState.laneOffset(player, PadLane.Pad);
+    lanes[lane + PadWord.Buttons] = mask & ALL_BUTTONS;
+    lanes[lane + PadWord.LX] = padAxis(axes[0] ?? 0, deadzone);
+    lanes[lane + PadWord.LY] = -padAxis(axes[1] ?? 0, deadzone);
+    lanes[lane + PadWord.RX] = padAxis(axes[2] ?? 0, deadzone);
+    lanes[lane + PadWord.RY] = -padAxis(axes[3] ?? 0, deadzone);
+    lanes[lane + PadWord.Flags] =
       PAD_FLAG_CONNECTED | ((mask & HOME_BIT) !== 0 ? PAD_FLAG_HOME : 0);
-    this.pads.commit(0, false);
+    this.pads.commit(player, false);
   }
 
   getLastSnapshot(): HidInputSnapshot {
     const merged = this.pads.merged;
-    const connected = this.#gamepadName !== null || this.webHid.connected;
+    const connected = this.#gamepad !== null || this.webHid.connected;
     return {
       buttons: merged[PadWord.Buttons]!,
       stickLX: merged[PadWord.LX]!,
@@ -324,8 +361,8 @@ export class HidDriver {
       stickRY: merged[PadWord.RY]!,
       gamepadConnected: connected,
       gamepadName:
-        this.#gamepadName !== null
-          ? this.#gamepadName || 'Standard Gamepad'
+        this.#gamepad !== null
+          ? this.#gamepad.id || 'Standard Gamepad'
           : connected
             ? 'Nintendo controller (WebHID)'
             : 'None',
@@ -350,9 +387,7 @@ export class HidDriver {
     this.#compile(settings);
     if (!this.#readsKeyboard()) this.#pressedKeys.clear();
     this.#updateKeyboard();
-    if (settings.source !== 'auto' && settings.source !== 'gamepad' && this.#gamepadName !== null) {
-      this.#releaseGamepad();
-    }
+    if (settings.source !== 'auto' && settings.source !== 'gamepad') this.#releaseGamepads();
     this.webHid.setActive(settings.source === 'webhid');
     if (settings.deviceMotion) this.deviceMotion.enable();
     else this.deviceMotion.stop();
@@ -384,11 +419,11 @@ export class HidDriver {
     this.pads.commit(0, true);
   }
 
-  #releaseGamepad(): void {
-    this.#gamepadName = null;
+  #releaseGamepads(): void {
     this.#gamepad = null;
-    this.pads.clearLane(0, PadLane.Pad);
-    this.pads.commit(0, false);
+    for (let player = 0; player < PAD_PLAYERS; player += 1) {
+      if (this.#padIndices[player] !== null) this.#setPlayerPad(player, null);
+    }
   }
 }
 

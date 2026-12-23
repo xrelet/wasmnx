@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace wasmnx::runtime {
 
@@ -810,8 +811,13 @@ void HorizonServices::SyncHidConnectionForOperationMode() {
             if (npad_connected_[i]) {
                 npad_connected_[i] = false;
                 changed = true;
+                if (hid_shmem_) WriteNpadSlotMetadataLocked(*hid_shmem_, i, false, 0u, hid_sample_counters_, true);
             }
         }
+        // The other controllers join again behind the first with their next sample.
+        controller_npads_.fill(kNoNpad);
+        controller_present_.fill(false);
+        controller_npads_[0] = docked ? 0 : 8;
         if (hid_shmem_) {
             WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, npad_connected_[0], npad_joy_assignment_mode_[0],
                                         hid_sample_counters_, true);
@@ -824,6 +830,37 @@ void HorizonServices::SyncHidConnectionForOperationMode() {
         SignalHidStyleUpdateEvents();
         SignalHidFooterUpdateEvents();
     }
+}
+
+u32 HorizonServices::ControllerAssignment() const {
+    std::lock_guard lock(hid_mutex_);
+    u32 packed = 0;
+    for (u32 c = 0; c < kHostPadPlayers; ++c) {
+        packed |= (static_cast<u32>(controller_npads_[c]) & 0xFu) << (c * 4u);
+    }
+    return packed;
+}
+
+void HorizonServices::SetControllerAssignment(u32 packed) {
+    if (packed == ControllerAssignment()) return;
+    {
+        std::lock_guard lock(hid_mutex_);
+        std::array<bool, 9> connected{};
+        // Controllers that were left out stay out until they are plugged in again or press a new button.
+        controller_present_.fill(true);
+        controller_buttons_.fill(~0u);
+        for (u32 c = 0; c < kHostPadPlayers; ++c) {
+            const u32 npad = (packed >> (c * 4u)) & 0xFu;
+            const bool valid = npad < connected.size() && !connected[npad];
+            controller_npads_[c] = valid ? static_cast<i8>(npad) : kNoNpad;
+            if (valid) connected[npad] = true;
+        }
+        for (u32 npad = 0; npad < connected.size(); ++npad) {
+            if (npad_connected_[npad] != connected[npad]) SetNpadConnectedLocked(npad, connected[npad]);
+        }
+    }
+    SignalHidStyleUpdateEvents();
+    SignalHidFooterUpdateEvents();
 }
 
 bool HorizonServices::IsNpadConnected(u32 npad_index) const {
@@ -839,6 +876,7 @@ void HorizonServices::DisconnectNpad(u32 npad_id) {
     {
         std::lock_guard lock(hid_mutex_);
         npad_connected_[idx] = false;
+        ReleaseNpadLocked(idx);
         if (hid_shmem_) {
             WriteNpadSlotMetadataLocked(*hid_shmem_, idx, false, 0u, hid_sample_counters_, true);
             WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
@@ -868,6 +906,7 @@ void HorizonServices::StopLrAssignmentMode() {
         if (!any_connected) {
             const u32 default_idx = (operation_mode_ != 0) ? 0u : 8u;
             npad_connected_[default_idx] = true;
+            controller_npads_[0] = static_cast<i8>(default_idx);
             if (hid_shmem_) {
                 WriteNpadSlotMetadataLocked(*hid_shmem_, default_idx, true,
                                             npad_joy_assignment_mode_[default_idx],
@@ -928,6 +967,7 @@ void HorizonServices::MergeSingleJoyAsDualJoy(u32 npad_id_1, u32 npad_id_2) {
         }
         if (idx2 && (!idx1 || *idx2 != *idx1)) {
             npad_connected_[*idx2] = false;
+            ReleaseNpadLocked(*idx2);
             npad_joy_assignment_mode_[*idx2] = 0u;
             if (hid_shmem_) {
                 WriteNpadSlotMetadataLocked(*hid_shmem_, *idx2, false, 0u, hid_sample_counters_, true);
@@ -948,6 +988,13 @@ void HorizonServices::SwapNpadAssignment(u32 npad_id_1, u32 npad_id_2) {
     {
         std::lock_guard lock(hid_mutex_);
         std::swap(npad_connected_[*idx1], npad_connected_[*idx2]);
+        for (i8& npad : controller_npads_) {
+            if (npad == static_cast<i8>(*idx1)) {
+                npad = static_cast<i8>(*idx2);
+            } else if (npad == static_cast<i8>(*idx2)) {
+                npad = static_cast<i8>(*idx1);
+            }
+        }
         std::swap(npad_joy_assignment_mode_[*idx1], npad_joy_assignment_mode_[*idx2]);
         if (hid_shmem_) {
             WriteNpadSlotMetadataLocked(*hid_shmem_, *idx1, npad_connected_[*idx1],
@@ -1071,56 +1118,106 @@ void HorizonServices::SignalHidFooterUpdateEvents() {
     }
 }
 
-void HorizonServices::SetPadInput(u32 controller_index, const HidPadInput& input) {
-    if (!hid_shmem_ || controller_index >= 10) return;
-    bool lr_reconnected = false;
-    {
-        std::lock_guard lock(hid_mutex_);
+void HorizonServices::SetPadInput(u32 npad_index, const HidPadInput& input) {
+    std::lock_guard lock(hid_mutex_);
+    AppendPadInputLocked(npad_index, input);
+}
 
-        // While controller applet LR assignment mode is active, reconnect Player 1 Pro Controller on L+R
-        // (or SL+SR when assign_single_sl_sr_ is enabled) and wake the applet via style_update_event_.
-        if (lr_assignment_mode_ && !npad_connected_[0]) {
-            constexpr u64 kBtnLR = (1ULL << 6) | (1ULL << 7);
-            constexpr u64 kBtnLeftSlSr = (1ULL << 24) | (1ULL << 25);
-            constexpr u64 kBtnRightSlSr = (1ULL << 26) | (1ULL << 27);
-            const bool lr_pressed = (input.buttons & kBtnLR) == kBtnLR;
-            const bool slsr_pressed = assign_single_sl_sr_ &&
-                (((input.buttons & kBtnLeftSlSr) == kBtnLeftSlSr) ||
-                 ((input.buttons & kBtnRightSlSr) == kBtnRightSlSr));
-            if (lr_pressed || slsr_pressed) {
-                npad_connected_[0] = true;
-                WriteNpadSlotMetadataLocked(*hid_shmem_, 0u, true, npad_joy_assignment_mode_[0],
-                                            hid_sample_counters_, false);
-                WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
-                lr_reconnected = true;
-            }
-        }
+void HorizonServices::AppendPadInputLocked(u32 npad_index, const HidPadInput& input) {
+    if (!hid_shmem_ || npad_index >= 10u) return;
+    const bool connected = npad_index < 9u && npad_connected_[npad_index];
+    HidNpadCommonState state{};
+    state.sampling_number = ++hid_sample_counters_[npad_index];
+    state.buttons = input.buttons | StickDirectionButtons(input.lstick_x, input.lstick_y, 16) |
+                    StickDirectionButtons(input.rstick_x, input.rstick_y, 20);
+    state.lstick_x = input.lstick_x;
+    state.lstick_y = input.lstick_y;
+    state.rstick_x = input.rstick_x;
+    state.rstick_y = input.rstick_y;
+    AppendNpadSample(*hid_shmem_, npad_index, connected, state);
+}
 
-        const bool connected = (controller_index < 9u) ? npad_connected_[controller_index] : false;
-
-        HidNpadCommonState state{};
-        state.sampling_number = ++hid_sample_counters_[controller_index];
-        state.buttons = input.buttons | StickDirectionButtons(input.lstick_x, input.lstick_y, 16) |
-                        StickDirectionButtons(input.rstick_x, input.rstick_y, 20);
-        state.lstick_x = input.lstick_x;
-        state.lstick_y = input.lstick_y;
-        state.rstick_x = input.rstick_x;
-        state.rstick_y = input.rstick_y;
-        AppendNpadSample(*hid_shmem_, controller_index, connected, state);
-    }
-    if (lr_reconnected) {
-        SignalHidStyleUpdateEvents();
-        SignalHidFooterUpdateEvents();
+void HorizonServices::ReleaseNpadLocked(u32 npad_index) {
+    for (i8& npad : controller_npads_) {
+        if (npad == static_cast<i8>(npad_index)) npad = kNoNpad;
     }
 }
 
+void HorizonServices::SetNpadConnectedLocked(u32 npad_index, bool connected) {
+    npad_connected_[npad_index] = connected;
+    if (!hid_shmem_) return;
+    WriteNpadSlotMetadataLocked(*hid_shmem_, npad_index, connected,
+                                connected ? npad_joy_assignment_mode_[npad_index] : 0u, hid_sample_counters_,
+                                !connected);
+    WriteNpadConditionLocked(*hid_shmem_, npad_connected_, npad_joy_hold_type_);
+}
+
+bool HorizonServices::JoinFreeNpadLocked(u32 controller) {
+    for (u32 npad = 0; npad < 8u; ++npad) {
+        const bool taken = std::find(controller_npads_.begin(), controller_npads_.end(),
+                                     static_cast<i8>(npad)) != controller_npads_.end();
+        if (taken) continue;
+        controller_npads_[controller] = static_cast<i8>(npad);
+        SetNpadConnectedLocked(npad, true);
+        return true;
+    }
+    return false;
+}
+
+bool HorizonServices::WantsToJoinLocked(u32 controller, u32 buttons) const {
+    const auto holds = [buttons](u32 mask) { return (buttons & mask) == mask; };
+    if (!lr_assignment_mode_) return buttons != 0 && controller_buttons_[controller] == 0;
+    if (holds((1u << 6) | (1u << 7))) return true;  // L + R
+    if (!assign_single_sl_sr_) return false;
+    return holds((1u << 24) | (1u << 25)) || holds((1u << 26) | (1u << 27));  // SL + SR of one side
+}
+
+bool HorizonServices::UpdateControllerLocked(u32 controller, const HostPadState& pad) {
+    // The first controller also stands for the keyboard and the touch controls, so it never leaves.
+    const bool present = controller == 0 || (pad.flags & 1u) != 0;
+    const bool was_present = std::exchange(controller_present_[controller], present);
+    i8& npad = controller_npads_[controller];
+    bool changed = false;
+    if (!present) {
+        if (npad != kNoNpad) {
+            SetNpadConnectedLocked(static_cast<u32>(npad), false);
+            npad = kNoNpad;
+            changed = true;
+        }
+    } else if (npad == 8 && lr_assignment_mode_ && WantsToJoinLocked(controller, pad.buttons)) {
+        // Taken off the console to play wirelessly.
+        SetNpadConnectedLocked(8u, false);
+        npad = kNoNpad;
+        JoinFreeNpadLocked(controller);
+        changed = true;
+    } else if (npad == kNoNpad) {
+        const bool plugged_in = controller != 0 && !was_present && !lr_assignment_mode_;
+        if (plugged_in || WantsToJoinLocked(controller, pad.buttons)) changed = JoinFreeNpadLocked(controller);
+    }
+    controller_buttons_[controller] = pad.buttons;
+    return changed;
+}
+
 void HorizonServices::PublishPadStates(const HostPadStates& states) {
-    // Player 1 is both the wireless controller and the handheld one. Whichever is connected in the
-    // current operation mode reports as connected.
-    const HostPadState& pad = states[0];
-    const HidPadInput input{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y};
-    SetPadInput(0, input);
-    SetPadInput(8, input);
+    bool changed = false;
+    {
+        std::lock_guard lock(hid_mutex_);
+        if (!hid_shmem_) return;
+        for (u32 c = 0; c < kHostPadPlayers; ++c) {
+            changed |= UpdateControllerLocked(c, states[c]);
+        }
+        for (u32 c = 0; c < kHostPadPlayers; ++c) {
+            const HostPadState& pad = states[c];
+            const i8 npad = controller_npads_[c];
+            if (npad == kNoNpad) continue;
+            AppendPadInputLocked(static_cast<u32>(npad),
+                                 HidPadInput{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y});
+        }
+    }
+    if (changed) {
+        SignalHidStyleUpdateEvents();
+        SignalHidFooterUpdateEvents();
+    }
 
     // Sensors keep reporting while nothing moves them, or when the controller has none.
     std::lock_guard lock(hid_mutex_);
@@ -1150,7 +1247,11 @@ void HorizonServices::AppendMotionLocked() {
     std::copy(hid_motion_.angular_velocity.begin(), hid_motion_.angular_velocity.end(), state.angular_velocity);
     std::copy(hid_motion_.angle.begin(), hid_motion_.angle.end(), state.angle);
     std::copy(hid_motion_.direction.begin(), hid_motion_.direction.end(), state.direction);
-    for (const u32 idx : {0u, 8u}) {
+    // Only the first controller has sensors.
+    for (u32 idx = 0; idx < npad_connected_.size(); ++idx) {
+        if (idx != 0u && idx != 8u && static_cast<i8>(idx) != controller_npads_[0]) continue;
+        const auto owner = std::find(controller_npads_.begin(), controller_npads_.end(), static_cast<i8>(idx));
+        if (owner != controller_npads_.end() && owner != controller_npads_.begin()) continue;
         state.sampling_number = ++hid_six_axis_counters_[idx];
         AppendSixAxisSample(*hid_shmem_, idx, npad_connected_[idx], state);
     }

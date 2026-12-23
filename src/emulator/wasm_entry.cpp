@@ -1510,6 +1510,14 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_publish_pads() {
     if (g_emu) g_emu->Services().PublishPadStates(g_pad_states);
 }
 
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_controller_assignment() {
+    return g_emu ? g_emu->Services().ControllerAssignment() : ~0u;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_set_controller_assignment(uint32_t packed) {
+    if (g_emu) g_emu->Services().SetControllerAssignment(packed);
+}
+
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_motion_state_ptr() {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_motion_state));
 }

@@ -760,8 +760,12 @@ public:
 
     // HID SharedMemory & live input updates
     std::shared_ptr<KSharedMemory> HidSharedMemory() const { return hid_shmem_; }
-    void SetPadInput(u32 controller_index, const HidPadInput& input);
+    void SetPadInput(u32 npad_index, const HidPadInput& input);
     void PublishPadStates(const HostPadStates& states);
+    // Which npad each host controller plays as, 4 bits per controller, 0xF for none. The page carries it
+    // over when input moves to another guest, so an order picked in the controller applet lasts.
+    u32 ControllerAssignment() const;
+    void SetControllerAssignment(u32 packed);
     void PublishMotion(const HostMotionState& state);
     bool IsMotionAtRest() const;
     void SetVibration(u32 device_handle, const HidVibrationValue& value);
@@ -943,6 +947,17 @@ private:
     u32 hid_home_button_hold_frames_ = 0;
     std::array<bool, 9> npad_connected_{false, false, false, false, false, false, false, false, true};
     std::array<u32, 9> npad_joy_assignment_mode_{0, 0, 0, 0, 0, 0, 0, 0, 0};
+    static constexpr i8 kNoNpad = -1;
+    std::array<i8, kHostPadPlayers> controller_npads_{8,       kNoNpad, kNoNpad, kNoNpad,
+                                                      kNoNpad, kNoNpad, kNoNpad, kNoNpad};
+    std::array<bool, kHostPadPlayers> controller_present_{};
+    std::array<u32, kHostPadPlayers> controller_buttons_{};
+    void AppendPadInputLocked(u32 npad_index, const HidPadInput& input);
+    void ReleaseNpadLocked(u32 npad_index);
+    void SetNpadConnectedLocked(u32 npad_index, bool connected);
+    bool JoinFreeNpadLocked(u32 controller);
+    bool WantsToJoinLocked(u32 controller, u32 buttons) const;
+    bool UpdateControllerLocked(u32 controller, const HostPadState& pad);
     u32 npad_joy_hold_type_ = 1u;
     bool lr_assignment_mode_ = false;
     bool assign_single_sl_sr_ = false;

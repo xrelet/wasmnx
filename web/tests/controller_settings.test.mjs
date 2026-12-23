@@ -18,6 +18,7 @@ import {
   SWITCH_INPUTS,
 } from '../src/input/controller_settings.ts';
 import { HidButton, HidDriver, selectGamepad } from '../src/input/hid_driver.ts';
+import { PAD_WORDS, PadWord } from '../src/input/pad_state.ts';
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -235,4 +236,56 @@ test('pausing guest input keeps the preview live and the guest neutral', () => {
   assert.equal(driver.getLastSnapshot().buttons, HidButton.A | HidButton.B);
   driver.setGuestInputPaused(false);
   assert.equal(heap[0], HidButton.A | HidButton.B);
+});
+
+test('every gamepad is its own player until it disconnects', () => {
+  const driver = new HidDriver(undefined, null);
+  const word = (player, at) => driver.pads.merged[player * PAD_WORDS + at];
+  const pads = [gamepad(0, 'Pad 0', [1]), null, gamepad(2, 'Pad 2', [0]), gamepad(3, 'Pad 3')];
+  withGamepads(pads, () => {
+    driver.poll();
+    assert.equal(word(0, PadWord.Buttons), HidButton.A);
+    assert.equal(word(1, PadWord.Buttons), HidButton.B);
+    assert.equal(word(2, PadWord.Flags), 1);
+
+    pads[2] = null;
+    driver.poll();
+    assert.equal(word(1, PadWord.Flags), 0);
+    assert.equal(word(2, PadWord.Flags), 1, 'the third player keeps its place');
+
+    pads[1] = gamepad(1, 'Pad 1', [0]);
+    driver.poll();
+    assert.equal(word(1, PadWord.Buttons), HidButton.B);
+
+    driver.settings.update({ preferredGamepad: { id: 'Pad 1', index: 1 } });
+    driver.poll();
+    assert.equal(word(0, PadWord.Buttons), HidButton.B);
+    assert.equal(word(1, PadWord.Buttons), HidButton.A);
+  });
+});
+
+test('the player order follows the input to the next guest', () => {
+  const driver = new HidDriver(undefined, null);
+  const guest = (assignment) => ({
+    memory: { buffer: new ArrayBuffer(4096) },
+    ptr: 0,
+    motionPtr: 1024,
+    publish() {},
+    publishMotion() {},
+    packed: assignment,
+    assignment() {
+      return this.packed;
+    },
+    setAssignment(packed) {
+      this.packed = packed;
+    },
+  });
+  const applet = guest(0xfffff0f1);
+  const game = guest(0xfffffff0);
+  driver.bindTarget(applet);
+  driver.trackAssignment();
+  driver.bindTarget(null);
+  driver.trackAssignment();
+  driver.bindTarget(game);
+  assert.equal(game.packed, 0xfffff0f1);
 });

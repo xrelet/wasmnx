@@ -647,6 +647,8 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_pad_states_ptr(): bigint;
   _wasmnx_emu_publish_pads(): void;
   _wasmnx_emu_present_interval(): number;
+  _wasmnx_emu_controller_assignment(): number;
+  _wasmnx_emu_set_controller_assignment(packed: number): void;
   _wasmnx_emu_motion_state_ptr(): bigint;
   _wasmnx_emu_publish_motion(): void;
   _wasmnx_emu_take_vibration(): bigint;
@@ -6182,6 +6184,8 @@ export class EmulatorHost {
         memory: emu.wasmMemory,
         ptr: Number(emu._wasmnx_emu_pad_states_ptr()),
         publish: emu._wasmnx_emu_publish_pads,
+        assignment: emu._wasmnx_emu_controller_assignment,
+        setAssignment: emu._wasmnx_emu_set_controller_assignment,
         motionPtr: Number(emu._wasmnx_emu_motion_state_ptr()),
         publishMotion: emu._wasmnx_emu_publish_motion,
         takeVibration: emu._wasmnx_emu_take_vibration,
@@ -8739,6 +8743,7 @@ export class EmulatorHost {
         const guestActive = this.#runMode === 'guest' && !this.#paused;
         this.#hid.bindTarget(guestActive ? (this.#getInputTargetSlot()?.padTarget ?? null) : null);
         this.#hid.poll();
+        this.#hid.trackAssignment();
         this.#hid.updateRumble(now);
         if (this.#hid.homePressed) {
           if (this.#gamepadHomeDownAtMs === null) {
