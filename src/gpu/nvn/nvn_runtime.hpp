@@ -57,6 +57,9 @@ enum class RecordedOp : u16 {
     SetDepthRange,
     SetRasterizerDiscard,
     SetRenderEnable,
+    SetRenderEnableConditional,
+    ReportValue,
+    ReportCounter,
     ClearColor,
     ClearDepthStencil,
     DrawArrays,
@@ -659,6 +662,9 @@ public:
     void CommandBufferSetDepthRanges(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 first, i32 count, VAddr ranges);
     void CommandBufferSetRasterizerDiscard(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 discard);
     void CommandBufferSetRenderEnable(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable);
+    void CommandBufferSetRenderEnableConditional(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, u64 addr);
+    void CommandBufferReportValue(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 value, u64 addr);
+    void CommandBufferReportCounter(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 counter, u64 addr);
     void CommandBufferClearColor(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 index, VAddr color, i32 mask);
     void CommandBufferClearDepthStencil(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 depth, i32 depth_mask, i32 stencil, i32 stencil_mask);
     void CommandBufferClearTexture(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
@@ -773,6 +779,11 @@ private:
                              std::span<const u8> cb1_bytes = {},
                              std::optional<bool> flip_y_override = std::nullopt);
     void ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth);
+    // Writes made by GPU commands: guest memory first, then the host buffer in stream order
+    void WriteBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, const void* data, u64 size);
+    void FillBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, u64 size, u32 value);
+    void WriteReport(const GuestMemCallbacks& mem, u64 addr, u64 value);
+    bool EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const;
     void CopyCommandListCommands(std::vector<RecordedCommand>& dst, const NvnCommandList& src, u32 depth);
     u32 ResolveBoundTextureId(u32 tex_id);
     void MarkTextureGpuRendered(NvnTextureInfo& tex);
@@ -867,6 +878,7 @@ private:
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero
     u64 timestamp_ns_ = 1000000ULL;
+    std::unordered_set<u64> unmeasured_reports_;  // Addresses of counters the host can't measure
     u64 debug_id_counter_ = 1;
     u32 fast_clear_count_ = 0;
 

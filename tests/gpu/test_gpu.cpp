@@ -2952,6 +2952,103 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     }
 }
 
+// Some engines clear a target only on its first bind: a report in memory says whether that happened.
+void TestNvnConditionalClear() {
+    std::cout << "[TEST] NVN conditional clears and reports...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    const VAddr storage = kRamBase + 0x100000;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, storage, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+    const u64 pool_gpu = rt.MemoryPoolGetBufferAddress(mem, pool);
+
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr color = kRamBase + 0x4500;
+    const VAddr ctrl = kRamBase + 0x5000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+
+    constexpr u64 kMarker = 0x40000;
+    constexpr u64 kFill = 0x80000;
+    constexpr u64 kFillSize = 0x120000;
+    const u64 marker = pool_gpu + kMarker;
+
+    const auto submit = [&](auto&& record) {
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        record();
+        mem.Write<u64>(sub_arr, rt.CommandBufferEndRecording(mem, cb));
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        size_t clears = 0;
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::ClearColor) ++clears;
+            off += hdr.byte_size;
+        }
+        return clears;
+    };
+    const auto clear_if = [&](i32 mode) {
+        rt.CommandBufferSetRenderEnableConditional(mem, cb, mode, marker);
+        rt.CommandBufferClearColor(mem, cb, 0, color, 0xF);
+        rt.CommandBufferSetRenderEnable(mem, cb, 1);
+    };
+
+    // The first bind clears and resets the marker, the second must keep what was drawn.
+    const auto bind = [&] {
+        rt.CommandBufferSetRenderEnableConditional(mem, cb, kNvnRenderIfNotEqual, marker);
+        rt.CommandBufferReportValue(mem, cb, 0, marker);
+        rt.CommandBufferClearColor(mem, cb, 0, color, 0xF);
+        rt.CommandBufferSetRenderEnable(mem, cb, 1);
+    };
+    mem.Write<u64>(storage + kMarker, 1);
+    EXPECT_EQ(submit([&] { bind(); bind(); }), size_t{1});
+    EXPECT_EQ(mem.Read<u64>(storage + kMarker), 0ull);
+    EXPECT_EQ(submit(bind), size_t{0});
+    EXPECT_EQ(submit([&] { clear_if(kNvnRenderIfEqual); }), size_t{1});
+    EXPECT_EQ(submit([&] { rt.CommandBufferClearColor(mem, cb, 0, color, 0xF); }), size_t{1});
+
+    // Timestamps leave the value at zero. Counters nobody measured never hide anything.
+    EXPECT_EQ(submit([&] {
+        rt.CommandBufferReportCounter(mem, cb, static_cast<i32>(kNvnCounterTimestamp), marker);
+        clear_if(kNvnRenderIfNotEqual);
+    }), size_t{0});
+    EXPECT_TRUE(mem.Read<u64>(storage + kMarker + 8) != 0);
+    EXPECT_EQ(submit([&] {
+        rt.CommandBufferReportCounter(mem, cb, 1 /* samples passed */, marker);
+        clear_if(kNvnRenderIfNotEqual);
+    }), size_t{1});
+
+    // Buffer clears stop at their size.
+    mem.Write<u32>(storage + kFill + kFillSize, 0x55u);
+    submit([&] { rt.CommandBufferClearBuffer(mem, cb, pool_gpu + kFill, kFillSize, 7); });
+    EXPECT_EQ(mem.Read<u32>(storage + kFill), 7u);
+    EXPECT_EQ(mem.Read<u32>(storage + kFill + kFillSize - 4), 7u);
+    EXPECT_EQ(mem.Read<u32>(storage + kFill + kFillSize), 0x55u);
+}
+
 }  // namespace
 
 void TestShaderDump() {
@@ -3099,6 +3196,7 @@ int main(int argc, char** argv) {
     TestNvnDrawSuppressionStates();
     TestNvnClearTextureBlendColorAndSwizzleAliases();
     TestNvnMipChainUploadAndPolygonOffset();
+    TestNvnConditionalClear();
 
     if (g_failures == 0) {
         std::cout << "ALL GPU TESTS PASSED!\n";

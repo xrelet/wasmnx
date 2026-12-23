@@ -508,6 +508,9 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnCommandBufferSetPrimitiveRestart");
     NVN_FN("nvnCommandBufferSetRasterizerDiscard", CommandBufferSetRasterizerDiscard);
     NVN_FN("nvnCommandBufferSetRenderEnable", CommandBufferSetRenderEnable);
+    NVN_FN("nvnCommandBufferSetRenderEnableConditional", CommandBufferSetRenderEnableConditional);
+    NVN_FN("nvnCommandBufferReportValue", CommandBufferReportValue);
+    NVN_FN("nvnCommandBufferReportCounter", CommandBufferReportCounter);
     NVN_FN("nvnCommandBufferSetCopyRowStride", CommandBufferSetCopyRowStride);
     NVN_FN("nvnCommandBufferSetCopyImageStride", CommandBufferSetCopyImageStride);
     NVN_FN("nvnCommandBufferGetCopyRowStride", CommandBufferGetCopyRowStride);

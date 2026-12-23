@@ -403,6 +403,13 @@ inline constexpr std::array<i32, 105> kNvnDeviceInfoValues = {
     16383,     // 104 VERTEX_ATTRIBUTE_STATE_MAXIMUM_RELATIVE_OFFSET
 };
 
+// Reports are {u64 value, u64 timestamp}. A render condition compares the values of two in a row.
+inline constexpr u64 kNvnReportSize = 16;
+inline constexpr u32 kNvnCounterTimestamp = 0;
+inline constexpr u32 kNvnCounterTimestampTop = 16;
+inline constexpr i32 kNvnRenderIfEqual = 0;
+inline constexpr i32 kNvnRenderIfNotEqual = 1;
+
 // NVN shader stages
 inline constexpr i32 kNvnStageVertex   = 0;
 inline constexpr i32 kNvnStageFragment = 1;

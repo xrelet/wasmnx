@@ -3086,6 +3086,36 @@ void NvnRuntime::CommandBufferSetRasterizerDiscard(const GuestMemCallbacks& mem,
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::CommandBufferSetRenderEnableConditional(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, u64 addr) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::SetRenderEnableConditional;
+    c.u0 = static_cast<u32>(mode);
+    c.a0 = addr;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferReportValue(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 value, u64 addr) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::ReportValue;
+    c.u0 = static_cast<u32>(value);
+    c.a0 = addr;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
+void NvnRuntime::CommandBufferReportCounter(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 counter, u64 addr) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::ReportCounter;
+    c.u0 = static_cast<u32>(counter);
+    c.a0 = addr;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferSetRenderEnable(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording) return;
@@ -3955,6 +3985,62 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(NvnQueueState& st, GpuTopology top
     }
 }
 
+void NvnRuntime::WriteBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst,
+                                    const void* data, u64 size) {
+    if (dst.cpu_va == 0 || size == 0) return;
+    mem.WriteBytes(dst.cpu_va, data, static_cast<size_t>(size));
+    const PAddr ram_off = StageOrResolveGuestRange(mem, dst.cpu_va, size, dst.ram_offset, /*force_snapshot*/ true);
+    cmd_writer_.EmitUploadBufferData(dst.pool_id, dst.offset, size, ram_off);
+    if (auto pit = pools_.find(dst.pool_id); pit != pools_.end()) {
+        pit->second.uploaded_cpu_slices.Invalidate(dst.offset, size);
+    }
+}
+
+void NvnRuntime::FillBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, u64 size, u32 value) {
+    constexpr u64 kChunk = 1ULL << 20;
+    const u64 total = std::min(size, dst.max_size) & ~3ULL;
+    if (dst.cpu_va == 0 || total == 0) return;
+
+    const std::vector<u32> pattern(static_cast<size_t>(std::min(total, kChunk) / 4), value);
+    for (u64 done = 0; done < total; done += kChunk) {
+        mem.WriteBytes(dst.cpu_va + done, pattern.data(), static_cast<size_t>(std::min(kChunk, total - done)));
+    }
+    // Every chunk holds the same words, so one snapshot serves them all
+    const PAddr ram_off = StageOrResolveGuestRange(mem, dst.cpu_va, std::min(total, kChunk), dst.ram_offset,
+                                                   /*force_snapshot*/ true);
+    for (u64 done = 0; done < total; done += kChunk) {
+        cmd_writer_.EmitUploadBufferData(dst.pool_id, dst.offset + done, std::min(kChunk, total - done), ram_off);
+    }
+    if (auto pit = pools_.find(dst.pool_id); pit != pools_.end()) {
+        pit->second.uploaded_cpu_slices.Invalidate(dst.offset, total);
+    }
+}
+
+void NvnRuntime::WriteReport(const GuestMemCallbacks& mem, u64 addr, u64 value) {
+    unmeasured_reports_.erase(addr);
+    const auto dst = ResolveGpuAddress(addr);
+    if (!dst || dst->max_size < kNvnReportSize) return;
+    const u64 ns = DeviceGetCurrentTimestampInNanoseconds();
+    const u64 ticks = (ns / 625ULL) * 384ULL + ((ns % 625ULL) * 384ULL) / 625ULL;
+    const std::array<u64, 2> report{value, ticks};
+    static_assert(sizeof(report) == kNvnReportSize);
+    WriteBufferFromGpu(mem, *dst, report.data(), sizeof(report));
+}
+
+bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const {
+    const u64 second = addr + kNvnReportSize;
+    // Better to draw something hidden than to lose something visible
+    if (unmeasured_reports_.contains(addr) || unmeasured_reports_.contains(second)) return true;
+    const auto res = ResolveGpuAddress(addr);
+    if (!res || res->cpu_va == 0 || res->max_size < 2 * kNvnReportSize) return true;
+    const bool equal = mem.Read<u64>(res->cpu_va) == mem.Read<u64>(res->cpu_va + kNvnReportSize);
+    switch (mode) {
+        case kNvnRenderIfEqual:    return equal;
+        case kNvnRenderIfNotEqual: return !equal;
+        default:                   return true;
+    }
+}
+
 void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& queue, const NvnCommandList& list, u32 depth) {
     if (depth > 16) return;
     NvnQueueState& st = queue.state;
@@ -4348,6 +4434,19 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
             case RecordedOp::SetRenderEnable:
                 st.render_enable = (cmd.u0 != 0);
                 break;
+            case RecordedOp::SetRenderEnableConditional:
+                st.render_enable = EvaluateRenderCondition(mem, static_cast<i32>(cmd.u0), cmd.a0);
+                break;
+            case RecordedOp::ReportValue:
+                WriteReport(mem, cmd.a0, cmd.u0);
+                break;
+            case RecordedOp::ReportCounter:
+                if (cmd.u0 == kNvnCounterTimestamp || cmd.u0 == kNvnCounterTimestampTop) {
+                    WriteReport(mem, cmd.a0, 0);
+                } else {
+                    unmeasured_reports_.insert(cmd.a0);
+                }
+                break;
             case RecordedOp::ClearColor:
                 if (!st.render_enable) break;
                 if (st.scissor_dirty) {
@@ -4643,18 +4742,17 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             }
             case RecordedOp::UpdateUniformBuffer: {
-                if (auto res = ResolveGpuAddress(cmd.a0)) {
-                    if (res->cpu_va != 0 && !cmd.bytes.empty()) {
-                        mem.WriteBytes(res->cpu_va, cmd.bytes.data(), cmd.bytes.size());
-                        const PAddr ram_off = StageOrResolveGuestRange(mem, res->cpu_va, cmd.bytes.size(), res->ram_offset, /*force_snapshot*/ true);
-                        cmd_writer_.EmitUploadBufferData(res->pool_id, res->offset, cmd.bytes.size(), ram_off);
-                        if (auto pit = pools_.find(res->pool_id); pit != pools_.end()) {
-                            pit->second.uploaded_cpu_slices.Invalidate(res->offset, cmd.bytes.size());
-                        }
-                    }
+                if (const auto res = ResolveGpuAddress(cmd.a0)) {
+                    WriteBufferFromGpu(mem, *res, cmd.bytes.data(), cmd.bytes.size());
                 }
                 break;
             }
+            case RecordedOp::ClearBuffer:
+                unmeasured_reports_.erase(cmd.a0);
+                if (const auto res = ResolveGpuAddress(cmd.a0)) {
+                    FillBufferFromGpu(mem, *res, cmd.a1, cmd.u0);
+                }
+                break;
             case RecordedOp::CallCommands: {
                 for (u64 h : cmd.handles) {
                     auto it = recorded_lists_.find(h);
