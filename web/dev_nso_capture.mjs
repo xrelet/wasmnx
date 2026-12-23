@@ -28,6 +28,8 @@ export function createDevNsoCapturePlugin() {
         const session = sanitizeSegment(req.headers['x-wasmnx-session'], 'session');
         const filename = sanitizeSegment(req.headers['x-wasmnx-filename'], 'module.nso');
         const resolvedRoot = path.resolve(DEV_CAPTURE_ROOT);
+        // A dump grows while the game runs, everything else is one file per request.
+        const append = req.headers['x-wasmnx-append'] === '1';
         const targetDir = path.resolve(resolvedRoot, session);
         if (!targetDir.startsWith(resolvedRoot + path.sep)) {
           res.statusCode = 400;
@@ -60,7 +62,7 @@ export function createDevNsoCapturePlugin() {
           try {
             fs.mkdirSync(targetDir, { recursive: true });
             const outPath = path.join(targetDir, filename);
-            fs.writeFileSync(outPath, Buffer.concat(chunks));
+            fs.writeFileSync(outPath, Buffer.concat(chunks), { flag: append ? 'a' : 'w' });
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.end(

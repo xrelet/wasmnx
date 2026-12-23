@@ -2156,6 +2156,7 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     }
     const u32 shader_id = next_shader_id_++;
     shader_hash_to_id_[key] = shader_id;
+    shader_dump_.Add(shader_id, opts, shader_bytes, cb1_bytes, yuzu_err);
     cmd_writer_.EmitCreateShaderModule(shader_id, static_cast<u32>(stage), compiled.wgsl);
     compiled_shaders_[shader_id] = std::move(compiled);
     return shader_id;

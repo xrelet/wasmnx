@@ -346,6 +346,7 @@ public:
     NvnRuntime() = default;
 
     ShaderTranslationCache& TranslationCache() { return translation_cache_; }
+    ShaderDump& Dump() { return shader_dump_; }
 
     // Access serialized GpuCmdStream for WebGPU consumption
     GpuCmdWriter& CmdWriter() { return cmd_writer_; }
@@ -910,6 +911,7 @@ private:
     };
     std::unordered_map<ShaderKey, u32, ShaderKeyHash> shader_hash_to_id_;
     ShaderTranslationCache translation_cache_;
+    ShaderDump shader_dump_;
     std::unordered_map<u32, CompiledWgslShader> compiled_shaders_;
     std::unordered_map<u32, VertexShaderSource> vs_sources_;
     std::unordered_map<u32, u32> vs_neg_y_variants_;

@@ -168,4 +168,34 @@ std::vector<u8> ShaderTranslationCache::TakePending() {
     return std::exchange(pending_, {});
 }
 
+void ShaderDump::Add(u32 id, const ShaderCompileOptions& options, std::span<const u8> code,
+                     std::span<const u8> constants, const std::string& error) {
+    if (!enabled_) return;
+    const u32 header[] = {
+        id,
+        static_cast<u32>(options.stage),
+        (options.flip_y ? 1u : 0u) | (options.depth_minus_one_to_one ? 2u : 0u),
+        options.compute.workgroup_x,
+        options.compute.workgroup_y,
+        options.compute.workgroup_z,
+        options.compute.shared_memory_size,
+        options.compute.local_memory_size,
+        static_cast<u32>(code.size()),
+        static_cast<u32>(constants.size()),
+        static_cast<u32>(error.size()),
+    };
+    std::scoped_lock lock{mutex_};
+    for (const u32 value : header) {
+        for (u32 shift = 0; shift < 32; shift += 8) pending_.push_back(static_cast<u8>(value >> shift));
+    }
+    pending_.insert(pending_.end(), code.begin(), code.end());
+    pending_.insert(pending_.end(), constants.begin(), constants.end());
+    pending_.insert(pending_.end(), error.begin(), error.end());
+}
+
+std::vector<u8> ShaderDump::Take() {
+    std::scoped_lock lock{mutex_};
+    return std::exchange(pending_, {});
+}
+
 }  // namespace wasmnx::gpu

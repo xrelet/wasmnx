@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +62,23 @@ private:
     std::unordered_map<ShaderKey, Slice, ShaderKeyHash> index_;
     std::vector<u8> pending_;
     size_t added_bytes_ = 0;
+};
+
+// Original programs, collected for debugging while enabled. The host drains it like the cache.
+class ShaderDump {
+public:
+    void Enable() { enabled_ = true; }
+    // Record: 11 little-endian u32 (id, stage, flags, workgroup x/y/z, shared size, local size,
+    // code size, constants size, error size), then the code, constants and error text.
+    // Flags: 1 = flipped y, 2 = depth from -1 to 1.
+    void Add(u32 id, const ShaderCompileOptions& options, std::span<const u8> code,
+             std::span<const u8> constants, const std::string& error);
+    std::vector<u8> Take();
+
+private:
+    std::atomic<bool> enabled_ = false;
+    std::mutex mutex_;
+    std::vector<u8> pending_;
 };
 
 }  // namespace wasmnx::gpu

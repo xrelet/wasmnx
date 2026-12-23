@@ -53,6 +53,7 @@ std::array<uint32_t, 21> g_exported_font_table{};
 std::vector<wasmnx::u8> g_last_sysdata_romfs;
 std::vector<wasmnx::u8> g_last_savedata_archive;
 std::vector<wasmnx::u8> g_new_shader_cache_entries;
+std::vector<wasmnx::u8> g_shader_dump;
 wasmnx::emulator::ExtractedNspMetadata g_extracted_meta;
 std::string g_extracted_meta_json;
 std::string g_last_settings_json;
@@ -267,6 +268,20 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_shader_cache() {
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_shader_cache_ptr() {
     return g_new_shader_cache_entries.data();
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_enable_shader_dump() {
+    if (g_emu) g_emu->Gpu().Runtime().Dump().Enable();
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_shader_dump() {
+    g_shader_dump.clear();
+    if (g_emu) g_shader_dump = g_emu->Gpu().Runtime().Dump().Take();
+    return static_cast<uint32_t>(g_shader_dump.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* wasmnx_emu_shader_dump_ptr() {
+    return g_shader_dump.data();
 }
 
 EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_ram_base_ptr() {

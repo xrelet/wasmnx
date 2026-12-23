@@ -2954,6 +2954,29 @@ void TestNvnMipChainUploadAndPolygonOffset() {
 
 }  // namespace
 
+void TestShaderDump() {
+    const std::vector<u8> code{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<u8> constants{9, 10};
+    ShaderCompileOptions options{};
+    options.stage = GpuShaderStage::Fragment;
+    options.flip_y = true;
+    options.depth_minus_one_to_one = false;
+
+    ShaderDump dump;
+    dump.Add(1, options, code, constants, "");
+    EXPECT_TRUE(dump.Take().empty());
+
+    dump.Enable();
+    dump.Add(300, options, code, constants, "bad");
+    const std::vector<u8> bytes = dump.Take();
+    EXPECT_TRUE(bytes.size() == 44 + code.size() + constants.size() + 3);
+    EXPECT_TRUE(bytes[0] == 44 && bytes[1] == 1);
+    EXPECT_TRUE(bytes[4] == static_cast<u8>(GpuShaderStage::Fragment));
+    EXPECT_TRUE(bytes[8] == 1);
+    EXPECT_TRUE(bytes[44] == 1 && bytes[52] == 9 && bytes[54] == 'b');
+    EXPECT_TRUE(dump.Take().empty());
+}
+
 void TestShaderTranslationCache() {
     const auto word = [](std::vector<u8>& out, u64 v) {
         for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>(v >> (i * 8)));
@@ -3059,6 +3082,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-wgsl") == 0) g_dump_wgsl = true;
     }
+    TestShaderDump();
     TestShaderTranslationCache();
     TestSliceCache();
     TestBlockLinear();

@@ -438,6 +438,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_load_shader_cache(ptr: bigint, len: number): void;
   _wasmnx_emu_take_shader_cache(): number;
   _wasmnx_emu_shader_cache_ptr(): bigint;
+  _wasmnx_emu_enable_shader_dump(): void;
+  _wasmnx_emu_take_shader_dump(): number;
+  _wasmnx_emu_shader_dump_ptr(): bigint;
   _wasmnx_emu_main_ctx_ptr(): bigint;
   _wasmnx_emu_entry_pc(): bigint;
   _wasmnx_emu_load_nso(namePtr: bigint, dataPtr: bigint, size: bigint, stackSize: bigint): number;
@@ -747,7 +750,39 @@ interface LoadedDynamicNroEntry {
   instances: WebAssembly.Instance[];
 }
 
+/** Dev server only: writes a title's shaders and pipelines to dev_captures, in order. */
+class ShaderDumpWriter {
+  #session: string;
+  #queue: Promise<void> = Promise.resolve();
+  #failed = false;
+
+  constructor(title: string) {
+    this.#session = `${title.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 48)}_shaders`;
+  }
+
+  write(filename: string, bytes: Uint8Array, append: boolean): void {
+    this.#queue = this.#queue.then(async () => {
+      if (this.#failed) return;
+      const res = await fetch('/__dev/capture-nso', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Wasmnx-Session': this.#session,
+          'X-Wasmnx-Filename': filename,
+          'X-Wasmnx-Append': append ? '1' : '0',
+        },
+        body: bytes as BodyInit,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    }).catch((err: unknown) => {
+      this.#failed = true;
+      console.warn('[WasmNX] Shader dump stopped:', err);
+    });
+  }
+}
+
 interface SlotShaderCache {
+  dump: ShaderDumpWriter | null;
   titleId: string;
   version: string;
   pipelines: PipelineCache | null;
@@ -5128,7 +5163,15 @@ export class EmulatorHost {
           );
         });
       }
+      let dump: ShaderDumpWriter | null = null;
+      if (import.meta.env?.DEV) {
+        dump = new ShaderDumpWriter(slot.name);
+        dump.write('maxwell.bin', new Uint8Array(), false);
+        dump.write('pipelines.txt', recorded ?? new Uint8Array(), false);
+        emu._wasmnx_emu_enable_shader_dump();
+      }
       slot.shaderCache = {
+        dump,
         titleId,
         version,
         pipelines,
@@ -5154,7 +5197,17 @@ export class EmulatorHost {
       write('wgsl', new Uint8Array(emu.wasmMemory.buffer, ptr, size).slice());
     }
     const recorded = cache.pipelines?.takePending();
-    if (recorded) write('pipelines', new TextEncoder().encode(recorded));
+    if (recorded) {
+      const bytes = new TextEncoder().encode(recorded);
+      write('pipelines', bytes);
+      cache.dump?.write('pipelines.txt', bytes, true);
+    }
+    if (!cache.dump) return;
+    const dumped = emu._wasmnx_emu_take_shader_dump();
+    if (dumped > 0) {
+      const ptr = Number(emu._wasmnx_emu_shader_dump_ptr());
+      cache.dump.write('maxwell.bin', new Uint8Array(emu.wasmMemory.buffer, ptr, dumped).slice(), true);
+    }
   }
 
   #scheduleSaveFlush(slot: GuestProcessSlot): void {
