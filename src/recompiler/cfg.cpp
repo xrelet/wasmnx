@@ -471,7 +471,8 @@ void AnalyzeJumpTable(const loader::LoadedModule& mod, VAddr base_vaddr,
                     const u64 disp = (expr.shift < 64u) ? (static_cast<u64>(raw) << expr.shift) : 0ULL;
                     const VAddr target = expr.base_va + disp;
                     if ((target & 3u) != 0 || target < func_start_va || target >= func_limit_va) {
-                        if (!cmp_bound.has_value()) break;
+                        // Compilers point cases that cannot happen at the end of the function
+                        if (!cmp_bound.has_value() && target != func_limit_va) break;
                         continue;
                     }
                     out_targets.push_back(target);

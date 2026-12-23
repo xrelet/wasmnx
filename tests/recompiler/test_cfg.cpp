@@ -80,11 +80,35 @@ void TestLandingPadsAreEntries() {
     CHECK(lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr + 0x10)].catch_begin == 0);
 }
 
+// Cases that cannot happen point just past the function. Those behind them in the table still count.
+void TestJumpTableWithUnreachableCases() {
+    auto mod = MakeModule({
+        0x10000129,  // 0x00: adr x9, 0x24 (table)
+        0x1000008A,  // 0x04: adr x10, 0x14
+        0x7868792B,  // 0x08: ldrh w11, [x9, x8, lsl #1]
+        0x8B0B094A,  // 0x0C: add x10, x10, x11, lsl #2
+        0xD61F0140,  // 0x10: br x10
+        kRet, kRet,  // 0x14, 0x18: cases
+        kRet, kNop,  // 0x1C: next function
+    });
+    for (const u8 b : {0, 0, 2, 0, 1, 0, 0xFF, 0xFF}) mod.image.push_back(b);
+
+    recompiler::CfgOptions options;
+    options.base_vaddr = 0x8000000;
+    options.extra_entry_offsets = {0, 0x1C};
+    const auto lifted = recompiler::RecoverAndLiftCfg(mod, recompiler::InterposeTable{}, options);
+    const auto& fn = lifted.functions[lifted.vaddr_to_func.at(options.base_vaddr)];
+    CHECK(fn.pc_to_block.contains(options.base_vaddr + 0x14));
+    CHECK(fn.pc_to_block.contains(options.base_vaddr + 0x18));
+    CHECK(!fn.pc_to_block.contains(options.base_vaddr + 0x1C));
+}
+
 }  // namespace
 
 int main() {
     TestNoreturnCallAtEndOfFunction();
     TestLandingPadsAreEntries();
+    TestJumpTableWithUnreachableCases();
     std::puts("ALL CFG TESTS PASSED!");
     return 0;
 }
