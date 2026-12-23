@@ -18,6 +18,7 @@ export const COMPAT_LIST = {
     "0100187003A36000", // Pokemon: Let's Go, Eevee!
     "010042D022AEA000", // Seedsow Lullaby Demo
     "0100152000022000", // Mario Kart 8 Deluxe
+    "010035101E1CC000", // PICO PARK 2
   ],
 
   // Playable with graphical glitches
@@ -43,4 +44,5 @@ export const WEBGL2_COMPAT_LIST = [
   "01004B3023412000", // Pokemon FireRed Version (French)
   "01007F8023416000", // Pokemon FireRed Version (German)
   "010092302342A000", // Pokemon FireRed Version (Italian)
+  "010035101E1CC000", // PICO PARK 2
 ];
