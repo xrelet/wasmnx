@@ -4,6 +4,8 @@ add_library(wasmnx_recompiler STATIC
     interpose.cpp
     cfg.cpp
     ir_to_wasm.cpp
+    reg_flow.cpp
+    structure.cpp
     recompiler.cpp
 )
 

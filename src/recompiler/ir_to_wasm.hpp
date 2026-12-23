@@ -48,6 +48,9 @@ struct EmitOptions {
     // WebAssembly.instantiate() limit while cross-shard calls resolve via shared env.dispatch.
     u32 shard_index = 0;
     u32 shard_count = 1;
+    // Without this every block reads and writes the CPU context for every register it uses, which tests
+    // compare the optimized code with
+    bool run_optimizations = true;
 };
 
 inline void ComputeShardFuncRange(u32 total_funcs,

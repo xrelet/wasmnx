@@ -35,6 +35,7 @@ const PTE_READ  = 1n << 0n;
 const PTE_WRITE = 1n << 1n;
 const PTE_EXEC  = 1n << 2n;
 const PTE_VALID = 1n << 3n;
+const PTE_DEMAND_ZERO = 1n << 4n;
 const PTE_RW    = PTE_VALID | PTE_READ | PTE_WRITE;
 const PTE_RX    = PTE_VALID | PTE_READ | PTE_EXEC;
 const PTE_R     = PTE_VALID | PTE_READ;
@@ -205,6 +206,10 @@ class WasmNxTestVM {
 
     handleMemWriteSlow(ctx, va, val, size) {
         this.slowMemWrites++;
+        const page = Number(va >> 12n);
+        if (this.ptU64[page] & PTE_DEMAND_ZERO) {
+            this.mapPage(va & ~0xFFFn, this.allocPhys(0x1000), PTE_RW);
+        }
         for (let i = 0; i < size; i++) {
             const pa = this.translateVa(va + BigInt(i));
             this.ramU8[Number(pa)] = Number((val >> BigInt(i * 8)) & 0xFFn);
@@ -565,6 +570,14 @@ function runSuiteOnVM(vm, label) {
         // Host SVC sets x0 = 100*2 + 0x26 = 238, x1 = 50 + 0x1000 = 4146
         assert.equal(got, u64(238n + 4146n + tls));
     });
+
+    if (vm.memoryMode !== "direct") {
+        check("demand-zero page moves between two loads", () => {
+            const va = 0x440000000n;
+            vm.mapPage(va, vm.allocPhys(0x1000), PTE_R | PTE_DEMAND_ZERO);
+            assert.equal(vm.call("test_demand_zero", [va, va, 21n]), 42n);
+        });
+    }
 
     // 9. Symbol Interposition (nvnBootstrapLoader)
     check("nvnBootstrapLoader symbol interposition (hook_id=1)", () => {

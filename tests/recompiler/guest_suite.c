@@ -235,6 +235,13 @@ uint64_t test_mem_alias(uint8_t* ptr_a, uint8_t* ptr_b) {
 }
 
 // Cross-page boundary 8-byte write/read (exercises PageTable slow path!)
+// The loads around the store use the same address, whose page moves when the store writes to it
+uint64_t test_demand_zero(const volatile uint64_t* ptr_a, volatile uint64_t* ptr_b, uint64_t val) {
+    uint64_t before = ptr_a[0] + ptr_a[1];
+    ptr_b[1] = val;
+    return before + ptr_a[1] * 2 + ptr_a[0];
+}
+
 uint64_t test_mem_cross_page(uint8_t* boundary_minus_4, uint64_t val) {
     *(volatile uint64_t*)boundary_minus_4 = val;
     return *(volatile uint64_t*)boundary_minus_4;
