@@ -14,6 +14,7 @@ import { featureFlags } from '../runtime/feature_flags';
 import { gameOverrides, type GameRef } from '../runtime/game_overrides';
 import {
   SYSTEM_APPLETS,
+  formatVersionLabel,
   type SystemSettingsPatch,
   type TelemetrySnapshot,
   type VgcTitleRecord,
@@ -69,6 +70,31 @@ export function isTestedFirmwareVersion(
     (s): s is string => typeof s === 'string' && s.trim().length > 0,
   );
   return candidates.some((s) => /(^|[^0-9])23\.6\.0([^0-9]|$)/.test(s));
+}
+
+function setupHint(hasKeys: boolean, hasFirmware: boolean): string {
+  if (hasKeys) {
+    return 'Firmware 23.6.0 is recommended (other versions may not work) for system fonts and Home Menu.';
+  }
+  return hasFirmware
+    ? 'Add prod.keys to play NSP and XCI files.'
+    : 'Add prod.keys to play games and Firmware 23.6.0 (recommended; other versions may not work) for fonts and Home Menu.';
+}
+
+function storageHint({ persisted, supported }: StoragePersistenceInfo): string {
+  if (persisted) return 'Protected. The browser keeps your keys, firmware and saves.';
+  return supported
+    ? 'The browser may clear your data when the disk is full. Protect it or install the app to prevent that.'
+    : 'This browser cannot protect stored data.';
+}
+
+function savesSummary(shown: number, hiddenSystemSaves: number): string {
+  if (shown > 0) {
+    return `${shown} save${shown === 1 ? '' : 's'} shown · JKSV .zip export & import supported`;
+  }
+  return hiddenSystemSaves > 0
+    ? `No game saves yet (${hiddenSystemSaves} system save${hiddenSystemSaves === 1 ? '' : 's'} hidden) · JKSV .zip import supported`
+    : 'No save data stored yet · Import JKSV .zip backups or save folders';
 }
 
 export type WorkspaceSection =
@@ -424,6 +450,17 @@ export function ConsoleWorkspace({
   const isMounted = Boolean(library.mountedFolderName);
   const needsSetup = !vault.keysPersisted || !vault.firmwarePersisted;
 
+  const fwTested =
+    vault.firmwarePersisted &&
+    isTestedFirmwareVersion(vault.firmwareDisplayVersion, vault.firmwareDisplayTitle, vault.firmwareFileName);
+  const sectionCounts: Partial<Record<WorkspaceSection, number>> = {
+    library: library.titles.length,
+    users: settings.resolved.accounts.length,
+    saves: saves.length,
+  };
+  const libraryEmpty = !showHomeTitleCard && library.titles.length === 0;
+  const nothingFound = !showHomeTitleCard && !libraryEmpty && filteredTitles.length === 0;
+
   const { visibleSaves, systemSaveCount } = useMemo(() => {
     let sysCount = 0;
     for (const s of saves) {
@@ -535,22 +572,8 @@ export function ConsoleWorkspace({
           <nav class="sysmodal-nav" aria-label="Emulator sections">
             {SECTIONS.filter((item) => item.id !== 'experimental' || flags.unlocked).map((item) => {
               const active = section === item.id;
-              const badge =
-                item.id === 'library' && library.titles.length > 0
-                  ? String(library.titles.length)
-                  : item.id === 'users' && settings.resolved.accounts.length > 0
-                    ? String(settings.resolved.accounts.length)
-                    : item.id === 'saves' && saves.length > 0
-                      ? String(saves.length)
-                      : null;
+              const count = sectionCounts[item.id] ?? 0;
               const showAlertDot = item.id === 'keys' && !vault.keysPersisted;
-              const fwTested =
-                vault.firmwarePersisted &&
-                isTestedFirmwareVersion(
-                  vault.firmwareDisplayVersion,
-                  vault.firmwareDisplayTitle,
-                  vault.firmwareFileName,
-                );
               const showFwStatusIcon = item.id === 'keys' && vault.keysPersisted && vault.firmwarePersisted;
               return (
                 <button
@@ -563,7 +586,7 @@ export function ConsoleWorkspace({
                 >
                   {sectionIcon(item.id)}
                   <span class="sysnav-label">{item.label}</span>
-                  {badge && <span class="sysnav-count">{badge}</span>}
+                  {count > 0 && <span class="sysnav-count">{count}</span>}
                   {showAlertDot && <span class="sysnav-dot" aria-label="Setup required" />}
                   {showFwStatusIcon && (
                     <span
@@ -695,11 +718,7 @@ export function ConsoleWorkspace({
               {needsSetup && (
                 <div class="setup-strip" role="status">
                   <span class="setup-strip-text">
-                    {!vault.keysPersisted && !vault.firmwarePersisted
-                      ? 'Add prod.keys to play games and Firmware 23.6.0 (recommended; other versions may not work) for fonts and Home Menu.'
-                      : !vault.keysPersisted
-                        ? 'Add prod.keys to play NSP and XCI files.'
-                        : 'Firmware 23.6.0 is recommended (other versions may not work) for system fonts and Home Menu.'}
+                    {setupHint(vault.keysPersisted, vault.firmwarePersisted)}
                   </span>
                   <div class="sys-actions">
                     {!vault.keysPersisted && (
@@ -748,7 +767,7 @@ export function ConsoleWorkspace({
                 </div>
               )}
 
-              {!showHomeTitleCard && library.titles.length === 0 ? (
+              {libraryEmpty && (
                 <div class="sys-empty-hero">
                   <div class="sys-empty-copy">
                     <h2 class="sys-empty-title">No Switch games in your library yet</h2>
@@ -772,9 +791,9 @@ export function ConsoleWorkspace({
                     </button>
                   </div>
                 </div>
-              ) : !showHomeTitleCard && filteredTitles.length === 0 ? (
-                <div class="sys-empty">No titles match "{searchQuery}".</div>
-              ) : (
+              )}
+              {nothingFound && <div class="sys-empty">No titles match "{searchQuery}".</div>}
+              {!libraryEmpty && !nothingFound && (
                 <>
                   <CompatLegend />
                   <div class="sys-vgc-grid" role="list" aria-label="Game list ordered by recently played">
@@ -821,11 +840,7 @@ export function ConsoleWorkspace({
                     {filteredTitles.map((record: VgcTitleRecord) => {
                       const playedLabel = formatRelativePlayed(record.lastPlayedMs);
                       const badge = lookupCompatBadge(record.titleId);
-                      const verLabel = record.displayVersion
-                        ? /^[0-9]/.test(record.displayVersion)
-                          ? `v${record.displayVersion}`
-                          : record.displayVersion
-                        : null;
+                      const verLabel = formatVersionLabel(record.displayVersion);
                       const subParts: string[] = [];
                       if (record.status === 'ejected') {
                         subParts.push('Not Inserted');
@@ -1346,11 +1361,7 @@ export function ConsoleWorkspace({
                   <div>
                     <h3 class="sys-heading">Storage</h3>
                     <p class="sys-meta" id="storage-persist-status">
-                      {storagePersistence.persisted
-                        ? 'Protected. The browser keeps your keys, firmware and saves.'
-                        : storagePersistence.supported
-                          ? 'The browser may clear your data when the disk is full. Protect it or install the app to prevent that.'
-                          : 'This browser cannot protect stored data.'}
+                      {storageHint(storagePersistence)}
                       {storagePersistence.usageBytes !== null
                         ? ` · ${formatByteSize(storagePersistence.usageBytes)} used`
                         : ''}
@@ -1419,11 +1430,7 @@ export function ConsoleWorkspace({
                 <div>
                   <h1 class="sys-page-heading">Save Data</h1>
                   <p class="sys-meta">
-                    {visibleSaves.length > 0
-                      ? `${visibleSaves.length} save${visibleSaves.length === 1 ? '' : 's'} shown · JKSV .zip export & import supported`
-                      : systemSaveCount > 0
-                        ? `No game saves yet (${systemSaveCount} system save${systemSaveCount === 1 ? '' : 's'} hidden) · JKSV .zip import supported`
-                        : 'No save data stored yet · Import JKSV .zip backups or save folders'}
+                    {savesSummary(visibleSaves.length, systemSaveCount)}
                   </p>
                 </div>
                 <div class="sys-actions">
@@ -1488,11 +1495,18 @@ export function ConsoleWorkspace({
                     const saveProfile = save.accountUid
                       ? settings.resolved.accounts.find((a) => a.uid === save.accountUid)
                       : null;
-                    const profileLabel = save.accountUid
-                      ? (saveProfile?.nickname ?? `User ${save.accountUid.slice(-6)}`)
-                      : sysInfo
-                        ? 'System'
-                        : 'Shared';
+                    let profileLabel = sysInfo ? 'System' : 'Shared';
+                    if (save.accountUid) {
+                      profileLabel = saveProfile?.nickname ?? `User ${save.accountUid.slice(-6)}`;
+                    }
+                    let thumbnail = <span>{getTitleMonogram(displayName, save.titleId)}</span>;
+                    if (titleRec?.iconBase64) {
+                      thumbnail = (
+                        <img src={`data:image/jpeg;base64,${titleRec.iconBase64}`} alt="" loading="lazy" />
+                      );
+                    } else if (isHomeMenuSave) {
+                      thumbnail = <HomeMenuCoverArt />;
+                    }
                     const profileColor = saveProfile
                       ? getAccountColorHex(saveProfile.bgColorId)
                       : undefined;
@@ -1505,19 +1519,7 @@ export function ConsoleWorkspace({
                       >
                         <div class="save-item-lead">
                           <div class="save-item-thumb" aria-hidden="true">
-                            {titleRec?.iconBase64 ? (
-                              <img
-                                src={`data:image/jpeg;base64,${titleRec.iconBase64}`}
-                                alt=""
-                                loading="lazy"
-                              />
-                            ) : isHomeMenuSave ? (
-                              <HomeMenuCoverArt />
-                            ) : (
-                              <span>
-                                {getTitleMonogram(displayName, save.titleId)}
-                              </span>
-                            )}
+                            {thumbnail}
                           </div>
                           <div class="save-item-info">
                             <div class="save-item-title-row">

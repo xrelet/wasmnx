@@ -25,6 +25,13 @@ const STAGE_LABELS: Record<BootModuleStage, string> = {
   error: 'Error',
 };
 
+const STAGE_CLASSES: Partial<Record<BootModuleStage, string>> = {
+  queued: '',
+  cached: 'is-done',
+  ready: 'is-done',
+  error: 'is-error',
+};
+
 export function formatByteSize(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
@@ -119,25 +126,17 @@ export function BootOverlay({ progress, showModules, onCancel }: BootOverlayProp
               </thead>
               <tbody>
                 {progress.modules.map((mod) => {
-                  const stageClass =
-                    mod.stage === 'cached' || mod.stage === 'ready'
-                      ? 'is-done'
-                      : mod.stage === 'error'
-                        ? 'is-error'
-                        : mod.stage === 'queued'
-                          ? ''
-                          : 'is-active';
-                  const outputText =
-                    mod.funcCount !== null && mod.elapsedMs !== null
-                      ? `${mod.funcCount} funcs · ${mod.elapsedMs} ms`
-                      : mod.wasmBytes !== null
-                        ? formatByteSize(mod.wasmBytes)
-                        : mod.baseVa;
+                  let outputText = mod.baseVa;
+                  if (mod.funcCount !== null && mod.elapsedMs !== null) {
+                    outputText = `${mod.funcCount} funcs · ${mod.elapsedMs} ms`;
+                  } else if (mod.wasmBytes !== null) {
+                    outputText = formatByteSize(mod.wasmBytes);
+                  }
                   return (
                     <tr key={`${mod.name}-${mod.baseVa}`}>
                       <td class="boot-mod-name">{mod.name}</td>
                       <td class="boot-mod-size">{formatByteSize(mod.sizeBytes)}</td>
-                      <td class={`boot-mod-stage ${stageClass}`.trim()}>
+                      <td class={`boot-mod-stage ${STAGE_CLASSES[mod.stage] ?? 'is-active'}`.trim()}>
                         {STAGE_LABELS[mod.stage]}
                       </td>
                       <td class="boot-mod-output">{outputText}</td>

@@ -34,6 +34,8 @@ export interface InspectorDrawerProps {
   onClearLogs: () => void;
 }
 
+const COPY_LABELS = { idle: 'Copy JSON', copied: 'Copied', logged: 'Logged' } as const;
+
 export function InspectorDrawer({
   activeTab,
   onSelectTab,
@@ -47,7 +49,7 @@ export function InspectorDrawer({
   onClearLogs,
 }: InspectorDrawerProps) {
   const [logFilter, setLogFilter] = useState<LogFilter>('ALL');
-  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'logged'>('idle');
+  const [copyStatus, setCopyStatus] = useState<keyof typeof COPY_LABELS>('idle');
   const logStreamRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const copyTimerRef = useRef<number>(0);
@@ -113,6 +115,7 @@ export function InspectorDrawer({
 
   const { gpu, gpuBackend, dev } = telemetry;
   const timingEntries = Object.entries(dev.phaseTimingsMs);
+  const sendLabel = dev.capturedNsoCount > 0 ? `Send .nso (${dev.capturedNsoCount})` : 'Send .nso';
   const backendDisplayName = gpuBackend === 'webgl2' ? 'WebGL2 (Limited 2D)' : 'WebGPU';
 
   return (
@@ -181,11 +184,7 @@ export function InspectorDrawer({
                   void handleCopyDiagnostics();
                 }}
               >
-                {copyStatus === 'copied'
-                  ? 'Copied'
-                  : copyStatus === 'logged'
-                    ? 'Logged'
-                    : 'Copy JSON'}
+                {COPY_LABELS[copyStatus]}
               </button>
               <button
                 type="button"
@@ -231,11 +230,7 @@ export function InspectorDrawer({
                   disabled={dev.nsoUploadBusy}
                   onClick={onSendDevNsos}
                 >
-                  {dev.nsoUploadBusy
-                    ? 'Sending .nso...'
-                    : dev.capturedNsoCount > 0
-                      ? `Send .nso (${dev.capturedNsoCount})`
-                      : 'Send .nso'}
+                  {dev.nsoUploadBusy ? 'Sending .nso...' : sendLabel}
                 </button>
                 <label class="dev-capture-toggle" htmlFor="chk-dev-autosend-nso">
                   <input

@@ -165,11 +165,8 @@ export function SaveImportModal({
     customTitleId.trim().length > 0 &&
     effectiveTitleId === null;
 
-  const formatLabel = preview.isRawWxSave
-    ? 'WXSAVE01'
-    : preview.isJksv
-      ? 'JKSV Backup'
-      : 'Plain Save Archive';
+  let formatLabel = preview.isJksv ? 'JKSV Backup' : 'Plain Save Archive';
+  if (preview.isRawWxSave) formatLabel = 'WXSAVE01';
 
   const detectedTitleName = useMemo(() => {
     if (!preview.detectedTitleId) return null;
@@ -300,23 +297,14 @@ export function SaveImportModal({
             <label class="sys-field-label" htmlFor="import-modal-user">
               Target User Profile
             </label>
-            {isSharedTarget ? (
+            {isSharedTarget || profileOptions.length === 0 ? (
               <select
                 id="import-modal-user"
                 class="setting-select saveimport-select"
-                disabled
+                disabled={isSharedTarget || busy}
                 value=""
               >
-                <option value="">System / Device (shared)</option>
-              </select>
-            ) : profileOptions.length === 0 ? (
-              <select
-                id="import-modal-user"
-                class="setting-select saveimport-select"
-                disabled={busy}
-                value=""
-              >
-                <option value="">Shared (unscoped)</option>
+                <option value="">{isSharedTarget ? 'System / Device (shared)' : 'Shared (unscoped)'}</option>
               </select>
             ) : (
               <select

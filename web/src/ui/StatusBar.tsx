@@ -75,11 +75,9 @@ export function StatusBar({
     telemetry.gpu.adapterDescription !== 'uninitialized'
       ? `${telemetry.gpu.adapterDescription} (click to switch graphics backend)`
       : 'Click to switch graphics backend or run compatibility check';
-  const fwStatusText = telemetry.vault.firmwareDisplayVersion
-    ? `FW ${telemetry.vault.firmwareDisplayVersion}`
-    : telemetry.vault.firmwarePersisted
-      ? 'FW Ready'
-      : 'No FW';
+  const { firmwareDisplayVersion, firmwarePersisted } = telemetry.vault;
+  let fwStatusText = firmwarePersisted ? 'FW Ready' : 'No FW';
+  if (firmwareDisplayVersion) fwStatusText = `FW ${firmwareDisplayVersion}`;
   const input = describeInput(telemetry.hid.gamepadConnected, touchCapable);
 
   return (

@@ -8,6 +8,7 @@ import {
   probeWebGpuAdapter,
   WEBGPU_FEATURES_OF_INTEREST,
   type BrowserFamily,
+  type FullscreenSupport,
   type WebGpuAdapterReport,
 } from '../runtime/platform_probes';
 import type { WasmFeatureResult } from '../runtime/wasm_feature_probes';
@@ -59,7 +60,8 @@ const FEATURE_LABELS: Record<string, string> = {
 function usageLabel(feature: WasmFeatureResult): string {
   const core = feature.usedBy.includes('core');
   const aot = feature.usedBy.includes('aot');
-  const where = core && aot ? 'core and recompiled code' : aot ? 'recompiled code' : 'emulator core';
+  let where = aot ? 'recompiled code' : 'emulator core';
+  if (core && aot) where = 'core and recompiled code';
   return `${feature.required ? 'Required' : 'Recommended'} · ${where}`;
 }
 
@@ -69,6 +71,17 @@ function usageLabel(feature: WasmFeatureResult): string {
 const IOS_FLAGS_PATH = 'Settings > Apps > Safari > Advanced > Feature Flags';
 const MAC_FLAGS_STEPS =
   'turn on Show features for web developers in Safari > Settings > Advanced, then the WebAssembly flags in Develop > Feature Flags';
+
+const JSPI_RELEASES: Partial<Record<BrowserFamily, string>> = {
+  'ios-webkit': 'iOS 27',
+  'mac-safari': 'Safari 27',
+};
+
+const FULLSCREEN_LABELS: Record<FullscreenSupport, string> = {
+  none: 'Not available',
+  webkit: 'Prefixed',
+  standard: 'Available',
+};
 
 function safariMemory64Advice(browser: BrowserFamily): string | null {
   if (browser === 'ios-webkit') {
@@ -92,8 +105,7 @@ function wasmRow(feature: WasmFeatureResult, browser: BrowserFamily): Capability
     detail = safariMemory64Advice(browser) ?? detail;
   }
   if (feature.id === 'jspi' && !feature.supported) {
-    const release =
-      browser === 'ios-webkit' ? 'iOS 27' : browser === 'mac-safari' ? 'Safari 27' : null;
+    const release = JSPI_RELEASES[browser];
     detail = release
       ? `Safari adds JSPI in ${release}. Until then games run in a slower mode.`
       : 'Not available, so games run in a slower mode.';
@@ -151,6 +163,8 @@ function buildCapabilityGroups(
   const sabReady = cap.sharedArrayBuffer && cap.crossOriginIsolated;
   const p = cap.platform;
   const lowMemory = p.deviceMemoryGiB !== null && p.deviceMemoryGiB <= 4;
+  let memoryTone: Tone = p.deviceMemoryGiB === null ? 'muted' : 'ok';
+  if (lowMemory) memoryTone = 'warn';
 
   const graphics: CapabilityRow[] = [
     {
@@ -205,7 +219,7 @@ function buildCapabilityGroups(
       id: 'fullscreen',
       label: 'Fullscreen',
       requirement: 'Optional',
-      statusLabel: p.fullscreen === 'none' ? 'Not available' : p.fullscreen === 'webkit' ? 'Prefixed' : 'Available',
+      statusLabel: FULLSCREEN_LABELS[p.fullscreen],
       tone: p.fullscreen === 'none' ? 'muted' : 'ok',
       detail:
         p.fullscreen === 'none'
@@ -247,7 +261,7 @@ function buildCapabilityGroups(
       requirement: 'Informational',
       statusLabel:
         p.deviceMemoryGiB === null ? 'Not reported' : `${p.deviceMemoryGiB >= 8 ? '8+ ' : `${p.deviceMemoryGiB} `}GiB`,
-      tone: p.deviceMemoryGiB === null ? 'muted' : lowMemory ? 'warn' : 'ok',
+      tone: memoryTone,
       detail: lowMemory
         ? 'Low-End Device Mode below frees memory by skipping the Home Menu.'
         : 'Large titles need several GiB of RAM.',
@@ -462,7 +476,7 @@ export function CompatGate({
             </span>
           </label>
 
-          {hasWebGpu ? (
+          {hasWebGpu && (
             <div class="compat-branch">
               <div class="compat-primary-row">
                 <button
@@ -530,7 +544,8 @@ export function CompatGate({
                 </div>
               )}
             </div>
-          ) : hasWebGl2 ? (
+          )}
+          {!hasWebGpu && hasWebGl2 && (
             <div class="compat-branch">
               <div class="compat-callout is-warn" role="status">
                 <strong class="compat-callout-title">
@@ -579,7 +594,8 @@ export function CompatGate({
                 )}
               </div>
             </div>
-          ) : (
+          )}
+          {!hasAnyGpu && (
             <div class="compat-branch">
               <div class="compat-callout is-err" role="alert">
                 <strong class="compat-callout-title">
@@ -589,19 +605,17 @@ export function CompatGate({
                   Neither WebGPU nor WebGL2 is available in this browser or GPU driver. Enable hardware acceleration in browser settings, update GPU drivers, or switch to Chrome or Edge 137+.
                 </p>
               </div>
-              {!hasAnyGpu && (
-                <div class="compat-actions-row">
-                  <button
-                    type="button"
-                    class="btn"
-                    id="btn-compat-diagnostics"
-                    disabled={switching}
-                    onClick={onContinueDiagnosticsOnly}
-                  >
-                    Continue anyway (diagnostics only)
-                  </button>
-                </div>
-              )}
+              <div class="compat-actions-row">
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-compat-diagnostics"
+                  disabled={switching}
+                  onClick={onContinueDiagnosticsOnly}
+                >
+                  Continue anyway (diagnostics only)
+                </button>
+              </div>
             </div>
           )}
         </section>

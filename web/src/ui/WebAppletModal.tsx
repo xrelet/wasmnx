@@ -41,6 +41,10 @@ export function WebAppletModal({ session, onComplete }: WebAppletModalProps) {
   }, [activeUrl, onComplete, session.initialUrl]);
 
   const isStandalone = session.callerSlotId === null;
+  let emptyHint = isStandalone
+    ? 'Enter an https:// address above, or click Return to exit.'
+    : 'The game did not give an address. Click Return to go back to it.';
+  if (session.documentPath) emptyHint = 'This page is stored inside the game and cannot be shown here.';
 
   const handleNavigate = (event: Event): void => {
     event.preventDefault();
@@ -134,11 +138,7 @@ export function WebAppletModal({ session, onComplete }: WebAppletModalProps) {
                   : 'Web Browser'}
               </h3>
               <p class="sys-meta">
-                {session.documentPath
-                  ? 'This page is stored inside the game and cannot be shown here.'
-                  : isStandalone
-                    ? 'Enter an https:// address above, or click Return to exit.'
-                    : 'The game did not give an address. Click Return to go back to it.'}
+                {emptyHint}
               </p>
             </div>
           )}

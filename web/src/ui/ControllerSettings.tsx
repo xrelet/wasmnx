@@ -314,8 +314,9 @@ export function ControllerSettings({
   const { source } = settings;
   const usesKeyboard = source === 'auto' || source === 'keyboard';
   const usesGamepad = source === 'auto' || source === 'gamepad';
-  const shownTable: BindingDevice | null =
-    source === 'auto' ? table : source === 'webhid' ? null : source;
+  let shownTable: BindingDevice | null = null;
+  if (source === 'auto') shownTable = table;
+  else if (source !== 'webhid') shownTable = source;
   const activePad = selectGamepad(gamepads, settings.preferredGamepad);
   const standardPad = activePad?.mapping !== '';
 
