@@ -37,7 +37,7 @@ const FS = `
 `;
 
 function createHarness() {
-  const counts = { dispatch: 0, renderPass: 0, sampler: 0, bindGroup: 0, pipeline: 0, stagingCopy: 0, failNextSubmit: false };
+  const counts = { dispatch: 0, renderPass: 0, sampler: 0, bindGroup: 0, pipeline: 0, stagingCopy: 0, failNextSubmit: false, invalidPipelines: false };
   const draws = [];
   const destroyed = new Set();
   const makePass = () => {
@@ -98,6 +98,8 @@ function createHarness() {
     },
     createRenderPipeline: makePipeline,
     createComputePipeline: makePipeline,
+    pushErrorScope() {},
+    popErrorScope: async () => (counts.invalidPipelines ? { message: 'infringes limits' } : null),
     createCommandEncoder: () => ({
       beginRenderPass() { counts.renderPass += 1; return makePass(); },
       beginComputePass: makePass,
@@ -284,6 +286,41 @@ test('a cached pipeline is dropped when its shader, targets or state change', ()
     format: GpuFormat.RGBA16Float, target: GpuTextureTarget.Tex2D,
   }))), 1);
   assert.equal(draws.at(-1).pipeline.desc.fragment.targets[0].format, 'rgba16float');
+  executor.destroy();
+});
+
+test('an invalid pipeline is left out of later frames', async () => {
+  const { counts, draws, executor, run } = createHarness();
+  counts.invalidPipelines = true;
+  setupScene(run);
+  run((b) => b.createShaderModule(9, GpuShaderStage.Compute, '@compute @workgroup_size(1) fn main() {}'));
+  run((b) => draw(b).dispatchCompute(9, 1, 1, 1));
+  assert.equal(draws.length, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(executor.getStats().lastError ?? '', /failed to compile: infringes limits/);
+
+  const { pipeline, dispatch } = counts;
+  run((b) => b.dispatchCompute(9, 1, 1, 1));
+  assert.equal(counts.dispatch, dispatch);
+  run(draw);
+  assert.equal(draws.length, 1);
+  assert.equal(counts.pipeline, pipeline);
+  executor.destroy();
+});
+
+test('an oversized fallback shader is never compiled', () => {
+  const { counts, draws, executor, run } = createHarness();
+  setupScene(run);
+  const { pipeline } = counts;
+  const filler = '// padding padding padding padding\n'.repeat(16 * 1024);
+  const code = `${FS}\n${filler}// yuzu_fallback: too large\n`;
+  const builder = new GpuCmdStreamBuilder(1 << 20, true).createShaderModule(2, GpuShaderStage.Fragment, code);
+  draw(builder);
+  const stream = builder.finish();
+  executor.executeStream(stream.buffer, new Uint8Array(1 << 20), stream.byteOffset, stream.byteLength);
+  assert.equal(draws.length, 0);
+  assert.equal(counts.pipeline, pipeline);
+  assert.match(executor.getStats().lastError ?? '', /is left out: too large/);
   executor.destroy();
 });
 

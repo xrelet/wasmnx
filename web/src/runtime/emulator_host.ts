@@ -3013,7 +3013,7 @@ export class EmulatorHost {
       return;
     }
     this.#appendLog('GPU', 'error', `${backendLabel} error: ${normalizedMsg}`);
-    if (lower.includes('uses the basic translator')) this.#scheduleGpuReport('fallback shaders', 5000);
+    if (/uses the basic translator|is left out/.test(lower)) this.#scheduleGpuReport('fallback shaders', 5000);
   }
 
   #formatGuestCrash(line: string): string {

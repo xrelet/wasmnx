@@ -1421,6 +1421,11 @@ function alignUp256(value: number): number {
 }
 
 const MAX_FALLBACK_SHADERS = 64;
+/**
+ * Larger output of the basic translator can take a driver minutes to compile. The browser ends its
+ * GPU process long before that, and the game with it.
+ */
+const MAX_FALLBACK_WGSL_LENGTH = 512 * 1024;
 
 /** A Maxwell program that needed the basic translator, as hex. */
 export interface FallbackShader {
@@ -2016,6 +2021,13 @@ export class WebGpuExecutor implements GpuExecutor {
           maxVertexBuffers: Math.min(16, adapter.limits.maxVertexBuffers),
           maxSampledTexturesPerShaderStage: Math.min(32, adapter.limits.maxSampledTexturesPerShaderStage),
           maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage),
+          ...(typeof adapter.limits.maxUniformBuffersPerShaderStage === 'number'
+            ? { maxUniformBuffersPerShaderStage: Math.min(18, adapter.limits.maxUniformBuffersPerShaderStage) }
+            : {}),
+          // Maxwell passes up to 32 vectors between stages. Built-ins count towards the limit too.
+          ...(typeof adapter.limits.maxInterStageShaderVariables === 'number'
+            ? { maxInterStageShaderVariables: Math.min(32, adapter.limits.maxInterStageShaderVariables) }
+            : {}),
           ...(typeof adapter.limits.maxColorAttachments === 'number'
             ? { maxColorAttachments: Math.min(8, adapter.limits.maxColorAttachments) }
             : {}),
@@ -3983,9 +3995,11 @@ export class WebGpuExecutor implements GpuExecutor {
             : rawWgsl;
 
         const fallback = /\/\/ yuzu_fallback: (.*)/.exec(rawWgsl)?.[1];
+        const oversized = fallback !== undefined && rawWgsl.length > MAX_FALLBACK_WGSL_LENGTH;
         if (fallback && !this.#reportedFallbacks.has(fallback)) {
           this.#reportedFallbacks.add(fallback);
-          this.#reportError(`Shader #${shaderId} (stage ${stage}) uses the basic translator: ${fallback}`);
+          const outcome = oversized ? 'is left out' : 'uses the basic translator';
+          this.#reportError(`Shader #${shaderId} (stage ${stage}) ${outcome}: ${fallback}`);
         }
         if (fallback && maxwell && this.#fallbackShaders.length < MAX_FALLBACK_SHADERS) {
           this.#fallbackShaders.push({ id: shaderId, stage, reason: fallback, code: maxwell[1]!, constants: maxwell[2]! });
@@ -4045,7 +4059,7 @@ export class WebGpuExecutor implements GpuExecutor {
           stageOutputsAuthoritative: stageOut.authoritative,
           returnStructName: stageOut.returnStructName,
           stageInputs,
-          failed: false,
+          failed: oversized,
           reportedCompileError: false,
           patchedVariants: new Map(),
         };
@@ -6265,9 +6279,47 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       return null;
     }
 
-    const pipeline = device.createRenderPipeline(describe());
-    if (cacheKey !== undefined) cache?.record(cacheKey);
-    return store(pipeline);
+    const entry = store(
+      this.#createChecked(
+        device,
+        () => device.createRenderPipeline(describe()),
+        (message) => {
+          if (message === null) {
+            if (cacheKey !== undefined) cache?.record(cacheKey);
+            return;
+          }
+          if (this.#renderPipelines.get(key) !== entry) return;
+          this.#renderPipelines.delete(key);
+          this.#pipelineLookups.clear();
+          this.#failedPipelineKeys.add(key);
+          this.#reportError(`Render pipeline v${ps.vsId}/f${ps.fsId} failed to compile: ${message}`);
+        },
+      ),
+    );
+    return entry;
+  }
+
+  /**
+   * An invalid pipeline voids every command buffer it is used in, so it has to be found out and left
+   * out of later frames. `done` gets the error, or null for a valid one.
+   */
+  #createChecked<T>(device: GPUDevice, create: () => T, done: (error: string | null) => void): T {
+    if (typeof device.pushErrorScope !== 'function') {
+      const created = create();
+      done(null);
+      return created;
+    }
+    device.pushErrorScope('validation');
+    try {
+      return create();
+    } finally {
+      device.popErrorScope().then(
+        (error) => done(error ? error.message : null),
+        () => {
+          // The device is gone, and its pipelines with it.
+        },
+      );
+    }
   }
 
   #storeRenderPipeline(entry: RenderPipelineEntry): RenderPipelineEntry {
@@ -8387,11 +8439,20 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let entry = this.#computePipelines.get(cpKey);
     if (!entry) {
       entry = {
-        pipeline: device.createComputePipeline({
-          label: this.#slotLabel(`cp-${csId}`),
-          layout: 'auto',
-          compute: { module: cs.module, entryPoint: 'main' },
-        }),
+        pipeline: this.#createChecked(
+          device,
+          () =>
+            device.createComputePipeline({
+              label: this.#slotLabel(`cp-${csId}`),
+              layout: 'auto',
+              compute: { module: cs.module, entryPoint: 'main' },
+            }),
+          (message) => {
+            if (message === null) return;
+            cs.failed = true;
+            this.#reportError(`Compute pipeline ${csId} failed to compile: ${message}`);
+          },
+        ),
         bind: this.#createBindInfo([cs]),
       };
       if (this.#computePipelines.size >= 1024) {
