@@ -20,6 +20,7 @@ import {
   isGpuFormatScaledToFloat,
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
+import { coversWholeSubresource, DepthBlitter } from './depth_blit.ts';
 import {
   type AstcRecompressMode,
   type BcnEncodeFn,
@@ -1822,6 +1823,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #viewport = { x: 0, y: 0, w: 1280, h: 720, zNear: 0, zFar: 1 };
   #scissor = { x: 0, y: 0, w: 1280, h: 720, active: false };
   #blendConstant: GPUColorDict = { r: 0, g: 0, b: 0, a: 0 };
+  #depthBlitter: DepthBlitter | null = null;
   #swizzleBlitModule: GPUShaderModule | null = null;
   #swizzleBlitPipelines = new Map<string, GPURenderPipeline>();
   #pipelineState: PipelineStateSnapshot = {
@@ -4341,34 +4343,58 @@ export class WebGpuExecutor implements GpuExecutor {
           this.#recordMipPopulated(dstTex, dstMip);
           return;
         }
-        if (srcTex.texture.format !== dstTex.texture.format) {
-          return;
+        const src = {
+          texture: srcTex.texture,
+          mip: view.getUint32(base + o.srcMip, true),
+          layer: view.getUint32(base + o.srcZ, true) + view.getUint32(base + o.srcLayer, true),
+          x: view.getUint32(base + o.srcX, true),
+          y: view.getUint32(base + o.srcY, true),
+        };
+        const dst = {
+          texture: dstTex.texture,
+          mip: dstMip,
+          layer: view.getUint32(base + o.dstZ, true) + view.getUint32(base + o.dstLayer, true),
+          x: view.getUint32(base + o.dstX, true),
+          y: view.getUint32(base + o.dstY, true),
+        };
+        const width = view.getUint32(base + o.w, true);
+        const height = view.getUint32(base + o.h, true);
+        const layers = Math.max(1, view.getUint32(base + o.d, true));
+        const sameFormat = srcTex.texture.format === dstTex.texture.format;
+        const wholeCopy =
+          coversWholeSubresource(src, width, height) && coversWholeSubresource(dst, width, height);
+        if (srcTex.isDepth && dstTex.isDepth && !(sameFormat && wholeCopy)) {
+          if (!dstTex.attachmentView) {
+            return;
+          }
+          this.#depthBlitter ??= new DepthBlitter(device);
+          for (let i = 0; i < layers; i += 1) {
+            this.#depthBlitter.copy(
+              this.#activeEncoder,
+              { ...src, layer: src.layer + i },
+              { ...dst, layer: dst.layer + i },
+              width,
+              height,
+            );
+          }
+        } else {
+          if (!sameFormat) {
+            return;
+          }
+          this.#activeEncoder.copyTextureToTexture(
+            {
+              texture: src.texture,
+              mipLevel: src.mip,
+              origin: { x: src.x, y: src.y, z: src.layer },
+            },
+            {
+              texture: dst.texture,
+              mipLevel: dst.mip,
+              origin: { x: dst.x, y: dst.y, z: dst.layer },
+            },
+            { width, height, depthOrArrayLayers: layers },
+          );
         }
-        this.#activeEncoder.copyTextureToTexture(
-          {
-            texture: srcTex.texture,
-            mipLevel: view.getUint32(base + o.srcMip, true),
-            origin: {
-              x: view.getUint32(base + o.srcX, true),
-              y: view.getUint32(base + o.srcY, true),
-              z: view.getUint32(base + o.srcZ, true) + view.getUint32(base + o.srcLayer, true),
-            },
-          },
-          {
-            texture: dstTex.texture,
-            mipLevel: dstMip,
-            origin: {
-              x: view.getUint32(base + o.dstX, true),
-              y: view.getUint32(base + o.dstY, true),
-              z: view.getUint32(base + o.dstZ, true) + view.getUint32(base + o.dstLayer, true),
-            },
-          },
-          {
-            width: view.getUint32(base + o.w, true),
-            height: view.getUint32(base + o.h, true),
-            depthOrArrayLayers: Math.max(1, view.getUint32(base + o.d, true)),
-          },
-        );
         this.#encoderHasCommands = true;
         if (dstTex.isDepth) {
           dstTex.depthWriteGen += 1;
@@ -9026,6 +9052,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#captureTargetHeight = 0;
     this.#videoBlitUniformBuffer = null;
     this.#blitModule = null;
+    this.#depthBlitter = null;
     this.#blitPipeline = null;
     this.#blitAlphaPipeline = null;
     this.#captureBlitPipeline = null;
