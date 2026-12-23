@@ -115,6 +115,26 @@ inline std::vector<u8> FetchFragment() {
     return bytes;
 }
 
+// Two textures that share a sampler, with each handle ORed together from NVN's separate tables:
+// texture 1 with sampler 0, then texture 0 with sampler 0.
+inline std::vector<u8> SeparateSamplerFragment() {
+    auto bytes = Binary({
+        0xe00000080ff7ff04, // IPA R4, a[0x80]
+        0xe00000084ff7ff05, // IPA R5, a[0x84]
+        0x4c98078805c70006, // MOV R6, c[2][0x170]
+        0x4c47020815a70606, // LOP.OR R6, R6, c[2][0x568]
+        0xdeb80007a0670400, // TEX.B R0, R4, R6, 2D, RGBA
+        0x4c98078805a70006, // MOV R6, c[2][0x168]
+        0x4c47020815a70606, // LOP.OR R6, R6, c[2][0x568]
+        0xdeb80007a0670408, // TEX.B R8, R4, R6, 2D, RGBA
+        0x5c68000000870000, // FMUL R0, R0, R8
+        kExit,
+    }, kFragmentHeader);
+    bytes[0x18] = 0x0f; // Screen-linear interpolation for 0.xy
+    bytes[0x48] = 0x0f;
+    return bytes;
+}
+
 inline std::vector<u8> GatherFragment() {
     auto bytes = Binary({
         0x0103e8000007f004, // MOV32I R4, 0.25

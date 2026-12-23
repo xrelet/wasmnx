@@ -122,6 +122,9 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "discard", DiscardFragment(), 1, 0, 0, {}, {"if (", "discard;"});
     Translate(out_dir, "fetch", FetchFragment(), 1, 0, 0, {32},
               {"textureDimensions(", "textureLoad(", "_ = samp0;"});
+    Translate(out_dir, "separate_samplers", SeparateSamplerFragment(), 1, 0, 0, {0x168, 0x170},
+              {"@group(1) @binding(0) var tex0: texture_2d<f32>;", "@group(1) @binding(1) var samp0: sampler;",
+               "@group(1) @binding(2) var tex1: texture_2d<f32>;", "textureSample(tex1, samp0,", "textureSample(tex0, samp0,"});
     Translate(out_dir, "gather", GatherFragment(), 1, 0, 0, {32}, {"textureGather(2, tex0, samp0"});
     Translate(out_dir, "depth", DepthCompareFragment(), 1, 0, 0, {32},
               {"@interpolate(linear)", "texture_depth_2d", "sampler_comparison", "textureSampleCompare"});

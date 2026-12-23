@@ -210,8 +210,12 @@ private:
         // The executor uses automatic pipeline layouts and binds both members
         // of each pair, even for textureLoad and textureDimensions.
         for (u32 i = 0; i < out.texture_count; ++i) {
-            Line(format("_ = tex{};", i));
-            Line(format("_ = samp{};", i));
+            // Separate handles can share a texture or sampler variable
+            for (const auto name : {format("tex{}", i), format("samp{}", i)}) {
+                if (out.wgsl.find(format("var {}:", name)) != std::string::npos) {
+                    Line(format("_ = {};", name));
+                }
+            }
         }
     }
 

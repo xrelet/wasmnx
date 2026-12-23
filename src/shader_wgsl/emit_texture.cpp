@@ -1,7 +1,10 @@
 #include "emit_texture.hpp"
 
+#include <bit>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -19,6 +22,132 @@ using enum Shader::IR::Opcode;
 using fmt::format;
 
 constexpr u32 kMaxTextures = 16;
+constexpr u32 kMaxHostSlots = 64;
+
+// Where NVN keeps the handles in the driver constant buffer, 8 bytes per binding.
+constexpr u32 kCombinedHandles = 0x20;
+constexpr u32 kCombinedCount = 32;
+constexpr u32 kSeparateTextureHandles = 0x168;
+constexpr u32 kSeparateSamplerHandles = 0x568;
+constexpr u32 kSeparateCount = 32;  // the runtime tracks as many separate textures as there are samplers
+
+std::optional<u32> HandleIndex(u32 cbuf, u64 offset, u32 base, u32 count) {
+    if ((cbuf != 0u && cbuf != 2u) || offset < base || ((offset - base) & 7u) != 0u) {
+        return std::nullopt;
+    }
+    const u64 index = (offset - base) >> 3u;
+    return index < count ? std::optional{static_cast<u32>(index)} : std::nullopt;
+}
+
+// A texture and sampler as the shader uses them. Host slot n holds texture binding 2n and sampler binding 2n+1.
+struct TextureSlot {
+    u32 tex = 0;   // number of the WGSL texture variable
+    u32 samp = 0;  // number of the WGSL sampler variable
+    u32 tex_host = kMaxHostSlots;
+    u32 samp_host = kMaxHostSlots;
+    u32 cbuf_offset = 0;
+    const TextureDescriptor* desc = nullptr;
+};
+
+void ValidateDescriptor(const TextureDescriptor& desc, size_t textures_so_far) {
+    if (!desc.count || desc.count > kMaxTextures - textures_so_far) {
+        throw std::invalid_argument("Invalid texture count for WebGPU");
+    }
+    if (desc.shift_left || desc.secondary_shift_left || (desc.has_secondary && desc.count != 1)) {
+        throw std::invalid_argument("Shifted or indexed separate texture handles are unsupported");
+    }
+    if (desc.cbuf_index >= 16 || (desc.cbuf_offset & 3u) || desc.size_shift > 15 ||
+        (desc.count > 1 && desc.size_shift < 2)) {
+        throw std::invalid_argument("Invalid texture handle bank, offset or stride");
+    }
+}
+
+// The texture and sampler halves of a split handle are ORed together in either order.
+void AssignSeparateHosts(const TextureDescriptor& desc, TextureSlot& slot) {
+    const auto texture = [](u32 cbuf, u32 offset) {
+        return HandleIndex(cbuf, offset, kSeparateTextureHandles, kSeparateCount);
+    };
+    const auto sampler = [](u32 cbuf, u32 offset) {
+        return HandleIndex(cbuf, offset, kSeparateSamplerHandles, kSeparateCount);
+    };
+    auto tex = texture(desc.cbuf_index, desc.cbuf_offset);
+    auto samp = sampler(desc.secondary_cbuf_index, desc.secondary_cbuf_offset);
+    if (!tex || !samp) {
+        tex = texture(desc.secondary_cbuf_index, desc.secondary_cbuf_offset);
+        samp = sampler(desc.cbuf_index, desc.cbuf_offset);
+    }
+    if (!tex || !samp) {
+        throw std::invalid_argument("Split texture handle outside the separate binding tables");
+    }
+    slot.tex_host = *tex;
+    slot.samp_host = *samp;
+}
+
+std::vector<TextureSlot> ResolveTextureSlots(const Shader::Info& info) {
+    std::vector<TextureSlot> slots;
+    u32 combined_hosts = 0;
+    u32 separate_hosts = 0;
+    for (const auto& desc : info.texture_descriptors) {
+        ValidateDescriptor(desc, slots.size());
+        for (u32 i = 0; i < desc.count; ++i) {
+            const auto offset = static_cast<u64>(desc.cbuf_offset) + (i << desc.size_shift);
+            if (offset >= 0x10000) {
+                throw std::invalid_argument("Texture handle exceeds constant buffer");
+            }
+            TextureSlot slot{};
+            slot.tex = slot.samp = static_cast<u32>(slots.size());
+            slot.cbuf_offset = static_cast<u32>(offset);
+            slot.desc = &desc;
+            if (desc.has_secondary) {
+                AssignSeparateHosts(desc, slot);
+                separate_hosts |= (1u << slot.tex_host) | (1u << slot.samp_host);
+            } else if (const auto combined =
+                           HandleIndex(desc.cbuf_index, offset, kCombinedHandles, kCombinedCount);
+                       combined && (combined_hosts & (1u << *combined)) == 0u) {
+                slot.tex_host = slot.samp_host = *combined;
+                combined_hosts |= 1u << *combined;
+            } else if (const auto separate =
+                           HandleIndex(desc.cbuf_index, offset, kSeparateTextureHandles, kSeparateCount)) {
+                // Size queries and texel fetches need no sampler.
+                slot.tex_host = slot.samp_host = *separate;
+                separate_hosts |= 1u << *separate;
+            }
+            slots.push_back(slot);
+        }
+    }
+    if ((combined_hosts & separate_hosts) != 0u) {
+        throw std::invalid_argument("Combined and separate texture bindings share a slot");
+    }
+    u64 used_hosts = combined_hosts | separate_hosts;
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto& slot = slots[i];
+        if (slot.tex_host == kMaxHostSlots) {
+            const auto free = static_cast<u32>(std::countr_one(used_hosts));
+            slot.tex_host = slot.samp_host = free;
+            used_hosts |= 1ULL << free;
+            continue;
+        }
+        // WGSL allows one variable per binding, so repeated halves share the first one's.
+        for (size_t j = 0; j < i; ++j) {
+            const auto& other = slots[j];
+            if (other.tex_host == slot.tex_host) {
+                if (other.desc->type != slot.desc->type || other.desc->is_depth != slot.desc->is_depth ||
+                    other.desc->is_multisample != slot.desc->is_multisample) {
+                    throw std::invalid_argument("Texture binding used with two types");
+                }
+                slot.tex = other.tex;
+            }
+            if (other.samp_host == slot.samp_host) {
+                if (other.desc->is_depth != slot.desc->is_depth) {
+                    throw std::invalid_argument("Sampler binding used with and without comparison");
+                }
+                slot.samp = other.samp;
+            }
+        }
+    }
+    return slots;
+}
 
 std::string TextureDeclaration(const TextureDescriptor& desc) {
     if (desc.is_multisample) {
@@ -131,7 +260,7 @@ std::string Fetch(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot)
     return format("textureLoad(tex{}, {}, {})", slot, texel, index);
 }
 
-std::string Sample(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot, bool fragment) {
+std::string Sample(const TextureDescriptor& desc, const IR::Inst& inst, const TextureSlot& slot, bool fragment) {
     const auto flags = inst.Flags<IR::TextureInstInfo>();
     const auto op = inst.GetOpcode();
     const bool compare = op == ImageSampleDrefImplicitLod || op == ImageSampleDrefExplicitLod ||
@@ -140,7 +269,7 @@ std::string Sample(const TextureDescriptor& desc, const IR::Inst& inst, u32 slot
         throw std::invalid_argument("Unsupported texture sampling mode");
     }
     const auto coord = Value(inst.Arg(1));
-    std::string args = format("tex{}, samp{}, ", slot, slot);
+    std::string args = format("tex{}, samp{}, ", slot.tex, slot.samp);
     if (desc.type == ColorArray2D) {
         args += format("{}.xy, i32({}.z)", coord, coord);
     } else if (desc.type == ColorArrayCube) {
@@ -251,68 +380,20 @@ void DeclareTextures(const Shader::IR::Program& program, CompiledWgsl& out) {
         !info.texture_buffer_descriptors.empty()) {
         throw std::invalid_argument("No WebGPU binding for storage images or texture buffers");
     }
-    out.texture_count = 0;
+    const auto slots = ResolveTextureSlots(info);
+    out.texture_count = static_cast<u32>(slots.size());
     out.texture_cbuf_offsets.clear();
-
-    struct ResolvedTexDecl {
-        u32 slot = 0;
-        u32 bind_slot = 0xFFFFFFFFu;
-        u32 offset = 0;
-        std::string type;
-        bool is_depth = false;
-    };
-    std::vector<ResolvedTexDecl> decls;
-    u64 used_bindings = 0;
-
-    for (const auto& desc : info.texture_descriptors) {
-        if (!desc.count || desc.count > kMaxTextures - out.texture_count) {
-            throw std::invalid_argument("Invalid texture count for WebGPU");
+    for (u32 i = 0; i < slots.size(); ++i) {
+        const auto& slot = slots[i];
+        out.texture_cbuf_offsets.push_back(slot.cbuf_offset);
+        if (slot.tex == i) {
+            out.wgsl += format("@group(1) @binding({}) var tex{}: {};\n", 2 * slot.tex_host, i,
+                               TextureDeclaration(*slot.desc));
         }
-        if (desc.has_secondary || desc.shift_left) {
-            throw std::invalid_argument("Split or shifted texture handles are unsupported");
+        if (slot.samp == i) {
+            out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * slot.samp_host + 1, i,
+                               slot.desc->is_depth ? "sampler_comparison" : "sampler");
         }
-        if (desc.cbuf_index >= 16 || (desc.cbuf_offset & 3u) || desc.size_shift > 15 ||
-            (desc.count > 1 && desc.size_shift < 2)) {
-            throw std::invalid_argument("Invalid texture handle bank, offset or stride");
-        }
-        const auto type = TextureDeclaration(desc);
-        for (u32 i = 0; i < desc.count; ++i) {
-            const auto offset = static_cast<u64>(desc.cbuf_offset) + (i << desc.size_shift);
-            if (offset >= 0x10000) {
-                throw std::invalid_argument("Texture handle exceeds constant buffer");
-            }
-            const auto slot = out.texture_count++;
-            // NVN combined texture handles live in the bound texture constant buffer at
-            // byte offset 0x20 + 8 * nvn_slot (slots 0..31). Preserve the real sparse NVN
-            // slot in @group(1) @binding(2*bind_slot) so shaders with sparse texture bindings
-            // (e.g. slots 4, 11, 13) match CommandBufferBindTexture instead of dense 0, 1, 2.
-            u32 bind_slot = 0xFFFFFFFFu;
-            if ((desc.cbuf_index == 0u || desc.cbuf_index == 2u) &&
-                offset >= 0x20u && ((offset - 0x20u) & 7u) == 0u) {
-                const u64 candidate = (offset - 0x20u) >> 3u;
-                if (candidate < 32u && (used_bindings & (1ULL << candidate)) == 0u) {
-                    bind_slot = static_cast<u32>(candidate);
-                    used_bindings |= (1ULL << bind_slot);
-                }
-            }
-            out.texture_cbuf_offsets.push_back(static_cast<u32>(offset));
-            decls.push_back({slot, bind_slot, static_cast<u32>(offset), type, desc.is_depth});
-        }
-    }
-
-    for (auto& d : decls) {
-        if (d.bind_slot == 0xFFFFFFFFu) {
-            for (u32 s = 0; s < 64u; ++s) {
-                if ((used_bindings & (1ULL << s)) == 0u) {
-                    d.bind_slot = s;
-                    used_bindings |= (1ULL << s);
-                    break;
-                }
-            }
-        }
-        out.wgsl += format("@group(1) @binding({}) var tex{}: {};\n", 2 * d.bind_slot, d.slot, d.type);
-        out.wgsl += format("@group(1) @binding({}) var samp{}: {};\n", 2 * d.bind_slot + 1,
-                           d.slot, d.is_depth ? "sampler_comparison" : "sampler");
     }
 
     if (program.stage == Shader::Stage::Fragment) {
@@ -393,12 +474,14 @@ std::string EmitTexture(const Shader::IR::Program& program, const Shader::IR::In
     for (u32 i = 0; i < index; ++i) {
         base += descriptors[i].count;
     }
-    const auto emit = [&](u32 slot) {
+    const auto slots = ResolveTextureSlots(program.info);
+    const auto emit = [&](u32 number) {
+        const auto& slot = slots[number];
         switch (inst.GetOpcode()) {
-        case ImageQueryDimensions: return Dimensions(desc, inst, slot);
-        case ImageFetch: return Fetch(desc, inst, slot);
+        case ImageQueryDimensions: return Dimensions(desc, inst, slot.tex);
+        case ImageFetch: return Fetch(desc, inst, slot.tex);
         case ImageQueryLod:
-            return QueryLod(desc, inst, slot, program.stage == Shader::Stage::Fragment);
+            return QueryLod(desc, inst, slot.tex, program.stage == Shader::Stage::Fragment);
         default: return Sample(desc, inst, slot, program.stage == Shader::Stage::Fragment);
         }
     };
