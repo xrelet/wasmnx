@@ -1244,11 +1244,7 @@ public:
                 return SendData(ctx, fd, ctx.req.command_id == 11);
             }
             case 12: {  // Accept(fd) -> (ret, errno, addrlen)
-                const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
-                ctx.resp.Push<i32>(-1);
-                ctx.resp.Push<i32>(SocketId(fd) ? ldn::bsd_errno::kOpNotSupp : kEBadf);
-                ctx.resp.Push<u32>(0);
-                return svc_result::kSuccess;
+                return Accept(ctx);
             }
             case 13:    // Bind(fd, in sockaddr)
             case 14: {  // Connect(fd, in sockaddr)
@@ -1257,9 +1253,9 @@ public:
                 if (!id) return push_pair(-1, kEBadf);
                 ldn::SockAddr addr{};
                 if (!ReadSockAddr(ctx.ReadInAutoBuffer(0), addr)) return push_pair(-1, ldn::bsd_errno::kInval);
-                const i32 r = ctx.req.command_id == 13 ? net_->SocketBind(id, addr) : net_->SocketConnect(id, addr);
-                Log(ctx, "[bsd] %s fd=%d %u.%u.%u.%u:%u -> %d", ctx.req.command_id == 13 ? "bind" : "connect", fd,
-                    addr.ip >> 24, (addr.ip >> 16) & 0xFF, (addr.ip >> 8) & 0xFF, addr.ip & 0xFF, addr.port, r);
+                if (ctx.req.command_id == 14) return Connect(ctx, fd, id, addr);
+                const i32 r = net_->SocketBind(id, addr);
+                LogAddr(ctx, "bind", fd, addr, r);
                 return r < 0 ? push_pair(-1, -r) : push_pair(0, 0);
             }
             case 15:    // GetPeerName(fd) -> (ret, errno, addrlen)
@@ -1288,7 +1284,10 @@ public:
                 return GetSockOpt(ctx);
             case 18: {  // Listen(fd, backlog)
                 const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
-                return push_pair(-1, SocketId(fd) ? ldn::bsd_errno::kOpNotSupp : kEBadf);
+                const i32 id = SocketId(fd);
+                if (!id) return push_pair(-1, kEBadf);
+                const i32 r = net_->SocketListen(id, ctx.req.ReadArgOr<i32>(4, 1));
+                return r < 0 ? push_pair(-1, -r) : push_pair(0, 0);
             }
             case 19:  // Ioctl(fd, request, bufcount)
                 return Ioctl(ctx);
@@ -1367,9 +1366,11 @@ private:
     static constexpr i16 kPollIn = 0x1;
     static constexpr i16 kPollPri = 0x2;
     static constexpr i16 kPollOut = 0x4;
+    static constexpr i16 kPollErr = 0x8;
     static constexpr i16 kPollRdNorm = 0x40;
     static constexpr i16 kPollWrNorm = 0x4;
     static constexpr std::size_t kMaxDatagram = 65535;
+    static constexpr i64 kConnectTimeoutNs = 10'000'000'000LL;
 
     // Socket traffic is high volume; cap diagnostics per service.
     template <typename... Args>
@@ -1379,6 +1380,11 @@ private:
         char buf[160];
         std::snprintf(buf, sizeof(buf), fmt, args...);
         ctx.kernel.AppendLog(buf);
+    }
+
+    void LogAddr(IpcContext& ctx, const char* what, i32 fd, const ldn::SockAddr& addr, i32 result) {
+        Log(ctx, "[bsd] %s fd=%d %u.%u.%u.%u:%u -> %d", what, fd, addr.ip >> 24, (addr.ip >> 16) & 0xFF,
+            (addr.ip >> 8) & 0xFF, addr.ip & 0xFF, addr.port, result);
     }
 
     i32 SocketId(i32 fd) const {
@@ -1434,6 +1440,50 @@ private:
         return Push(ctx, fd, 0);
     }
 
+    Result Connect(IpcContext& ctx, i32 fd, i32 id, const ldn::SockAddr& addr) {
+        i32 r = ctx.IsRetry() ? net_->SocketConnectStatus(id) : net_->SocketConnect(id, addr);
+        if (r == -ldn::bsd_errno::kInProgress) {
+            const i32 now = net_->SocketConnectStatus(id);
+            if (now != r) {
+                r = now;
+            } else if (!net_->SocketNonBlocking(id)) {
+                const i32 ids[1] = {id};
+                if (!ctx.RetryTimedOut() && ctx.Defer(net_->SocketWaiter({}, ids), kConnectTimeoutNs)) {
+                    return svc_result::kSuccess;
+                }
+                r = -ldn::bsd_errno::kTimedOut;
+            }
+        }
+        LogAddr(ctx, "connect", fd, addr, r);
+        return r < 0 ? Push(ctx, -1, -r) : Push(ctx, 0, 0);
+    }
+
+    // Accept(fd) -> (ret, errno, addrlen, out sockaddr)
+    Result Accept(IpcContext& ctx) {
+        const i32 fd = ctx.req.ReadArgOr<i32>(0, -1);
+        const i32 id = SocketId(fd);
+        ldn::SockAddr peer{};
+        const i32 child = id ? net_->SocketAccept(id, &peer) : -ldn::bsd_errno::kBadf;
+        if (child == -ldn::bsd_errno::kAgain && !net_->SocketNonBlocking(id) && !ctx.RetryTimedOut()) {
+            const i32 ids[1] = {id};
+            if (ctx.Defer(net_->SocketWaiter(ids), net_->SocketRecvTimeoutNs(id))) return svc_result::kSuccess;
+        }
+        if (child < 0) {
+            ctx.resp.Push<i32>(-1);
+            ctx.resp.Push<i32>(-child);
+            ctx.resp.Push<u32>(0);
+            return svc_result::kSuccess;
+        }
+        const i32 child_fd = AllocFd();
+        sockets_[child_fd] = child;
+        LogAddr(ctx, "accept", fd, peer, child_fd);
+        WriteSockAddr(ctx, peer, 0);
+        ctx.resp.Push<i32>(child_fd);
+        ctx.resp.Push<i32>(0);
+        ctx.resp.Push<u32>(16);
+        return svc_result::kSuccess;
+    }
+
     Result Receive(IpcContext& ctx, i32 fd, u32 flags, bool with_addr) {
         auto fail = [&](i32 err) {
             ctx.resp.Push<i32>(-1);
@@ -1470,6 +1520,15 @@ private:
         ldn::SockAddr to{};
         const bool has_to = with_addr && ReadSockAddr(ctx.ReadInAutoBuffer(1), to);
         const i32 r = net_->SocketSendTo(id, has_to ? &to : nullptr, data);
+        const u32 flags = ctx.req.command_id == 24 ? 0u : ctx.req.ReadArgOr<u32>(4, 0);
+        if (r == -ldn::bsd_errno::kAgain) {
+            const i32 ids[1] = {id};
+            if ((flags & kMsgDontWait) == 0 && !net_->SocketNonBlocking(id) && !ctx.RetryTimedOut() &&
+                ctx.Defer(net_->SocketWaiter({}, ids), -1)) {
+                return svc_result::kSuccess;
+            }
+            return Push(ctx, -1, -r);
+        }
         if (r < 0) {
             Log(ctx, "[bsd] send fd=%d to %u.%u.%u.%u:%u len=%zu -> errno %d", fd, to.ip >> 24, (to.ip >> 16) & 0xFF,
                 (to.ip >> 8) & 0xFF, to.ip & 0xFF, to.port, data.size(), -r);
@@ -1543,6 +1602,8 @@ private:
                     value = 0x40000;
                     break;
                 case kSoError:
+                    value = net_->SocketError(id, true);
+                    break;
                 default:
                     value = 0;
                     break;
@@ -1585,6 +1646,7 @@ private:
         i32 ready = 0;
         bool any_event_fd = false;
         std::vector<i32> wait_ids;
+        std::vector<i32> write_ids;
         // struct pollfd { i32 fd; i16 events; i16 revents; } = 8 bytes
         for (std::size_t off = 0; off + 8 <= fds.size(); off += 8) {
             i32 fd = -1;
@@ -1602,16 +1664,19 @@ private:
                     revents |= static_cast<i16>(events & (kPollIn | kPollRdNorm));
                 }
                 if ((events & (kPollOut | kPollWrNorm)) != 0) {
-                    revents |= static_cast<i16>(events & (kPollOut | kPollWrNorm));
+                    if (net_->SocketWritable(id)) revents |= static_cast<i16>(events & (kPollOut | kPollWrNorm));
+                    write_ids.push_back(id);
                 }
+                if (net_->SocketError(id, false) != 0) revents |= kPollErr;
                 if ((events & (kPollIn | kPollRdNorm)) != 0) wait_ids.push_back(id);
             }
             if (revents != 0) ++ready;
             std::memcpy(fds.data() + off + 6, &revents, 2);
         }
-        if (ready == 0 && timeout_ms != 0 && !any_event_fd && !wait_ids.empty() && !ctx.RetryTimedOut()) {
+        const bool can_wait = !any_event_fd && !(wait_ids.empty() && write_ids.empty());
+        if (ready == 0 && timeout_ms != 0 && can_wait && !ctx.RetryTimedOut()) {
             const i64 timeout_ns = timeout_ms < 0 ? -1 : static_cast<i64>(timeout_ms) * 1'000'000LL;
-            if (ctx.Defer(net_->SocketWaiter(wait_ids), timeout_ns)) return svc_result::kSuccess;
+            if (ctx.Defer(net_->SocketWaiter(wait_ids, write_ids), timeout_ns)) return svc_result::kSuccess;
         }
         if (!fds.empty() && ctx.OutAutoBufferSize(0) > 0) {
             const std::size_t n = std::min<std::size_t>(
@@ -1637,17 +1702,21 @@ private:
         i32 ready = 0;
         bool any_event_fd = false;
         std::vector<i32> wait_ids;
+        std::vector<i32> write_ids;
         for (i32 fd = 0; fd < nfds; ++fd) {
             const bool want_r = is_set(sets[0], fd);
             const bool want_w = is_set(sets[1], fd);
             if (!want_r && !want_w) continue;
             bool rd = false;
+            bool wr = true;
             if (auto it = event_fds_.find(fd); it != event_fds_.end()) {
                 any_event_fd = true;
                 rd = it->second != 0;
             } else if (const i32 id = SocketId(fd)) {
                 rd = net_->SocketReadable(id);
+                wr = net_->SocketWritable(id);
                 if (want_r) wait_ids.push_back(id);
+                if (want_w) write_ids.push_back(id);
             } else {
                 continue;
             }
@@ -1655,14 +1724,15 @@ private:
                 out[0][fd / 8] |= static_cast<u8>(1u << (fd % 8));
                 ++ready;
             }
-            if (want_w) {
+            if (want_w && wr) {
                 out[1][fd / 8] |= static_cast<u8>(1u << (fd % 8));
                 ++ready;
             }
         }
         const i64 timeout_ns = infinite ? -1 : sec * 1'000'000'000LL + usec * 1'000LL;
-        if (ready == 0 && timeout_ns != 0 && !any_event_fd && !wait_ids.empty() && !ctx.RetryTimedOut()) {
-            if (ctx.Defer(net_->SocketWaiter(wait_ids), timeout_ns)) return svc_result::kSuccess;
+        const bool can_wait = !any_event_fd && !(wait_ids.empty() && write_ids.empty());
+        if (ready == 0 && timeout_ns != 0 && can_wait && !ctx.RetryTimedOut()) {
+            if (ctx.Defer(net_->SocketWaiter(wait_ids, write_ids), timeout_ns)) return svc_result::kSuccess;
         }
         for (std::size_t i = 0; i < 3; ++i) {
             const u64 cap = ctx.OutAutoBufferSize(i);

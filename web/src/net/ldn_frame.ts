@@ -22,6 +22,12 @@ export const FrameType = {
   Disconnect: 5,
   DestroyNetwork: 6,
   Reject: 7,
+  StreamOpen: 8,
+  StreamAccept: 9,
+  StreamData: 10,
+  StreamAck: 11,
+  StreamClose: 12,
+  StreamReset: 13,
   UdpData: 16,
 } as const;
 
@@ -72,7 +78,7 @@ export function isBroadcastFrame(header: FrameHeader): boolean {
   return (header.flags & FRAME_FLAG_BROADCAST) !== 0 || header.dstIp === BROADCAST_IP;
 }
 
-// LDN control traffic must arrive in order; game datagrams tolerate loss like real UDP.
+// LDN control traffic and TCP streams must arrive in order; game datagrams tolerate loss like real UDP.
 export function isReliableFrameType(type: number): boolean {
   return type < FrameType.UdpData;
 }

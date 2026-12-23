@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #include "runtime/kernel/kernel.hpp"
@@ -103,7 +104,9 @@ void LogCommand(IpcContext& ctx, const VirtualNetwork& net, Result r) {
 class LocalCommunicationService final : public IService {
 public:
     explicit LocalCommunicationService(const char* name)
-        : name_(name), state_event_(KEventPair::Create(false)) {}
+        : name_(name),
+          is_system_(std::string_view(name) == "ISystemLocalCommunicationService"),
+          state_event_(KEventPair::Create(false)) {}
 
     const char* Name() const override { return name_; }
 
@@ -142,7 +145,6 @@ private:
                 return Scan(net, ctx);
             case 104:  // SetWirelessControllerRestriction
             case 106:  // SetProtocol
-            case 403:  // SetProtocol (newer firmware)
                 return svc_result::kSuccess;
             case 200:
                 return net.LdnOpenAccessPoint();
@@ -183,11 +185,14 @@ private:
                 return Connect(net, ctx);
             case 304:
                 return net.LdnDisconnect();
-            case 400:  // Initialize
-            case 402:  // Initialize2
+            case 400:  // Initialize / InitializeSystem
                 return net.LdnInitialize();
             case 401:
                 return net.LdnFinalize();
+            case 402:  // User: Initialize2. System: SetOperationMode
+                return is_system_ ? svc_result::kSuccess : net.LdnInitialize();
+            case 403:  // User: SetProtocol. System: InitializeSystem2
+                return is_system_ ? net.LdnInitialize() : svc_result::kSuccess;
             default:
                 return svc_result::kSuccess;
         }
@@ -247,6 +252,7 @@ private:
     }
 
     const char* name_;
+    const bool is_system_;
     KEventPair state_event_;
     bool listening_ = false;
 };

@@ -42,6 +42,13 @@ enum class FrameType : u8 {
     Disconnect = 5,
     DestroyNetwork = 6,
     Reject = 7,
+    // TCP between two members. Every payload starts with u16 source port, u16 destination port.
+    StreamOpen = 8,
+    StreamAccept = 9,
+    StreamData = 10,
+    StreamAck = 11,    // u32 bytes the reader consumed
+    StreamClose = 12,  // the sender will write no more
+    StreamReset = 13,
     UdpData = 16,
 };
 
@@ -74,14 +81,19 @@ inline constexpr i32 kAgain = 11;
 inline constexpr i32 kAccess = 13;
 inline constexpr i32 kInval = 22;
 inline constexpr i32 kMfile = 24;
+inline constexpr i32 kPipe = 32;
 inline constexpr i32 kMsgSize = 90;
 inline constexpr i32 kOpNotSupp = 95;
 inline constexpr i32 kAddrInUse = 98;
 inline constexpr i32 kAddrNotAvail = 99;
 inline constexpr i32 kNetUnreach = 101;
+inline constexpr i32 kConnReset = 104;
 inline constexpr i32 kIsConn = 106;
 inline constexpr i32 kNotConn = 107;
+inline constexpr i32 kTimedOut = 110;
 inline constexpr i32 kConnRefused = 111;
+inline constexpr i32 kAlready = 114;
+inline constexpr i32 kInProgress = 115;
 }  // namespace bsd_errno
 
 struct SockAddr {
@@ -160,11 +172,20 @@ public:
     i32 SocketCreate(u32 type, u32 protocol);  // returns socket id (> 0) or -errno
     void SocketClose(i32 id);
     i32 SocketBind(i32 id, SockAddr addr);
+    // Streams answer -kInProgress; SocketConnectStatus tells how the attempt went.
     i32 SocketConnect(i32 id, SockAddr addr);
+    i32 SocketConnectStatus(i32 id);
+    i32 SocketListen(i32 id, i32 backlog);
+    // Takes one established connection. Returns its socket id, or -errno (-kAgain when none waits).
+    i32 SocketAccept(i32 id, SockAddr* peer);
     i32 SocketSendTo(i32 id, const SockAddr* to, std::span<const u8> data);
-    // Pops one datagram. Returns bytes copied, or -errno (-kAgain when empty).
+    // Pops one datagram, or the next bytes of a stream (0 once the peer closed it). Returns bytes
+    // copied, or -errno (-kAgain when empty).
     i32 SocketRecvFrom(i32 id, std::span<u8> out, SockAddr* from, bool peek);
     bool SocketReadable(i32 id) const;
+    bool SocketWritable(i32 id) const;
+    // Pending error (SO_ERROR), 0 when there is none.
+    i32 SocketError(i32 id, bool consume);
     std::size_t SocketPendingBytes(i32 id) const;
     i32 SocketGetName(i32 id, SockAddr& out) const;
     i32 SocketGetPeer(i32 id, SockAddr& out) const;
@@ -177,8 +198,9 @@ public:
     void SocketSetRecvTimeoutNs(i32 id, i64 timeout_ns);
     i64 SocketRecvTimeoutNs(i32 id) const;
     void SocketShutdown(i32 id, i32 how);
-    // A signal fired as soon as any of the given sockets has data (immediately if one does).
-    std::shared_ptr<NetSignal> SocketWaiter(std::span<const i32> ids);
+    // A signal fired as soon as one of read_ids is readable or one of write_ids is writable
+    // (immediately if one already is).
+    std::shared_ptr<NetSignal> SocketWaiter(std::span<const i32> read_ids, std::span<const i32> write_ids = {});
 
     static constexpr Result kConnectPending{203, 0x1FFF};
 
@@ -194,6 +216,13 @@ private:
     void HandleUdpFrameLocked(const FrameHeader& h, std::span<const u8> payload);
     void DeliverDatagramLocked(u32 dst_ip, u16 dst_port, SockAddr from, std::span<const u8> data,
                                bool broadcast);
+    void HandleStreamFrameLocked(FrameType type, SockAddr from, u16 local_port, std::span<const u8> body);
+    void SendStreamLocked(FrameType type, u16 local_port, SockAddr to, std::span<const u8> body = {});
+    i32 SendStreamDataLocked(Socket& s, std::span<const u8> data);
+    i32 ReadStreamLocked(Socket& s, std::span<u8> out, bool peek);
+    void FailStreamLocked(Socket& s, i32 error);
+    void EraseSocketLocked(i32 id);
+    Socket* FindStreamLocked(SockAddr peer, u16 local_port);
     void ResetStationsLocked();
     void UpdateNodesLocked();
     void TrackNodeChangesLocked();

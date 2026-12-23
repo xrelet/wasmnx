@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #include "runtime/kernel/kernel.hpp"
 
@@ -14,6 +15,12 @@ constexpr std::size_t kMaxOutboundFrames = 4096;
 constexpr std::size_t kMaxOutboundBytes = 16u * 1024u * 1024u;
 constexpr std::size_t kMaxSocketRxBytes = 1u * 1024u * 1024u;
 constexpr std::size_t kMaxUdpPayload = 65507;
+constexpr std::size_t kStreamChunk = 16u * 1024u;
+constexpr std::size_t kStreamWindow = 256u * 1024u;
+constexpr std::size_t kMaxStreamSend = 1u * 1024u * 1024u;
+constexpr std::size_t kMaxStreamRxBytes = kStreamWindow + kMaxStreamSend;
+constexpr std::size_t kMaxSockets = 512;
+constexpr u32 kSockNonBlock = 0x20000000u;
 constexpr u64 kScanResultTtlMs = 3000;
 constexpr u32 kSockTypeStream = 1;
 constexpr u32 kSockTypeDgram = 2;
@@ -71,6 +78,25 @@ struct VirtualNetwork::Socket {
     std::size_t rx_bytes = 0;
     std::shared_ptr<NetSignal> readable = std::make_shared<NetSignal>();
     std::vector<std::weak_ptr<NetSignal>> waiters;
+    std::vector<std::weak_ptr<NetSignal>> write_waiters;
+
+    // streams
+    bool listening = false;
+    bool connecting = false;
+    bool accepted = false;  // created by a listening socket, shares its port
+    i32 error = 0;
+    std::size_t backlog = 0;
+    std::deque<i32> accept_queue;
+    std::size_t rx_offset = 0;     // bytes already read from rx.front()
+    std::size_t tx_in_flight = 0;  // sent and not yet read by the peer
+    std::size_t rx_unacked = 0;    // read and not yet reported to the peer
+
+    bool IsStream() const { return type == kSockTypeStream; }
+    bool Readable() const { return !rx.empty() || !accept_queue.empty() || shut_rd || error != 0; }
+    bool Writable() const {
+        if (!IsStream() || error != 0 || shut_wr) return true;
+        return !connecting && !listening && tx_in_flight < kStreamWindow;
+    }
 };
 
 VirtualNetwork::VirtualNetwork()
@@ -179,6 +205,11 @@ void VirtualNetwork::PushInbound(const u8* data, std::size_t size) {
     if (!broadcast && h.dst_ip != local_ip_) return;
     if (h.type == FrameType::UdpData) {
         HandleUdpFrameLocked(h, payload);
+    } else if (h.type >= FrameType::StreamOpen && h.type <= FrameType::StreamReset) {
+        u16 ports[2]{};
+        if (broadcast || payload.size() < sizeof(ports)) return;
+        std::memcpy(ports, payload.data(), sizeof(ports));
+        HandleStreamFrameLocked(h.type, {h.src_ip, ports[0]}, ports[1], payload.subspan(sizeof(ports)));
     } else {
         HandleLdnFrameLocked(h, payload);
     }
@@ -186,6 +217,11 @@ void VirtualNetwork::PushInbound(const u8* data, std::size_t size) {
 
 void VirtualNetwork::OnPeerLost(u32 ip) {
     std::lock_guard lock(mutex_);
+    for (auto& [id, sock] : sockets_) {
+        if (sock->IsStream() && (sock->connected || sock->connecting) && sock->peer.ip == ip) {
+            FailStreamLocked(*sock, sock->connecting ? bsd_errno::kTimedOut : bsd_errno::kConnReset);
+        }
+    }
     scan_results_.erase(std::remove_if(scan_results_.begin(), scan_results_.end(),
                                        [&](const ScanEntry& e) {
                                            return e.info.ldn.nodes[0].ipv4_address == ip;
@@ -845,12 +881,16 @@ u16 VirtualNetwork::AllocEphemeralPortLocked() {
 }
 
 void VirtualNetwork::RefreshSocketSignalLocked(Socket& s) {
-    if (!s.rx.empty() || s.shut_rd) {
-        s.readable->Signal();
-        for (auto& w : s.waiters) {
+    auto fire = [](std::vector<std::weak_ptr<NetSignal>>& waiters) {
+        for (auto& w : waiters) {
             if (auto sig = w.lock()) sig->Signal();
         }
-        s.waiters.clear();
+        waiters.clear();
+    };
+    if (s.Writable()) fire(s.write_waiters);
+    if (s.Readable()) {
+        s.readable->Signal();
+        fire(s.waiters);
     } else {
         s.readable->Clear();
     }
@@ -860,11 +900,12 @@ i32 VirtualNetwork::SocketCreate(u32 type, u32 protocol) {
     std::lock_guard lock(mutex_);
     const u32 base_type = type & 0xFFu;
     if (base_type != kSockTypeDgram && base_type != kSockTypeStream) return -bsd_errno::kInval;
-    if (sockets_.size() >= 512) return -bsd_errno::kMfile;
+    if (sockets_.size() >= kMaxSockets) return -bsd_errno::kMfile;
     auto s = std::make_unique<Socket>();
     s->id = next_socket_id_++;
     s->type = base_type;
     s->protocol = protocol;
+    s->nonblocking = (type & kSockNonBlock) != 0;
     const i32 id = s->id;
     sockets_[id] = std::move(s);
     return id;
@@ -872,9 +913,27 @@ i32 VirtualNetwork::SocketCreate(u32 type, u32 protocol) {
 
 void VirtualNetwork::SocketClose(i32 id) {
     std::lock_guard lock(mutex_);
+    Socket* s = FindSocketLocked(id);
+    if (!s) return;
+    if (s->connecting) {
+        SendStreamLocked(FrameType::StreamReset, s->local.port, s->peer);
+    } else if (s->IsStream() && s->connected && !s->shut_wr) {
+        SendStreamLocked(FrameType::StreamClose, s->local.port, s->peer);
+    }
+    for (i32 child : s->accept_queue) {
+        if (Socket* c = FindSocketLocked(child)) {
+            SendStreamLocked(FrameType::StreamReset, c->local.port, c->peer);
+            EraseSocketLocked(child);
+        }
+    }
+    EraseSocketLocked(id);
+}
+
+void VirtualNetwork::EraseSocketLocked(i32 id) {
     auto it = sockets_.find(id);
     if (it == sockets_.end()) return;
     it->second->shut_rd = true;
+    it->second->shut_wr = true;
     RefreshSocketSignalLocked(*it->second);
     sockets_.erase(it);
 }
@@ -906,7 +965,7 @@ i32 VirtualNetwork::SocketBind(i32 id, SockAddr addr) {
     } else {
         for (const auto& [oid, other] : sockets_) {
             if (other.get() == s || !other->bound || other->local.port != addr.port) continue;
-            if (other->type != s->type) continue;
+            if (other->type != s->type || other->accepted) continue;
             if (!(other->reuse && s->reuse)) return -bsd_errno::kAddrInUse;
         }
     }
@@ -919,7 +978,25 @@ i32 VirtualNetwork::SocketConnect(i32 id, SockAddr addr) {
     std::lock_guard lock(mutex_);
     Socket* s = FindSocketLocked(id);
     if (!s) return -bsd_errno::kBadf;
-    if (s->type == kSockTypeStream) return -bsd_errno::kConnRefused;
+    if (s->IsStream()) {
+        if (s->listening) return -bsd_errno::kInval;
+        if (s->connecting) return -bsd_errno::kAlready;
+        if (s->connected) return -bsd_errno::kIsConn;
+        if (addr.ip == kLoopbackIp) addr.ip = local_ip_;
+        if (!IsLdnDestinationLocked(addr.ip)) return -bsd_errno::kNetUnreach;
+        if (!s->bound) {
+            s->local = {0, AllocEphemeralPortLocked()};
+            if (s->local.port == 0) return -bsd_errno::kAddrInUse;
+            s->bound = true;
+        }
+        s->error = 0;
+        s->shut_rd = false;
+        s->shut_wr = false;
+        s->connecting = true;
+        s->peer = addr;
+        SendStreamLocked(FrameType::StreamOpen, s->local.port, addr);
+        return -bsd_errno::kInProgress;
+    }
     if (addr.ip == 0 && addr.port == 0) {
         s->connected = false;
         s->peer = {};
@@ -938,7 +1015,7 @@ i32 VirtualNetwork::SocketSendTo(i32 id, const SockAddr* to, std::span<const u8>
     std::lock_guard lock(mutex_);
     Socket* s = FindSocketLocked(id);
     if (!s) return -bsd_errno::kBadf;
-    if (s->type == kSockTypeStream) return -bsd_errno::kNotConn;
+    if (s->IsStream()) return SendStreamDataLocked(*s, data);
     if (s->shut_wr) return -bsd_errno::kNotConn;
     SockAddr dst{};
     if (to) {
@@ -1001,7 +1078,10 @@ i32 VirtualNetwork::SocketRecvFrom(i32 id, std::span<u8> out, SockAddr* from, bo
     std::lock_guard lock(mutex_);
     Socket* s = FindSocketLocked(id);
     if (!s) return -bsd_errno::kBadf;
-    if (s->type == kSockTypeStream) return -bsd_errno::kNotConn;
+    if (s->IsStream()) {
+        if (from) *from = s->peer;
+        return ReadStreamLocked(*s, out, peek);
+    }
     if (s->rx.empty()) return s->shut_rd ? 0 : -bsd_errno::kAgain;
     Datagram& d = s->rx.front();
     const std::size_t n = std::min(out.size(), d.data.size());
@@ -1018,13 +1098,29 @@ i32 VirtualNetwork::SocketRecvFrom(i32 id, std::span<u8> out, SockAddr* from, bo
 bool VirtualNetwork::SocketReadable(i32 id) const {
     std::lock_guard lock(mutex_);
     const Socket* s = FindSocketLocked(id);
-    return !s || !s->rx.empty() || s->shut_rd;
+    return !s || s->Readable();
+}
+
+bool VirtualNetwork::SocketWritable(i32 id) const {
+    std::lock_guard lock(mutex_);
+    const Socket* s = FindSocketLocked(id);
+    return !s || s->Writable();
+}
+
+i32 VirtualNetwork::SocketError(i32 id, bool consume) {
+    std::lock_guard lock(mutex_);
+    Socket* s = FindSocketLocked(id);
+    if (!s) return 0;
+    const i32 error = s->error;
+    if (consume) s->error = 0;
+    return error;
 }
 
 std::size_t VirtualNetwork::SocketPendingBytes(i32 id) const {
     std::lock_guard lock(mutex_);
     const Socket* s = FindSocketLocked(id);
-    return (s && !s->rx.empty()) ? s->rx.front().data.size() : 0;
+    if (!s || s->rx.empty()) return 0;
+    return s->IsStream() ? s->rx_bytes : s->rx.front().data.size();
 }
 
 i32 VirtualNetwork::SocketGetName(i32 id, SockAddr& out) const {
@@ -1081,24 +1177,219 @@ void VirtualNetwork::SocketShutdown(i32 id, i32 how) {
     Socket* s = FindSocketLocked(id);
     if (!s) return;
     if (how == 0 || how == 2) s->shut_rd = true;
-    if (how == 1 || how == 2) s->shut_wr = true;
+    if (how == 1 || how == 2) {
+        if (s->IsStream() && s->connected && !s->shut_wr) {
+            SendStreamLocked(FrameType::StreamClose, s->local.port, s->peer);
+        }
+        s->shut_wr = true;
+    }
     RefreshSocketSignalLocked(*s);
 }
 
-std::shared_ptr<NetSignal> VirtualNetwork::SocketWaiter(std::span<const i32> ids) {
+std::shared_ptr<NetSignal> VirtualNetwork::SocketWaiter(std::span<const i32> read_ids,
+                                                        std::span<const i32> write_ids) {
     std::lock_guard lock(mutex_);
     auto sig = std::make_shared<NetSignal>();
-    for (i32 id : ids) {
-        Socket* s = FindSocketLocked(id);
-        if (!s || !s->rx.empty() || s->shut_rd) {
-            sig->Signal();
-            return sig;
+    const bool ready =
+        std::any_of(read_ids.begin(), read_ids.end(), [&](i32 id) { return SocketReadable(id); }) ||
+        std::any_of(write_ids.begin(), write_ids.end(), [&](i32 id) { return SocketWritable(id); });
+    if (ready) {
+        sig->Signal();
+        return sig;
+    }
+    for (i32 id : read_ids) FindSocketLocked(id)->waiters.push_back(sig);
+    for (i32 id : write_ids) FindSocketLocked(id)->write_waiters.push_back(sig);
+    return sig;
+}
+
+// ---------------------------------------------------------------------------
+// Streams. The page carries these frames reliably and in order, so a stream only needs a
+// handshake, a window that keeps a slow reader from being flooded, and close or reset.
+// ---------------------------------------------------------------------------
+
+i32 VirtualNetwork::SocketConnectStatus(i32 id) {
+    std::lock_guard lock(mutex_);
+    Socket* s = FindSocketLocked(id);
+    if (!s) return -bsd_errno::kBadf;
+    if (s->connecting) return -bsd_errno::kInProgress;
+    if (s->error != 0) return -std::exchange(s->error, 0);
+    return s->connected ? 0 : -bsd_errno::kNotConn;
+}
+
+i32 VirtualNetwork::SocketListen(i32 id, i32 backlog) {
+    std::lock_guard lock(mutex_);
+    Socket* s = FindSocketLocked(id);
+    if (!s) return -bsd_errno::kBadf;
+    if (!s->IsStream()) return -bsd_errno::kOpNotSupp;
+    if (s->connected || s->connecting) return -bsd_errno::kInval;
+    if (!s->bound) {
+        s->local = {0, AllocEphemeralPortLocked()};
+        if (s->local.port == 0) return -bsd_errno::kAddrInUse;
+        s->bound = true;
+    }
+    s->listening = true;
+    s->backlog = static_cast<std::size_t>(std::clamp(backlog, 1, 128));
+    return 0;
+}
+
+i32 VirtualNetwork::SocketAccept(i32 id, SockAddr* peer) {
+    std::lock_guard lock(mutex_);
+    Socket* s = FindSocketLocked(id);
+    if (!s) return -bsd_errno::kBadf;
+    if (!s->IsStream()) return -bsd_errno::kOpNotSupp;
+    if (!s->listening || s->shut_rd) return -bsd_errno::kInval;
+    if (s->accept_queue.empty()) return -bsd_errno::kAgain;
+    const i32 child = s->accept_queue.front();
+    s->accept_queue.pop_front();
+    RefreshSocketSignalLocked(*s);
+    if (peer) *peer = FindSocketLocked(child)->peer;
+    return child;
+}
+
+VirtualNetwork::Socket* VirtualNetwork::FindStreamLocked(SockAddr peer, u16 local_port) {
+    for (auto& [id, s] : sockets_) {
+        if (s->IsStream() && (s->connected || s->connecting) && s->local.port == local_port &&
+            s->peer.ip == peer.ip && s->peer.port == peer.port) {
+            return s.get();
         }
     }
-    for (i32 id : ids) {
-        if (Socket* s = FindSocketLocked(id)) s->waiters.push_back(sig);
+    return nullptr;
+}
+
+void VirtualNetwork::SendStreamLocked(FrameType type, u16 local_port, SockAddr to, std::span<const u8> body) {
+    if (to.ip == local_ip_) {
+        HandleStreamFrameLocked(type, {local_ip_, local_port}, to.port, body);
+        return;
     }
-    return sig;
+    const u16 ports[2] = {local_port, to.port};
+    std::vector<u8> payload(sizeof(ports) + body.size());
+    std::memcpy(payload.data(), ports, sizeof(ports));
+    if (!body.empty()) std::memcpy(payload.data() + sizeof(ports), body.data(), body.size());
+    QueueFrameLocked(type, to.ip, payload);
+}
+
+i32 VirtualNetwork::SendStreamDataLocked(Socket& s, std::span<const u8> data) {
+    if (s.error != 0) return -std::exchange(s.error, 0);
+    if (s.connecting) return -bsd_errno::kAgain;
+    if (s.shut_wr) return -bsd_errno::kPipe;
+    if (!s.connected) return -bsd_errno::kNotConn;
+    // One send may run past the window, so callers never see a short write below kMaxStreamSend.
+    if (s.tx_in_flight >= kStreamWindow) return -bsd_errno::kAgain;
+    data = data.first(std::min(data.size(), kMaxStreamSend));
+    s.tx_in_flight += data.size();
+    for (std::size_t off = 0; off < data.size(); off += kStreamChunk) {
+        SendStreamLocked(FrameType::StreamData, s.local.port, s.peer,
+                         data.subspan(off, std::min(kStreamChunk, data.size() - off)));
+    }
+    return static_cast<i32>(data.size());
+}
+
+i32 VirtualNetwork::ReadStreamLocked(Socket& s, std::span<u8> out, bool peek) {
+    if (s.rx.empty()) {
+        if (s.error != 0) return -std::exchange(s.error, 0);
+        if (s.shut_rd) return 0;
+        return s.connected || s.connecting ? -bsd_errno::kAgain : -bsd_errno::kNotConn;
+    }
+    std::size_t copied = 0;
+    std::size_t offset = s.rx_offset;
+    for (std::size_t i = 0; i < s.rx.size() && copied < out.size(); ++i, offset = 0) {
+        const auto& chunk = s.rx[i].data;
+        const std::size_t n = std::min(out.size() - copied, chunk.size() - offset);
+        std::memcpy(out.data() + copied, chunk.data() + offset, n);
+        copied += n;
+    }
+    if (peek) return static_cast<i32>(copied);
+
+    s.rx_bytes -= copied;
+    s.rx_offset += copied;
+    while (!s.rx.empty() && s.rx_offset >= s.rx.front().data.size()) {
+        s.rx_offset -= s.rx.front().data.size();
+        s.rx.pop_front();
+    }
+    s.rx_unacked += copied;
+    if (s.connected && (s.rx.empty() || s.rx_unacked >= kStreamWindow / 4)) {
+        const u32 consumed = static_cast<u32>(std::exchange(s.rx_unacked, 0));
+        SendStreamLocked(FrameType::StreamAck, s.local.port, s.peer, AsBytes(consumed));
+    }
+    RefreshSocketSignalLocked(s);
+    return static_cast<i32>(copied);
+}
+
+void VirtualNetwork::FailStreamLocked(Socket& s, i32 error) {
+    s.error = error;
+    s.connecting = false;
+    s.connected = false;
+    s.shut_rd = true;
+    s.shut_wr = true;
+    RefreshSocketSignalLocked(s);
+}
+
+void VirtualNetwork::HandleStreamFrameLocked(FrameType type, SockAddr from, u16 local_port,
+                                             std::span<const u8> body) {
+    if (type == FrameType::StreamOpen) {
+        Socket* listener = nullptr;
+        for (auto& [id, s] : sockets_) {
+            if (s->listening && !s->shut_rd && s->local.port == local_port) listener = s.get();
+        }
+        if (!listener || listener->accept_queue.size() >= listener->backlog || sockets_.size() >= kMaxSockets ||
+            FindStreamLocked(from, local_port)) {
+            SendStreamLocked(FrameType::StreamReset, local_port, from);
+            return;
+        }
+        auto child = std::make_unique<Socket>();
+        child->id = next_socket_id_++;
+        child->type = kSockTypeStream;
+        child->protocol = listener->protocol;
+        child->bound = true;
+        child->accepted = true;
+        child->connected = true;
+        child->local = {local_ip_, local_port};
+        child->peer = from;
+        listener->accept_queue.push_back(child->id);
+        sockets_[child->id] = std::move(child);
+        SendStreamLocked(FrameType::StreamAccept, local_port, from);
+        RefreshSocketSignalLocked(*listener);
+        return;
+    }
+
+    Socket* s = FindStreamLocked(from, local_port);
+    if (!s) {
+        if (type == FrameType::StreamAccept || type == FrameType::StreamData) {
+            SendStreamLocked(FrameType::StreamReset, local_port, from);
+        }
+        return;
+    }
+    switch (type) {
+        case FrameType::StreamAccept:
+            s->connecting = false;
+            s->connected = true;
+            break;
+        case FrameType::StreamData: {
+            if (s->shut_rd || body.empty()) break;
+            if (s->rx_bytes + body.size() > kMaxStreamRxBytes) {
+                SendStreamLocked(FrameType::StreamReset, local_port, from);
+                FailStreamLocked(*s, bsd_errno::kConnReset);
+                break;
+            }
+            s->rx_bytes += body.size();
+            s->rx.push_back({from, {body.begin(), body.end()}});
+            break;
+        }
+        case FrameType::StreamAck: {
+            u32 consumed = 0;
+            if (ReadStruct(body, consumed)) s->tx_in_flight -= std::min<std::size_t>(s->tx_in_flight, consumed);
+            break;
+        }
+        case FrameType::StreamClose:
+            s->shut_rd = true;
+            break;
+        case FrameType::StreamReset:
+            FailStreamLocked(*s, s->connecting ? bsd_errno::kConnRefused : bsd_errno::kConnReset);
+            break;
+        default:
+            break;
+    }
+    RefreshSocketSignalLocked(*s);
 }
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       'Local wireless play works between browsers, with room chat and self-hosted room servers. Turn it on in Experimental.',
       'Room chat messages can appear over the game with a soft click, and you are told when a friend comes online.',
       'Players in a room see each other\'s picture and game, also in the friend list of the Home Menu.',
+      'Miis you make in the Mii Editor are saved, and you can send them to other players in your room.',
       'Switch controllers used directly reconnect on their own when they stop responding.',
       'Touch controls and a fullscreen play mode for phones and tablets.',
       'Shaders are kept between runs, so scenes you have played before load with less stutter.',

@@ -5042,6 +5042,84 @@ void TestLdnVirtualNetwork() {
         const SockAddr outside{0x08080808u, 53};
         CHECK(sta.SocketSendTo(ss, &outside, ping) == -bsd_errno::kNetUnreach);
 
+        // ---- TCP over the virtual subnet ----
+        {
+            constexpr u32 kNonBlock = 0x20000000u;
+            const i32 listener = host.SocketCreate(1 | kNonBlock, 6);
+            CHECK(host.SocketNonBlocking(listener));
+            CHECK(host.SocketBind(listener, {0, 0}) == 0);
+            CHECK(host.SocketListen(listener, 4) == 0);
+            SockAddr at{};
+            CHECK(host.SocketGetName(listener, at) == 0 && at.port != 0);
+            CHECK(host.SocketAccept(listener, nullptr) == -bsd_errno::kAgain);
+
+            const i32 client = sta.SocketCreate(1, 6);
+            CHECK(sta.SocketConnect(client, {kHostIp, at.port}) == -bsd_errno::kInProgress);
+            CHECK(!sta.SocketWritable(client));
+            const i32 client_ids[1] = {client};
+            auto connected = sta.SocketWaiter({}, client_ids);
+            CHECK(!connected->IsSignaled());
+            Pump(all);
+            CHECK(connected->IsSignaled() && sta.SocketConnectStatus(client) == 0);
+            CHECK(host.SocketReadable(listener));
+            SockAddr peer{};
+            const i32 server = host.SocketAccept(listener, &peer);
+            CHECK(server > 0 && peer.ip == kStaIp);
+
+            // Bytes arrive in order, and reads need not match writes.
+            CHECK(sta.SocketSendTo(client, nullptr, ping) == 4 && sta.SocketSendTo(client, nullptr, pong) == 4);
+            Pump(all);
+            CHECK(host.SocketPendingBytes(server) == 8);
+            CHECK(host.SocketRecvFrom(server, std::span(rx, 6), nullptr, true) == 6);
+            CHECK(host.SocketRecvFrom(server, std::span(rx, 6), nullptr, false) == 6);
+            CHECK(std::memcmp(rx, "pingpo", 6) == 0);
+            CHECK(host.SocketRecvFrom(server, rx, nullptr, false) == 2 && std::memcmp(rx, "ng", 2) == 0);
+            CHECK(host.SocketRecvFrom(server, rx, nullptr, false) == -bsd_errno::kAgain);
+
+            // A reader that falls behind stops the writer until it catches up.
+            std::vector<u8> bulk(300 * 1024);
+            for (std::size_t i = 0; i < bulk.size(); ++i) bulk[i] = static_cast<u8>(i * 7);
+            CHECK(host.SocketSendTo(server, nullptr, bulk) == static_cast<i32>(bulk.size()));
+            CHECK(host.SocketSendTo(server, nullptr, ping) == -bsd_errno::kAgain && !host.SocketWritable(server));
+            Pump(all);
+            std::vector<u8> got(bulk.size() + 16);
+            CHECK(sta.SocketRecvFrom(client, got, nullptr, false) == static_cast<i32>(bulk.size()));
+            got.resize(bulk.size());
+            CHECK(got == bulk);
+            Pump(all);
+            CHECK(host.SocketWritable(server));
+
+            // Closing delivers what was sent, then end of stream.
+            CHECK(host.SocketSendTo(server, nullptr, ping) == 4);
+            host.SocketClose(server);
+            Pump(all);
+            CHECK(sta.SocketRecvFrom(client, rx, nullptr, false) == 4);
+            CHECK(sta.SocketRecvFrom(client, rx, nullptr, false) == 0);
+            CHECK(sta.SocketSendTo(client, nullptr, ping) == 4);
+            Pump(all);
+            CHECK(sta.SocketSendTo(client, nullptr, ping) == -bsd_errno::kConnReset);
+            sta.SocketClose(client);
+
+            // Nobody listens, then a peer that leaves.
+            host.SocketClose(listener);
+            const i32 refused = sta.SocketCreate(1, 6);
+            CHECK(sta.SocketConnect(refused, {kHostIp, at.port}) == -bsd_errno::kInProgress);
+            Pump(all);
+            CHECK(sta.SocketWritable(refused) && sta.SocketError(refused, true) == bsd_errno::kConnRefused);
+            sta.SocketClose(refused);
+
+            // Two sockets of the same console.
+            const i32 own = sta.SocketCreate(1, 6);
+            CHECK(sta.SocketBind(own, {0, 4000}) == 0 && sta.SocketListen(own, 1) == 0);
+            const i32 self = sta.SocketCreate(1, 6);
+            CHECK(sta.SocketConnect(self, {0x7F000001u, 4000}) == -bsd_errno::kInProgress);
+            CHECK(sta.SocketConnectStatus(self) == 0);
+            const i32 inner = sta.SocketAccept(own, nullptr);
+            CHECK(sta.SocketSendTo(self, nullptr, ping) == 4);
+            CHECK(sta.SocketRecvFrom(inner, rx, nullptr, false) == 4);
+            for (i32 id : {self, inner, own}) sta.SocketClose(id);
+        }
+
         // ---- disconnect, peer loss and destroy ----
         CHECK(sta.LdnDisconnect().IsSuccess());
         CHECK(sta.LdnDisconnectReason() == DisconnectReason::DisconnectedByUser);

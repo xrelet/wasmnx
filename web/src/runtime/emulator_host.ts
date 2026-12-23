@@ -191,6 +191,7 @@ export const SYSTEM_APPLETS: readonly SystemAppletDescriptor[] = [
 ] as const;
 
 const HOME_MENU_PROGRAM_ID = 0x0100000000001000n;
+const MII_EDITOR_PROGRAM_ID = 0x0100000000001009n;
 const OVERLAY_DISP_PROGRAM_ID = 0x010000000000100cn;
 const STARTER_PROGRAM_ID = 0x0100000000001012n;
 
@@ -1369,14 +1370,18 @@ export class EmulatorHost {
     emu._free(records);
   }
 
-  // Frame exports of the running application, for the local wireless room bridge.
+  // Frame exports of the program on local wireless, for the room bridge. The Mii Editor sends and
+  // receives Miis itself, so it comes before the game while it is open.
   getLdnNetExports(): LdnNetExports | null {
+    let application: LdnNetExports | null = null;
     for (const slot of this.#slots.values()) {
-      if (!slot.isApplication || slot.exited || slot.stopRequested) continue;
+      if (slot.exited || slot.stopRequested) continue;
       const emu = slot.emu as Partial<LdnNetExports> & WasmNxEmulatorModule;
-      if (typeof emu._wasmnx_emu_net_pop_outbound === 'function') return emu as LdnNetExports;
+      if (typeof emu._wasmnx_emu_net_pop_outbound !== 'function') continue;
+      if (slot.programId === MII_EDITOR_PROGRAM_ID) return emu as LdnNetExports;
+      if (slot.isApplication) application ??= emu as LdnNetExports;
     }
-    return null;
+    return application;
   }
 
   #createEmptyGpuStats(lastError: string | null = null): GpuExecutorStats {
