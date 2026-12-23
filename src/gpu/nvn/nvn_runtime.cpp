@@ -3329,6 +3329,25 @@ void NvnRuntime::CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr 
     cb->active_list->commands.push_back(std::move(c));
 }
 
+void NvnRuntime::RecordStencilValue(const GuestMemCallbacks& mem, VAddr cmd_buf, RecordedOp op, i32 faces, i32 value) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = op;
+    c.u0 = static_cast<u32>(faces);
+    c.u1 = static_cast<u32>(value) & 0xFFu;
+    cb->active_list->commands.push_back(std::move(c));
+}
+void NvnRuntime::CommandBufferSetStencilRef(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 ref) {
+    RecordStencilValue(mem, cmd_buf, RecordedOp::SetStencilRef, faces, ref);
+}
+void NvnRuntime::CommandBufferSetStencilValueMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask) {
+    RecordStencilValue(mem, cmd_buf, RecordedOp::SetStencilValueMask, faces, mask);
+}
+void NvnRuntime::CommandBufferSetStencilMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask) {
+    RecordStencilValue(mem, cmd_buf, RecordedOp::SetStencilMask, faces, mask);
+}
+
 void NvnRuntime::CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units,
                                                     f32 clamp) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
@@ -4125,6 +4144,13 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(const GuestMemCallbacks& mem, NvnQ
             p.depth_bias = st.polygon_offset_units;
             p.depth_bias_clamp = st.polygon_offset_clamp;
         }
+        if (st.stencil != 0) {
+            // WebGPU shares these between faces, so use those of the face that can be seen
+            const size_t face = st.cull_mode == 1 ? 1 : 0;
+            p.stencil = st.stencil;
+            p.stencil_masks = st.stencil_read_mask[face] | (static_cast<u32>(st.stencil_write_mask[face]) << 8);
+            p.stencil_ref = st.stencil_ref[face];
+        }
         cmd_writer_.EmitSetPipelineState(p, kGpuPipelineFlagPerRtWriteMask);
         st.pipeline_dirty = false;
         st.last_topology = static_cast<u32>(topo);
@@ -4189,6 +4215,13 @@ bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode,
         case kNvnRenderIfNotEqual: return !equal;
         default:                   return true;
     }
+}
+
+static void SetStencilFaces(NvnQueueState& st, std::array<u8, 2>& faces, const RecordedCommand& cmd) {
+    for (u32 face = 0; face < 2; ++face) {
+        if (cmd.u0 & (1u << face)) faces[face] = static_cast<u8>(cmd.u1);
+    }
+    st.pipeline_dirty |= st.stencil != 0;
 }
 
 static void TrackFragmentUniforms(NvnQueueState& st, u32 gpu_stage, u32 bank, VAddr cpu_va, u64 size) {
@@ -4286,6 +4319,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 st.depth_test = (v & 1u) ? 1u : 0u;
                 st.depth_write = (v & 2u) ? 1u : 0u;
                 st.depth_func = NvnCompareFuncToGpu(static_cast<u32>((v >> 8) & 0xFFu));
+                st.stencil = NvnStencilStateToGpu(v);
                 st.pipeline_dirty = true;
                 break;
             }
@@ -4298,6 +4332,15 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 st.pipeline_dirty = true;
                 break;
             }
+            case RecordedOp::SetStencilRef:
+                SetStencilFaces(st, st.stencil_ref, cmd);
+                break;
+            case RecordedOp::SetStencilValueMask:
+                SetStencilFaces(st, st.stencil_read_mask, cmd);
+                break;
+            case RecordedOp::SetStencilMask:
+                SetStencilFaces(st, st.stencil_write_mask, cmd);
+                break;
             case RecordedOp::SetPolygonOffset:
                 if (st.polygon_offset_factor == cmd.f0 && st.polygon_offset_units == cmd.f1 &&
                     st.polygon_offset_clamp == cmd.f2) {

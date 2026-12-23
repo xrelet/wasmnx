@@ -119,7 +119,7 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_SIZES.SetRenderTargets, 96);
   assert.equal(GPU_CMD_SIZES.SetViewport, 32);
   assert.equal(GPU_CMD_SIZES.SetScissor, 24);
-  assert.equal(GPU_CMD_SIZES.SetPipelineState, 88);
+  assert.equal(GPU_CMD_SIZES.SetPipelineState, 96);
   assert.equal(GPU_CMD_SIZES.BindBuffer, 40);
   assert.equal(GPU_CMD_SIZES.BindTextureSampler, 24);
   assert.equal(GPU_CMD_SIZES.ClearColor, 32);
@@ -146,6 +146,8 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBias, 0x48);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBiasSlope, 0x4c);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBiasClamp, 0x50);
+  assert.equal(GPU_CMD_OFFSETS.SetPipelineState.stencil, 0x54);
+  assert.equal(GPU_CMD_OFFSETS.SetPipelineState.stencilRef, 0x5c);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.offset, 0x18);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.size, 0x20);
   assert.equal(GPU_CMD_OFFSETS.ClearColor.mask, 0x0c);

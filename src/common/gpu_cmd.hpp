@@ -305,9 +305,12 @@ struct GpuCmdSetPipelineState {
     f32 depth_bias;        // constant term, in units of the smallest resolvable depth step
     f32 depth_bias_slope;
     f32 depth_bias_clamp;  // 0=unclamped
-    u32 reserved;
+    u32 stencil;        // bit 0=enable, 1-3 front func, 4-6 back func, then 3 bits per op: front fail, depth fail,
+                        // pass, back fail, depth fail, pass (0=keep, zero, replace, incr, decr, invert, incr/decr wrap)
+    u32 stencil_masks;  // bits 0-7 read, 8-15 write
+    u32 stencil_ref;
 };
-static_assert(sizeof(GpuCmdSetPipelineState) == 88);
+static_assert(sizeof(GpuCmdSetPipelineState) == 96);
 
 struct GpuCmdBindBuffer {
     GpuCmdHeader hdr;

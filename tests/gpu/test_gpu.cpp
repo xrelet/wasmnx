@@ -2899,6 +2899,16 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
     rt.CommandBufferDrawArrays(mem, cb, 7 /* quads */, 8, 8, 0, 1);
     rt.CommandBufferDrawArrays(mem, cb, 6 /* triangle fan */, 0, 5, 0, 1);
+    const VAddr ds = kRamBase + 0x7000;
+    rt.DepthStencilStateSetDefaults(mem, ds);
+    rt.DepthStencilStateSetStencilTestEnable(mem, ds, 1);
+    rt.DepthStencilStateSetStencilFunc(mem, ds, 1, 3 /* equal */);
+    rt.DepthStencilStateSetStencilOp(mem, ds, 2, 1 /* keep */, 4 /* incr */, 3 /* replace */);
+    rt.CommandBufferSetStencilRef(mem, cb, 3, 5);
+    rt.CommandBufferSetStencilValueMask(mem, cb, 3, 0x0F);
+    rt.CommandBufferSetStencilMask(mem, cb, 1, 0xF0);
+    rt.CommandBufferBindDepthStencilState(mem, cb, ds);
+    rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
     const u64 h = rt.CommandBufferEndRecording(mem, cb);
     mem.Write<u64>(sub_arr, h);
     rt.QueueSubmitCommands(mem, q, 1, sub_arr);
@@ -2943,8 +2953,12 @@ void TestNvnMipChainUploadAndPolygonOffset() {
         }
     }
 
-    EXPECT_EQ(pipelines.size(), size_t{2});
-    if (pipelines.size() == 2) {
+    EXPECT_EQ(pipelines.size(), size_t{3});
+    if (pipelines.size() == 3) {
+        EXPECT_EQ(pipelines[1].stencil, 0u);
+        EXPECT_EQ(pipelines[2].stencil, 1u | (2u << 1) | (7u << 4) | (3u << 19) | (2u << 22));
+        EXPECT_EQ(pipelines[2].stencil_masks, 0xF00Fu);
+        EXPECT_EQ(pipelines[2].stencil_ref, 5u);
         // The offset only applies once the polygon state enables it for filled polygons.
         EXPECT_TRUE(pipelines[0].depth_bias == 0.0f && pipelines[0].depth_bias_slope == 0.0f);
         EXPECT_TRUE(pipelines[1].depth_bias == 64.0f && pipelines[1].depth_bias_slope == 1.5f &&

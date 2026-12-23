@@ -504,9 +504,9 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnCommandBufferSetPointSize");
     NVN_FN("nvnCommandBufferSetPolygonOffsetClamp", CommandBufferSetPolygonOffsetClamp);
     NVN_NOOP("nvnCommandBufferSetDepthBounds");
-    NVN_NOOP("nvnCommandBufferSetStencilRef");
-    NVN_NOOP("nvnCommandBufferSetStencilValueMask");
-    NVN_NOOP("nvnCommandBufferSetStencilMask");
+    NVN_FN("nvnCommandBufferSetStencilRef", CommandBufferSetStencilRef);
+    NVN_FN("nvnCommandBufferSetStencilValueMask", CommandBufferSetStencilValueMask);
+    NVN_FN("nvnCommandBufferSetStencilMask", CommandBufferSetStencilMask);
     NVN_NOOP("nvnCommandBufferSetPrimitiveRestart");
     NVN_FN("nvnCommandBufferSetRasterizerDiscard", CommandBufferSetRasterizerDiscard);
     NVN_FN("nvnCommandBufferSetRenderEnable", CommandBufferSetRenderEnable);

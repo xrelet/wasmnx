@@ -83,6 +83,9 @@ enum class RecordedOp : u16 {
     ClearTexture,
     SetBlendColor,
     SetPolygonOffset,
+    SetStencilRef,
+    SetStencilValueMask,
+    SetStencilMask,
 };
 
 struct RecordedCommand {
@@ -315,6 +318,10 @@ struct NvnQueueState {
     u32 depth_test = 0;
     u32 depth_write = 1;
     u32 depth_func = 1;  // 0-based gpu_cmd: LESS
+    u32 stencil = 0;     // As in GpuCmdSetPipelineState
+    std::array<u8, 2> stencil_ref{};  // Front, back
+    std::array<u8, 2> stencil_read_mask{0xFF, 0xFF};
+    std::array<u8, 2> stencil_write_mask{0xFF, 0xFF};
     u32 blend_enable = 0;
     u32 blend_src_rgb = 1;  // 0-based gpu_cmd: ONE
     u32 blend_dst_rgb = 0;  // 0-based gpu_cmd: ZERO
@@ -701,6 +708,10 @@ public:
     void CommandBufferClearTexturei(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
     void CommandBufferClearTextureui(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr tex, VAddr view, VAddr region, VAddr color, i32 mask);
     void CommandBufferSetBlendColor(const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr color);
+    void CommandBufferSetStencilRef(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 ref);
+    void CommandBufferSetStencilValueMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask);
+    void CommandBufferSetStencilMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask);
+    void RecordStencilValue(const GuestMemCallbacks& mem, VAddr cmd_buf, RecordedOp op, i32 faces, i32 value);
     void CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units, f32 clamp);
     void CommandBufferDrawArrays(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 first, i32 count, i32 base_inst, i32 inst_count);
     void CommandBufferDrawElements(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 type, i32 count, u64 index_buf, i32 base_vtx, i32 base_inst, i32 inst_count);

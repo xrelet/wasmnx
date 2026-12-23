@@ -243,7 +243,7 @@ export const GPU_CMD_SIZES = {
   SetRenderTargets: 96,
   SetViewport: 32,
   SetScissor: 24,
-  SetPipelineState: 88,
+  SetPipelineState: 96,
   SetVertexFormatHeader: 16,
   BindBuffer: 40,
   BindTextureSampler: 24,
@@ -345,6 +345,9 @@ export const GPU_CMD_OFFSETS = {
     depthBias: 0x48,
     depthBiasSlope: 0x4c,
     depthBiasClamp: 0x50,
+    stencil: 0x54,
+    stencilMasks: 0x58,
+    stencilRef: 0x5c,
   },
   SetVertexFormat: { attribCount: 0x08, streamCount: 0x0c, data: 0x10 },
   BindBuffer: { stage: 0x08, slot: 0x0c, poolId: 0x10, extra: 0x14, offset: 0x18, size: 0x20 },
@@ -1248,6 +1251,9 @@ export class GpuCmdStreamBuilder {
     depthBias?: number;
     depthBiasSlope?: number;
     depthBiasClamp?: number;
+    stencil?: number;
+    stencilMasks?: number;
+    stencilRef?: number;
     flags?: number;
   }): this {
     const base = this.#beginPacket(
@@ -1275,6 +1281,9 @@ export class GpuCmdStreamBuilder {
     this.#view.setFloat32(base + o.depthBias, params.depthBias ?? 0, true);
     this.#view.setFloat32(base + o.depthBiasSlope, params.depthBiasSlope ?? 0, true);
     this.#view.setFloat32(base + o.depthBiasClamp, params.depthBiasClamp ?? 0, true);
+    this.#view.setUint32(base + o.stencil, params.stencil ?? 0, true);
+    this.#view.setUint32(base + o.stencilMasks, params.stencilMasks ?? 0xffff, true);
+    this.#view.setUint32(base + o.stencilRef, params.stencilRef ?? 0, true);
     return this;
   }
 

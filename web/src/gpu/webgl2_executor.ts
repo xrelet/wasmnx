@@ -314,6 +314,10 @@ interface PipelineStateSnapshot {
   depthBias: number;
   depthBiasSlope: number;
   depthBiasClamp: number;
+  /** Packed as in GpuCmdSetPipelineState, 0 when the test is off. */
+  stencil: number;
+  stencilMasks: number;
+  stencilRef: number;
 }
 
 interface RenderTargetState {
@@ -437,6 +441,27 @@ function toSafeNumber(value: bigint): number {
 function alignUp(value: number, alignment: number): number {
   const mask = alignment - 1;
   return (value + mask) & ~mask;
+}
+
+function mapStencilOp(gl: WebGL2RenderingContext, code: number): number {
+  switch (code) {
+    case 1:
+      return gl.ZERO;
+    case 2:
+      return gl.REPLACE;
+    case 3:
+      return gl.INCR;
+    case 4:
+      return gl.DECR;
+    case 5:
+      return gl.INVERT;
+    case 6:
+      return gl.INCR_WRAP;
+    case 7:
+      return gl.DECR_WRAP;
+    default:
+      return gl.KEEP;
+  }
 }
 
 function mapCompareFunc(gl: WebGL2RenderingContext, code: number): number {
@@ -979,6 +1004,9 @@ export class WebGl2Executor implements GpuExecutor {
     depthBias: 0,
     depthBiasSlope: 0,
     depthBiasClamp: 0,
+    stencil: 0,
+    stencilMasks: 0xffff,
+    stencilRef: 0,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -1366,6 +1394,9 @@ export class WebGl2Executor implements GpuExecutor {
         depthBias: 0,
         depthBiasSlope: 0,
         depthBiasClamp: 0,
+        stencil: 0,
+        stencilMasks: 0xffff,
+        stencilRef: 0,
       },
       lastPresentedTexId: 0,
       lastPresentedFlipY: false,
@@ -3318,6 +3349,9 @@ export class WebGl2Executor implements GpuExecutor {
           depthBias: view.getFloat32(base + o.depthBias, true),
           depthBiasSlope: view.getFloat32(base + o.depthBiasSlope, true),
           depthBiasClamp: view.getFloat32(base + o.depthBiasClamp, true),
+          stencil: view.getUint32(base + o.stencil, true),
+          stencilMasks: view.getUint32(base + o.stencilMasks, true),
+          stencilRef: view.getUint32(base + o.stencilRef, true),
         };
         return;
       }
@@ -3493,6 +3527,7 @@ export class WebGl2Executor implements GpuExecutor {
         if ((mask & 1) !== 0) {
           gl.depthMask(true);
         }
+        gl.stencilMask(0xff);
         if ((mask & 1) !== 0 && (mask & 2) !== 0 && fbo.hasStencil) {
           gl.clearBufferfi(gl.DEPTH_STENCIL, 0, depth, stencil);
         } else if ((mask & 1) !== 0) {
@@ -4014,6 +4049,7 @@ export class WebGl2Executor implements GpuExecutor {
     if (needDepth) {
       gl.depthMask(true);
     }
+    gl.stencilMask(0xff);
     if (needDepth && needStencil) {
       gl.clearBufferfi(gl.DEPTH_STENCIL, 0, dt.lastDepthClearValue, dt.lastStencilClearValue);
     } else if (needDepth) {
@@ -4025,6 +4061,20 @@ export class WebGl2Executor implements GpuExecutor {
     }
     if (needDepth) syncTarget.syncedDepthClearGen = dt.depthClearGen;
     if (needStencil) syncTarget.syncedStencilClearGen = dt.stencilClearGen;
+  }
+
+  /** One face of the packed stencil state in GpuCmdSetPipelineState. */
+  #applyStencilFace(
+    gl: WebGL2RenderingContext,
+    face: number,
+    ps: PipelineStateSnapshot,
+    funcShift: number,
+    opShift: number,
+  ): void {
+    const op = (index: number) => mapStencilOp(gl, (ps.stencil >>> (opShift + index * 3)) & 7);
+    const func = mapCompareFunc(gl, (ps.stencil >>> funcShift) & 7);
+    gl.stencilFuncSeparate(face, func, ps.stencilRef, ps.stencilMasks & 0xff);
+    gl.stencilOpSeparate(face, op(0), op(1), op(2));
   }
 
   #ensureFramebuffer(gl: WebGL2RenderingContext): GlFramebufferEntry | null {
@@ -4802,6 +4852,14 @@ export class WebGl2Executor implements GpuExecutor {
       gl.disable(gl.DEPTH_TEST);
     }
     gl.depthMask(ps.depthTest !== 0 && ps.depthWrite !== 0 && fbo.hasDepth);
+    if (ps.stencil !== 0 && fbo.hasStencil) {
+      gl.enable(gl.STENCIL_TEST);
+      this.#applyStencilFace(gl, gl.FRONT, ps, 1, 7);
+      this.#applyStencilFace(gl, gl.BACK, ps, 4, 16);
+      gl.stencilMask((ps.stencilMasks >>> 8) & 0xff);
+    } else {
+      gl.disable(gl.STENCIL_TEST);
+    }
     if (ps.depthBias !== 0 || ps.depthBiasSlope !== 0) {
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(ps.depthBiasSlope, ps.depthBias);
@@ -5407,6 +5465,7 @@ export class WebGl2Executor implements GpuExecutor {
     this.#fboDirty = true;
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
     gl.colorMask(true, true, true, true);
@@ -5544,6 +5603,7 @@ export class WebGl2Executor implements GpuExecutor {
       const vpH = Math.max(1, Math.min(dstHeight || dstTex.height, dstTex.height));
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
       gl.colorMask(true, true, true, true);
@@ -5862,6 +5922,7 @@ export class WebGl2Executor implements GpuExecutor {
       }
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
       gl.colorMask(true, true, true, true);

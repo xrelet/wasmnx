@@ -1147,6 +1147,10 @@ interface PipelineStateSnapshot {
   depthBias: number;
   depthBiasSlope: number;
   depthBiasClamp: number;
+  /** Packed as in GpuCmdSetPipelineState, 0 when the test is off. */
+  stencil: number;
+  stencilMasks: number;
+  stencilRef: number;
 }
 
 interface RenderTargetState {
@@ -1382,6 +1386,17 @@ const BLEND_OPS: readonly GPUBlendOperation[] = [
   'max',
 ];
 
+const STENCIL_OPS: readonly GPUStencilOperation[] = [
+  'keep',
+  'zero',
+  'replace',
+  'increment-clamp',
+  'decrement-clamp',
+  'invert',
+  'increment-wrap',
+  'decrement-wrap',
+];
+
 const ADDRESS_MODES: readonly GPUAddressMode[] = [
   'repeat',
   'mirror-repeat',
@@ -1390,6 +1405,17 @@ const ADDRESS_MODES: readonly GPUAddressMode[] = [
 
 function mapCompareFunc(code: number): GPUCompareFunction {
   return COMPARE_FUNCS[code] ?? 'less';
+}
+
+/** One face of the packed stencil state in GpuCmdSetPipelineState. */
+function mapStencilFace(stencil: number, funcShift: number, opShift: number): GPUStencilFaceState {
+  const op = (index: number) => STENCIL_OPS[(stencil >>> (opShift + index * 3)) & 7]!;
+  return {
+    compare: mapCompareFunc((stencil >>> funcShift) & 7),
+    failOp: op(0),
+    depthFailOp: op(1),
+    passOp: op(2),
+  };
 }
 
 function mapBlendFactor(code: number): GPUBlendFactor {
@@ -1551,6 +1577,8 @@ function pipelineStateKey(ps: PipelineStateSnapshot): string {
     ps.depthBias,
     ps.depthBiasSlope,
     ps.depthBiasClamp,
+    ps.stencil,
+    ps.stencil !== 0 ? ps.stencilMasks : 0,
     ps.blendEnable,
     blend.blendSrcRgb,
     blend.blendDstRgb,
@@ -1629,6 +1657,9 @@ function decodePipelineState(view: DataView, pkt: StreamPacketCursor): PipelineS
     depthBias: view.getFloat32(base + o.depthBias, true),
     depthBiasSlope: view.getFloat32(base + o.depthBiasSlope, true),
     depthBiasClamp: view.getFloat32(base + o.depthBiasClamp, true),
+    stencil: view.getUint32(base + o.stencil, true),
+    stencilMasks: view.getUint32(base + o.stencilMasks, true),
+    stencilRef: view.getUint32(base + o.stencilRef, true),
   };
 }
 
@@ -1911,6 +1942,9 @@ export class WebGpuExecutor implements GpuExecutor {
     depthBias: 0,
     depthBiasSlope: 0,
     depthBiasClamp: 0,
+    stencil: 0,
+    stencilMasks: 0xffff,
+    stencilRef: 0,
   };
 
   #vertexAttribs: VertexAttribDesc[] = [];
@@ -1933,6 +1967,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #boundPipeline: RenderPipelineEntry | null = null;
   #boundGroup0: GPUBindGroup | null = null;
   #boundGroup1: GPUBindGroup | null = null;
+  #boundStencilRef = -1;
   #boundVertexBuffers: Array<GPUBuffer | null> = [];
   #boundVertexOffsets: number[] = [];
   #boundVertexSizes: number[] = [];
@@ -2410,6 +2445,9 @@ export class WebGpuExecutor implements GpuExecutor {
         depthBias: 0,
         depthBiasSlope: 0,
         depthBiasClamp: 0,
+        stencil: 0,
+        stencilMasks: 0xffff,
+        stencilRef: 0,
       },
       pendingColorClears: new Map(),
       pendingDepthClear: null,
@@ -5465,7 +5503,6 @@ fn fs_main() {}
     pass.setBindGroup(0, bindGroup);
     if (clearsStencil) pass.setStencilReference(clear.stencil & 0xff);
     this.#drawClear(pass, area);
-    if (clearsStencil) pass.setStencilReference(0);
     if (clearsDepth) depthTex.depthWriteGen += 1;
   }
 
@@ -5650,6 +5687,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     this.#boundPipeline = null;
     this.#boundGroup0 = null;
     this.#boundGroup1 = null;
+    this.#boundStencilRef = -1;
     this.#boundVertexBuffers.fill(null);
     this.#boundIndexBuffer = null;
   }
@@ -6453,6 +6491,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
         depthStencil.depthBias = Math.round(ps.depthBias);
         depthStencil.depthBiasSlopeScale = ps.depthBiasSlope;
         depthStencil.depthBiasClamp = ps.depthBiasClamp;
+      }
+      if (ps.stencil !== 0 && depthFormat.includes('stencil')) {
+        depthStencil.stencilFront = mapStencilFace(ps.stencil, 1, 7);
+        depthStencil.stencilBack = mapStencilFace(ps.stencil, 4, 16);
+        depthStencil.stencilReadMask = ps.stencilMasks & 0xff;
+        depthStencil.stencilWriteMask = (ps.stencilMasks >>> 8) & 0xff;
       }
     }
 
@@ -7620,6 +7664,11 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (this.#boundPipeline !== rp) {
       pass.setPipeline(rp.pipeline);
       this.#boundPipeline = rp;
+    }
+    const { stencil, stencilRef } = this.#pipelineState;
+    if (stencil !== 0 && stencilRef !== this.#boundStencilRef) {
+      pass.setStencilReference(stencilRef);
+      this.#boundStencilRef = stencilRef;
     }
     const group0 = this.#resolveBindGroup(device, rp.pipeline, rp.bind, 0);
     if (group0 && group0 !== this.#boundGroup0) {

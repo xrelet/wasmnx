@@ -243,6 +243,17 @@ inline u32 NvnCompareFuncToGpu(u32 nvn_func) {
     return (nvn_func >= 1u && nvn_func <= 8u) ? (nvn_func - 1u) : 1u;
 }
 
+// NVN depth stencil state -> GpuCmdSetPipelineState::stencil
+inline u32 NvnStencilStateToGpu(u64 state) {
+    if ((state & 4u) == 0) return 0;
+    u32 out = 1u | (NvnCompareFuncToGpu((state >> 16) & 0xFFu) << 1) | (NvnCompareFuncToGpu((state >> 24) & 0xFFu) << 4);
+    for (u32 i = 0; i < 6; ++i) {
+        const u32 op = static_cast<u32>(state >> (32 + 4 * i)) & 0xFu;
+        out |= (op >= 1 && op <= 8 ? op - 1 : 0u) << (7 + 3 * i);
+    }
+    return out;
+}
+
 // NVN blend factor -> 0-based gpu_cmd WebGPU blend factor index
 inline u32 NvnBlendFactorToGpu(u32 nvn_factor) {
     switch (nvn_factor) {
