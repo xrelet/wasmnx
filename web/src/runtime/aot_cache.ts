@@ -1,6 +1,6 @@
 import { canSuspendAcrossTailCalls } from './wasm_feature_probes.ts';
 
-export const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v19';
+const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v19';
 
 /** How games are compiled for this browser. Code for another target has its own cache version. */
 export interface CodegenTarget {
@@ -50,7 +50,7 @@ function sanitizeHex(hex: string): string {
   return hex.toLowerCase().replace(/[^0-9a-f]/g, '');
 }
 
-export function makeAotCacheKey(buildIdHex: string, recompilerVersion = RECOMPILER_CACHE_VERSION): string {
+function makeAotCacheKey(buildIdHex: string, recompilerVersion: string): string {
   const safeVersion = recompilerVersion.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `${safeVersion}_${sanitizeHex(buildIdHex)}`;
 }
@@ -63,10 +63,7 @@ export class AotCache {
   #initPromise: Promise<AotStorageBackend> | null = null;
 
   async init(): Promise<AotStorageBackend> {
-    if (this.#initPromise) {
-      return this.#initPromise;
-    }
-    this.#initPromise = this.#initInternal();
+    this.#initPromise ??= this.#initInternal();
     return this.#initPromise;
   }
 
@@ -114,7 +111,7 @@ export class AotCache {
     return this.#backend;
   }
 
-  async get(buildIdHex: string, recompilerVersion = RECOMPILER_CACHE_VERSION): Promise<AotCacheLookup | null> {
+  async get(buildIdHex: string, recompilerVersion: string): Promise<AotCacheLookup | null> {
     await this.init();
     const cacheKey = makeAotCacheKey(buildIdHex, recompilerVersion);
 
@@ -168,7 +165,7 @@ export class AotCache {
     buildIdHex: string,
     wasmBytes: Uint8Array,
     moduleName: string,
-    recompilerVersion = RECOMPILER_CACHE_VERSION,
+    recompilerVersion: string,
     metadataJson?: string,
   ): Promise<AotCacheEntryMeta> {
     await this.init();

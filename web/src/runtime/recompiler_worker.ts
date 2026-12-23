@@ -15,10 +15,9 @@ export interface RecompileNsoRequest {
   id: number;
   fileName: string;
   nsoBytes: ArrayBuffer;
-  baseVaddr?: string;
-  interposeLibc?: boolean;
-  shardIndex?: number;
-  shardCount?: number;
+  baseVaddr: string;
+  shardIndex: number;
+  shardCount: number;
 }
 
 export interface RecompileNsoResponse {
@@ -92,6 +91,12 @@ function formatWorkerError(err: unknown, mod: EmscriptenRecompilerModule | null)
   return String(err);
 }
 
+function toTransferable(bytes: Uint8Array): ArrayBuffer {
+  const { buffer } = bytes;
+  if (buffer instanceof ArrayBuffer && buffer.byteLength === bytes.byteLength) return buffer;
+  return bytes.slice().buffer;
+}
+
 type RecompilerFactory = () => Promise<EmscriptenRecompilerModule>;
 
 const cache = new AotCache();
@@ -131,7 +136,6 @@ function invokeRecompiler(
   mod: EmscriptenRecompilerModule,
   nsoBytes: Uint8Array,
   baseVaddr: string,
-  interposeLibc: boolean,
   shardIndex: number,
   shardCount: number,
   isNro: boolean,
@@ -142,7 +146,7 @@ function invokeRecompiler(
       baseVaddr,
       memoryMode: 'pagetable',
       interposeNvn: true,
-      interposeLibc,
+      interposeLibc: false,
       runOptimizations: true,
       tailCallOtherModules: target.tailCallOtherModules,
       exportSymbolNames: false,
@@ -177,10 +181,8 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const start = performance.now();
   const bytes = new Uint8Array(req.nsoBytes);
   const header = parseNsoHeader(bytes);
-  const baseVaddr = req.baseVaddr ?? '0x8000000';
+  const { baseVaddr, shardIndex, shardCount } = req;
   const target = await getCodegenTarget();
-  const shardCount = Math.max(1, Math.trunc(req.shardCount ?? 1));
-  const shardIndex = Math.max(0, Math.min(shardCount - 1, Math.trunc(req.shardIndex ?? 0)));
 
   if (!header) {
     const resp: RecompileNsoResponse = {
@@ -223,12 +225,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       self.postMessage(resp);
       return;
     }
-    const transferable =
-      cached.wasmBytes.buffer instanceof ArrayBuffer &&
-      cached.wasmBytes.byteOffset === 0 &&
-      cached.wasmBytes.byteLength === cached.wasmBytes.buffer.byteLength
-        ? cached.wasmBytes.buffer
-        : cached.wasmBytes.slice().buffer;
+    const transferable = toTransferable(cached.wasmBytes);
     const resp: RecompileNsoResponse = {
       type: 'recompile-result',
       id: req.id,
@@ -254,7 +251,6 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       recompMod,
       bytes,
       baseVaddr,
-      Boolean(req.interposeLibc),
       shardIndex,
       shardCount,
       header.magic === NRO_MAGIC,
@@ -288,12 +284,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       // Cache persistence is best-effort and should not abort an otherwise valid build.
     }
 
-    const transferable =
-      emitted.buffer instanceof ArrayBuffer &&
-      emitted.byteOffset === 0 &&
-      emitted.byteLength === emitted.buffer.byteLength
-        ? emitted.buffer
-        : emitted.slice().buffer;
+    const transferable = toTransferable(emitted);
     const resp: RecompileNsoResponse = {
       type: 'recompile-result',
       id: req.id,
