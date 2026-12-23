@@ -302,6 +302,28 @@ export function IconGamepad(props: IconProps) {
   );
 }
 
+export function IconKeyboard(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="6" width="19" height="12" rx="1.5" stroke="currentColor" stroke-width="2" />
+      <path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
+export function IconTouch(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path
+        d="M9.5 13V6a1.75 1.75 0 0 1 3.5 0v5l4.2 1a2 2 0 0 1 1.5 2.3L18 20H10.5L6.5 15a1.6 1.6 0 0 1 2.4-2.1L9.5 13Z"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linejoin="round"
+      />
+    </Svg>
+  );
+}
+
 // Technical Inspector / Diagnostics console icon
 export function IconInspector(props: IconProps) {
   return (

@@ -2,12 +2,17 @@ import type { ComponentChildren } from 'preact';
 import type { EmulatorHost, TelemetrySnapshot } from '../runtime/emulator_host';
 import { formatGpuStatusSummary } from '../gpu/adapter_label';
 import type { WorkspaceSection } from './ConsoleWorkspace';
-import { IconDocked, IconHandheld } from './Icons';
+import { IconDocked, IconGamepad, IconHandheld, IconKeyboard, IconTouch } from './Icons';
 import { useTelemetryValue } from './telemetry_view';
 
 const selectFps = (t: TelemetrySnapshot): number => t.fps;
 const selectDraws = (t: TelemetrySnapshot): number => t.gpu.drawsLastFrame;
-const selectThreads = (t: TelemetrySnapshot): number => t.activeThreads;
+
+function describeInput(gamepadConnected: boolean, touchCapable: boolean) {
+  if (gamepadConnected) return { label: 'Gamepad', Icon: IconGamepad };
+  if (touchCapable) return { label: 'Touch', Icon: IconTouch };
+  return { label: 'Keyboard', Icon: IconKeyboard };
+}
 
 /** A counter that changes several times a second, kept apart so the rest need not rerender. */
 function LiveMetric({
@@ -75,11 +80,7 @@ export function StatusBar({
     : telemetry.vault.firmwarePersisted
       ? 'FW Ready'
       : 'No FW';
-  const audioStatusText = telemetry.muted
-    ? 'Muted'
-    : telemetry.audio.running
-      ? `${Math.round(telemetry.audio.sampleRate / 1000)} kHz`
-      : 'Idle';
+  const input = describeInput(telemetry.hid.gamepadConnected, touchCapable);
 
   return (
     <footer class="status-strip" aria-label="Emulator status bar">
@@ -91,7 +92,7 @@ export function StatusBar({
           title={gpuStatusTitle}
           onClick={onOpenCompatGate}
         >
-          {gpuStatusText}
+          <span class="status-seg-text">{gpuStatusText}</span>
         </button>
         <span class="status-div" aria-hidden="true" />
         <button
@@ -99,10 +100,11 @@ export function StatusBar({
           class="status-seg"
           id="status-opmode"
           title="Click to toggle Docked / Handheld mode"
+          aria-label={isDocked ? 'Docked' : 'Handheld'}
           onClick={onToggleOperationMode}
         >
           {isDocked ? <IconDocked size={14} /> : <IconHandheld size={14} />}
-          <span>{isDocked ? 'Docked' : 'Handheld'}</span>
+          <span class="status-wide">{isDocked ? 'Docked' : 'Handheld'}</span>
         </button>
         <span class="status-div" aria-hidden="true" />
         <button
@@ -160,15 +162,11 @@ export function StatusBar({
       <dl class="metric-strip">
         <LiveMetric host={host} label="FPS" id="metric-fps" select={selectFps} />
         <LiveMetric host={host} label="Draws" id="metric-draws" select={selectDraws} />
-        <LiveMetric host={host} label="Threads" id="metric-threads" select={selectThreads} />
-        <div class="metric metric-hide-sm">
-          <dt>Audio</dt>
-          <dd id="metric-audio">{audioStatusText}</dd>
-        </div>
-        <div class="metric">
+        <div class="metric metric-input" title={`Input: ${input.label}`}>
           <dt>Input</dt>
           <dd id="metric-gamepad">
-            {telemetry.hid.gamepadConnected ? 'Gamepad' : touchCapable ? 'Touch' : 'Keyboard'}
+            <input.Icon size={16} />
+            <span>{input.label}</span>
           </dd>
         </div>
       </dl>

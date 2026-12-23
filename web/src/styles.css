@@ -1526,12 +1526,12 @@ html.is-playing .error-toast {
 /* Slim 36px Bottom Status Strip */
 .status-strip {
   min-height: 36px;
+  min-width: 0;
   flex-shrink: 0;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 16px;
+  gap: 16px;
   padding: 6px 14px;
   background: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
@@ -1569,9 +1569,9 @@ html.is-playing .error-toast {
 .metric-strip {
   margin: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  gap: 6px 16px;
+  gap: 16px;
 }
 
 .metric {
@@ -1591,6 +1591,15 @@ html.is-playing .error-toast {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+}
+
+.metric-input dd {
+  display: flex;
+  align-items: center;
+}
+
+.metric-input svg {
+  display: none;
 }
 
 /* Collapsible Right Inspector Drawer */
@@ -3093,8 +3102,23 @@ html.is-playing .error-toast {
   display: flex;
   align-items: center;
   gap: 0;
+  flex: 1 1 auto;
   min-width: 0;
-  flex-wrap: wrap;
+}
+
+.status-left > * {
+  flex: none;
+}
+
+/* The graphics adapter is the longest text, so it gives way first. */
+.status-left > #status-backend {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.status-seg-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-seg {
@@ -4752,6 +4776,27 @@ html.is-playing .error-toast {
   text-overflow: ellipsis;
 }
 
+.status-left > .status-compile-pill {
+  flex: 0 1 auto;
+  min-width: 48px;
+}
+
+@media (max-width: 1023px) {
+  .metric-input dt,
+  .metric-input span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .metric-input svg {
+    display: block;
+  }
+}
+
 @media (max-width: 639px) {
   .topbar {
     height: auto;
@@ -4814,8 +4859,25 @@ html.is-playing .error-toast {
     min-height: 44px;
   }
 
-  .metric-hide-sm {
+  .status-strip {
+    gap: 8px;
+  }
+
+  .status-seg {
+    padding: 3px 5px;
+  }
+
+  .status-wide,
+  .metric:has(#metric-draws) {
     display: none;
+  }
+
+  .metric-strip {
+    gap: 10px;
+  }
+
+  .metric-input {
+    position: relative;
   }
 
   .sysmodal-backdrop {
