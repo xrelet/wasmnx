@@ -618,13 +618,13 @@ public:
     void F64Copysign() { code_.EmitByte(0xA6); }
 
     // Conversions & reinterpretations
-    void I32WrapI64()        { code_.EmitByte(0xA7); }
+    void I32WrapI64()        { EmitConversion(0xA7, 0xAD); }  // Undoes an extension right before it
     void I32TruncF32S()      { code_.EmitByte(0xA8); }
     void I32TruncF32U()      { code_.EmitByte(0xA9); }
     void I32TruncF64S()      { code_.EmitByte(0xAA); }
     void I32TruncF64U()      { code_.EmitByte(0xAB); }
     void I64ExtendI32S()     { code_.EmitByte(0xAC); }
-    void I64ExtendI32U()     { code_.EmitByte(0xAD); }
+    void I64ExtendI32U()     { EmitConversion(0xAD, 0); }
     void I64TruncF32S()      { code_.EmitByte(0xAE); }
     void I64TruncF32U()      { code_.EmitByte(0xAF); }
     void I64TruncF64S()      { code_.EmitByte(0xB0); }
@@ -640,10 +640,10 @@ public:
     void F64ConvertI64U()    { code_.EmitByte(0xBA); }
     void F64PromoteF32()     { code_.EmitByte(0xBB); }
     // A reinterpretation right after its inverse cancels both
-    void I32ReinterpretF32() { EmitReinterpret(0xBC, 0xBE); }
-    void I64ReinterpretF64() { EmitReinterpret(0xBD, 0xBF); }
-    void F32ReinterpretI32() { EmitReinterpret(0xBE, 0xBC); }
-    void F64ReinterpretI64() { EmitReinterpret(0xBF, 0xBD); }
+    void I32ReinterpretF32() { EmitConversion(0xBC, 0xBE); }
+    void I64ReinterpretF64() { EmitConversion(0xBD, 0xBF); }
+    void F32ReinterpretI32() { EmitConversion(0xBE, 0xBC); }
+    void F64ReinterpretI64() { EmitConversion(0xBF, 0xBD); }
 
     // Sign-extension ops
     void I32Extend8S()  { code_.EmitByte(0xC0); }
@@ -710,19 +710,19 @@ public:
     }
 
 private:
-    void EmitReinterpret(u8 opcode, u8 inverse) {
-        if (last_reinterpret_ == inverse && code_.Size() == last_reinterpret_end_) {
+    void EmitConversion(u8 opcode, u8 inverse) {
+        if (last_conversion_ == inverse && code_.Size() == last_conversion_end_) {
             code_.PopByte();
-            last_reinterpret_ = 0;
+            last_conversion_ = 0;
             return;
         }
         code_.EmitByte(opcode);
-        last_reinterpret_ = opcode;
-        last_reinterpret_end_ = code_.Size();
+        last_conversion_ = opcode;
+        last_conversion_end_ = code_.Size();
     }
 
-    u8 last_reinterpret_ = 0;
-    size_t last_reinterpret_end_ = 0;
+    u8 last_conversion_ = 0;
+    size_t last_conversion_end_ = 0;
     u32 next_local_ = 0;
     std::vector<ValType> locals_;
     ByteBuf code_;

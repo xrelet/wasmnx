@@ -1028,7 +1028,7 @@ private:
         bool folded = false;           // Emitted where it is used
         bool emitted = false;          // Already emitted, together with an earlier memory access
         bool pseudo_used = false;      // A pseudo-operation of it is used
-        bool whole = false;            // Vector register read: a user needs more than the lowest lane
+        bool whole = false;            // Vector: a user needs more than the S or D part, or than 64 bits
         bool keep = false;             // Register access: read again from reg_local_ later
         bool store = false;            // Register write: needed in the context
         bool cached = false;           // Register read: reg_local_ holds the value
@@ -3077,23 +3077,43 @@ private:
             for (size_t i = 0; i < inst.NumArgs(); ++i) {
                 const IRValue arg = inst.GetArg(i);
                 Use(arg, eval);
-                if (!arg.IsImmediate() && !ReadsLowestLane(inst)) Info(arg.GetInstRecursive()).whole = true;
+                const u32 bits = op == IROp::VectorZeroUpper && info.whole ? 128 : LowBitsUsed(inst);
+                if (!arg.IsImmediate() && NeedsUpperPart(*arg.GetInstRecursive(), bits)) {
+                    Info(arg.GetInstRecursive()).whole = true;
+                }
             }
         }
     }
 
-    // True if only the lowest 32 bits, or 64 for a read of a D register, of the vector operand matter
-    static bool ReadsLowestLane(const IRInst& inst) {
-        const IRValue vec = inst.GetArg(0);
+    // How many of the low bits of its vector operand an instruction uses
+    static u32 LowBitsUsed(const IRInst& inst) {
+        const auto lanes = [&](u32 bits) { return (inst.GetArg(1).GetU8() + 1u) * bits; };
         switch (inst.GetOpcode()) {
+        case IROp::VectorGetElement8:
+        case IROp::VectorBroadcastElement8:
+        case IROp::VectorBroadcastElementLower8:
+            return lanes(8);
+        case IROp::VectorGetElement16:
+        case IROp::VectorBroadcastElement16:
+        case IROp::VectorBroadcastElementLower16:
+            return lanes(16);
         case IROp::VectorGetElement32:
-            return inst.GetArg(1).GetU8() == 0;
+        case IROp::VectorBroadcastElement32:
+        case IROp::VectorBroadcastElementLower32:
+            return lanes(32);
         case IROp::VectorGetElement64:
-            return inst.GetArg(1).GetU8() == 0 && !vec.IsImmediate() &&
-                   vec.GetInstRecursive()->GetOpcode() == IROp::A64GetD;
+        case IROp::VectorBroadcastElement64:
+            return lanes(64);
+        case IROp::VectorZeroUpper:
+            return 64;
         default:
-            return false;
+            return 128;
         }
+    }
+
+    // True if an instruction that uses `bits` of `vec` can tell a register from its lowest S or D part
+    static bool NeedsUpperPart(const IRInst& vec, u32 bits) {
+        return bits > (vec.GetOpcode() == IROp::A64GetS ? 32u : 64u);
     }
 
     void EmitBlock(u32 block) {
@@ -4886,8 +4906,7 @@ private:
 
         case IROp::VectorZeroUpper:
             EmitValV128(inst.GetArg(0));
-            fb_.I64Const(0);
-            fb_.SimdLane(SimdOp::I64x2ReplaceLane, 1);
+            if (Info(&inst).whole && !HasZeroUpper(inst.GetArg(0), 64)) EmitZeroUpper(false);
             fb_.LocalSet(GetOrAllocLocal(&inst));
             break;
 
