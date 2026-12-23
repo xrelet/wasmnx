@@ -254,7 +254,7 @@ void TestH264SpsPpsSynthesis() {
     const std::vector<u8> raw_idr_no_sc = {0x65, 0x88, 0x84, 0x21, 0xA0};
     bool is_key = false;
     std::string codec_str;
-    auto au_idr = SynthesizeH264AccessUnit(info, raw_idr_no_sc, true, is_key, codec_str);
+    auto au_idr = SynthesizeH264AccessUnit(info, raw_idr_no_sc, 0u, is_key, codec_str);
     CHECK(is_key == true);
     CHECK(codec_str == "avc1.64002a");
 
@@ -349,7 +349,7 @@ void TestH264SpsPpsSynthesis() {
     // Test non-IDR P-slice with existing 4-byte start code
     const std::vector<u8> raw_p_slice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01};
     bool p_is_key = true;
-    auto au_p = SynthesizeH264AccessUnit(info, raw_p_slice, true, p_is_key, codec_str);
+    auto au_p = SynthesizeH264AccessUnit(info, raw_p_slice, 0u, p_is_key, codec_str);
     CHECK(p_is_key == false);
     CHECK(ParseAnnexBNals(au_p).size() == 3);
 
@@ -357,7 +357,14 @@ void TestH264SpsPpsSynthesis() {
     info.pic_width_in_mbs = 240;
     info.pic_height_in_mbs = 135;
     std::string codec_4k;
-    SynthesizeH264SpsPps(info, true, codec_4k);
+    SynthesizeH264SpsPps(info, 0u, codec_4k);
+
+    // first_mb_in_slice = 0, then slice_type: 0 and 5 are P, 1 and 6 are B
+    CHECK(!H264HasBSlices(std::vector<u8>{0x41, 0b11000000, 0x00}));
+    CHECK(H264HasBSlices(std::vector<u8>{0x01, 0b10100000, 0x00}));
+    CHECK(H264HasBSlices(std::vector<u8>{0x00, 0x00, 0x01, 0x01, 0b10011100, 0x00}));
+    CHECK(!H264HasBSlices(std::vector<u8>{0x00, 0x00, 0x01, 0x41, 0b10011000, 0x00}));
+    CHECK(!H264HasBSlices(std::vector<u8>{0x65, 0b10100000, 0x00}));
     CHECK(codec_4k == "avc1.640033");
 
     std::cout << "[PASS] TestH264SpsPpsSynthesis\n";

@@ -449,6 +449,7 @@ std::string VideoSubsystem::SerializeJobToJson(const VideoJob& job) {
         s += ",\"codec_str\":\""; s += d.codec_str; s += "\"";
         s += ",\"is_keyframe\":"; s += (d.is_keyframe ? "true" : "false");
         s += ",\"is_hidden\":"; s += (d.is_hidden ? "true" : "false");
+        s += ",\"reorder_frames\":"; s += std::to_string(d.reorder_frames);
         s += ",\"surface_key\":\""; s += HexU64(d.surface_key); s += "\"";
         s += ",\"luma_va\":\""; s += HexU64(d.luma_va); s += "\"";
         s += ",\"chroma_va\":\""; s += HexU64(d.chroma_va); s += "\"";

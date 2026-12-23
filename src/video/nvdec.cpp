@@ -136,6 +136,27 @@ bool HasStartCodePrefix(std::span<const u8> bs) {
     return false;
 }
 
+// Reads slice_type from the start of a slice header.
+bool IsBSlice(std::span<const u8> slice) {
+    std::size_t bit = 0;
+    const auto read_ue = [&]() -> u32 {
+        const auto next = [&]() -> u32 {
+            const std::size_t byte = bit / 8u;
+            if (byte >= slice.size()) return 1u;
+            const u32 value = (slice[byte] >> (7u - bit % 8u)) & 1u;
+            ++bit;
+            return value;
+        };
+        u32 zeros = 0;
+        while (zeros < 31u && next() == 0u) ++zeros;
+        u32 suffix = 0;
+        for (u32 i = 0; i < zeros; ++i) suffix = (suffix << 1) | next();
+        return (1u << zeros) - 1u + suffix;
+    };
+    read_ue();  // first_mb_in_slice
+    return read_ue() % 5u == 1u;
+}
+
 void InspectAnnexBNals(std::span<const u8> bs, bool& out_has_idr, bool& out_has_sps) {
     out_has_idr = false;
     out_has_sps = false;
@@ -170,8 +191,21 @@ void InspectAnnexBNals(std::span<const u8> bs, bool& out_has_idr, bool& out_has_
 
 }  // namespace
 
+bool H264HasBSlices(std::span<const u8> bs) {
+    constexpr u8 kNonIdrSlice = 1u;
+    if (!HasStartCodePrefix(bs)) {
+        return !bs.empty() && (bs[0] & 0x1Fu) == kNonIdrSlice && IsBSlice(bs.subspan(1));
+    }
+    for (std::size_t i = 0; i + 4 < bs.size(); ++i) {
+        if (bs[i] != 0x00 || bs[i + 1] != 0x00 || bs[i + 2] != 0x01) continue;
+        if ((bs[i + 3] & 0x1Fu) == kNonIdrSlice && IsBSlice(bs.subspan(i + 4))) return true;
+        i += 3;
+    }
+    return false;
+}
+
 std::vector<u8> SynthesizeH264SpsPps(const NvdecH264PictureInfo& info,
-                                     bool latency_no_reorder,
+                                     u32 max_reorder_frames,
                                      std::string& out_codec_str) {
     const u32 width_mbs = std::max(1u, info.pic_width_in_mbs);
     const u32 height_mbs = std::max(1u, info.pic_height_in_mbs);
@@ -233,7 +267,7 @@ std::vector<u8> SynthesizeH264SpsPps(const NvdecH264PictureInfo& info,
         w.WriteBit(info.Direct8x8InferenceFlag());
         w.WriteBit(false);  // frame_cropping_flag
 
-        // VUI parameters: emit bitstream_restriction_flag=1 with max_num_reorder_frames=0 when latency-optimized
+        // Without a declared reorder depth, decoders hold back a whole DPB of frames
         w.WriteBit(true);   // vui_parameters_present_flag
         w.WriteBit(false);  // aspect_ratio_info_present_flag
         w.WriteBit(false);  // overscan_info_present_flag
@@ -249,9 +283,8 @@ std::vector<u8> SynthesizeH264SpsPps(const NvdecH264PictureInfo& info,
         w.WriteUe(0);       // max_bits_per_mb_denom
         w.WriteUe(16);      // log2_max_mv_length_horizontal
         w.WriteUe(16);      // log2_max_mv_length_vertical
-        const u32 max_reorder = (latency_no_reorder || poc_type == 2u) ? 0u : 16u;
-        w.WriteUe(max_reorder);  // max_num_reorder_frames
-        w.WriteUe(16);           // max_dec_frame_buffering
+        w.WriteUe(poc_type == 2u ? 0u : max_reorder_frames);  // max_num_reorder_frames
+        w.WriteUe(16);                                        // max_dec_frame_buffering
 
         w.FinishRbsp();
         AppendAnnexBNalUnit(out, 0x67u, w.Bytes());
@@ -309,7 +342,7 @@ std::vector<u8> SynthesizeH264SpsPps(const NvdecH264PictureInfo& info,
 
 std::vector<u8> SynthesizeH264AccessUnit(const NvdecH264PictureInfo& info,
                                          std::span<const u8> raw_bitstream,
-                                         bool latency_no_reorder,
+                                         u32 max_reorder_frames,
                                          bool& out_is_keyframe,
                                          std::string& out_codec_str) {
     bool has_idr = false;
@@ -317,7 +350,7 @@ std::vector<u8> SynthesizeH264AccessUnit(const NvdecH264PictureInfo& info,
     InspectAnnexBNals(raw_bitstream, has_idr, has_sps);
     out_is_keyframe = has_idr;
 
-    std::vector<u8> sps_pps = SynthesizeH264SpsPps(info, latency_no_reorder, out_codec_str);
+    std::vector<u8> sps_pps = SynthesizeH264SpsPps(info, max_reorder_frames, out_codec_str);
     std::vector<u8> packet;
     const bool need_start_code = !raw_bitstream.empty() && !HasStartCodePrefix(raw_bitstream);
 
@@ -1296,8 +1329,18 @@ void NvdecDevice::DecodeH264() {
 
     bool is_keyframe = false;
     std::string codec_str;
+    // The registers do not carry the reorder depth, so it follows from the slices seen in this and the last GOP.
+    bool has_idr = false;
+    bool has_sps = false;
+    InspectAnnexBNals(raw_bs, has_idr, has_sps);
+    if (has_idr) {
+        h264_last_gop_has_b_ = h264_gop_has_b_;
+        h264_gop_has_b_ = false;
+    }
+    h264_gop_has_b_ |= H264HasBSlices(raw_bs);
+    const u32 reorder_frames = h264_gop_has_b_ || h264_last_gop_has_b_ ? kH264ReorderFrames : 0u;
     std::vector<u8> synthesized = SynthesizeH264AccessUnit(
-        info, raw_bs, /*latency_no_reorder=*/true, is_keyframe, codec_str);
+        info, raw_bs, reorder_frames, is_keyframe, codec_str);
 
     VideoDecodeJob job{};
     job.codec = VideoCodec::H264;
@@ -1310,6 +1353,7 @@ void NvdecDevice::DecodeH264() {
     job.output_surface_index = surface_idx;
     job.frame_index = ++frame_counter_;
     job.is_keyframe = is_keyframe;
+    job.reorder_frames = reorder_frames;
     job.bitstream = std::move(synthesized);
 
     if (emit_cb_) {

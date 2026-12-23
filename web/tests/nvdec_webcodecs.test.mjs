@@ -908,3 +908,89 @@ test('VP9 decode with hidden alt-ref frame and two-plane strided I420->NV12 VIC 
     globalThis.EncodedVideoChunk = prevChunk;
   }
 });
+
+test('H.264 stream that starts reordering restarts the GOP with the new SPS', async () => {
+  const prevDecoder = globalThis.VideoDecoder;
+  const prevChunk = globalThis.EncodedVideoChunk;
+  const errors = [];
+  let decoder = null;
+
+  class StrictVideoDecoder {
+    state = 'unconfigured';
+    flushCount = 0;
+    chunks = [];
+    #needsKey = true;
+    #output;
+
+    constructor({ output }) {
+      this.#output = output;
+      decoder = this;
+    }
+
+    configure() {
+      this.state = 'configured';
+    }
+
+    decode(chunk) {
+      if (this.#needsKey && chunk.type !== 'key') throw new Error('A key frame is required');
+      this.#needsKey = false;
+      this.chunks.push(chunk);
+      this.#output(
+        new MockVideoFrame({ timestamp: chunk.timestamp, width: 64, height: 64, tag: chunk.data.at(-1) }),
+      );
+    }
+
+    async flush() {
+      this.flushCount += 1;
+      this.#needsKey = true;
+    }
+
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  globalThis.VideoDecoder = StrictVideoDecoder;
+  globalThis.EncodedVideoChunk = MockEncodedVideoChunk;
+
+  try {
+    const packet = (sps, slice, tag) => new Uint8Array([0, 0, 1, 0x67, ...sps, 0, 0, 1, slice, tag]);
+    const decode = (surface, reorderFrames, payloadBytes) => ({
+      kind: 'decode',
+      codec: 'h264',
+      codec_str: 'avc1.64002a',
+      is_keyframe: surface === '0x1000',
+      reorder_frames: reorderFrames,
+      surface_key: surface,
+      width: 64,
+      height: 64,
+      payloadBytes,
+    });
+    const emu = createMockEmu([
+      decode('0x1000', 0, packet([0xaa], 0x65, 1)),
+      decode('0x2000', 0, packet([0xaa], 0x41, 2)),
+      decode('0x3000', 2, packet([0xbb, 0xcc], 0x01, 3)),
+    ]);
+    const bridge = new NvdecWebCodecsBridge((level, msg) => {
+      if (level === 'error') errors.push(msg);
+    });
+    await bridge.drainPending(emu, null);
+
+    assert.deepEqual(errors, []);
+    assert.equal(decoder.flushCount, 1);
+    assert.deepEqual(
+      decoder.chunks.map((chunk) => chunk.data.at(-1)),
+      [1, 2, 1, 2, 3],
+    );
+    assert.deepEqual([...decoder.chunks[2].data], [...packet([0xbb, 0xcc], 0x65, 1)]);
+    assert.equal(bridge.getStats().decodedFrames, 3, 'replayed frames are dropped');
+    assert.deepEqual(
+      ['0x1000', '0x2000', '0x3000'].map((key) => bridge.getSurfaceFrame(key)?.tag),
+      [1, 2, 3],
+    );
+    bridge.dispose();
+  } finally {
+    globalThis.VideoDecoder = prevDecoder;
+    globalThis.EncodedVideoChunk = prevChunk;
+  }
+});

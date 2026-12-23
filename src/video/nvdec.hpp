@@ -454,17 +454,23 @@ struct VideoDecodeJob {
     u32 frame_index = 0;
     bool is_keyframe = false;
     bool is_hidden = false;
+    u32 reorder_frames = 0;  // H.264 only: reorder depth declared in the bitstream's SPS
     std::vector<u8> bitstream;
 };
 
+// B-pyramids, the deepest reordering encoders commonly produce, need two frames.
+inline constexpr u32 kH264ReorderFrames = 2;
+
 // Standalone stream synthesizers (also directly unit-tested)
+bool H264HasBSlices(std::span<const u8> bs);
+
 std::vector<u8> SynthesizeH264SpsPps(const NvdecH264PictureInfo& info,
-                                     bool latency_no_reorder,
+                                     u32 max_reorder_frames,
                                      std::string& out_codec_str);
 
 std::vector<u8> SynthesizeH264AccessUnit(const NvdecH264PictureInfo& info,
                                          std::span<const u8> raw_bitstream,
-                                         bool latency_no_reorder,
+                                         u32 max_reorder_frames,
                                          bool& out_is_keyframe,
                                          std::string& out_codec_str);
 
@@ -492,6 +498,8 @@ private:
     NvdecRegisters regs_{};
     Vp9FrameComposer vp9_composer_{};
     u32 frame_counter_ = 0;
+    bool h264_gop_has_b_ = false;
+    bool h264_last_gop_has_b_ = false;
 };
 
 }  // namespace wasmnx::video

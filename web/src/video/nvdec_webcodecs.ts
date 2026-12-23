@@ -13,6 +13,7 @@ export interface VideoDecodeJobPayload {
   codec_str: string;
   is_keyframe: boolean;
   is_hidden?: boolean;
+  reorder_frames?: number;
   surface_key: string;
   luma_va: string;
   chroma_va: string;
@@ -91,6 +92,10 @@ interface CodecDecoderState {
   needsKeyframe: boolean;
   pendingTimestamps: Map<number, PendingDecodeEntry>;
   hiddenTimestamps: Set<number>;
+  // H.264 chunks since the last keyframe, or null when there are too many to decode again.
+  gop: Uint8Array<ArrayBuffer>[] | null;
+  gopBytes: number;
+  reorderFrames: number;
   lastError: string | null;
 }
 
@@ -103,6 +108,11 @@ export interface VideoBridgeStats {
 }
 
 const MAX_CACHED_SURFACES = 32;
+const MAX_GOP_CHUNKS = 300;
+const MAX_GOP_BYTES = 32 * 1024 * 1024;
+const FRAME_INTERVAL_US = 16667;
+const NAL_START_CODE_BYTES = 3;
+const NAL_TYPE_SPS = 7;
 const VIC_FMT_A8R8G8B8 = 32;
 const VIC_FMT_B8G8R8A8 = 33;
 const VIC_FMT_X8R8G8B8 = 36;
@@ -116,6 +126,30 @@ const VIC_FMT_Y8_V8U8_N420 = 68;
 const GOB_WIDTH_BYTES = 64;
 const GOB_HEIGHT_ROWS = 8;
 const GOB_SIZE_BYTES = GOB_WIDTH_BYTES * GOB_HEIGHT_ROWS;
+
+function isStartCode(data: Uint8Array, at: number): boolean {
+  return data[at] === 0 && data[at + 1] === 0 && data[at + 2] === 1;
+}
+
+// The SPS the emulator puts at the start of every H.264 packet, or null when the game sent its own.
+function leadingSps(packet: Uint8Array): Uint8Array | null {
+  if (!isStartCode(packet, 0) || ((packet[NAL_START_CODE_BYTES] ?? 0) & 0x1f) !== NAL_TYPE_SPS) {
+    return null;
+  }
+  for (let i = NAL_START_CODE_BYTES + 1; i + NAL_START_CODE_BYTES <= packet.byteLength; i += 1) {
+    if (isStartCode(packet, i)) return packet.subarray(0, i);
+  }
+  return null;
+}
+
+function withSps(packet: Uint8Array<ArrayBuffer>, sps: Uint8Array): Uint8Array<ArrayBuffer> {
+  const old = leadingSps(packet);
+  if (!old) return packet;
+  const out = new Uint8Array(sps.byteLength + packet.byteLength - old.byteLength);
+  out.set(sps);
+  out.set(packet.subarray(old.byteLength), sps.byteLength);
+  return out;
+}
 
 function swizzleBlockLinear(
   linear: Uint8Array,
@@ -289,6 +323,9 @@ export class NvdecWebCodecsBridge {
         needsKeyframe: true,
         pendingTimestamps,
         hiddenTimestamps,
+        gop: null,
+        gopBytes: 0,
+        reorderFrames: 0,
         lastError: null,
       };
 
@@ -400,17 +437,19 @@ export class NvdecWebCodecsBridge {
       return;
     }
 
-    if (state.needsKeyframe && !job.is_keyframe) {
-      return;
-    }
-
     // Copy out of shared WASM linear memory so EncodedVideoChunk receives a non-shared view
     const rawView = new Uint8Array(emu.wasmMemory.buffer, job.data_ptr, job.data_size);
     const chunkData = new Uint8Array(job.data_size);
     chunkData.set(rawView);
 
-    const timestampUs = this.#nextTimestampUs;
-    this.#nextTimestampUs += 16667;
+    if (job.codec === 'h264') {
+      this.#trackGop(state, job, chunkData);
+    }
+    if (state.needsKeyframe && !job.is_keyframe) {
+      return;
+    }
+
+    const timestampUs = this.#takeTimestamp();
 
     // Hidden VP9 alt-ref frames update decoder DPB state without producing a VideoFrame output.
     if (job.is_hidden) {
@@ -468,6 +507,76 @@ export class NvdecWebCodecsBridge {
     await Promise.race([framePromise, Promise.resolve()]);
   }
 
+  #takeTimestamp(): number {
+    const timestampUs = this.#nextTimestampUs;
+    this.#nextTimestampUs += FRAME_INTERVAL_US;
+    return timestampUs;
+  }
+
+  // Keeps the chunks a decoder needs to pick up in the middle of a GOP, and restarts it there after a flush
+  // or when the stream turns out to reorder frames.
+  #trackGop(state: CodecDecoderState, job: VideoDecodeJobPayload, chunk: Uint8Array<ArrayBuffer>): void {
+    const reorderFrames = job.reorder_frames ?? 0;
+    if (job.is_keyframe) {
+      state.gop = [chunk];
+      state.gopBytes = chunk.byteLength;
+      state.reorderFrames = reorderFrames;
+      return;
+    }
+    const gop = state.gop;
+    if (!gop) return;
+
+    if (reorderFrames > state.reorderFrames) {
+      state.reorderFrames = reorderFrames;
+      const sps = leadingSps(chunk);
+      if (sps) {
+        state.gop = gop.map((earlier) => withSps(earlier, sps));
+        void this.#flushDecoder(state);
+      }
+    }
+    if (state.needsKeyframe) {
+      this.#replayGop(state);
+    }
+
+    state.gop?.push(chunk);
+    state.gopBytes += chunk.byteLength;
+    if (gop.length >= MAX_GOP_CHUNKS || state.gopBytes > MAX_GOP_BYTES) {
+      state.gop = null;
+    }
+  }
+
+  // Every frame decoded here was already delivered, so the output is dropped.
+  #replayGop(state: CodecDecoderState): void {
+    const gop = state.gop;
+    if (!gop || state.decoder.state !== 'configured') return;
+    try {
+      gop.forEach((data, index) => {
+        const timestamp = this.#takeTimestamp();
+        state.hiddenTimestamps.add(timestamp);
+        state.decoder.decode(
+          new globalThis.EncodedVideoChunk({ type: index === 0 ? 'key' : 'delta', timestamp, data }),
+        );
+      });
+      state.needsKeyframe = false;
+    } catch (err) {
+      state.gop = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#log('error', `VideoDecoder replay failed: ${msg}`);
+    }
+  }
+
+  // The next chunk after a flush has to be a keyframe, also while the flush is still running.
+  async #flushDecoder(state: CodecDecoderState): Promise<void> {
+    if (state.decoder.state !== 'configured') return;
+    state.needsKeyframe = true;
+    try {
+      await state.decoder.flush();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
+    }
+  }
+
   async #ensureSurfaceReady(surfaceKey: string): Promise<VideoFrame | undefined> {
     // Wait briefly for any in-flight decode targeting this surfaceKey (or any pending VP9 frame
     // when the presentation queue is empty) WITHOUT calling flush() mid-GOP.
@@ -477,9 +586,9 @@ export class NvdecWebCodecsBridge {
       }
       let targetEntry: PendingDecodeEntry | null = null;
       for (const entry of state.pendingTimestamps.values()) {
+        // The game may have decoded into the surface more than once: the newest frame counts.
         if (entry.surfaceKey === surfaceKey) {
           targetEntry = entry;
-          break;
         }
       }
       if (!targetEntry && state.codecFamily === 'vp9' && this.#vp9PresentQueue.length === 0) {
@@ -508,14 +617,7 @@ export class NvdecWebCodecsBridge {
           }
         }
         if (stillPending && state.decoder.state === 'configured' && state.codecFamily !== 'vp9') {
-          try {
-            await state.decoder.flush();
-            state.needsKeyframe = true;
-          } catch (err) {
-            state.needsKeyframe = true;
-            const msg = err instanceof Error ? err.message : String(err);
-            this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
-          }
+          await this.#flushDecoder(state);
         }
       }
     }
@@ -542,12 +644,7 @@ export class NvdecWebCodecsBridge {
         state.pendingTimestamps.size > 0 &&
         state.decoder.state === 'configured'
       ) {
-        try {
-          await state.decoder.flush();
-          state.needsKeyframe = true;
-        } catch {
-          state.needsKeyframe = true;
-        }
+        await this.#flushDecoder(state);
       }
     }
     return this.#surfaces.get(surfaceKey);
