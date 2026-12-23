@@ -1,4 +1,4 @@
-import { AotCache, getCodegenTarget, type CodegenTarget } from './aot_cache';
+import { AotCache, aotModuleId, getCodegenTarget, type CodegenTarget } from './aot_cache';
 import { NRO_MAGIC, parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
 
 export type RecompileStage = 'cache-check' | 'loading-compiler' | 'compiling' | 'caching';
@@ -202,10 +202,9 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   }
 
   postProgress(req.id, req.fileName, 'cache-check');
-  const shardSuffix = shardCount > 1 ? `s${shardIndex}of${shardCount}` : '';
-  const cacheKeyHex = `${header.buildIdHex}${baseVaddr.replace(/^0x/i, '').toLowerCase()}${shardSuffix}`;
+  const moduleId = aotModuleId(header.buildIdHex, baseVaddr, shardIndex, shardCount);
   const backend = await cache.init();
-  const cached = await cache.get(cacheKeyHex, target.cacheVersion);
+  const cached = await cache.get(moduleId, target.cacheVersion);
   if (cached && cached.meta.metadataJson) {
     if (cached.wasmBytes.byteLength > MAX_SAFE_WASM_MODULE_BYTES && shardCount === 1) {
       const needed = Math.min(12, Math.max(2, Math.ceil(cached.wasmBytes.byteLength / (400 * 1024 * 1024))));
@@ -279,7 +278,7 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
     }
     postProgress(req.id, req.fileName, 'caching');
     try {
-      await cache.put(cacheKeyHex, emitted, req.fileName, target.cacheVersion, metadataJson);
+      await cache.put(moduleId, emitted, req.fileName, target.cacheVersion, metadataJson);
     } catch {
       // Cache persistence is best-effort and should not abort an otherwise valid build.
     }

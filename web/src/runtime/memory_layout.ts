@@ -327,6 +327,17 @@ export function parseNsoHeader(bytes: Uint8Array): ParsedNsoHeader | null {
   };
 }
 
+/** Address of the module loaded after this one, with an unmapped page in between. Matches ProcessLoader::LoadNsos. */
+export function nextModuleBase(baseVa: bigint, { text, ro, data, bssSize }: ParsedNsoHeader): bigint {
+  const size = Math.max(
+    text.memoryOffset + text.decompressedSize,
+    ro.memoryOffset + ro.decompressedSize,
+    data.memoryOffset + data.decompressedSize + bssSize,
+  );
+  if (size === 0) return baseVa;
+  return ((baseVa + BigInt(size) + PAGE_MASK) & ~PAGE_MASK) + PAGE_SIZE;
+}
+
 export function parsePfs0Header(bytes: Uint8Array): ParsedPfs0Entry[] | null {
   if (bytes.byteLength < 16) {
     return null;

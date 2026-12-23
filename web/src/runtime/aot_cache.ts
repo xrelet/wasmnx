@@ -50,6 +50,13 @@ function sanitizeHex(hex: string): string {
   return hex.toLowerCase().replace(/[^0-9a-f]/g, '');
 }
 
+/** Names one compiled part of a program. The code depends on its load address and on how it was split. */
+export function aotModuleId(buildIdHex: string, baseVaddr: string, shardIndex = 0, shardCount = 1): string {
+  const base = baseVaddr.replace(/^0x/i, '').toLowerCase();
+  const shard = shardCount > 1 ? `s${shardIndex}of${shardCount}` : '';
+  return `${buildIdHex}${base}${shard}`;
+}
+
 function makeAotCacheKey(buildIdHex: string, recompilerVersion: string): string {
   const safeVersion = recompilerVersion.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `${safeVersion}_${sanitizeHex(buildIdHex)}`;
@@ -109,6 +116,26 @@ export class AotCache {
 
   getStorageBackend(): AotStorageBackend {
     return this.#backend;
+  }
+
+  async has(moduleId: string, recompilerVersion: string): Promise<boolean> {
+    await this.init();
+    const cacheKey = makeAotCacheKey(moduleId, recompilerVersion);
+
+    if (this.#backend === 'opfs' && this.#opfsDir) {
+      // The metadata is written last, so it only exists for complete entries.
+      return this.#opfsDir.getFileHandle(`${cacheKey}.json`).then(() => true, () => false);
+    }
+
+    if (this.#backend === 'indexeddb' && this.#db) {
+      return new Promise((resolve, reject) => {
+        const req = this.#db!.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).count(cacheKey);
+        req.onsuccess = () => resolve(req.result > 0);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    return this.#memoryStore.has(cacheKey);
   }
 
   async get(buildIdHex: string, recompilerVersion: string): Promise<AotCacheLookup | null> {

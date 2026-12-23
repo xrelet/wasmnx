@@ -11,6 +11,7 @@ import type { RoomFriend } from '../net/LdnRoomPanel';
 import { featureFlags } from './feature_flags';
 import {
   AotCache,
+  aotModuleId,
   getCodegenTarget,
   type AotCacheEntryMeta,
   type AotStorageBackend,
@@ -23,7 +24,7 @@ import {
   type VaultSummary,
 } from './key_vault';
 import { FrameClock, PresentPacer } from './frame_clock';
-import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
+import { CODE_REGION_BASE, CPU_CTX_OFFSETS, nextModuleBase, parseNsoHeader } from './memory_layout';
 import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
 import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
 import {
@@ -6176,6 +6177,7 @@ export class EmulatorHost {
 
     interface PrewarmItem {
       label: string;
+      baseVaHex: string;
       rawCopy: ArrayBuffer;
     }
     const queue: PrewarmItem[] = [];
@@ -6190,23 +6192,24 @@ export class EmulatorHost {
       if (SKIP_PREWARM_APPLET_IDS.has(pidLower)) continue;
       const pidBig = BigInt(`0x${pidLower}`);
       const count = emu._wasmnx_emu_extract_applet_nsos(pidBig);
+      let nextBase = CODE_REGION_BASE;
       for (let i = 0; i < count; i += 1) {
         const ptr = Number(emu._wasmnx_emu_extracted_applet_nso_ptr(i));
         const sz = emu._wasmnx_emu_extracted_applet_nso_size(i);
         const modName = emu.UTF8ToString(Number(emu._wasmnx_emu_extracted_applet_nso_name(i))) || 'main';
         if (ptr === 0 || sz < 0x100) continue;
         const headerSlice = new Uint8Array(emu.wasmMemory.buffer, ptr, 0x100);
-        const parsedHdr = parseNsoHeader(headerSlice);
-        if (parsedHdr?.buildIdHex) {
-          const hit = await this.#aotCache.get(parsedHdr.buildIdHex, cacheVersion);
-          if (hit) {
-            alreadyCached += 1;
-            continue;
-          }
+        const header = parseNsoHeader(headerSlice);
+        if (!header) continue;
+        const baseVaHex = `0x${nextBase.toString(16)}`;
+        nextBase = nextModuleBase(nextBase, header);
+        if (await this.#aotCache.has(aotModuleId(header.buildIdHex, baseVaHex), cacheVersion)) {
+          alreadyCached += 1;
+          continue;
         }
         const rawCopy = new ArrayBuffer(sz);
         new Uint8Array(rawCopy).set(new Uint8Array(emu.wasmMemory.buffer, ptr, sz));
-        queue.push({ label: `${app.name || pidLower}:${modName}`, rawCopy });
+        queue.push({ label: `${app.name || pidLower}:${modName}`, baseVaHex, rawCopy });
       }
     }
 
@@ -6229,7 +6232,7 @@ export class EmulatorHost {
     try {
       for (const item of queue) {
         if (gen !== this.#prewarmGen) return;
-        const res = await this.#runTaskOnWorker(worker, item.label, item.rawCopy, '0x8000000', () => {});
+        const res = await this.#runTaskOnWorker(worker, item.label, item.rawCopy, item.baseVaHex, () => {});
         if (res.cancelled || gen !== this.#prewarmGen) return;
         if (res.response?.ok) {
           compiled += 1;
