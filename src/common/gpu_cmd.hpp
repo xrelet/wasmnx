@@ -16,6 +16,7 @@ inline constexpr u32 kGpuCmdStreamVersion = 1;
 inline constexpr u16 kGpuPresentFlagFlipY = 1u << 0;
 inline constexpr u16 kGpuPipelineFlagPerRtWriteMask = 1u << 0;
 inline constexpr u16 kGpuCopyFlagApplyDstSwizzle = 1u << 0;
+inline constexpr u16 kGpuCopyFlagLinearFilter = 1u << 1;
 
 enum class GpuCmdOp : u16 {
     Nop                  = 0,

@@ -3,6 +3,7 @@ import {
   GPU_CMD_SIZES,
   GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
   GPU_COPY_FLAG_APPLY_DST_SWIZZLE,
+  GPU_COPY_FLAG_LINEAR_FILTER,
   GPU_PRESENT_FLAG_FLIP_Y,
   GpuCmdOp,
   GpuCmdStreamBuilder,
@@ -21,6 +22,7 @@ import {
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
 import { coversWholeSubresource, DepthBlitter } from './depth_blit.ts';
+import { IntegerTextureResolver, ScaledBlitter } from './texture_blit.ts';
 import {
   type AstcRecompressMode,
   type BcnEncodeFn,
@@ -81,6 +83,7 @@ export interface WgslBindingInfo {
   writable?: boolean;
   textureDimension?: WgslTextureDimension;
   isDepthTexture?: boolean;
+  isIntegerTexture?: boolean;
   isMultisampled?: boolean;
 }
 
@@ -869,6 +872,7 @@ export function parseWgslBindings(wgsl: string): WgslBindingInfo[] {
         textureDimension,
         isDepthTexture,
         isMultisampled,
+        ...(/<\s*[ui]32\s*>/.test(typeStr) ? { isIntegerTexture: true } : {}),
       };
     } else if (typeStr === 'sampler_comparison') {
       info = { group, binding, kind: 'sampler-comparison', minBytes: 0 };
@@ -920,6 +924,12 @@ interface DepthProxyEntry {
   syncedStencilClearGen: number;
 }
 
+interface IntegerCopy {
+  texture: GPUTexture;
+  gen: number;
+  views: Map<WgslTextureDimension, GPUTextureView>;
+}
+
 interface TextureEntry {
   id: number;
   texture: GPUTexture;
@@ -939,6 +949,9 @@ interface TextureEntry {
   depthColorResolveView2dArray: GPUTextureView | null;
   depthWriteGen: number;
   depthColorResolvedGen: number;
+  /** Counts writes, so the float copy of an integer texture is only refreshed after one. */
+  colorWriteGen: number;
+  integerCopy: IntegerCopy | null;
   width: number;
   height: number;
   depth: number;
@@ -1543,6 +1556,33 @@ const VIEW_DIMENSIONS: readonly WgslTextureDimension[] = [
   '1d', '2d', '2d-array', 'cube', 'cube-array', '3d',
 ];
 
+function blockSizeOf(format: GPUTextureFormat): [number, number] {
+  const astc = /^astc-(\d+)x(\d+)/.exec(format);
+  if (astc) return [Number(astc[1]), Number(astc[2])];
+  return /^(bc|etc2|eac)/.test(format) ? [4, 4] : [1, 1];
+}
+
+/** One copy outside its texture would invalidate everything else in the command buffer. */
+function copyFits(
+  tex: TextureEntry,
+  region: { mip: number; layer: number; x: number; y: number },
+  width: number,
+  height: number,
+  layers: number,
+): boolean {
+  const { mip, layer, x, y } = region;
+  const [blockWidth, blockHeight] = blockSizeOf(tex.webgpuFormat);
+  const roundUp = (size: number, block: number): number =>
+    Math.ceil(Math.max(1, size >> mip) / block) * block;
+  const depth = tex.target === GpuTextureTarget.Tex3D ? Math.max(1, tex.depth >> mip) : tex.layers;
+  return (
+    mip < tex.levels &&
+    x + width <= roundUp(tex.width, blockWidth) &&
+    y + height <= roundUp(tex.height, blockHeight) &&
+    layer + layers <= depth
+  );
+}
+
 function dummyTextureId(dimension: WgslTextureDimension, isDepth: boolean): number {
   return VIEW_DIMENSIONS.indexOf(dimension) * 2 + (isDepth ? 1 : 0);
 }
@@ -1824,6 +1864,9 @@ export class WebGpuExecutor implements GpuExecutor {
   #scissor = { x: 0, y: 0, w: 1280, h: 720, active: false };
   #blendConstant: GPUColorDict = { r: 0, g: 0, b: 0, a: 0 };
   #depthBlitter: DepthBlitter | null = null;
+  #scaledBlitter: ScaledBlitter | null = null;
+  #integerResolver: IntegerTextureResolver | null = null;
+  #reportedFallbacks = new Set<string>();
   #swizzleBlitModule: GPUShaderModule | null = null;
   #swizzleBlitPipelines = new Map<string, GPURenderPipeline>();
   #pipelineState: PipelineStateSnapshot = {
@@ -2425,6 +2468,7 @@ export class WebGpuExecutor implements GpuExecutor {
       tex.texture.destroy();
       tex.feedbackCopy?.destroy();
       tex.depthColorResolveTex?.destroy();
+      tex.integerCopy?.texture.destroy();
       if (tex.depthProxies) {
         for (const proxy of tex.depthProxies.values()) {
           proxy.texture.destroy();
@@ -3550,6 +3594,8 @@ export class WebGpuExecutor implements GpuExecutor {
           depthColorResolveView2dArray: null,
           depthWriteGen: 1,
           depthColorResolvedGen: 0,
+          colorWriteGen: 1,
+          integerCopy: null,
           width: texWidth,
           height: texHeight,
           depth: target === GpuTextureTarget.Tex3D ? depthOrArrayLayers : depth,
@@ -3914,6 +3960,12 @@ export class WebGpuExecutor implements GpuExecutor {
           )
             ? `diagnostic(off, derivative_uniformity);\n${rawWgsl}`
             : rawWgsl;
+
+        const fallback = /\/\/ yuzu_fallback: (.*)/.exec(rawWgsl)?.[1];
+        if (fallback && !this.#reportedFallbacks.has(fallback)) {
+          this.#reportedFallbacks.add(fallback);
+          this.#reportError(`Shader #${shaderId} (stage ${stage}) uses the basic translator: ${fallback}`);
+        }
 
         const label = this.#slotLabel(`shader-${shaderId}-s${stage}`);
         const bindings = parseWgslBindings(wgsl);
@@ -4360,6 +4412,27 @@ export class WebGpuExecutor implements GpuExecutor {
         const width = view.getUint32(base + o.w, true);
         const height = view.getUint32(base + o.h, true);
         const layers = Math.max(1, view.getUint32(base + o.d, true));
+        const dstWidth = view.getUint16(base + o.dstW, true);
+        const dstHeight = view.getUint16(base + o.dstH, true);
+        if (
+          dstWidth !== 0 &&
+          dstHeight !== 0 &&
+          ScaledBlitter.supports(srcTex.texture, dstTex.texture)
+        ) {
+          this.#scaledBlitter ??= new ScaledBlitter(device);
+          const linear = (pkt.flags & GPU_COPY_FLAG_LINEAR_FILTER) !== 0;
+          for (let i = 0; i < layers; i += 1) {
+            this.#scaledBlitter.blit(
+              this.#activeEncoder,
+              { ...src, layer: src.layer + i, width, height },
+              { ...dst, layer: dst.layer + i, width: dstWidth, height: dstHeight },
+              linear,
+            );
+          }
+          this.#encoderHasCommands = true;
+          this.#recordMipPopulated(dstTex, dstMip);
+          return;
+        }
         const sameFormat = srcTex.texture.format === dstTex.texture.format;
         const wholeCopy =
           coversWholeSubresource(src, width, height) && coversWholeSubresource(dst, width, height);
@@ -4379,6 +4452,12 @@ export class WebGpuExecutor implements GpuExecutor {
           }
         } else {
           if (!sameFormat) {
+            return;
+          }
+          if (
+            !copyFits(srcTex, src, width, height, layers) ||
+            !copyFits(dstTex, dst, width, height, layers)
+          ) {
             return;
           }
           this.#activeEncoder.copyTextureToTexture(
@@ -5003,9 +5082,7 @@ export class WebGpuExecutor implements GpuExecutor {
         if (!resolvedColor) {
           return null;
         }
-        if (mip > tex.highestUploadedMip) {
-          this.#recordMipPopulated(tex, mip);
-        }
+        this.#recordMipPopulated(tex, mip);
         const clear = this.#pendingColorClears.get(i);
         const att: GPURenderPassColorAttachment & { depthSlice?: number } = {
           view: resolvedColor.view,
@@ -6566,6 +6643,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
   }
 
   #recordMipPopulated(tex: TextureEntry, mipLevel: number): void {
+    tex.colorWriteGen += 1;
     if (mipLevel > tex.highestUploadedMip && mipLevel < tex.levels) {
       tex.highestUploadedMip = mipLevel;
       tex.view = this.#createSamplingView(tex);
@@ -6776,6 +6854,43 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       return tex.depthColorResolveView2dArray;
     }
     return tex.depthColorResolveView;
+  }
+
+  /** A float texture holding the integer bits of `tex`, or null when it cannot have that dimension. */
+  #prepareIntegerAsFloatView(
+    device: GPUDevice,
+    tex: TextureEntry,
+    dimension: WgslTextureDimension,
+  ): GPUTextureView | null {
+    const layers = tex.texture.depthOrArrayLayers;
+    if (dimension === '1d' || dimension === '3d') return null;
+    if (dimension.startsWith('cube') && layers < 6) return null;
+    this.#integerResolver ??= new IntegerTextureResolver(device);
+    const copy = (tex.integerCopy ??= {
+      texture: this.#integerResolver.createTarget(tex.texture),
+      gen: 0,
+      views: new Map(),
+    });
+    if (copy.gen !== tex.colorWriteGen) {
+      this.#flushPendingClears(device);
+      this.#endActiveRenderPass();
+      if (!this.#activeEncoder) return null;
+      this.#integerResolver.resolve(this.#activeEncoder, tex.texture, copy.texture);
+      copy.gen = tex.colorWriteGen;
+      this.#encoderHasCommands = true;
+    }
+    const { texture, views } = copy;
+    let view = views.get(dimension);
+    if (!view) {
+      const layerCounts: Partial<Record<WgslTextureDimension, number>> = {
+        '2d': 1,
+        cube: 6,
+        'cube-array': Math.floor(layers / 6) * 6,
+      };
+      view = texture.createView({ dimension, arrayLayerCount: layerCounts[dimension] ?? layers });
+      views.set(dimension, view);
+    }
+    return view;
   }
 
   /** Fills #group0 and #group1 for the next draw or dispatch, and returns the copies owed after it. */
@@ -7037,7 +7152,15 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           !isUnfilterableFloat32 &&
           (texDim === reqDim || canReinterpretAs2dArray || canReinterpretAsCubeArray);
 
-        if (isDepthSampledAsColor && tex) {
+        if (tex && !req.isIntegerTexture && !reqDepth && IntegerTextureResolver.handles(tex.texture)) {
+          const floatView = this.#prepareIntegerAsFloatView(device, tex, reqDim);
+          if (floatView) {
+            draft1.addResource(BindKind.IntegerAsFloat, req.binding, tex.id, floatView);
+          } else {
+            const dummyView = this.#getDummyTextureView(device, reqDim, false);
+            draft1.addResource(BindKind.DummyTexture, req.binding, dummyTextureId(reqDim, false), dummyView);
+          }
+        } else if (isDepthSampledAsColor && tex) {
           const resolvedView = this.#prepareDepthAsColorView(
             device,
             tex,
@@ -9053,6 +9176,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#videoBlitUniformBuffer = null;
     this.#blitModule = null;
     this.#depthBlitter = null;
+    this.#scaledBlitter = null;
+    this.#integerResolver = null;
     this.#blitPipeline = null;
     this.#blitAlphaPipeline = null;
     this.#captureBlitPipeline = null;

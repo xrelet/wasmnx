@@ -1,6 +1,7 @@
 #include "emit_wgsl.hpp"
 
 #include <bit>
+#include <cmath>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -20,6 +21,9 @@ using IR::Inst;
 using IR::Opcode;
 using Node = IR::AbstractSyntaxNode;
 using fmt::format;
+
+// Private variable that is always zero, for values that must not be constant expressions
+constexpr std::string_view kRuntimeZero = "wasmnx_zero";
 
 std::string Name(const Inst& inst) {
     return format("v{}", inst.Definition<u32>());
@@ -103,6 +107,9 @@ public:
         BeginEntryPoint();
         NumberDefinitions();
         EmitControlFlow();
+        if (body.find(kRuntimeZero) != std::string::npos) {
+            out.wgsl += format("var<private> {}: u32 = 0u;\n", kRuntimeZero);
+        }
         out.wgsl += body;
         out.wgsl += "}\n";
         return std::move(out);
@@ -423,6 +430,10 @@ std::string Value(const Shader::IR::Value& value) {
     case U64: return format("vec2<u32>({}u, {}u)", static_cast<u32>(v.U64()), v.U64() >> 32);
     case F32:
         // Preserve the bit pattern, including signed zero and subnormals.
+        if (!std::isfinite(v.F32())) {
+            // WGSL rejects constant expressions that evaluate to infinity or NaN.
+            return format("bitcast<f32>(0x{:08x}u | {})", std::bit_cast<u32>(v.F32()), kRuntimeZero);
+        }
         return format("bitcast<f32>(0x{:08x}u)", std::bit_cast<u32>(v.F32()));
     default:
         throw std::invalid_argument(format("Invalid immediate type {}", v.Type()));

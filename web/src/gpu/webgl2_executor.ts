@@ -1,5 +1,6 @@
 import {
   GPU_CMD_OFFSETS,
+  GPU_COPY_FLAG_LINEAR_FILTER,
   GPU_CMD_SIZES,
   GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
   GPU_PRESENT_FLAG_FLIP_Y,
@@ -3832,6 +3833,10 @@ export class WebGl2Executor implements GpuExecutor {
         const w = view.getUint32(base + o.w, true);
         const h = view.getUint32(base + o.h, true);
         if (w === 0 || h === 0 || srcMip >= srcTex.levels || dstMip >= dstTex.levels) return;
+        const dstW = view.getUint16(base + o.dstW, true) || w;
+        const dstH = view.getUint16(base + o.dstH, true) || h;
+        const linear =
+          (pkt.flags & GPU_COPY_FLAG_LINEAR_FILTER) !== 0 && !srcTex.spec.isDepth && !srcTex.spec.isInteger;
 
         const srcAttach = srcTex.spec.isDepth
           ? srcTex.spec.isStencil
@@ -3854,7 +3859,18 @@ export class WebGl2Executor implements GpuExecutor {
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.#copyDstFbo);
         gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, dstAttach, gl.TEXTURE_2D, dstTex.texture, dstMip);
         gl.disable(gl.SCISSOR_TEST);
-        gl.blitFramebuffer(srcX, srcY, srcX + w, srcY + h, dstX, dstY, dstX + w, dstY + h, mask, gl.NEAREST);
+        gl.blitFramebuffer(
+          srcX,
+          srcY,
+          srcX + w,
+          srcY + h,
+          dstX,
+          dstY,
+          dstX + dstW,
+          dstY + dstH,
+          mask,
+          linear ? gl.LINEAR : gl.NEAREST,
+        );
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
         if (dstMip > dstTex.highestUploadedMip) {

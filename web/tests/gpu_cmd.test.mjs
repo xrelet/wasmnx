@@ -633,6 +633,7 @@ test('WebGpuExecutor validates cb1/cb3 reflection, 28->32 padding, unaligned UBO
       poolOffset: 0n,
       width: 512,
       height: 256,
+      levels: 2,
       format: GpuFormat.RGB565Unorm,
       target: GpuTextureTarget.Tex2D,
     })
@@ -678,6 +679,8 @@ test('WebGpuExecutor validates cb1/cb3 reflection, 28->32 padding, unaligned UBO
       h: 32,
       d: 1,
     })
+    // Reaches outside texture 3, so it must be skipped instead of invalidating the whole submit
+    .copyTextureToTexture({ srcTex: 3, dstTex: 1, w: 1280, h: 720 })
     // Present with FLIP_Y flag (NVN LowerLeft mode)
     .present(1, 0, 0, 1920, 1080, 1, GPU_PRESENT_FLAG_FLIP_Y);
 

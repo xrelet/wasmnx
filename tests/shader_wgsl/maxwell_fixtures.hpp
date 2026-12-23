@@ -115,6 +115,19 @@ inline std::vector<u8> FetchFragment() {
     return bytes;
 }
 
+// Constants WGSL refuses to evaluate at compile time
+inline std::vector<u8> InfinityFragment() {
+    auto bytes = Binary({
+        0xe00000080ff7ff04, // IPA R4, a[0x80]
+        0x010ff8000007f005, // MOV32I R5, 0xff800000
+        0x5c60038000570400, // FMNMX R0, R4, R5
+        kExit,
+    }, kFragmentHeader);
+    bytes[0x18] = 0x0f;
+    bytes[0x48] = 0x0f;
+    return bytes;
+}
+
 // Two textures that share a sampler, with each handle ORed together from NVN's separate tables:
 // texture 1 with sampler 0, then texture 0 with sampler 0.
 inline std::vector<u8> SeparateSamplerFragment() {

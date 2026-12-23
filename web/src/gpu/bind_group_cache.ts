@@ -23,6 +23,7 @@ export const BindKind = {
   ComparisonSampler: 19,
   DummySampler: 20,
   DummyComparisonSampler: 21,
+  IntegerAsFloat: 22,
 } as const;
 export type BindKind = (typeof BindKind)[keyof typeof BindKind];
 

@@ -4,6 +4,7 @@ export const GPU_CMD_STREAM_HEADER_SIZE = 16;
 export const GPU_PRESENT_FLAG_FLIP_Y = 1;
 export const GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK = 1;
 export const GPU_COPY_FLAG_APPLY_DST_SWIZZLE = 1;
+export const GPU_COPY_FLAG_LINEAR_FILTER = 2;
 
 export const GpuCmdOp = {
   Nop: 0,
@@ -388,6 +389,8 @@ export const GPU_CMD_OFFSETS = {
     w: 0x38,
     h: 0x3c,
     d: 0x40,
+    dstW: 0x44,
+    dstH: 0x46,
   },
   Present: { texId: 0x08, swapInterval: 0x0c, cropX: 0x10, cropY: 0x14, cropW: 0x18, cropH: 0x1c },
   SignalSync: { syncId: 0x08, value: 0x10 },

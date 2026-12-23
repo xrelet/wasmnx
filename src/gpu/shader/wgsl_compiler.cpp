@@ -38,6 +38,15 @@ std::string HexU32(u32 v) {
     return oss.str();
 }
 
+// WGSL rejects constant expressions that evaluate to infinity or NaN, so those go through a private
+// variable that is always zero.
+constexpr const char* kRuntimeZero = "runtime_zero";
+
+std::string FloatConst(u32 bits) {
+    const bool finite = (bits & 0x7F800000u) != 0x7F800000u;
+    return "bitcast<f32>(" + HexU32(bits) + (finite ? "" : std::string(" | ") + kRuntimeZero) + ")";
+}
+
 u64 ReadU64LE(std::span<const u8> buf, size_t off) {
     u64 v = 0;
     std::memcpy(&v, buf.data() + off, sizeof(u64));
@@ -156,6 +165,16 @@ std::string WgslTextureTypeName(WgslTextureDim dim, bool is_depth) {
     }
 }
 
+WgslTextureDim TldsDim(u32 encoding) {
+    switch (encoding) {
+        case 0:
+        case 1: return WgslTextureDim::Tex1D;
+        case 7: return WgslTextureDim::Tex3D;
+        case 8: return WgslTextureDim::Tex2DArray;
+        default: return WgslTextureDim::Tex2D;
+    }
+}
+
 std::string CompChar(u32 c) {
     static constexpr const char* kComps[4] = {"x", "y", "z", "w"};
     return kComps[c & 3u];
@@ -247,6 +266,28 @@ private:
 
     std::vector<TextureBindingInfo> textures_;
     std::unordered_map<u64, u32> tex_key_to_idx_;
+
+    // Coordinates and mip level of a TLDS, which its encoding spreads over both source registers
+    std::string TldsCoords(u32 enc, u32 ra, u32 rb) const {
+        const auto reg = [&](u32 r) { return "i32(" + RegU32(r) + ")"; };
+        const auto offset = [&](u32 r, u32 shift) {
+            return "extractBits(" + reg(r) + ", " + std::to_string(shift) + "u, 4u)";
+        };
+        const auto vec2 = [](const std::string& x, const std::string& y) {
+            return "vec2<i32>(" + x + ", " + y + ")";
+        };
+        switch (enc) {
+            case 0: return reg(ra) + ", 0i";
+            case 1: return reg(ra) + ", " + reg(rb);
+            case 4: return vec2(reg(ra) + " + " + offset(rb, 0), reg(ra + 1) + " + " + offset(rb, 4)) + ", 0i";
+            case 5: return vec2(reg(ra), reg(ra + 1)) + ", " + reg(rb);
+            case 6: return vec2(reg(ra), reg(ra + 1)) + ", 0i";
+            case 7: return "vec3<i32>(" + reg(ra) + ", " + reg(ra + 1) + ", " + reg(rb) + "), 0i";
+            case 8: return vec2(reg(rb), reg(rb + 1)) + ", i32(" + RegU32(ra) + " & 0xFFFFu), 0i";
+            case 12: return vec2(reg(ra) + " + " + offset(rb + 1, 0), reg(ra + 1) + " + " + offset(rb + 1, 4)) + ", " + reg(rb);
+            default: return vec2(reg(ra), reg(rb)) + ", 0i";
+        }
+    }
 
     u32 RegisterTexture(u32 cbuf_offset, WgslTextureDim dim, bool is_depth, bool is_bindless) {
         const u64 key = (static_cast<u64>(cbuf_offset) << 16) |
@@ -731,9 +772,7 @@ private:
                             else if (enc == 10 || enc == 11) dim = WgslTextureDim::Tex3D;
                             else if (enc >= 12) dim = WgslTextureDim::TexCube;
                         } else if (d.op == MaxwellOpcode::TLDS) {
-                            if (enc == 0 || enc == 1) dim = WgslTextureDim::Tex1D;
-                            else if (enc == 7 || enc == 8) dim = WgslTextureDim::Tex2DArray;
-                            else if (enc == 9) dim = WgslTextureDim::Tex3D;
+                            dim = TldsDim(enc);
                         }
                         RegisterTexture(cbuf_off, dim, is_dc, false);
                         const u32 rd_b = static_cast<u32>(ExtractBits<28, 8>(raw));
@@ -1031,11 +1070,11 @@ private:
                 case MaxwellOpcode::RRO_imm:
                 case MaxwellOpcode::F2I_imm:
                 case MaxwellOpcode::F2F_imm:
-                    return "bitcast<f32>(" + HexU32(DecodeFloatImm20Bits(raw)) + ")";
+                    return FloatConst(DecodeFloatImm20Bits(raw));
                 case MaxwellOpcode::FADD32I:
                 case MaxwellOpcode::FMUL32I:
                 case MaxwellOpcode::FFMA32I:
-                    return "bitcast<f32>(" + HexU32(DecodeImm32U32(raw)) + ")";
+                    return FloatConst(DecodeImm32U32(raw));
                 default:
                     return RegF32(rb);
             }
@@ -2218,12 +2257,13 @@ private:
                 const u32 cbuf_off = static_cast<u32>(ExtractBits<36, 13>(raw)) * 4u;
                 const u32 swizzle = static_cast<u32>(ExtractBits<50, 3>(raw));
                 const u32 rd_b = static_cast<u32>(ExtractBits<28, 8>(raw));
-                const u32 tidx = RegisterTexture(cbuf_off, WgslTextureDim::Tex2D, false, false);
+                const u32 enc = static_cast<u32>(ExtractBits<53, 4>(raw));
+                const u32 tidx = RegisterTexture(cbuf_off, TldsDim(enc), false, false);
                 const std::string tex = "tex" + std::to_string(tidx);
                 static constexpr u32 kRgLut[8] = {1, 2, 4, 8, 3, 9, 10, 12};
                 static constexpr u32 kRgbaLut[8] = {7, 11, 13, 14, 15, 15, 15, 15};
                 const u32 mask = (rd_b == kRegZero) ? kRgLut[swizzle & 7u] : kRgbaLut[swizzle & 7u];
-                os << ind << "{ let tlds_r: vec4<f32> = textureLoad(" << tex << ", vec2<i32>(i32(" << RegU32(ra) << "), i32(" << RegU32(rb) << ")), 0i);\n";
+                os << ind << "{ let tlds_r: vec4<f32> = textureLoad(" << tex << ", " << TldsCoords(enc, ra, rb) << ");\n";
                 u32 written = 0;
                 for (u32 c = 0; c < 4; ++c) {
                     if ((mask >> c) & 1u) {
@@ -2591,7 +2631,11 @@ private:
         }
 
         os << "}\n";
-        return os.str();
+        std::string wgsl = os.str();
+        if (wgsl.find(kRuntimeZero) != std::string::npos) {
+            wgsl += std::string("var<private> ") + kRuntimeZero + ": u32 = 0u;\n";
+        }
+        return wgsl;
     }
 
     std::string EmitMinimalFallback() const {

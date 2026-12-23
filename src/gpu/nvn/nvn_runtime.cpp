@@ -3268,7 +3268,7 @@ void NvnRuntime::CommandBufferCopyBufferToTexture(
 void NvnRuntime::CommandBufferCopyTextureToTexture(
     const GuestMemCallbacks& mem, VAddr cmd_buf,
     VAddr src_tex, VAddr src_view, VAddr src_region,
-    VAddr dst_tex, VAddr dst_view, VAddr dst_region, i32) {
+    VAddr dst_tex, VAddr dst_view, VAddr dst_region, i32 flags) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording || src_tex == 0 || dst_tex == 0 || src_region == 0 || dst_region == 0) return;
     RecordedCommand c{};
@@ -3289,6 +3289,9 @@ void NvnRuntime::CommandBufferCopyTextureToTexture(
         src_view != 0 ? static_cast<u32>(mem.Read<u64>(src_view) & 0xFFFFu) : 0u,
         dst_view != 0 ? static_cast<u32>((mem.Read<u64>(dst_view) >> 32) & 0xFFu) : 0u,
         dst_view != 0 ? static_cast<u32>(mem.Read<u64>(dst_view) & 0xFFFFu) : 0u,
+        static_cast<u32>(mem.Read<i32>(dst_region + 12)),
+        static_cast<u32>(mem.Read<i32>(dst_region + 16)),
+        static_cast<u32>(flags),
     };
     cb->active_list->commands.push_back(std::move(c));
 }
@@ -4539,7 +4542,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             }
             case RecordedOp::CopyTextureToTexture: {
-                if (cmd.words.size() >= 13) {
+                if (cmd.words.size() >= 16) {
                     EnsureHostTextureCreatedById(cmd.u0);
                     if (auto sit = textures_.find(cmd.u0);
                         sit != textures_.end() && sit->second.dirty_upload) {
@@ -4557,7 +4560,12 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     pkt.width = cmd.words[6]; pkt.height = cmd.words[7]; pkt.depth = cmd.words[8];
                     pkt.src_mip = cmd.words[9]; pkt.src_layer = cmd.words[10];
                     pkt.dst_mip = cmd.words[11]; pkt.dst_layer = cmd.words[12];
-                    cmd_writer_.EmitCopyTextureToTexture(pkt);
+                    if (cmd.words[13] != pkt.width || cmd.words[14] != pkt.height) {
+                        pkt.dst_width = static_cast<u16>(cmd.words[13]);
+                        pkt.dst_height = static_cast<u16>(cmd.words[14]);
+                    }
+                    const bool linear = (cmd.words[15] & kNvnCopyFlagLinearFilter) != 0;
+                    cmd_writer_.EmitCopyTextureToTexture(pkt, linear ? kGpuCopyFlagLinearFilter : 0);
                 }
                 break;
             }

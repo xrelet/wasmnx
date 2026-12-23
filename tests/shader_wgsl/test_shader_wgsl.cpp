@@ -119,6 +119,8 @@ void Run(const std::filesystem::path& out_dir) {
     Translate(out_dir, "conditional", ConditionalFragment(), 1, 0, 0, {},
               {"@interpolate(flat)", "@builtin(frag_depth)", "@builtin(sample_mask)",
                "if (", "incoming_", "1065353216u", "4294967295u"});
+    Translate(out_dir, "infinity", InfinityFragment(), 1, 0, 0, {},
+              {"bitcast<f32>(0xff800000u | wasmnx_zero)", "var<private> wasmnx_zero: u32 = 0u;"});
     Translate(out_dir, "discard", DiscardFragment(), 1, 0, 0, {}, {"if (", "discard;"});
     Translate(out_dir, "fetch", FetchFragment(), 1, 0, 0, {32},
               {"textureDimensions(", "textureLoad(", "_ = samp0;"});

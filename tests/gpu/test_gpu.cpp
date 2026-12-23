@@ -554,6 +554,26 @@ void TestMaxwellToWgsl() {
         EXPECT_TRUE(tex_out.wgsl.find("textureSampleCompare(tex1, samp1, vec2<f32>(") != std::string::npos);
     }
 
+    // 2B-3. Fragment Shader: TLDS from a 2D array and a comparison against infinity
+    {
+        auto enc_tlds = [](u32 rd, u32 rd_b, u32 ra, u32 rb, u32 cbuf_byte_off, u32 encoding) -> u64 {
+            return (0xD200ULL << 48) | (static_cast<u64>(encoding & 0xFu) << 53) |
+                   (static_cast<u64>((cbuf_byte_off / 4u) & 0x1FFFu) << 36) |
+                   (static_cast<u64>(rd_b & 0xFFu) << 28) | (static_cast<u64>(rb & 0xFFu) << 20) |
+                   EncPred(7) | (static_cast<u64>(ra & 0xFFu) << 8) | (rd & 0xFFu);
+        };
+        const u64 fsetp_inf = (0x36B2ULL << 48) | (7ULL << 39) | (0x7F800ULL << 20) | EncPred(7) | 7u;  // P0 = (R0 == inf)
+        std::vector<u64> insns = {enc_tlds(0, 2, 4, 6, 0x20, 8), fsetp_inf, EncEXIT()};
+        auto out = CompileMaxwellToWgsl(PackMaxwellCode(insns, &fs_sph), fs_opts);
+        EXPECT_TRUE(out.success);
+        EXPECT_EQ(out.textures.size(), 1u);
+        EXPECT_TRUE(out.wgsl.find("var tex0: texture_2d_array<f32>;") != std::string::npos);
+        EXPECT_TRUE(out.wgsl.find("textureLoad(tex0, vec2<i32>(i32(r6), i32(r7)), i32(r4 & 0xFFFFu), 0i)") !=
+                    std::string::npos);
+        EXPECT_TRUE(out.wgsl.find("bitcast<f32>(0x7f800000u | runtime_zero)") != std::string::npos);
+        EXPECT_TRUE(out.wgsl.find("var<private> runtime_zero: u32 = 0u;") != std::string::npos);
+    }
+
     // 2C. Compute Shader: full ALU + memory + bitops + barriers
     std::vector<u64> cs_insns = {
         EncS2R(0, 33),                  // R0 = tid.x

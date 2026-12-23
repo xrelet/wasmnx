@@ -110,7 +110,7 @@ struct GpuCmdCopyTextureToTexture {
     u32 dst_x, dst_y, dst_z;
     u32 dst_mip, dst_layer;
     u32 width, height, depth;
-    u32 reserved;
+    u16 dst_width, dst_height;  // 0 when the copy does not scale
 };
 static_assert(sizeof(GpuCmdCopyTextureToTexture) == 72);
 
