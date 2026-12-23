@@ -4,7 +4,8 @@
 // independent CPU model. Registers, flags, vector registers and memory must agree, and so must the CPU
 // context the host sees at every SVC and yield check.
 //
-// Usage: node differential.mjs [--seed N] [--snippets N] [--keep DIR]
+// Usage: node differential.mjs [--seed N] [--snippets N] [--large] [--keep DIR]
+// --large adds enough functions for page lookups to move out of the code, as in the biggest games.
 // CLI_OPT / CLI_REF select other builds of the native recompiler for either side.
 
 import assert from "node:assert/strict";
@@ -26,6 +27,7 @@ const SEED = Number(argOf("--seed", 1));
 const SNIPPETS = Number(argOf("--snippets", 300));
 const KEEP = argOf("--keep", "");
 const INPUTS = 6;
+const PADDING = process.argv.includes("--large") ? 60000 : 0;
 
 // ---------------------------------------------------------------------------
 // Snippet generator
@@ -337,6 +339,7 @@ function makeInput(kind) {
 // ---------------------------------------------------------------------------
 const BASE = 0x8000000n;
 const CTX = 0x10000;
+const IMAGE_PA = 0x100000;
 const STACK_VA = 0x600000000n;
 const RETURN_PC = 0xDEAD0000n;
 const OFF = { sp: 0xF8, pc: 0x100, fuel: 0x380, v: 0x150 };
@@ -349,10 +352,8 @@ class Vm {
         this.table = new WebAssembly.Table({ initial: meta.functions.length + 1, element: "anyfunc" });
         this.u8 = Buffer.from(this.ram.buffer);
         this.pte = new BigUint64Array(this.pt.buffer);
-        this.imagePa = 0x100000;
-        this.imageSize = image.length;
-        this.u8.set(image, this.imagePa);
-        this.map(BASE, this.imagePa, image.length + 0x2000);
+        this.map(BASE, IMAGE_PA, image.length + 0x2000);
+        for (let o = 0; o < image.length; o += 4096) this.u8.set(image.subarray(o, o + 4096), this.pa(BASE + BigInt(o)));
         this.map(STACK_VA, 0x40000, 0x10000);
         this.seen = [];
         this.slots = new Map(meta.functions.map((f, i) => [BigInt(f.vaddr), i + 1]));
@@ -390,8 +391,9 @@ class Vm {
         this.exports = new WebAssembly.Instance(module, { env }).exports;
         meta.functions.forEach((f, i) => this.table.set(i + 1, this.exports[f.dispatch_export]));
     }
+    // Swaps every two pages, so that an access across a page boundary needs both translations
     map(va, pa, size) {
-        for (let o = 0; o < size; o += 4096) this.pte[Number((va + BigInt(o)) >> 12n)] = BigInt(pa + o) | 0xFn;
+        for (let o = 0; o < size; o += 4096) this.pte[Number((va + BigInt(o)) >> 12n)] = BigInt(pa + (o ^ 4096)) | 0xFn;
     }
     pa(va) {
         const pte = this.pte[Number(va >> 12n)];
@@ -400,6 +402,8 @@ class Vm {
     }
     // What svcGetThreadContext3 and the crash report would see: x0..x30, sp and the vector registers
     snapshot(what) {
+        const sp = this.u8.readBigUInt64LE(CTX + OFF.sp);
+        assert.ok(sp > STACK_VA && sp <= STACK_VA + 0xFF00n, "SP is " + sp.toString(16) + " at a " + what);
         this.seen.push(what + ":" + this.u8.toString("hex", CTX, CTX + OFF.pc) + ":" + this.u8.toString("hex", CTX + OFF.v, CTX + OFF.v + 512));
     }
     call(name, x0, x1) {
@@ -413,7 +417,11 @@ class Vm {
         assert.equal(this.u8.readBigUInt64LE(CTX + OFF.pc), RETURN_PC, name + " did not return");
         assert.equal(this.u8.readBigUInt64LE(CTX + OFF.sp), STACK_VA + 0xFF00n, name + " moved SP");
     }
-    image() { return this.u8.subarray(this.imagePa, this.imagePa + this.imageSize); }
+    read(va, size) {
+        const out = Buffer.alloc(size);
+        for (let i = 0; i < size; i += 8) this.u8.copy(out, i, this.pa(va + BigInt(i)), this.pa(va + BigInt(i)) + 8);
+        return out;
+    }
 }
 
 // (module (import "env" "r" (func (param i64 i64 i32) (result i64))) (import "env" "w" (func (param i64 i64 i64 i32)))
@@ -482,6 +490,7 @@ function main() {
     fs.writeFileSync(file("code.S"), [
         "#ifdef ON_QEMU", ".macro HOOK imm", "nop", ".endm", "#else", ".macro HOOK imm", "svc #\\imm", ".endm", "#endif",
         ".text", ".balign 16", ...leaves, ...snippets.map((s) => s.source()),
+        ...Array.from({ length: PADDING }, (_, i) => ".globl pad_" + i + "\n.type pad_" + i + ", %function\npad_" + i + ": ret"),
         "#ifdef ON_QEMU", ...start, "#endif",
         ".data", ".balign 4096", ".globl cases", "cases:", '.incbin "' + file("cases.bin") + '"',
     ].join("\n") + "\n");
@@ -492,12 +501,12 @@ function main() {
 
     const build = (name, cli, flags) => {
         execFileSync(cli, ["--elf", file("code.elf"), "-o", file(name + ".wasm"), "--meta-out", file(name + ".json"), "--image-out", file("code.img"), "--base", "0x" + BASE.toString(16), ...flags], { stdio: "ignore" });
-        const vm = new Vm(fs.readFileSync(file(name + ".wasm")), fs.readFileSync(file("code.img")), JSON.parse(fs.readFileSync(file(name + ".json"), "utf8")));
-        vm.casesOffset = vm.image().indexOf(cases[0].input);
-        return vm;
+        return new Vm(fs.readFileSync(file(name + ".wasm")), fs.readFileSync(file("code.img")), JSON.parse(fs.readFileSync(file(name + ".json"), "utf8")));
     };
     const opt = build("opt", process.env.CLI_OPT || CLI, []);
     const ref = build("ref", process.env.CLI_REF || CLI, process.env.CLI_REF ? [] : ["--no-opt"]);
+
+    const casesVa = BASE + BigInt(fs.readFileSync(file("code.img")).indexOf(cases[0].input));
 
     let real = null;
     if (process.env.QEMU_AARCH64) {
@@ -518,10 +527,10 @@ function main() {
         if (KEEP) fs.writeFileSync(file("fail_" + id + ".s"), cases[i].s.source());
     };
     cases.forEach((c, i) => {
-        const va = BASE + BigInt(opt.casesOffset + i * CASE_SIZE);
+        const va = casesVa + BigInt(i * CASE_SIZE);
         const result = (vm) => {
             vm.call("snip_" + c.s.id, va, va + 768n);
-            return vm.image().subarray(vm.casesOffset + i * CASE_SIZE, vm.casesOffset + (i + 1) * CASE_SIZE);
+            return vm.read(va, CASE_SIZE);
         };
         const a = result(opt), b = result(ref);
         const report = (name, other) => {
