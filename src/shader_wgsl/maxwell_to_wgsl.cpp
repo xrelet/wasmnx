@@ -137,7 +137,7 @@ CompiledWgsl CompileMaxwellShaderToWgsl(std::span<const u8> bytes, u32 stage,
     Shader::ObjectPool<Flow::Block> flow_blocks{64};
     Flow::CFG cfg{env, flow_blocks, env.StartAddress()};
     env.building_cfg = false;
-    size_t block_budget = 16384;
+    size_t block_budget = 8192;
     if (!CheckCalls(cfg.Functions(), 0, 0, block_budget)) {
         throw std::invalid_argument("No reachable Maxwell EXIT");
     }

@@ -366,8 +366,80 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
     return BreadthFirstSearch(value, pred);
 }
 
+/// Returns true when both values are computed the same way from the same inputs
+bool SameValue(const IR::Value& lhs, const IR::Value& rhs, u32 depth = 0) {
+    const IR::Value a{lhs.Resolve()};
+    const IR::Value b{rhs.Resolve()};
+    if (a.IsImmediate() || b.IsImmediate()) {
+        return a.IsImmediate() && b.IsImmediate() && a == b;
+    }
+    const IR::Inst* const a_inst{a.InstRecursive()};
+    const IR::Inst* const b_inst{b.InstRecursive()};
+    if (a_inst == b_inst) {
+        return true;
+    }
+    if (depth >= 16 || a_inst->GetOpcode() != b_inst->GetOpcode() ||
+        a_inst->NumArgs() != b_inst->NumArgs()) {
+        return false;
+    }
+    switch (a_inst->GetOpcode()) {
+    case IR::Opcode::GetCbufU32:
+    case IR::Opcode::WorkgroupId:
+    case IR::Opcode::LocalInvocationId:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitFieldInsert:
+    case IR::Opcode::BitFieldUExtract:
+        break;
+    default:
+        return false;
+    }
+    for (size_t i = 0; i < a_inst->NumArgs(); ++i) {
+        if (!SameValue(a_inst->Arg(i), b_inst->Arg(i), depth + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Compute shaders may keep a buffer address in shared memory. Finds what was stored where the
+/// address is loaded from, and tracks that. The address itself is still read at runtime.
+std::optional<StorageBufferAddr> TrackShared(const IR::Program& program, const IR::U32& low_addr,
+                                             const Bias& bias) {
+    const auto load{BreadthFirstSearch(low_addr, [](const IR::Inst* inst) -> std::optional<const IR::Inst*> {
+        if (inst->GetOpcode() != IR::Opcode::LoadSharedU32) {
+            return std::nullopt;
+        }
+        return inst;
+    })};
+    if (!load) {
+        return std::nullopt;
+    }
+    std::optional<StorageBufferAddr> result;
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::WriteSharedU32 ||
+                !SameValue(inst.Arg(0), (*load)->Arg(0))) {
+                continue;
+            }
+            const auto stored{Track(inst.Arg(1), &bias)};
+            if (!stored || (result && *result != *stored)) {
+                return std::nullopt;
+            }
+            result = stored;
+        }
+    }
+    return result;
+}
+
 /// Collects the storage buffer used by a global memory instruction and the instruction itself
-void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) {
+void CollectStorageBuffers(const IR::Program& program, IR::Block& block, IR::Inst& inst,
+                           StorageInfo& info) {
     // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
     // avoid getting false positives
     static constexpr Bias nvn_bias{
@@ -385,6 +457,9 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) 
     // First try to find storage buffers in the NVN address
     const IR::U32 low_addr{low_addr_info->value};
     std::optional<StorageBufferAddr> storage_buffer{Track(low_addr, &nvn_bias)};
+    if (!storage_buffer) {
+        storage_buffer = TrackShared(program, low_addr, nvn_bias);
+    }
     if (!storage_buffer) {
         // If it fails, track without a bias
         storage_buffer = Track(low_addr, nullptr);
@@ -527,7 +602,7 @@ void GlobalMemoryToStorageBufferPass(IR::Program& program, const HostTranslateIn
             if (!IsGlobalMemory(inst)) {
                 continue;
             }
-            CollectStorageBuffers(*block, inst, info);
+            CollectStorageBuffers(program, *block, inst, info);
         }
     }
     for (const StorageBufferAddr& storage_buffer : info.set) {

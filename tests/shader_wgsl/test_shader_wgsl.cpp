@@ -159,6 +159,17 @@ void Run(const std::filesystem::path& out_dir) {
               {.workgroup_size = {32, 1, 1}, .compute_local_memory_size = 8});
     Translate(out_dir, "shared", SharedCompute(), 2, 1, 1, {},
               {"var<workgroup> scratch: array<u32, 32>", "workgroupBarrier()", " ^ "}, compute);
+    // The address of a storage buffer takes a detour through shared memory
+    Translate(out_dir, "shared_address", Binary({
+        0x4c9807800c870000, // MOV R0, c0[0x320]
+        0x4c9807800c970001, // MOV R1, c0[0x324]
+        0xef5c00000007ff00, // STS [0x0], R0
+        0xef5c00000047ff01, // STS [0x4], R1
+        0xef4c00000007ff04, // LDS R4, [0x0]
+        0xef4c00000047ff05, // LDS R5, [0x4]
+        0xeedc200000070400, // STG.E [R4], R0
+        kExit,
+    }), 2, 1, 2, {}, {"@group(0) @binding(17) var<storage, read_write> sb1:", "scratch["}, compute);
     Translate(out_dir, "atomic", AtomicCompute(), 2, 1, 1, {},
               {"array<atomic<u32>>", "atomicAdd(&sb0["}, compute);
     Translate(out_dir, "shared_atomic", SharedAtomicCompute(), 2, 1, 1, {},
