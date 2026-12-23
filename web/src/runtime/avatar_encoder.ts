@@ -4,6 +4,8 @@
  * acc::IProfile / IProfileEditor 128 KiB (0x20000 bytes) IPC limit.
  */
 
+import { bytesToBase64 } from './base64.ts';
+
 export const AVATAR_DIMENSION_PX = 256;
 export const MAX_AVATAR_JPEG_BYTES = 0x20000; // 131,072 bytes (128 KiB)
 
@@ -11,15 +13,6 @@ export interface EncodedProfileAvatar {
   base64: string;
   byteLength: number;
   quality: number;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
 }
 
 function loadImageElement(blob: Blob): Promise<HTMLImageElement> {

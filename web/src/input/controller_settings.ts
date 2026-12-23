@@ -1,5 +1,7 @@
 // Where controller input comes from and how keys and gamepad buttons map to the Switch controller.
 
+import { browserStorage } from '../runtime/browser_storage.ts';
+
 export type InputSource = 'auto' | 'keyboard' | 'gamepad' | 'webhid';
 export const INPUT_SOURCES: readonly InputSource[] = ['auto', 'keyboard', 'gamepad', 'webhid'];
 
@@ -209,7 +211,7 @@ const MAX_GAMEPAD_BUTTONS = 64;
 
 type SettingsStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -341,14 +343,6 @@ export class ControllerSettingsStore {
   subscribe(listener: (settings: ControllerSettings) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
-  }
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return globalThis.localStorage ?? null;
-  } catch {
-    return null;
   }
 }
 

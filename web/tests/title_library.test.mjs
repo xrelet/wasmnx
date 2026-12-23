@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { base64ToBytes, bytesToBase64 } from '../src/runtime/base64.ts';
 import {
   TitleLibrary,
-  base64ToBytes,
   buildMetadataPfs0Slice,
-  bytesToBase64,
   parseNspFileNameHint,
   parsePfs0Header,
   readPfs0HeaderFromBlob,

@@ -1,10 +1,12 @@
 // Settings that replace the system-wide ones for a single game. Only the differences are stored.
 
 import {
+  isRecord,
   parseControllerSettings,
   pickGameControls,
   type GameControls,
 } from '../input/controller_settings.ts';
+import { browserStorage } from './browser_storage.ts';
 
 export type GameOperationMode = 'docked' | 'handheld';
 
@@ -32,10 +34,6 @@ const TITLE_ID = /^[0-9A-F]{16}$/;
 const NO_OVERRIDES: GameOverrides = {};
 
 type OverrideStorage = Pick<Storage, 'getItem' | 'setItem'>;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function parseOverrides(raw: Record<string, unknown>): GameOverrides {
   const { singleCore, operationMode, controls } = raw;
@@ -131,14 +129,6 @@ export class GameOverrideStore {
       }
     }
     for (const listener of this.#listeners) listener(this.#snapshot);
-  }
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return globalThis.localStorage ?? null;
-  } catch {
-    return null;
   }
 }
 

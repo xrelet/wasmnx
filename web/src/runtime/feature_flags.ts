@@ -1,4 +1,5 @@
 import { normalizeRoomCode } from '../net/transport.ts';
+import { browserStorage } from './browser_storage.ts';
 
 // Features in development. Each one stays off until it is turned on in the Experimental section,
 // which is hidden until it is enabled at the bottom of the About page.
@@ -101,14 +102,6 @@ export class FeatureFlagStore {
     }
     this.#snapshot = this.#buildSnapshot();
     for (const listener of this.#listeners) listener(this.#snapshot);
-  }
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return globalThis.localStorage ?? null;
-  } catch {
-    return null;
   }
 }
 

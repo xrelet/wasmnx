@@ -1,6 +1,8 @@
 // Virtual Game Card (VGC) library backed by a user-selected NSP folder and local persistence.
 // Handles fast PFS0 header inspection, filename/metadata pairing, and inserted vs ejected state.
 
+import { bytesToBase64 } from './base64.ts';
+
 export type VgcStatus = 'inserted' | 'ejected';
 
 export interface VgcTitleRecord {
@@ -187,35 +189,6 @@ export function isDlcTitleId(rawTitleId: string): boolean {
   const tid = BigInt(`0x${rawTitleId}`);
   const low12 = tid & 0xfffn;
   return low12 !== 0n && low12 !== 0x800n;
-}
-
-export function bytesToBase64(bytes: Uint8Array | null | undefined): string {
-  if (!bytes || bytes.byteLength === 0) {
-    return '';
-  }
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
-    let chunk = '';
-    for (let j = 0; j < slice.length; j += 1) {
-      chunk += String.fromCharCode(slice[j]!);
-    }
-    binary += chunk;
-  }
-  return btoa(binary);
-}
-
-export function base64ToBytes(b64: string | null | undefined): Uint8Array {
-  if (!b64) {
-    return new Uint8Array(0);
-  }
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
 }
 
 export function getPfs0HeaderByteLength(bytes: Uint8Array): number | null {

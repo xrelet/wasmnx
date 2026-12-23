@@ -5,6 +5,7 @@ import { RoomNoticeOverlay } from '../net/RoomNoticeOverlay';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
 import { CompatGate } from './CompatGate';
 import { ConsoleWorkspace, type WorkspaceSection } from './ConsoleWorkspace';
+import { browserStorage } from '../runtime/browser_storage';
 import { markTourSeen, TOUR_STEPS, unseenTourSteps, type TourStep } from '../runtime/tour';
 import { Tour } from './Tour';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
@@ -29,14 +30,6 @@ import { useViewportControls } from './useViewportControls';
 const TOUCH_CONTROLS_KEY = 'wasmnx.touchControls';
 
 const INSPECTOR_KEY = 'wasmnx.inspector';
-
-function browserStorage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
 
 function readInspectorPreference(): boolean {
   try {

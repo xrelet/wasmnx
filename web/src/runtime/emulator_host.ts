@@ -16,6 +16,7 @@ import {
   type AotCacheEntryMeta,
   type AotStorageBackend,
 } from './aot_cache';
+import { base64ToBytes } from './base64';
 import { ShaderCacheStore, type ShaderCacheKind } from './shader_cache';
 import { PipelineCache } from '../gpu/pipeline_cache';
 import {
@@ -36,7 +37,6 @@ import {
 } from './multicore_coordinator';
 import {
   TitleLibrary,
-  base64ToBytes,
   buildMetadataPfs0Slice,
   normalizeTitleId,
   readPfs0HeaderFromBlob,

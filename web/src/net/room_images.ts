@@ -1,4 +1,5 @@
 import { encodeProfileAvatarJpeg, MAX_AVATAR_JPEG_BYTES } from '../runtime/avatar_encoder.ts';
+import { base64ToBytes } from '../runtime/base64.ts';
 
 // Profile pictures and game icons, sent in parts over the text channel when the other side asks.
 
@@ -43,7 +44,7 @@ export function jpegSize(bytes: Uint8Array): [number, number] | null {
 /** Pictures from peers are drawn again, so games and applets only ever decode our own JPEG. */
 export async function redrawImage(base64: string): Promise<string | null> {
   try {
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const bytes = base64ToBytes(base64);
     const size = jpegSize(bytes);
     if (!size || size.some((side) => side === 0 || side > MAX_SIDE)) return null;
     return (await encodeProfileAvatarJpeg(new Blob([bytes], { type: 'image/jpeg' }))).base64;

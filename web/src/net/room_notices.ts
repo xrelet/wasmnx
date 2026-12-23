@@ -1,5 +1,7 @@
 // Short notices about the current room, shown on top of the game with an optional click sound.
 
+import { browserStorage } from '../runtime/browser_storage.ts';
+
 const STORAGE_KEY = 'wasmnx.roomNotices';
 const VISIBLE_MS = 6000;
 const MAX_VISIBLE = 4;
@@ -105,14 +107,6 @@ export function playClick(): void {
   tone.connect(gain).connect(audio.destination);
   tone.start(at);
   tone.stop(at + 0.06);
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return globalThis.localStorage ?? null;
-  } catch {
-    return null;
-  }
 }
 
 export const roomNotices = new RoomNotices(browserStorage(), playClick);

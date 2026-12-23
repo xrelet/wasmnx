@@ -1,6 +1,8 @@
 // Room servers for local wireless play. The built-in server is this site itself; people can add
 // their own (see ldn-server/) and pick which one new rooms use.
 
+import { browserStorage } from '../runtime/browser_storage.ts';
+
 const STORAGE_KEY = 'wasmnx.ldnServers';
 const MAX_SERVERS = 16;
 
@@ -94,14 +96,6 @@ export class LdnServerStore {
       // Storage is optional.
     }
     for (const listener of this.#listeners) listener(next);
-  }
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return globalThis.localStorage ?? null;
-  } catch {
-    return null;
   }
 }
 
