@@ -76,6 +76,7 @@ export class RoomChat {
   #now: () => number;
   #redraw: (image: string) => Promise<string | null>;
   #self = EMPTY_PROFILE;
+  #selfKeys: PeerState['keys'] = { avatar: null, icon: null };
   #peers = new Map<string, PeerState>();
   #profiles: ReadonlyMap<string, RoomProfile> = new Map();
   #allowance = new Map<string, Allowance>();
@@ -111,6 +112,7 @@ export class RoomChat {
     const fields = Object.keys(next) as (keyof RoomProfile)[];
     if (fields.every((field) => next[field] === this.#self[field])) return;
     this.#self = next;
+    this.#selfKeys = { avatar: imageKey(next.avatar), icon: imageKey(next.icon) };
     for (const id of this.#peers.keys()) this.#sendProfile(id);
   }
 
@@ -190,7 +192,7 @@ export class RoomChat {
   #sendImage(peerId: string, peer: PeerState, kind: unknown, key: unknown): void {
     if (kind !== 'avatar' && kind !== 'icon') return;
     const image = this.#self[kind];
-    if (!image || imageKey(image) !== key) return;
+    if (!image || this.#selfKeys[kind] !== key) return;
     for (const part of peer.images.parts(kind, key as string, image)) this.#send(peerId, part);
   }
 
@@ -223,9 +225,7 @@ export class RoomChat {
   }
 
   #sendProfile(peerId: string, ask = false): void {
-    const { avatar, icon } = this.#self;
-    const keys = { avatar: imageKey(avatar), icon: imageKey(icon) };
-    this.#send(peerId, JSON.stringify({ t: 'profile', ...this.#self, ...keys, ...(ask && { ask }) }));
+    this.#send(peerId, JSON.stringify({ t: 'profile', ...this.#self, ...this.#selfKeys, ...(ask && { ask }) }));
   }
 
   #append(peerId: string | null, name: string, text: string): void {

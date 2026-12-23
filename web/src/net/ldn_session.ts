@@ -36,9 +36,14 @@ const ICE_SERVERS_MAX_AGE_MS = 6 * 3600 * 1000;
 function iceServerSource(endpoint: string): () => Promise<RTCIceServer[]> {
   let servers: RTCIceServer[] | null = null;
   let fetchedAt = 0;
+  let pending: ReturnType<typeof fetchIceServers> | null = null;
   return async () => {
     if (servers && Date.now() - fetchedAt < ICE_SERVERS_MAX_AGE_MS) return servers;
-    const fresh = await fetchIceServers(endpoint);
+    // Several players can connect at once, one request is enough for all of them.
+    pending ??= fetchIceServers(endpoint).finally(() => {
+      pending = null;
+    });
+    const fresh = await pending;
     if (fresh) {
       servers = fresh;
       fetchedAt = Date.now();

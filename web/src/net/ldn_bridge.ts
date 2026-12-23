@@ -1,5 +1,4 @@
 import {
-  BROADCAST_IP,
   LDN_NETMASK,
   isBroadcastFrame,
   isReliableFrameType,
@@ -195,7 +194,7 @@ export class LdnBridge {
     const header = readFrameHeader(frame);
     if (!header) return;
     const reliable = isReliableFrameType(header.type);
-    if (isBroadcastFrame(header) || header.dstIp === BROADCAST_IP) {
+    if (isBroadcastFrame(header)) {
       for (const peerId of this.#peers.keys()) this.#sendTo(peerId, frame, reliable);
       return;
     }
