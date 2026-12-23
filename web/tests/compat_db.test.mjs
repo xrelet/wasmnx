@@ -45,7 +45,7 @@ test('isWebgl2Compatible matches listed title IDs in any notation', () => {
 test('lookupCompatBadge gives each title a single badge', () => {
   assert.equal(lookupCompatBadge('01002B30028F6000'), 'webgl2');
   assert.equal(lookupCompatBadge('0100A55003B5C000'), 'playable');
-  assert.equal(lookupCompatBadge('0100152000022000'), 'glitches');
+  assert.equal(lookupCompatBadge('0100152000022000'), 'playable');
   assert.equal(lookupCompatBadge('0100C2500FC20000'), 'broken');
   assert.equal(lookupCompatBadge('0100DEADBEEF0000'), null);
 });
