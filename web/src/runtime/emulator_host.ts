@@ -618,6 +618,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_video_write_guest_bytes(guestVa: bigint, srcPtr: bigint, size: number): number;
   _wasmnx_emu_gpu_readback_count?(): number;
   _wasmnx_emu_gpu_pop_readback_json?(): bigint;
+  _wasmnx_emu_complete_sample_report?(gpuAddress: bigint, samples: bigint, seq: number): void;
   _wasmnx_bcn_encode_rgba8?(
     mode: number,
     rgbaPtr: bigint,
@@ -1467,9 +1468,18 @@ export class EmulatorHost {
     const onError = (errorMsg: string): void => {
       this.#handleGpuError(errorMsg);
     };
-    return backend === 'webgl2'
-      ? new WebGl2Executor(canvas, onSync, onError)
-      : new WebGpuExecutor(canvas, onSync, onError);
+    const executor =
+      backend === 'webgl2'
+        ? new WebGl2Executor(canvas, onSync, onError)
+        : new WebGpuExecutor(canvas, onSync, onError);
+    executor.setSampleReportCallback((slotId, reports) => {
+      const slot = this.#slots.get(slotId as ProcessSlotId);
+      if (!slot || slot.stopRequested) return;
+      for (const report of reports) {
+        slot.emu._wasmnx_emu_complete_sample_report?.(report.address, report.samples, report.seq);
+      }
+    });
+    return executor;
   }
 
   #loadInitialVerboseTrace(): boolean {
@@ -8146,10 +8156,16 @@ export class EmulatorHost {
         flags: number;
         format: number;
         bpp?: number;
+        sampleReports?: boolean;
       };
       try {
         job = JSON.parse(jsonStr);
       } catch {
+        continue;
+      }
+
+      if (job.sampleReports) {
+        await this.#gpu?.finishSampleReports(slot.id);
         continue;
       }
 

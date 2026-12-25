@@ -3191,19 +3191,61 @@ void TestNvnSampleAliasesAndCounters() {
         EXPECT_TRUE(resolved[0].width == 64 && resolved[0].height == 32 && resolved[0].dst_width == 0);
     }
 
-    // A game that reads the count itself must not find zero after a draw.
+    // The host counts samples: the stream carries the request, and its answer lands in guest memory.
     constexpr u64 kReport = 0xC0000;
     const u64 report = rt.MemoryPoolGetBufferAddress(mem, pool) + kReport;
+    const VAddr sync = kRamBase + 0x7F00;
+    EXPECT_EQ(rt.SyncInitialize(mem, sync, dev), 1);
     const auto measure = [&](bool draw) {
-        submit([&] {
-            rt.CommandBufferResetCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed));
-            if (draw) rt.CommandBufferDrawArrays(mem, cb, 4 /* triangles */, 0, 3, 0, 1);
-            rt.CommandBufferReportCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed), report);
-        });
-        return mem.Read<u64>(storage + kReport);
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferResetCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed));
+        if (draw) rt.CommandBufferDrawArrays(mem, cb, 4 /* triangles */, 0, 3, 0, 1);
+        rt.CommandBufferReportCounter(mem, cb, static_cast<i32>(kNvnCounterSamplesPassed), report);
+        mem.Write<u64>(sub_arr, rt.CommandBufferEndRecording(mem, cb));
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        rt.QueueFenceSync(mem, q, sync, 0, 0);
+
+        GpuCmdReportSamples request{};
+        size_t resets = 0;
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::ResetSamples) ++resets;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::ReportSamples) {
+                std::memcpy(&request, stream.data() + off, sizeof(request));
+            }
+            off += hdr.byte_size;
+        }
+        EXPECT_EQ(resets, size_t{1});
+        EXPECT_EQ(request.address, report);
+        return request;
     };
-    EXPECT_TRUE(measure(true) > 0);
-    EXPECT_EQ(measure(false), 0ull);
+    const auto hidden = measure(false);
+    EXPECT_EQ(hidden.estimate, 0ull);
+    const auto drawn = measure(true);
+    EXPECT_TRUE(drawn.estimate > 0);
+    EXPECT_EQ(drawn.seq, hidden.seq + 1);
+
+    // Waiting for the fence holds the game until the count is there, and only until then.
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    PendingGpuReadback wait{};
+    EXPECT_TRUE(rt.PopPendingReadback(wait) && wait.sample_reports);
+    rt.CompleteSampleReport(mem, drawn.address, 1234, drawn.seq);
+    EXPECT_EQ(mem.Read<u64>(storage + kReport), 1234ull);
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    EXPECT_EQ(rt.PendingReadbackCount(), 0u);
+
+    // A count that was just answered may lag behind, unless the game waits for all work.
+    measure(true);
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    EXPECT_EQ(rt.PendingReadbackCount(), 0u);
+    rt.QueueFinish(mem, q);
+    EXPECT_EQ(rt.PendingReadbackCount(), 1u);
 }
 
 // Some engines clear a target only on its first bind: a report in memory says whether that happened.

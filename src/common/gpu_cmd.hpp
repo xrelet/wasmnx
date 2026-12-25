@@ -50,6 +50,8 @@ enum class GpuCmdOp : u16 {
     Present              = 28,  // tex_id, crop_x, crop_y, crop_w, crop_h, swap_interval
     SignalSync           = 29,  // sync_id, value
     SetBlendConstant     = 30,  // r, g, b, a (f32x4)
+    ResetSamples         = 31,  // Restarts the count of samples that pass the depth and stencil tests
+    ReportSamples        = 32,  // address, estimate, seq
 };
 
 struct GpuCmdHeader {
@@ -342,6 +344,19 @@ struct GpuCmdSetBlendConstant {
     f32 r, g, b, a;
 };
 static_assert(sizeof(GpuCmdSetBlendConstant) == 24);
+
+struct GpuCmdResetSamples {
+    GpuCmdHeader hdr;
+};
+
+struct GpuCmdReportSamples {
+    GpuCmdHeader hdr;
+    u64 address;   // Guest GPU address the count goes to
+    u64 estimate;  // For hosts that can't count
+    u32 seq;
+    u32 reserved;
+};
+static_assert(sizeof(GpuCmdReportSamples) == 32);
 
 struct GpuCmdClearDepthStencil {
     GpuCmdHeader hdr;

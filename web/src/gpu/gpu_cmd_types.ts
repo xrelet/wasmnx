@@ -38,10 +38,12 @@ export const GpuCmdOp = {
   Present: 28,
   SignalSync: 29,
   SetBlendConstant: 30,
+  ResetSamples: 31,
+  ReportSamples: 32,
 } as const;
 export type GpuCmdOp = (typeof GpuCmdOp)[keyof typeof GpuCmdOp];
 
-export const GPU_CMD_OP_MAX = GpuCmdOp.SetBlendConstant;
+export const GPU_CMD_OP_MAX = GpuCmdOp.ReportSamples;
 
 export const GpuFormat = {
   Unknown: 0,
@@ -258,6 +260,8 @@ export const GPU_CMD_SIZES = {
   Present: 32,
   SignalSync: 24,
   SetBlendConstant: 24,
+  ResetSamples: 8,
+  ReportSamples: 32,
 } as const;
 
 export const GPU_CMD_OFFSETS = {
@@ -403,6 +407,7 @@ export const GPU_CMD_OFFSETS = {
   Present: { texId: 0x08, swapInterval: 0x0c, cropX: 0x10, cropY: 0x14, cropW: 0x18, cropH: 0x1c },
   SignalSync: { syncId: 0x08, value: 0x10 },
   SetBlendConstant: { r: 0x08, g: 0x0c, b: 0x10, a: 0x14 },
+  ReportSamples: { address: 0x08, estimate: 0x10, seq: 0x18 },
 } as const;
 
 export interface GpuFormatInfo {
@@ -1508,6 +1513,20 @@ export class GpuCmdStreamBuilder {
     this.#view.setFloat32(base + o.g, g, true);
     this.#view.setFloat32(base + o.b, b, true);
     this.#view.setFloat32(base + o.a, a, true);
+    return this;
+  }
+
+  resetSamples(): this {
+    this.#beginPacket(GpuCmdOp.ResetSamples, GPU_CMD_SIZES.ResetSamples);
+    return this;
+  }
+
+  reportSamples(address: bigint, estimate: bigint, seq: number): this {
+    const base = this.#beginPacket(GpuCmdOp.ReportSamples, GPU_CMD_SIZES.ReportSamples);
+    const o = GPU_CMD_OFFSETS.ReportSamples;
+    this.#view.setBigUint64(base + o.address, address, true);
+    this.#view.setBigUint64(base + o.estimate, estimate, true);
+    this.#view.setUint32(base + o.seq, seq, true);
     return this;
   }
 

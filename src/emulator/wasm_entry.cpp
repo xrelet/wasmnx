@@ -1428,6 +1428,10 @@ EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_gpu_pop_readback_json() {
     return g_active_gpu_readback_json.c_str();
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_complete_sample_report(uint64_t gpu_addr, uint64_t samples, uint32_t seq) {
+    if (g_emu) g_emu->CompleteSampleReport(gpu_addr, samples, seq);
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bcn_encode_rgba8(uint32_t mode,
                                                       const uint8_t* rgba_ptr,
                                                       uint32_t width,

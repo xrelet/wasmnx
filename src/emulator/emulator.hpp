@@ -263,6 +263,10 @@ public:
         std::lock_guard lock(nvn_mutex_);
         return gpu_.Runtime().PopPendingReadback(out);
     }
+    void CompleteSampleReport(u64 gpu_addr, u64 samples, u32 seq) {
+        std::lock_guard lock(nvn_mutex_);
+        gpu_.Runtime().CompleteSampleReport(gpu_mem_cb_, gpu_addr, samples, seq);
+    }
     u32 DrainAudioFramesF32(f32* out_lr, u32 max_frames) {
         return services_.AudioRing().PopFramesF32(out_lr, max_frames);
     }

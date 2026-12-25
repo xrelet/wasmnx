@@ -23,6 +23,7 @@ import {
   type StreamPacketCursor,
 } from './gpu_cmd_types.ts';
 import { coversWholeSubresource, DepthBlitter } from './depth_blit.ts';
+import { countsSamplesExactly, SampleCounter, type SampleReportCallback } from './sample_counter.ts';
 import { IntegerTextureResolver, ScaledBlitter } from './texture_blit.ts';
 import {
   type AstcRecompressMode,
@@ -1964,6 +1965,10 @@ export class WebGpuExecutor implements GpuExecutor {
   #pendingDepthClear: PendingClearDepth | null = null;
   #activeEncoder: GPUCommandEncoder | null = null;
   #streamAborted = false;
+  #sampleCounters = new Map<string, SampleCounter>();
+  #samples: SampleCounter | null = null;  // Of the active slot, once it has asked for a count
+  #countsExactly: { device: GPUDevice; result: Promise<boolean> } | null = null;
+  #sampleReportCallback: SampleReportCallback | null = null;
   #activePass: GPURenderPassEncoder | null = null;
   #activePassTargetKey = '';
   #activePassWidth = 1280;
@@ -2005,6 +2010,30 @@ export class WebGpuExecutor implements GpuExecutor {
 
   setErrorCallback(onError: GpuErrorCallback | null): void {
     this.#errorCallback = onError;
+  }
+
+  setSampleReportCallback(onReports: SampleReportCallback | null): void {
+    this.#sampleReportCallback = onReports;
+  }
+
+  async finishSampleReports(slotId: string): Promise<void> {
+    await this.#sampleCounters.get(slotId)?.settled();
+  }
+
+  #ensureSampleCounter(device: GPUDevice): SampleCounter {
+    if (this.#samples) return this.#samples;
+    if (this.#countsExactly?.device !== device) {
+      this.#countsExactly = { device, result: countsSamplesExactly(device) };
+    }
+    const slotId = this.#activeSlotId;
+    const counter = new SampleCounter(device, this.#countsExactly.result, (reports) =>
+      this.#sampleReportCallback?.(slotId, reports),
+    );
+    this.#sampleCounters.set(slotId, counter);
+    // Only passes that start from here on can hold its queries
+    this.#endActiveRenderPass();
+    this.#samples = counter;
+    return counter;
   }
 
   #reportError(message: string): void {
@@ -2533,6 +2562,10 @@ export class WebGpuExecutor implements GpuExecutor {
   }
 
   #destroySlotGpuResources(slot: ProcessGpuSlot): void {
+    const counter = this.#sampleCounters.get(slot.id);
+    this.#sampleCounters.delete(slot.id);
+    if (counter && counter === this.#samples) this.#samples = null;
+    counter?.destroy();
     for (const pool of slot.pools.values()) {
       pool.buffer?.destroy();
       this.#repackCache.dropPool(pool.uid);
@@ -2873,6 +2906,7 @@ export class WebGpuExecutor implements GpuExecutor {
     const cursor: StreamPacketCursor = { op: GpuCmdOp.Nop, flags: 0, byteSize: 0, offset: 0 };
 
     this.#streamAborted = false;
+    this.#samples = this.#sampleCounters.get(this.#activeSlotId) ?? null;
     this.#activeEncoder = device.createCommandEncoder({ label: 'wasmnx-stream' });
     this.#activePass = null;
     this.#activePassTargetKey = '';
@@ -2911,6 +2945,7 @@ export class WebGpuExecutor implements GpuExecutor {
       this.#repackCache.clear();
       throw err;
     } finally {
+      this.#samples?.submitted();
       this.#activePass = null;
       this.#activeEncoder = null;
       this.#encoderHasCommands = false;
@@ -3257,6 +3292,22 @@ export class WebGpuExecutor implements GpuExecutor {
         return;
       }
 
+      case GpuCmdOp.ResetSamples:
+        this.#ensureSampleCounter(device).reset(this.#activePass);
+        if (this.#samples?.nearlyFull) this.#flushEncoderBeforeQueueWrite(device);
+        return;
+
+      case GpuCmdOp.ReportSamples: {
+        const o = GPU_CMD_OFFSETS.ReportSamples;
+        this.#ensureSampleCounter(device).report(
+          this.#activePass,
+          view.getBigUint64(base + o.address, true),
+          view.getBigUint64(base + o.estimate, true),
+          view.getUint32(base + o.seq, true),
+        );
+        return;
+      }
+
       case GpuCmdOp.DrawArrays: {
         const o = GPU_CMD_OFFSETS.DrawArrays;
         const topology = view.getUint32(base + o.topology, true) as GpuTopology;
@@ -3264,7 +3315,9 @@ export class WebGpuExecutor implements GpuExecutor {
         const count = view.getUint32(base + o.count, true);
         const baseInstance = view.getUint32(base + o.baseInstance, true);
         const instanceCount = Math.max(1, view.getUint32(base + o.instanceCount, true));
+        const drawsBefore = this.#totalDraws;
         this.#executeDrawArrays(device, topology, first, count, baseInstance, instanceCount);
+        if (this.#totalDraws === drawsBefore) this.#samples?.skipDraw();
         return;
       }
 
@@ -3277,6 +3330,7 @@ export class WebGpuExecutor implements GpuExecutor {
         const baseInstance = view.getUint32(base + o.baseInstance, true);
         const instanceCount = Math.max(1, view.getUint32(base + o.instanceCount, true));
         const indexOffset = readU64(view, base + o.indexOffset);
+        const drawsBefore = this.#totalDraws;
         this.#executeDrawElements(
           device,
           topology,
@@ -3287,6 +3341,7 @@ export class WebGpuExecutor implements GpuExecutor {
           instanceCount,
           indexOffset,
         );
+        if (this.#totalDraws === drawsBefore) this.#samples?.skipDraw();
         return;
       }
 
@@ -5414,6 +5469,7 @@ export class WebGpuExecutor implements GpuExecutor {
     const pass = encoder.beginRenderPass({
       colorAttachments,
       depthStencilAttachment,
+      occlusionQuerySet: this.#samples?.querySet,
     });
     this.#encoderHasCommands = true;
     this.#activePass = pass;
@@ -5557,6 +5613,7 @@ fn fs_main() {}
     pass: GPURenderPassEncoder,
     area: { x: number; y: number; w: number; h: number },
   ): void {
+    this.#samples?.pause(pass);
     pass.setViewport(0, 0, this.#activePassWidth, this.#activePassHeight, 0, 1);
     pass.setScissorRect(area.x, area.y, area.w, area.h);
     pass.draw(3, 1, 0, 0);
@@ -5747,6 +5804,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
 
   #endActiveRenderPass(): void {
     if (this.#activePass) {
+      this.#samples?.pause(this.#activePass);
       this.#activePass.end();
       this.#activePass = null;
       this.#activePassTargetKey = '';
@@ -5856,6 +5914,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       cmdBufs.push(uploadEnc.finish());
     }
     if (this.#activeEncoder) {
+      if (this.#samples?.resolve(this.#activeEncoder)) this.#encoderHasCommands = true;
       const finished = this.#activeEncoder.finish();
       if (this.#encoderHasCommands) {
         cmdBufs.push(finished);
@@ -5870,6 +5929,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     } else {
       this.#flushDeferredDestroys();
     }
+    this.#samples?.submitted();
   }
 
   #flushEncoderBeforeQueueWrite(device: GPUDevice): void {
@@ -6581,6 +6641,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     };
     const asyncCompile =
       typeof device.createRenderPipelineAsync === 'function' &&
+      !this.#samples?.counting &&
       resolved.colorTextures.every((t) => !t || this.#renderedRecently(t)) &&
       (!resolved.depthTexture || this.#renderedRecently(resolved.depthTexture));
     if (asyncCompile) {
@@ -8646,6 +8707,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     this.#bindVertexBuffers(device, pass, rp, vbOverrides);
     this.#bindDrawResources(device, pass, rp);
+    this.#samples?.countDraw(pass);
     pass.draw(count, instanceCount, first, baseInstance);
     if (this.#pipelineState.depthWrite !== 0 && this.#rtState.depthTexId !== 0) {
       const depthTex = this.#textures.get(this.#rtState.depthTexId);
@@ -8738,6 +8800,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       );
       this.#markPoolRangeTouched(this.#indexBuffer.poolId, totalOffset, totalOffset + idxTouchBytes);
     }
+    this.#samples?.countDraw(pass);
     pass.drawIndexed(
       count,
       instanceCount,

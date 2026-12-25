@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -285,6 +286,7 @@ struct PendingGpuReadback {
     u32 flags = 0;
     u32 format = 0;
     u32 bpp = 4;
+    bool sample_reports = false;  // Only waits for the sample counts reported so far
 };
 
 // A program too big to translate whole. Each set of uniform values that picks other paths gets its own shader.
@@ -431,6 +433,7 @@ public:
     // Pending GPU->CPU texture readbacks enqueued by CopyTextureToBuffer
     u32 PendingReadbackCount() const { return static_cast<u32>(pending_readbacks_.size()); }
     bool PopPendingReadback(PendingGpuReadback& out);
+    void CompleteSampleReport(const GuestMemCallbacks& mem, u64 addr, u64 samples, u32 seq);
     static std::string SerializeReadbackToJson(const PendingGpuReadback& job);
 
     // ---- Device ----
@@ -833,6 +836,7 @@ private:
     void WriteBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, const void* data, u64 size);
     void FillBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, u64 size, u32 value);
     void WriteReport(const GuestMemCallbacks& mem, u64 addr, u64 value);
+    void WaitForSampleReports(u32 seq);
     bool EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const;
     void CopyCommandListCommands(std::vector<RecordedCommand>& dst, const NvnCommandList& src, u32 depth);
     u32 ResolveBoundTextureId(u32 tex_id);
@@ -930,7 +934,12 @@ private:
     i32 window_origin_mode_ = 0;  // 0 = LowerLeft, 1 = UpperLeft
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero
     u64 timestamp_ns_ = 1000000ULL;
-    std::unordered_set<u64> unmeasured_reports_;  // Addresses of counters the host can't measure
+    std::unordered_set<u64> unmeasured_reports_;  // Addresses of counters without a result yet
+    u32 sample_report_seq_ = 0;
+    u32 completed_sample_report_seq_ = 0;
+    u32 awaited_sample_report_seq_ = 0;  // Last one that games may only read once it is answered
+    std::unordered_map<u32, u32> sync_sample_reports_;  // Sync id -> last awaited report before it
+    std::unordered_map<u64, std::chrono::steady_clock::time_point> sample_answer_times_;  // By report address
     u64 debug_id_counter_ = 1;
     u32 fast_clear_count_ = 0;
 

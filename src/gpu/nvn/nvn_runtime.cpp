@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #ifdef WASMNX_HAS_YUZU_SHADER_WGSL
@@ -14,6 +15,8 @@ namespace {
 
 constexpr size_t kLargeShaderSize = 96 * 1024;
 constexpr size_t kMaxLargeShaderVariants = 512;
+constexpr size_t kMaxSampleAnswerTimes = 65536;
+constexpr std::chrono::milliseconds kSampleAnswerLifetime{500};
 
 i32 NormalizePoolFlags(i32 flags) {
     i32 cpu = (flags & kNvnPoolCpuUncached) ? kNvnPoolCpuUncached
@@ -181,7 +184,7 @@ std::string NvnRuntime::SerializeReadbackToJson(const PendingGpuReadback& job) {
     s += std::to_string(job.format);
     s += ",\"bpp\":";
     s += std::to_string(job.bpp);
-    s += "}";
+    s += job.sample_reports ? ",\"sampleReports\":true}" : "}";
     return s;
 }
 
@@ -4256,6 +4259,21 @@ void NvnRuntime::WriteReport(const GuestMemCallbacks& mem, u64 addr, u64 value) 
     WriteBufferFromGpu(mem, *dst, report.data(), sizeof(report));
 }
 
+void NvnRuntime::CompleteSampleReport(const GuestMemCallbacks& mem, u64 addr, u64 samples, u32 seq) {
+    WriteReport(mem, addr, samples);
+    if (sample_answer_times_.size() >= kMaxSampleAnswerTimes) sample_answer_times_.clear();
+    sample_answer_times_[addr] = std::chrono::steady_clock::now();
+    completed_sample_report_seq_ = std::max(completed_sample_report_seq_, seq);
+}
+
+// The host holds the calling thread until it has handled the queued readback
+void NvnRuntime::WaitForSampleReports(u32 seq) {
+    if (seq <= completed_sample_report_seq_) return;
+    PendingGpuReadback job{};
+    job.sample_reports = true;
+    pending_readbacks_.push_back(job);
+}
+
 bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const {
     const u64 second = addr + kNvnReportSize;
     // Better to draw something hidden than to lose something visible
@@ -4713,13 +4731,24 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 if (cmd.u0 == kNvnCounterTimestamp || cmd.u0 == kNvnCounterTimestampTop) {
                     WriteReport(mem, cmd.a0, 0);
                 } else {
-                    // Games also read this count themselves, and take zero for an object that is hidden
-                    if (cmd.u0 == kNvnCounterSamplesPassed) WriteReport(mem, cmd.a0, st.samples_passed);
+                    if (cmd.u0 == kNvnCounterSamplesPassed) {
+                        cmd_writer_.EmitReportSamples(cmd.a0, st.samples_passed, ++sample_report_seq_);
+                        // A count that is taken every frame can be a few frames old, which is much
+                        // faster than waiting for the GPU
+                        const auto answered = sample_answer_times_.find(cmd.a0);
+                        if (answered == sample_answer_times_.end() ||
+                            std::chrono::steady_clock::now() - answered->second > kSampleAnswerLifetime) {
+                            awaited_sample_report_seq_ = sample_report_seq_;
+                        }
+                    }
                     unmeasured_reports_.insert(cmd.a0);
                 }
                 break;
             case RecordedOp::ResetCounter:
-                if (cmd.u0 == kNvnCounterSamplesPassed) st.samples_passed = 0;
+                if (cmd.u0 == kNvnCounterSamplesPassed) {
+                    cmd_writer_.EmitResetSamples();
+                    st.samples_passed = 0;
+                }
                 break;
             case RecordedOp::ClearColor:
                 if (!st.render_enable) break;
@@ -5047,6 +5076,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 mem.Write<u32>(cmd.a0 + nvn_off::kSyncValLo, static_cast<u32>(val));
                 mem.Write<u64>(cmd.a0 + nvn_off::kSyncValue, val);
                 mem.Write<i32>(cmd.a0 + nvn_off::kSyncType, 1);  // Signaled
+                sync_sample_reports_[sync_id] = awaited_sample_report_seq_;
                 cmd_writer_.EmitSignalSync(sync_id, val);
                 break;
             }
@@ -5080,6 +5110,7 @@ void NvnRuntime::QueueFlush(const GuestMemCallbacks& mem, VAddr) {
 
 void NvnRuntime::QueueFinish(const GuestMemCallbacks& mem, VAddr) {
     FlushDirtyPoolsAndTextures(mem);
+    WaitForSampleReports(sample_report_seq_);
 }
 
 void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, VAddr window, i32 tex_index) {
@@ -5109,6 +5140,7 @@ void NvnRuntime::QueueFenceSync(const GuestMemCallbacks& mem, VAddr queue, VAddr
     mem.Write<u32>(sync + nvn_off::kSyncValLo, static_cast<u32>(val));
     mem.Write<u64>(sync + nvn_off::kSyncValue, val);
     mem.Write<i32>(sync + nvn_off::kSyncType, 1);  // Signaled
+    sync_sample_reports_[sync_id] = awaited_sample_report_seq_;
     cmd_writer_.EmitSignalSync(sync_id, val);
 }
 
@@ -5269,11 +5301,15 @@ i32 NvnRuntime::SyncSetSyncpointsNVX(const GuestMemCallbacks&, VAddr, VAddr, i32
     return 1;
 }
 
-void NvnRuntime::SyncFinalize(const GuestMemCallbacks&, VAddr) {}
+void NvnRuntime::SyncFinalize(const GuestMemCallbacks& mem, VAddr sync) {
+    sync_sample_reports_.erase(mem.Read<u32>(sync + nvn_off::kSyncHostId));
+}
 
 i32 NvnRuntime::SyncWait(const GuestMemCallbacks& mem, VAddr sync, u64) {
     const i32 type = mem.Read<i32>(sync + nvn_off::kSyncType);
     if (type == 0) return 3;  // FAILED (never fenced)
+    const auto reports = sync_sample_reports_.find(mem.Read<u32>(sync + nvn_off::kSyncHostId));
+    if (reports != sync_sample_reports_.end()) WaitForSampleReports(reports->second);
     return 0;                 // ALREADY_SIGNALED
 }
 

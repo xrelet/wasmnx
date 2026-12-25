@@ -1,4 +1,5 @@
 import type { PipelineCache } from './pipeline_cache.ts';
+import type { SampleReportCallback } from './sample_counter.ts';
 
 export type GpuBackendKind = 'webgpu' | 'webgl2';
 export type AstcRecompressMode = 'off' | 'bc3' | 'bc7';
@@ -50,6 +51,10 @@ export interface GpuExecutor {
   setErrorCallback(onError: GpuErrorCallback | null): void;
   initialize(): Promise<GpuExecutorStats>;
   ensureDeviceReady(): Promise<boolean>;
+  /** Receives the sample counts games ask for. */
+  setSampleReportCallback(onReports: SampleReportCallback | null): void;
+  /** Resolves once every count the slot has asked for so far was handed to the callback. */
+  finishSampleReports(slotId: string): Promise<void>;
   setActiveSlot(slotId: string): void;
   setForegroundSlot(slotId: string): void;
   setPartialSlot(slotId: string | null, visible: boolean): void;

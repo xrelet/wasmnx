@@ -26,6 +26,7 @@ import {
   type GpuSyncCallback,
   type VideoCropRect,
 } from './gpu_executor.ts';
+import type { SampleReportCallback } from './sample_counter.ts';
 import { decodeAstcToRgba8 } from './astc_decode.ts';
 import {
   convert16BitToRgba8,
@@ -912,6 +913,7 @@ export class WebGl2Executor implements GpuExecutor {
 
   #slots = new Map<string, GlProcessSlot>();
   #activeSlotId = 'default';
+  #sampleReportCallback: SampleReportCallback | null = null;
   #foregroundSlotId = 'default';
   #partialSlotId: string | null = null;
   #partialVisible = false;
@@ -1044,6 +1046,12 @@ export class WebGl2Executor implements GpuExecutor {
   setErrorCallback(onError: GpuErrorCallback | null): void {
     this.#errorCallback = onError;
   }
+
+  setSampleReportCallback(onReports: SampleReportCallback | null): void {
+    this.#sampleReportCallback = onReports;
+  }
+
+  async finishSampleReports(): Promise<void> {}
 
   #reportError(message: string): void {
     this.#lastError = message;
@@ -3450,6 +3458,19 @@ export class WebGl2Executor implements GpuExecutor {
           view.getFloat32(base + o.b, true),
           view.getFloat32(base + o.a, true),
         );
+        return;
+      }
+
+      case GpuCmdOp.ReportSamples: {
+        const o = GPU_CMD_OFFSETS.ReportSamples;
+        // WebGL can't count samples
+        this.#sampleReportCallback?.(this.#activeSlotId, [
+          {
+            address: view.getBigUint64(base + o.address, true),
+            samples: view.getBigUint64(base + o.estimate, true),
+            seq: view.getUint32(base + o.seq, true),
+          },
+        ]);
         return;
       }
 

@@ -327,6 +327,16 @@ public:
         WriteFixed(GpuCmdOp::SetBlendConstant, pkt);
     }
 
+    void EmitResetSamples() { WriteFixed(GpuCmdOp::ResetSamples, GpuCmdResetSamples{}); }
+
+    void EmitReportSamples(u64 address, u64 estimate, u32 seq) {
+        GpuCmdReportSamples pkt{};
+        pkt.address = address;
+        pkt.estimate = estimate;
+        pkt.seq = seq;
+        WriteFixed(GpuCmdOp::ReportSamples, pkt);
+    }
+
     void EmitClearDepthStencil(f32 depth, u32 stencil, u32 mask) {
         GpuCmdClearDepthStencil pkt{};
         pkt.depth = depth;
