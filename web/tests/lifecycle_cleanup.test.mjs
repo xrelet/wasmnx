@@ -14,7 +14,7 @@ import {
   probeWasmJspi,
   probeWasmSimd,
 } from '../src/runtime/wasm_feature_probes.ts';
-import { extractZipSubset, readZipEntries, writeZipArchive } from '../src/runtime/zip_archive.ts';
+import { extractZipSubset, hasCompressedEntries, readZipEntries, writeZipArchive } from '../src/runtime/zip_archive.ts';
 
 test('WebGpuExecutor detaches uncapturederror listener, unconfigures context, and cleans scratch on reset/destroy', () => {
   const prevBufUsage = globalThis.GPUBufferUsage;
@@ -246,15 +246,27 @@ test('AudrenSink deduplicates concurrent start() and closes cancelled AudioConte
   }
 });
 
-test('extractZipSubset builds a valid minimal ZIP without decompressing unselected entries', async () => {
+test('extractZipSubset builds a valid minimal ZIP and reads only the selected entries', async () => {
   const full = await writeZipArchive([
     { name: 'a.nca', data: new Uint8Array([1, 2, 3, 4, 5]) },
     { name: 'nested/b.nca', data: new Uint8Array(4096).fill(0x5a) },
     { name: 'c.nca', data: new Uint8Array([9, 8, 7]) },
   ]);
-  const subset = extractZipSubset(full, new Set(['nested/b.nca']));
-  assert.ok(subset !== null && subset.byteLength < full.byteLength);
-  const entries = await readZipEntries(subset);
+  // The directory of a large archive can start before the part that is read first
+  const padded = await writeZipArchive([
+    { name: 'pad.bin', data: crypto.getRandomValues(new Uint8Array(60000)) },
+    ...Array.from({ length: 5000 }, (_, i) => ({ name: `${'x'.repeat(60)}${i}`, data: new Uint8Array(1) })),
+    { name: 'last.nca', data: new Uint8Array([7, 7]) },
+  ]);
+  const readSubset = async (subset) => readZipEntries(new Uint8Array(await subset.arrayBuffer()));
+  const last = await readSubset(await extractZipSubset(new Blob([padded]), new Set(['last.nca'])));
+  assert.deepEqual([...last[0].data], [7, 7]);
+  assert.equal(await extractZipSubset(new Blob([padded]), new Set(['missing'])), null);
+  assert.equal(await hasCompressedEntries(new Blob([padded]), '.bin'), false);
+
+  const subset = await extractZipSubset(new Blob([full]), new Set(['nested/b.nca']));
+  assert.ok(subset !== null && subset.size < full.byteLength);
+  const entries = await readSubset(subset);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].name, 'nested/b.nca');
   assert.equal(entries[0].data.byteLength, 4096);

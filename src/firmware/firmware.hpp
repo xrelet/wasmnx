@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -119,6 +120,12 @@ public:
     bool LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
                             const runtime::fs::KeyStore& keys);
 
+    // Resumable loader for storage whose data may still have to be fetched. `data_pending` tells
+    // whether a read had to wait; after NeedsData, supply the data and call StepLoad again.
+    enum class LoadStep { Failed, Done, NeedsData };
+    void BeginLoad(std::shared_ptr<runtime::fs::IStorage> zip_storage, std::function<bool()> data_pending);
+    LoadStep StepLoad(const runtime::fs::KeyStore& keys);
+
     // Convenience native file loader.
     bool LoadFromZipFile(const std::string& zip_path, const runtime::fs::KeyStore& keys);
 
@@ -159,6 +166,21 @@ public:
     const std::string& LastError() const { return last_error_; }
 
 private:
+    struct ScanState {
+        std::shared_ptr<runtime::fs::IStorage> zip_storage;
+        std::function<bool()> data_pending;
+        std::size_t next_entry = 0;
+        u64 read_through = 0;
+        bool any_font_added = false;
+        bool any_applet_decrypted = false;
+        bool has_missing_key_gen = false;
+        u8 highest_missing_key_gen = 0;
+    };
+
+    bool DataPending() const { return scan_.data_pending && scan_.data_pending(); }
+    bool ReadThrough(const runtime::fs::IStorage& storage);
+    bool ScanEntry(const ZipEntry& entry, const runtime::fs::KeyStore& keys);
+    bool FinishLoad();
     bool ExtractSystemVersion(const runtime::fs::RomFs& romfs);
     bool ExtractTimeZoneBinary(const runtime::fs::RomFs& romfs);
     bool ExtractSharedFonts(u64 program_id, const runtime::fs::RomFs& romfs);
@@ -177,6 +199,7 @@ private:
     u64 browser_core_dll_nca_size_ = 0;
     std::unordered_map<u64, SystemDataEntryInfo> system_data_entries_;
 
+    ScanState scan_{};
     std::size_t scanned_nca_count_ = 0;
     std::size_t decrypted_nca_count_ = 0;
     mutable std::string last_error_;

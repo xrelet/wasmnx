@@ -467,6 +467,34 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_load_firmware_take(uint8_t* zip_bytes, uint6
     }
 }
 
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_begin_load_firmware_streamed(uint64_t zip_size, const char* prod_keys) {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        return g_emu->BeginLoadFirmwareStreamed(zip_size, prod_keys ? prod_keys : "") ? 1 : 0;
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_begin_load_firmware_streamed", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_begin_load_firmware_streamed");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_step_load_firmware_streamed() {
+    g_last_exception.clear();
+    if (!g_emu) return 0;
+    try {
+        return g_emu->StepLoadFirmwareStreamed();
+    } catch (const std::exception& e) {
+        RecordException("wasmnx_emu_step_load_firmware_streamed", e);
+        return 0;
+    } catch (...) {
+        RecordUnknownException("wasmnx_emu_step_load_firmware_streamed");
+        return 0;
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_firmware_manifest_json() {
     g_firmware_manifest_json.clear();
     if (!g_emu || !g_emu->Firmware()) {

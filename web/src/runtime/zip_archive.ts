@@ -40,6 +40,7 @@ const SIG_ZIP64_LOCATOR = 0x07064b50;
 const FLAG_ENCRYPTED = 0x0001;
 const FLAG_UTF8 = 0x0800;
 
+const ARCHIVE_TAIL_BYTES = 256 * 1024;
 const MAX_ZIP_ENTRIES = 65536;
 const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MiB per file (matches VirtualFileSystem)
 
@@ -106,7 +107,14 @@ function readU64Safe(dv: DataView, offset: number): number {
   return hi * 0x100000000 + lo;
 }
 
-function parseCentralDirectory(bytes: Uint8Array): CentralDirEntry[] {
+interface CentralDirLocation {
+  totalEntries: number;
+  offset: number;
+  size: number;
+}
+
+/** Finds the Central Directory. `bytes` is the end of the archive and starts at offset `base` in it. */
+function locateCentralDirectory(bytes: Uint8Array, base: number): CentralDirLocation {
   if (bytes.byteLength < 22) {
     throw new Error('Archive is too small to be a valid ZIP file.');
   }
@@ -126,8 +134,8 @@ function parseCentralDirectory(bytes: Uint8Array): CentralDirEntry[] {
     eocdOff >= 20 &&
     dv.getUint32(eocdOff - 20, true) === SIG_ZIP64_LOCATOR
   ) {
-    const z64Off = readU64Safe(dv, eocdOff - 12);
-    if (z64Off + 56 <= bytes.byteLength && dv.getUint32(z64Off, true) === SIG_ZIP64_EOCD) {
+    const z64Off = readU64Safe(dv, eocdOff - 12) - base;
+    if (z64Off >= 0 && z64Off + 56 <= bytes.byteLength && dv.getUint32(z64Off, true) === SIG_ZIP64_EOCD) {
       if (totalEntries === 0xffff) totalEntries = readU64Safe(dv, z64Off + 32);
       if (cdSize === 0xffffffff) cdSize = readU64Safe(dv, z64Off + 40);
       if (cdOffset === 0xffffffff) cdOffset = readU64Safe(dv, z64Off + 48);
@@ -137,13 +145,38 @@ function parseCentralDirectory(bytes: Uint8Array): CentralDirEntry[] {
   if (totalEntries > MAX_ZIP_ENTRIES) {
     throw new Error(`ZIP archive exceeds maximum entry count (${MAX_ZIP_ENTRIES}).`);
   }
-  if (cdOffset < 0 || cdOffset + cdSize > bytes.byteLength) {
+  if (cdOffset < 0 || cdOffset + cdSize > base + bytes.byteLength) {
     throw new Error('ZIP Central Directory bounds are out of range.');
   }
+  return { totalEntries, offset: cdOffset, size: cdSize };
+}
 
+function parseCentralDirectory(bytes: Uint8Array): CentralDirEntry[] {
+  const { totalEntries, offset, size } = locateCentralDirectory(bytes, 0);
+  return parseCentralDirectoryEntries(bytes.subarray(offset, offset + size), totalEntries);
+}
+
+async function readBlobBytes(blob: Blob, start: number, end: number): Promise<Uint8Array> {
+  return new Uint8Array(await blob.slice(start, end).arrayBuffer());
+}
+
+/** Reads the Central Directory of an archive on disk without loading the rest of it. */
+async function readCentralDirectory(archive: Blob): Promise<CentralDirEntry[]> {
+  const base = Math.max(0, archive.size - ARCHIVE_TAIL_BYTES);
+  const tail = await readBlobBytes(archive, base, archive.size);
+  const { totalEntries, offset, size } = locateCentralDirectory(tail, base);
+  const directory =
+    offset >= base
+      ? tail.subarray(offset - base, offset - base + size)
+      : await readBlobBytes(archive, offset, offset + size);
+  return parseCentralDirectoryEntries(directory, totalEntries);
+}
+
+function parseCentralDirectoryEntries(bytes: Uint8Array, totalEntries: number): CentralDirEntry[] {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const entries: CentralDirEntry[] = [];
-  let pos = cdOffset;
-  const cdEnd = cdOffset + cdSize;
+  let pos = 0;
+  const cdEnd = bytes.byteLength;
 
   for (let i = 0; i < totalEntries && pos + 46 <= cdEnd; i += 1) {
     if (dv.getUint32(pos, true) !== SIG_CENTRAL_DIR) {
@@ -521,25 +554,30 @@ export async function writeZipArchive(entries: readonly ZipWriteEntry[]): Promis
   return out;
 }
 
+/** Whether any entry with this extension is compressed. Throws when the archive is not a valid ZIP. */
+export async function hasCompressedEntries(archive: Blob, extension: string): Promise<boolean> {
+  const entries = await readCentralDirectory(archive);
+  return entries.some((e) => e.method !== 0 && e.name.toLowerCase().endsWith(extension));
+}
+
 /**
- * Extracts a compact valid ZIP containing only the requested entries by copying their raw
- * compressed payloads directly (zero decompression/recompression). Returns null if the input
- * is invalid or none of the wanted entries were found.
+ * Builds a compact valid ZIP with only the requested entries. Their raw payloads stay slices of
+ * the archive, so nothing is loaded until the result is read. Returns null if the archive is
+ * invalid or has none of the entries.
  */
-export function extractZipSubset(
-  bytes: Uint8Array,
+export async function extractZipSubset(
+  archive: Blob,
   wantedNames: ReadonlySet<string>,
-): Uint8Array | null {
-  if (wantedNames.size === 0 || bytes.byteLength < 22) {
+): Promise<Blob | null> {
+  if (wantedNames.size === 0 || archive.size < 22) {
     return null;
   }
   let entries: CentralDirEntry[];
   try {
-    entries = parseCentralDirectory(bytes);
+    entries = await readCentralDirectory(archive);
   } catch {
     return null;
   }
-  const dvIn = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   interface RawSubsetItem {
     nameBytes: Uint8Array;
@@ -548,7 +586,7 @@ export function extractZipSubset(
     crc32: number;
     compressedSize: number;
     uncompressedSize: number;
-    payload: Uint8Array;
+    payloadStart: number;
     localOffset: number;
   }
 
@@ -559,13 +597,13 @@ export function extractZipSubset(
   for (const e of entries) {
     if (e.isDirectory) continue;
     if (!wantedNames.has(e.rawName) && !wantedNames.has(e.name)) continue;
-    if (e.localHeaderOffset + 30 > bytes.byteLength) return null;
-    if (dvIn.getUint32(e.localHeaderOffset, true) !== SIG_LOCAL_HEADER) return null;
-    const lNameLen = dvIn.getUint16(e.localHeaderOffset + 26, true);
-    const lExtraLen = dvIn.getUint16(e.localHeaderOffset + 28, true);
-    const payloadStart = e.localHeaderOffset + 30 + lNameLen + lExtraLen;
-    const payloadEnd = payloadStart + e.compressedSize;
-    if (payloadEnd > bytes.byteLength) return null;
+    const local = await readBlobBytes(archive, e.localHeaderOffset, e.localHeaderOffset + 30);
+    if (local.byteLength < 30) return null;
+    const localView = new DataView(local.buffer);
+    if (localView.getUint32(0, true) !== SIG_LOCAL_HEADER) return null;
+    const payloadStart =
+      e.localHeaderOffset + 30 + localView.getUint16(26, true) + localView.getUint16(28, true);
+    if (payloadStart + e.compressedSize > archive.size) return null;
 
     const nameBytes = TEXT_ENCODER.encode(e.rawName);
     items.push({
@@ -576,7 +614,7 @@ export function extractZipSubset(
       crc32: e.crc32,
       compressedSize: e.compressedSize,
       uncompressedSize: e.uncompressedSize,
-      payload: bytes.subarray(payloadStart, payloadEnd),
+      payloadStart,
       localOffset: localSectionBytes,
     });
     localSectionBytes += 30 + nameBytes.byteLength + e.compressedSize;
@@ -590,30 +628,28 @@ export function extractZipSubset(
     return null;
   }
 
-  const out = new Uint8Array(localSectionBytes + centralDirBytes + 22);
-  const dv = new DataView(out.buffer);
-  let pos = 0;
-
+  const parts: BlobPart[] = [];
   for (const item of items) {
-    dv.setUint32(pos, SIG_LOCAL_HEADER, true);
-    dv.setUint16(pos + 4, 20, true);
-    dv.setUint16(pos + 6, item.flags, true);
-    dv.setUint16(pos + 8, item.method, true);
-    dv.setUint16(pos + 10, 0, true);
-    dv.setUint16(pos + 12, 0x5821, true);
-    dv.setUint32(pos + 14, item.crc32, true);
-    dv.setUint32(pos + 18, item.compressedSize, true);
-    dv.setUint32(pos + 22, item.uncompressedSize, true);
-    dv.setUint16(pos + 26, item.nameBytes.byteLength, true);
-    dv.setUint16(pos + 28, 0, true);
-    pos += 30;
-    out.set(item.nameBytes, pos);
-    pos += item.nameBytes.byteLength;
-    out.set(item.payload, pos);
-    pos += item.payload.byteLength;
+    const out = new Uint8Array(30 + item.nameBytes.byteLength);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, SIG_LOCAL_HEADER, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(6, item.flags, true);
+    dv.setUint16(8, item.method, true);
+    dv.setUint16(10, 0, true);
+    dv.setUint16(12, 0x5821, true);
+    dv.setUint32(14, item.crc32, true);
+    dv.setUint32(18, item.compressedSize, true);
+    dv.setUint32(22, item.uncompressedSize, true);
+    dv.setUint16(26, item.nameBytes.byteLength, true);
+    dv.setUint16(28, 0, true);
+    out.set(item.nameBytes, 30);
+    parts.push(out, archive.slice(item.payloadStart, item.payloadStart + item.compressedSize));
   }
 
-  const cdOffset = pos;
+  const out = new Uint8Array(centralDirBytes + 22);
+  const dv = new DataView(out.buffer);
+  let pos = 0;
   for (const item of items) {
     dv.setUint32(pos, SIG_CENTRAL_DIR, true);
     dv.setUint16(pos + 4, 20, true);
@@ -643,7 +679,8 @@ export function extractZipSubset(
   dv.setUint16(pos + 8, items.length, true);
   dv.setUint16(pos + 10, items.length, true);
   dv.setUint32(pos + 12, centralDirBytes, true);
-  dv.setUint32(pos + 16, cdOffset, true);
+  dv.setUint32(pos + 16, localSectionBytes, true);
   dv.setUint16(pos + 20, 0, true);
-  return out;
+  parts.push(out);
+  return new Blob(parts);
 }

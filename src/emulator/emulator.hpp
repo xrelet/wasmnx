@@ -93,6 +93,10 @@ public:
     bool LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text);
     bool LoadFirmwareZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
                                 std::string_view prod_keys_text);
+    // Loads the firmware from blob 0, read in pieces through the pending blob reads.
+    // The step returns 1 when done, 2 when it waits for a read and 0 on failure.
+    bool BeginLoadFirmwareStreamed(u64 zip_size, std::string_view prod_keys_text);
+    i32 StepLoadFirmwareStreamed();
     bool AttachPreloadedFirmware(std::span<const u8> system_version_raw,
                                  std::span<const u8> shared_font_mem,
                                  const std::array<runtime::SharedFontEntryInfo, 7>& entries);
@@ -288,9 +292,11 @@ public:
 
 private:
     bool ExtractLoadedNspLogos(bool allow_async_retry);
+    void AttachFirmware(std::unique_ptr<firmware::FirmwarePackage> fw);
     void InstallSystemDataRomFsProvider();
-    bool LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,
-                               const std::vector<std::vector<u8>>& raw_nsos,
+    // Consumes the segments and raw bytes, which are large, to keep few copies at a time.
+    bool LoadLoadedNsosAndLink(std::vector<runtime::fs::LoadedNso>& loaded_nsos,
+                               std::vector<std::vector<u8>>& raw_nsos,
                                u64 program_id, u64 stack_size);
     void ApplyMultiNsoDynamicRelocations();
 
@@ -307,6 +313,7 @@ private:
     runtime::fs::NspPackage nsp_;
     std::unique_ptr<firmware::FirmwarePackage> firmware_;
     std::unordered_map<u64, std::shared_ptr<runtime::fs::IStorage>> preloaded_sysdata_;
+    std::unique_ptr<firmware::FirmwarePackage> streamed_firmware_;
 
     enum class StreamedLoadStage : u8 {
         Idle = 0,

@@ -70,7 +70,8 @@ export interface VaultSummary {
 export interface HydratedVaultData {
   prodKeysText: string;
   titleKeysText: string;
-  firmwareBytes: Uint8Array | null;
+  /** The archive, backed by browser storage where possible so it does not take up memory. */
+  firmware: Blob | null;
   summary: VaultSummary;
 }
 
@@ -115,7 +116,8 @@ interface StoredFirmwareMetaRecord extends StoredFirmwareMeta {
 
 interface StoredFirmwareBlobRecord {
   key: 'firmware-blob';
-  bytes: ArrayBuffer;
+  /** Older versions stored an ArrayBuffer. */
+  bytes: Blob | ArrayBuffer;
 }
 
 const VAULT_IDB_NAME = 'wasmnx-vault-v1';
@@ -423,7 +425,7 @@ export class KeyVault {
   #db: IDBDatabase | null = null;
   #opfsDir: FileSystemDirectoryHandle | null = null;
   #memKv = new Map<string, unknown>();
-  #memFirmware: { meta: StoredFirmwareMeta; bytes: Uint8Array } | null = null;
+  #memFirmware: { meta: StoredFirmwareMeta; archive: Blob } | null = null;
   #initPromise: Promise<void> | null = null;
 
   #prodRecord: StoredProdKeysRecord | null = null;
@@ -599,26 +601,25 @@ export class KeyVault {
     };
   }
 
+  /** Stores the archive and returns the stored copy. */
   async saveFirmware(
     fileName: string,
-    bytes: Uint8Array,
+    archive: Blob,
     info?: { displayTitle?: string | null; displayVersion?: string | null },
-  ): Promise<void> {
+  ): Promise<Blob> {
     await this.init();
     const meta: StoredFirmwareMeta = {
       fileName,
       displayTitle: info?.displayTitle?.trim() || null,
       displayVersion: info?.displayVersion?.trim() || null,
-      byteLength: bytes.byteLength,
+      byteLength: archive.size,
       savedAtIso: new Date().toISOString(),
     };
 
     if (this.#firmwareBackend === 'opfs' && this.#opfsDir) {
       const zipHandle = await this.#opfsDir.getFileHandle(OPFS_FW_FILE, { create: true });
       const zipStream = await zipHandle.createWritable();
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      await zipStream.write(copy);
+      await zipStream.write(archive);
       await zipStream.close();
 
       const metaHandle = await this.#opfsDir.getFileHandle(OPFS_FW_META, { create: true });
@@ -626,22 +627,20 @@ export class KeyVault {
       await metaStream.write(JSON.stringify(meta));
       await metaStream.close();
       this.#firmwareMeta = meta;
-      return;
+      return zipHandle.getFile();
     }
 
     if (this.#firmwareBackend === 'indexeddb' && this.#db) {
-      const bufCopy = new ArrayBuffer(bytes.byteLength);
-      new Uint8Array(bufCopy).set(bytes);
-      await this.#kvPut<StoredFirmwareBlobRecord>({ key: 'firmware-blob', bytes: bufCopy });
+      await this.#kvPut<StoredFirmwareBlobRecord>({ key: 'firmware-blob', bytes: archive });
       await this.#kvPut<StoredFirmwareMetaRecord>({ key: 'firmware-meta', ...meta });
       this.#firmwareMeta = meta;
-      return;
+      const stored = await this.#kvGet<StoredFirmwareBlobRecord>('firmware-blob');
+      return stored?.bytes instanceof Blob ? stored.bytes : archive;
     }
 
-    const memCopy = new Uint8Array(bytes.byteLength);
-    memCopy.set(bytes);
-    this.#memFirmware = { meta, bytes: memCopy };
+    this.#memFirmware = { meta, archive };
     this.#firmwareMeta = meta;
+    return archive;
   }
 
   async updateFirmwareMetadata(
@@ -678,19 +677,29 @@ export class KeyVault {
     this.#firmwareMeta = meta;
   }
 
+  async #storedFirmwareBlob(record: StoredFirmwareBlobRecord): Promise<Blob | null> {
+    const { bytes } = record;
+    const archive = bytes instanceof Blob ? bytes : new Blob([bytes]);
+    if (archive.size === 0) return null;
+    if (archive !== bytes) {
+      await this.#kvPut<StoredFirmwareBlobRecord>({ key: 'firmware-blob', bytes: archive });
+    }
+    return archive;
+  }
+
   async loadHydrated(): Promise<HydratedVaultData> {
     await this.init();
     this.#prodRecord = await this.#kvGet<StoredProdKeysRecord>('prod-keys');
     this.#titleRecord = await this.#kvGet<StoredTitleKeysRecord>('title-keys');
 
-    let firmwareBytes: Uint8Array | null = null;
+    let firmware: Blob | null = null;
     this.#firmwareMeta = null;
 
     if (this.#firmwareBackend === 'opfs' && this.#opfsDir) {
       try {
         const zipHandle = await this.#opfsDir.getFileHandle(OPFS_FW_FILE);
         const zipFile = await zipHandle.getFile();
-        firmwareBytes = new Uint8Array(await zipFile.arrayBuffer());
+        firmware = zipFile;
         try {
           const metaHandle = await this.#opfsDir.getFileHandle(OPFS_FW_META);
           const metaText = await (await metaHandle.getFile()).text();
@@ -698,19 +707,19 @@ export class KeyVault {
         } catch {
           this.#firmwareMeta = {
             fileName: OPFS_FW_FILE,
-            byteLength: firmwareBytes.byteLength,
+            byteLength: zipFile.size,
             savedAtIso: new Date(zipFile.lastModified).toISOString(),
           };
         }
       } catch {
-        firmwareBytes = null;
+        firmware = null;
         this.#firmwareMeta = null;
       }
     } else if (this.#firmwareBackend === 'indexeddb' && this.#db) {
       const blobRec = await this.#kvGet<StoredFirmwareBlobRecord>('firmware-blob');
       const metaRec = await this.#kvGet<StoredFirmwareMetaRecord>('firmware-meta');
-      if (blobRec && blobRec.bytes.byteLength > 0) {
-        firmwareBytes = new Uint8Array(blobRec.bytes);
+      firmware = blobRec ? await this.#storedFirmwareBlob(blobRec) : null;
+      if (firmware) {
         this.#firmwareMeta = metaRec
           ? {
               fileName: metaRec.fileName,
@@ -721,19 +730,19 @@ export class KeyVault {
             }
           : {
               fileName: OPFS_FW_FILE,
-              byteLength: firmwareBytes.byteLength,
+              byteLength: firmware.size,
               savedAtIso: new Date().toISOString(),
             };
       }
     } else if (this.#memFirmware) {
-      firmwareBytes = new Uint8Array(this.#memFirmware.bytes);
+      firmware = this.#memFirmware.archive;
       this.#firmwareMeta = this.#memFirmware.meta;
     }
 
     return {
       prodKeysText: this.#prodRecord?.compactedText ?? '',
       titleKeysText: this.#titleRecord?.mergedText ?? '',
-      firmwareBytes,
+      firmware,
       summary: this.getSummary(),
     };
   }

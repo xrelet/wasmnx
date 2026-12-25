@@ -70,7 +70,7 @@ import {
   type SaveImportEntry,
   type SaveImportPreview,
 } from './save_archive';
-import { extractZipSubset } from './zip_archive';
+import { extractZipSubset, hasCompressedEntries } from './zip_archive';
 import {
   DEFAULT_ACCOUNT_UID_HEX,
   INITIAL_LAUNCH_COMPLETED_FLAGS,
@@ -447,6 +447,8 @@ interface WasmNxEmulatorModule {
     titleKeysPtr: bigint,
   ): number;
   _wasmnx_emu_step_load_nsp_streamed?(): number;
+  _wasmnx_emu_begin_load_firmware_streamed(zipSize: bigint, prodKeysPtr: bigint): number;
+  _wasmnx_emu_step_load_firmware_streamed(): number;
   _wasmnx_emu_blob_pending?(): number;
   _wasmnx_emu_blob_pending_ctx?(ctxPtr: bigint): number;
   _wasmnx_emu_blob_pending_id?(): number;
@@ -1113,7 +1115,8 @@ export class EmulatorHost {
   #prodKeysText = '';
   #titleKeysText = '';
   #keysFileName: string | null = null;
-  #firmwareZipBytes: Uint8Array | null = null;
+  /** Stays in browser storage; only the parts that are needed get read. */
+  #firmware: Blob | null = null;
   #firmwareManifest: {
     applets: Record<string, string>;
     sysdata: Record<string, { entry: string; size: number }>;
@@ -1664,7 +1667,7 @@ export class EmulatorHost {
 
         this.#startVsyncLoop();
         if (
-          this.#firmwareZipBytes &&
+          this.#firmware &&
           this.#prodKeysText &&
           (!this.#vault.getSummary().firmwareDisplayTitle || !this.#preloadedFirmware)
         ) {
@@ -1777,17 +1780,17 @@ export class EmulatorHost {
     if (hydrated.titleKeysText) {
       this.#titleKeysText = hydrated.titleKeysText;
     }
-    if (hydrated.firmwareBytes && hydrated.firmwareBytes.byteLength > 0) {
-      this.#firmwareZipBytes = hydrated.firmwareBytes;
+    if (hydrated.firmware && hydrated.firmware.size > 0) {
+      this.#firmware = hydrated.firmware;
       const fwLabel = s.firmwareDisplayTitle ?? s.firmwareFileName ?? 'System Firmware';
       this.#upsertModule({
         fileName: fwLabel,
         format: 'FW',
         buildIdHex: s.firmwareDisplayVersion ?? 'local-vault',
-        sizeBytes: hydrated.firmwareBytes.byteLength,
+        sizeBytes: hydrated.firmware.size,
         status: 'ready',
         compileMs: null,
-        detail: `Restored ${(hydrated.firmwareBytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
+        detail: `Restored ${(hydrated.firmware.size / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
       });
     }
 
@@ -2803,7 +2806,7 @@ export class EmulatorHost {
 
   async forgetFirmware(): Promise<void> {
     await this.#vault.clearFirmware();
-    this.#firmwareZipBytes = null;
+    this.#firmware = null;
     this.#firmwareManifest = null;
     this.#preloadedFirmware = null;
     this.#loadedModules = this.#loadedModules.filter((m) => m.format !== 'FW');
@@ -3090,7 +3093,7 @@ export class EmulatorHost {
     this.#emitTelemetry();
 
     if (
-      this.#firmwareZipBytes &&
+      this.#firmware &&
       (!this.#vault.getSummary().firmwareDisplayTitle || !this.#preloadedFirmware)
     ) {
       void this.#probeAndPersistFirmwareMetadata();
@@ -3297,7 +3300,7 @@ export class EmulatorHost {
       this.#emitTelemetry();
       return;
     }
-    if (!this.#prodKeysText || !this.#firmwareZipBytes || this.#firmwareZipBytes.byteLength === 0) {
+    if (!this.#prodKeysText || !this.#firmware || this.#firmware.size === 0) {
       if (isWebKitAppletProgramId(programId) && options?.callerSlotId) {
         const caller = this.#slots.get(options.callerSlotId);
         if (caller && !caller.stopRequested && !caller.exited) {
@@ -3691,7 +3694,7 @@ export class EmulatorHost {
       return;
     }
     const sysTitle = getSystemTitleInfo(normHex);
-    if (sysTitle && this.#firmwareZipBytes && this.#prodKeysText) {
+    if (sysTitle && this.#firmware && this.#prodKeysText) {
       await this.bootFirmwareApplet(sysTitle.programId, sysTitle.name, {
         keepExistingSlots: true,
         callerSlotId: 'qlaunch',
@@ -3826,14 +3829,42 @@ export class EmulatorHost {
     return { displayTitle, displayVersion };
   }
 
+  async #loadFirmwareArchive(emu: WasmNxEmulatorModule, archive: Blob): Promise<boolean> {
+    const pkPtr = this.#allocCString(emu, this.#prodKeysText);
+    try {
+      // Compressed archives can't be read in pieces.
+      if (await hasCompressedEntries(archive, '.nca')) {
+        const bytes = new Uint8Array(await archive.arrayBuffer());
+        const fwPtr = this.#allocBytes(emu, bytes);
+        return (
+          emu._wasmnx_emu_load_firmware_take!(BigInt(fwPtr), BigInt(bytes.byteLength), BigInt(pkPtr)) === 1
+        );
+      }
+      if (emu._wasmnx_emu_begin_load_firmware_streamed(BigInt(archive.size), BigInt(pkPtr)) !== 1) {
+        return false;
+      }
+    } finally {
+      emu._free(pkPtr);
+    }
+    while (true) {
+      const step = emu._wasmnx_emu_step_load_firmware_streamed();
+      if (step !== 2) return step === 1;
+      const offset = emu._wasmnx_emu_blob_pending_offset!();
+      const start = Number(offset);
+      const end = start + emu._wasmnx_emu_blob_pending_size!();
+      const chunk = new Uint8Array(await archive.slice(start, end).arrayBuffer());
+      this.#feedBlobChunk(emu, emu._wasmnx_emu_blob_pending_id!(), offset, chunk);
+    }
+  }
+
   async #probeAndPersistFirmwareMetadata(
-    bytesOverride?: Uint8Array,
+    archiveOverride?: Blob,
   ): Promise<{ displayTitle: string | null; displayVersion: string | null }> {
-    if (!bytesOverride && this.#firmwareProbePromise) {
+    if (!archiveOverride && this.#firmwareProbePromise) {
       return this.#firmwareProbePromise;
     }
-    const zipBytes = bytesOverride ?? this.#firmwareZipBytes;
-    if (!zipBytes || zipBytes.byteLength === 0 || !this.#prodKeysText) {
+    const archive = archiveOverride ?? this.#firmware;
+    if (!archive || archive.size === 0 || !this.#prodKeysText) {
       return { displayTitle: null, displayVersion: null };
     }
     const runProbe = async (): Promise<{ displayTitle: string | null; displayVersion: string | null }> => {
@@ -3843,32 +3874,8 @@ export class EmulatorHost {
         if (emu._wasmnx_emu_create(16n * 1024n * 1024n, 0) !== 1) {
           return { displayTitle: null, displayVersion: null };
         }
-        const fwPtr = this.#allocBytes(emu, zipBytes);
-        const pkPtr = this.#allocCString(emu, this.#prodKeysText);
-        let ok = 0;
-        if (typeof emu._wasmnx_emu_load_firmware_take === 'function') {
-          try {
-            ok = emu._wasmnx_emu_load_firmware_take(
-              BigInt(fwPtr),
-              BigInt(zipBytes.byteLength),
-              BigInt(pkPtr),
-            );
-          } finally {
-            emu._free(pkPtr);
-          }
-        } else {
-          try {
-            ok = emu._wasmnx_emu_load_firmware(
-              BigInt(fwPtr),
-              BigInt(zipBytes.byteLength),
-              BigInt(pkPtr),
-            );
-          } finally {
-            emu._free(fwPtr);
-            emu._free(pkPtr);
-          }
-        }
-        if (ok !== 1) {
+        const ok = await this.#loadFirmwareArchive(emu, archive);
+        if (!ok) {
           return { displayTitle: null, displayVersion: null };
         }
         const info = this.#captureFirmwareMetadataFromEmu(emu);
@@ -3887,7 +3894,7 @@ export class EmulatorHost {
       }
     };
 
-    if (bytesOverride) {
+    if (archiveOverride) {
       return runProbe();
     }
     const promise = runProbe().finally(() => {
@@ -3940,9 +3947,6 @@ export class EmulatorHost {
     if (this.#isBootCancelled(gen)) return;
 
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (this.#isBootCancelled(gen)) return;
-
       let fwInfo: { displayTitle: string | null; displayVersion: string | null } = {
         displayTitle: null,
         displayVersion: null,
@@ -3957,7 +3961,7 @@ export class EmulatorHost {
         this.#emitTelemetry();
         await this.#nextPaint();
         if (this.#isBootCancelled(gen)) return;
-        fwInfo = await this.#probeAndPersistFirmwareMetadata(bytes);
+        fwInfo = await this.#probeAndPersistFirmwareMetadata(file);
         if (this.#isBootCancelled(gen)) return;
       }
 
@@ -3973,23 +3977,23 @@ export class EmulatorHost {
       await this.#nextPaint();
       if (this.#isBootCancelled(gen)) return;
 
-      await this.#vault.saveFirmware(file.name, bytes, fwInfo);
+      const archive = await this.#vault.saveFirmware(file.name, file, fwInfo);
       if (this.#isBootCancelled(gen)) return;
 
-      this.#firmwareZipBytes = bytes;
+      this.#firmware = archive;
       this.#upsertModule({
         fileName: fwLabel,
         format: 'FW',
         buildIdHex: fwInfo.displayVersion ?? 'local-vault',
-        sizeBytes: bytes.byteLength,
+        sizeBytes: archive.size,
         status: 'ready',
         compileMs: null,
-        detail: `Saved ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
+        detail: `Saved ${(archive.size / (1024 * 1024)).toFixed(1)} MiB firmware archive.`,
       });
       this.#appendLog(
         'SYS',
         'info',
-        `Saved ${fwLabel} (${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB).`,
+        `Saved ${fwLabel} (${(archive.size / (1024 * 1024)).toFixed(1)} MiB).`,
       );
     } catch (err) {
       if (!this.#isBootCancelled(gen)) {
@@ -5982,7 +5986,7 @@ export class EmulatorHost {
             }, 650);
             return;
           }
-          if (this.#firmwareZipBytes && this.#prodKeysText) {
+          if (this.#firmware && this.#prodKeysText) {
             this.#suspendApplicationSubtree();
             void this.bootFirmwareApplet(HOME_MENU_PROGRAM_ID, 'Home Menu', {
               keepExistingSlots: true,
@@ -6028,7 +6032,7 @@ export class EmulatorHost {
         }, 650);
         return;
       }
-      if (this.#firmwareZipBytes && this.#prodKeysText) {
+      if (this.#firmware && this.#prodKeysText) {
         const game = this.#slots.get('game');
         if (game) {
           this.#suspendSlot(game, true);
@@ -6070,7 +6074,7 @@ export class EmulatorHost {
       this.#pumpOverlay(ov);
       return;
     }
-    if (this.#firmwareZipBytes && this.#prodKeysText && !this.#overlayBooting) {
+    if (this.#firmware && this.#prodKeysText && !this.#overlayBooting) {
       void this.#bootOverlayResident(true);
     }
   }
@@ -6112,7 +6116,7 @@ export class EmulatorHost {
     if (
       this.#overlayBooting ||
       this.#slots.has('overlay') ||
-      !this.#firmwareZipBytes ||
+      !this.#firmware ||
       !this.#prodKeysText ||
       !this.#gpu?.isReady
     ) {
@@ -6262,7 +6266,7 @@ export class EmulatorHost {
     emu._wasmnx_emu_net_set_enabled?.(featureFlags.isEnabled('localPlay') ? 1 : 0);
     this.#pushRoomFriends(emu);
 
-    const hasFirmwareForLle = Boolean(this.#firmwareZipBytes && this.#prodKeysText);
+    const hasFirmwareForLle = Boolean(this.#firmware && this.#prodKeysText);
     if (slotId === 'qlaunch' || slotId === 'game' || slotId === 'applet') {
       emu._wasmnx_emu_set_lle_library_applets_available?.(hasFirmwareForLle ? 1 : 0);
     }
@@ -6403,50 +6407,18 @@ export class EmulatorHost {
         return true;
       };
 
-      if (target.kind !== 'applet' && this.#firmwareZipBytes && this.#prodKeysText) {
-        if (!attachPreloaded()) {
-          updateProgress({
-            phase: 'decrypting',
-            detail: 'Loading system fonts...',
-            percent: 14,
-          });
-          if (!silent) await this.#nextPaint();
-          if (!silent && this.#isBootCancelled(gen)) return;
-
-          const fwPtr = this.#allocBytes(emu, this.#firmwareZipBytes);
-          const pkPtr = this.#allocCString(emu, this.#prodKeysText);
-          let fwOk = 0;
-          if (typeof emu._wasmnx_emu_load_firmware_take === 'function') {
-            try {
-              fwOk = emu._wasmnx_emu_load_firmware_take(
-                BigInt(fwPtr),
-                BigInt(this.#firmwareZipBytes.byteLength),
-                BigInt(pkPtr),
-              );
-            } finally {
-              emu._free(pkPtr);
-            }
-          } else {
-            try {
-              fwOk = emu._wasmnx_emu_load_firmware(
-                BigInt(fwPtr),
-                BigInt(this.#firmwareZipBytes.byteLength),
-                BigInt(pkPtr),
-              );
-            } finally {
-              emu._free(fwPtr);
-              emu._free(pkPtr);
-            }
-          }
-          if (fwOk === 1) {
-            const fwInfo = this.#captureFirmwareMetadataFromEmu(emu);
-            this.#appendLog(
-              'SYS',
-              'info',
-              `Attached ${fwInfo.displayTitle ?? 'Switch firmware'} SharedFonts to pl:u.`,
-            );
-          }
-        }
+      if (this.#firmware && this.#prodKeysText && !this.#preloadedFirmware) {
+        updateProgress({
+          phase: 'decrypting',
+          detail: 'Loading system fonts...',
+          percent: 14,
+        });
+        if (!silent) await this.#nextPaint();
+        await this.#probeAndPersistFirmwareMetadata();
+        if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
+      }
+      if (target.kind !== 'applet' && attachPreloaded()) {
+        this.#appendLog('SYS', 'info', 'Attached the system fonts to pl:u.');
       }
 
       updateProgress({
@@ -6477,14 +6449,12 @@ export class EmulatorHost {
             'This WASM runtime build does not include firmware applet support. Rebuild wasmnx_emulator.',
           );
         }
-        if (!this.#firmwareZipBytes || !this.#prodKeysText) {
+        if (!this.#firmware || !this.#prodKeysText) {
           throw new Error('Both prod.keys and a Switch Firmware ZIP archive are required.');
         }
 
-        // When preloaded SharedFonts/SystemVersion and the firmware manifest are cached,
-        // build a compact subset ZIP containing only the target applet (+ WebKit/small SysData NCAs)
-        // so applet WASM heaps stay ~150-300 MiB instead of bloating by +325-650 MiB.
-        let appletZipBytes: Uint8Array = this.#firmwareZipBytes;
+        // Load only the applet and the system data it can open, not the whole archive.
+        let appletZip: Blob = this.#firmware;
         if (this.#firmwareManifest && attachPreloaded()) {
           const manifest = this.#firmwareManifest;
           const pidHex = target.programId.toString(16).padStart(16, '0');
@@ -6540,13 +6510,12 @@ export class EmulatorHost {
                 wanted.add(info.entry);
               }
             }
-            const subset = extractZipSubset(this.#firmwareZipBytes, wanted);
-            if (subset && subset.byteLength < this.#firmwareZipBytes.byteLength) {
-              appletZipBytes = subset;
-            }
+            appletZip = (await extractZipSubset(this.#firmware, wanted)) ?? appletZip;
           }
         }
 
+        const appletZipBytes = new Uint8Array(await appletZip.arrayBuffer());
+        if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
         const fwPtr = this.#allocBytes(emu, appletZipBytes);
         const pkPtr = this.#allocCString(emu, this.#prodKeysText);
         const tLoad = performance.now();
@@ -8563,7 +8532,7 @@ export class EmulatorHost {
         if (
           targetApplet &&
           (isWebKitAppletProgramId(targetApplet.programId) ||
-            (this.#firmwareZipBytes && this.#prodKeysText))
+            (this.#firmware && this.#prodKeysText))
         ) {
           this.#pendingAppletSwitch = true;
           this.#appendLog(
@@ -9060,7 +9029,7 @@ export class EmulatorHost {
       this.#gpu.destroy();
       this.#gpu = null;
     }
-    this.#firmwareZipBytes = null;
+    this.#firmware = null;
     this.#firmwareManifest = null;
     this.#preloadedFirmware = null;
     this.#stagedNspPair = null;

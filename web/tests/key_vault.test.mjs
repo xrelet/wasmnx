@@ -238,7 +238,7 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   assert.equal(tk2.totalCount, 2);
 
   const fwPayload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]);
-  await vault.saveFirmware('Firmware.23.6.0.zip', fwPayload, {
+  await vault.saveFirmware('Firmware.23.6.0.zip', new Blob([fwPayload]), {
     displayTitle: 'NintendoSDK Firmware for NX 23.6.0-1.0',
     displayVersion: '23.6.0',
   });
@@ -253,7 +253,7 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   assert.equal(hydrated.summary.firmwareDisplayTitle, 'NintendoSDK Firmware for NX 23.6.0-1.0');
   assert.equal(hydrated.summary.firmwareDisplayVersion, '23.6.0');
   assert.equal(hydrated.summary.firmwareByteLength, fwPayload.byteLength);
-  assert.deepEqual(hydrated.firmwareBytes, fwPayload);
+  assert.deepEqual(new Uint8Array(await hydrated.firmware.arrayBuffer()), fwPayload);
   assert.equal(hydrated.prodKeysText, prodRes.compactedText);
   assert.equal(parseTitleKeysText(hydrated.titleKeysText).size, 2);
   assert.equal(parseTitleKeysText(hydrated.titleKeysText).get(rid1), fakeHex(16, 73));
@@ -279,5 +279,5 @@ test('KeyVault persists compacted prod.keys, incremental title.keys, and firmwar
   assert.equal(afterClearFw.summary.firmwarePersisted, false);
   assert.equal(afterClearFw.summary.firmwareDisplayTitle, null);
   assert.equal(afterClearFw.summary.firmwareDisplayVersion, null);
-  assert.equal(afterClearFw.firmwareBytes, null);
+  assert.equal(afterClearFw.firmware, null);
 });

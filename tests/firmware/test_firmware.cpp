@@ -461,6 +461,56 @@ std::vector<u8> BuildSyntheticAppletNca(u64 program_id, u8 key_gen_raw, u8 encry
     return nca;
 }
 
+// Loads a ZIP through storage that never has its data at the first attempt.
+FirmwarePackage::LoadStep LoadStreamed(FirmwarePackage& fw, const std::vector<u8>& zip,
+                                       const runtime::fs::KeyStore& keys, int& reads) {
+    constexpr u64 kBlockSize = 256;
+    auto coord = std::make_shared<runtime::fs::BlobReadCoordinator>(kBlockSize, 1024);
+    fw.BeginLoad(std::make_shared<runtime::fs::PagedBlobStorage>(coord, 0u, zip.size()),
+                 [coord] { return coord->HasPendingRead(); });
+    auto step = fw.StepLoad(keys);
+    for (reads = 0; step == FirmwarePackage::LoadStep::NeedsData && reads < 10000; ++reads) {
+        const auto want = coord->Pending();
+        CHECK(coord->FeedChunk(want.blob_id, want.offset, zip.data() + want.offset, want.length));
+        step = fw.StepLoad(keys);
+    }
+    return step;
+}
+
+// A read larger than the block cache still completes, and the cache shrinks again afterwards.
+void TestReadLargerThanBlockCache() {
+    constexpr u64 kBlockSize = 256;
+    std::vector<u8> blob(kBlockSize * 40);
+    for (std::size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<u8>(i * 7 + i / 256);
+    auto coord = std::make_shared<runtime::fs::BlobReadCoordinator>(kBlockSize, 8);
+    const runtime::fs::PagedBlobStorage storage(coord, 0u, blob.size());
+
+    int feeds = 0;
+    auto feed = [&] {
+        const auto want = coord->Pending();
+        CHECK(coord->FeedChunk(want.blob_id, want.offset, blob.data() + want.offset, want.length));
+        ++feeds;
+    };
+    // One request made of two reads that do not fit in the cache together
+    std::vector<u8> first(kBlockSize * 20), second(kBlockSize * 20);
+    while (feeds < 200) {
+        coord->ClearPending();
+        storage.Read(0, first.data(), first.size());
+        if (!coord->HasPendingRead()) storage.Read(first.size(), second.data(), second.size());
+        if (!coord->HasPendingRead()) break;
+        feed();
+    }
+    CHECK(feeds == 40);
+    CHECK(std::equal(first.begin(), first.end(), blob.begin()));
+    CHECK(std::equal(second.begin(), second.end(), blob.begin() + static_cast<std::ptrdiff_t>(first.size())));
+
+    coord->ClearPending();
+    coord->FeedChunk(1u, 0, blob.data(), kBlockSize);
+    u8 byte = 0;
+    CHECK(storage.Read(0, &byte, 1) == 0);  // Evicted once nothing needs it
+    CHECK(coord->HasPendingRead());
+}
+
 void TestLoadAppletErrorReporting() {
     constexpr u64 kOldAppletPid   = 0x0100000000001005ULL;  // keygen 1 -> master_key_00
     constexpr u64 kNewerAppletPid = 0x0100000000001000ULL;  // keygen 0x16 -> master_key_0x15
@@ -502,6 +552,15 @@ void TestLoadAppletErrorReporting() {
         const auto zip = BuildSyntheticZip(entries);
         FirmwarePackage fw;
         CHECK(fw.LoadFromZipMemory(zip, old_keys));
+
+        FirmwarePackage streamed;
+        int reads = 0;
+        CHECK(LoadStreamed(streamed, zip, old_keys, reads) == FirmwarePackage::LoadStep::Done);
+        CHECK(reads > 3);
+        CHECK(streamed.ScannedNcaCount() == fw.ScannedNcaCount());
+        CHECK(streamed.DecryptedNcaCount() == fw.DecryptedNcaCount());
+        CHECK(streamed.Applets().size() == fw.Applets().size());
+        CHECK(LoadStreamed(streamed, zip, empty_keys, reads) == FirmwarePackage::LoadStep::Failed);
 
         FirmwareAppletPackage out;
 
@@ -980,6 +1039,7 @@ int main(int argc, char** argv) {
     TestCrc32AndInflateAndZip();
     TestSyntheticSharedFontPacker();
     TestSyntheticTimeZones();
+    TestReadLargerThanBlockCache();
     TestLoadAppletErrorReporting();
     {
         // Verify synthetic NgWord (0x0807) and NgWord2 (0x0823) SystemData RomFS fallbacks.

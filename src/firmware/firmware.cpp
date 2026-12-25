@@ -119,6 +119,11 @@ bool IsFontSystemDataProgramId(u64 program_id) {
             program_id <= FirmwarePackage::kSystemUpdateId);
 }
 
+bool IsPreloadedSystemData(u64 data_id) {
+    return data_id == FirmwarePackage::kSystemVersionProgramId ||
+           data_id == FirmwarePackage::kTimeZoneBinaryProgramId || IsFontSystemDataProgramId(data_id);
+}
+
 bool IsSystemAppletProgramId(u64 program_id) {
     return program_id >= FirmwarePackage::kSystemAppletIdMin &&
            program_id <= FirmwarePackage::kSystemAppletIdMax;
@@ -178,6 +183,7 @@ void FirmwarePackage::Reset() {
     system_data_entries_.clear();
     scanned_nca_count_ = 0;
     decrypted_nca_count_ = 0;
+    scan_ = {};
     last_error_.clear();
 }
 
@@ -201,29 +207,70 @@ bool FirmwarePackage::LoadFromZipFile(const std::string& zip_path,
 
 bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> zip_storage,
                                          const runtime::fs::KeyStore& keys) {
-    Reset();
+    BeginLoad(std::move(zip_storage), {});
+    return StepLoad(keys) == LoadStep::Done;
+}
 
+void FirmwarePackage::BeginLoad(std::shared_ptr<runtime::fs::IStorage> zip_storage,
+                                std::function<bool()> data_pending) {
+    Reset();
+    scan_.zip_storage = std::move(zip_storage);
+    scan_.data_pending = std::move(data_pending);
+}
+
+FirmwarePackage::LoadStep FirmwarePackage::StepLoad(const runtime::fs::KeyStore& keys) {
     if (!keys.HasHeaderKey()) {
         last_error_ = "KeyStore is missing NCA header key";
-        return false;
+        return LoadStep::Failed;
     }
 
-    if (!zip_reader_.Open(std::move(zip_storage))) {
-        last_error_ = "Failed to parse firmware ZIP archive";
-        return false;
+    if (!zip_reader_.IsOpen()) {
+        const bool opened = zip_reader_.Open(scan_.zip_storage);
+        if (DataPending()) {
+            zip_reader_ = ZipReader{};
+            return LoadStep::NeedsData;
+        }
+        if (!opened) {
+            last_error_ = "Failed to parse firmware ZIP archive";
+            return LoadStep::Failed;
+        }
     }
 
-    bool any_font_added = false;
-    bool any_applet_decrypted = false;
-    bool has_missing_key_gen = false;
-    u8 highest_missing_key_gen = 0;
+    const auto& entries = zip_reader_.Entries();
+    while (scan_.next_entry < entries.size()) {
+        const std::size_t scanned = scanned_nca_count_;
+        const std::size_t decrypted = decrypted_nca_count_;
+        if (!ScanEntry(entries[scan_.next_entry], keys)) {
+            scanned_nca_count_ = scanned;
+            decrypted_nca_count_ = decrypted;
+            return LoadStep::NeedsData;
+        }
+        ++scan_.next_entry;
+    }
+    return FinishLoad() ? LoadStep::Done : LoadStep::Failed;
+}
 
-    auto note_missing_key = [&](const runtime::fs::Nca& opened_nca) {
+// Fetches a whole entry. It continues where it stopped when it is called again for more data.
+bool FirmwarePackage::ReadThrough(const runtime::fs::IStorage& storage) {
+    std::vector<u8> scratch(64 * 1024);
+    while (scan_.read_through < storage.GetSize()) {
+        storage.Read(scan_.read_through, scratch.data(), scratch.size());
+        if (DataPending()) return false;
+        scan_.read_through += scratch.size();
+    }
+    scan_.read_through = 0;
+    return true;
+}
+
+// Returns false, without recording anything, when the entry has to be scanned again
+// after its data has arrived.
+bool FirmwarePackage::ScanEntry(const ZipEntry& entry, const runtime::fs::KeyStore& keys) {
+    auto note_missing_key = [this](const runtime::fs::Nca& opened_nca) {
         if (!opened_nca.HasCtrKey()) {
             const u8 norm_gen = runtime::fs::KeyStore::NormalizeKeyGen(opened_nca.KeyGeneration());
-            if (!has_missing_key_gen || norm_gen > highest_missing_key_gen) {
-                highest_missing_key_gen = norm_gen;
-                has_missing_key_gen = true;
+            if (!scan_.has_missing_key_gen || norm_gen > scan_.highest_missing_key_gen) {
+                scan_.highest_missing_key_gen = norm_gen;
+                scan_.has_missing_key_gen = true;
             }
         }
     };
@@ -265,155 +312,164 @@ bool FirmwarePackage::LoadFromZipStorage(std::shared_ptr<runtime::fs::IStorage> 
         }
     };
 
-    for (const auto& entry : zip_reader_.Entries()) {
-        if (entry.is_directory) continue;
-        if (!EndsWithCaseInsensitive(entry.name, ".nca")) continue;
-        // Skip Content Meta (.cnmt.nca) containers; SystemData & Applet payloads live in Data/Program NCAs.
-        if (EndsWithCaseInsensitive(entry.name, ".cnmt.nca")) continue;
+    if (entry.is_directory) return true;
+    if (!EndsWithCaseInsensitive(entry.name, ".nca")) return true;
+    // Skip Content Meta (.cnmt.nca) containers; SystemData & Applet payloads live in Data/Program NCAs.
+    if (EndsWithCaseInsensitive(entry.name, ".cnmt.nca")) return true;
 
-        ++scanned_nca_count_;
+    ++scanned_nca_count_;
 
-        runtime::fs::Nca nca;
-        if (entry.compression_method == ZipReader::kMethodDeflate) {
-            // Peek only the 0xC00-byte NCA header first to avoid inflating irrelevant NCAs.
-            std::vector<u8> hdr_prefix;
-            if (!zip_reader_.ExtractEntryPrefix(entry, 0xC00, hdr_prefix) || hdr_prefix.size() < 0xC00) {
-                continue;
+    runtime::fs::Nca nca;
+    if (entry.compression_method == ZipReader::kMethodDeflate) {
+        // Peek only the 0xC00-byte NCA header first to avoid inflating irrelevant NCAs.
+        std::vector<u8> hdr_prefix;
+        if (!zip_reader_.ExtractEntryPrefix(entry, 0xC00, hdr_prefix) || hdr_prefix.size() < 0xC00) {
+            return true;
+        }
+        auto hdr_storage = std::make_shared<runtime::fs::MemoryStorage>(
+            hdr_prefix.data(), hdr_prefix.size());
+        runtime::fs::Nca peek_nca;
+        if (!peek_nca.Open(std::move(hdr_storage), keys)) return true;
+        ++decrypted_nca_count_;
+        note_missing_key(peek_nca);
+
+        const auto peek_type = peek_nca.ContentType();
+        const u64 peek_pid = peek_nca.ProgramId();
+
+        if (peek_type == runtime::fs::NcaContentType::Program && peek_pid == kBrowserCoreDllId) {
+            if (entry.uncompressed_size > browser_core_dll_nca_size_) {
+                browser_core_dll_entry_ = entry.name;
+                browser_core_dll_nca_size_ = entry.uncompressed_size;
             }
-            auto hdr_storage = std::make_shared<runtime::fs::MemoryStorage>(
-                hdr_prefix.data(), hdr_prefix.size());
-            runtime::fs::Nca peek_nca;
-            if (!peek_nca.Open(std::move(hdr_storage), keys)) continue;
-            ++decrypted_nca_count_;
-            note_missing_key(peek_nca);
+            return true;
+        }
 
-            const auto peek_type = peek_nca.ContentType();
-            const u64 peek_pid = peek_nca.ProgramId();
-
-            if (peek_type == runtime::fs::NcaContentType::Program && peek_pid == kBrowserCoreDllId) {
-                if (entry.uncompressed_size > browser_core_dll_nca_size_) {
-                    browser_core_dll_entry_ = entry.name;
-                    browser_core_dll_nca_size_ = entry.uncompressed_size;
-                }
-                continue;
+        if (peek_type == runtime::fs::NcaContentType::Program && IsSystemAppletProgramId(peek_pid)) {
+            const bool has_romfs = peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
+            const bool can_decrypt_exefs = nca_has_decryptable_exefs(peek_nca);
+            if (can_decrypt_exefs) {
+                scan_.any_applet_decrypted = true;
             }
-
-            if (peek_type == runtime::fs::NcaContentType::Program && IsSystemAppletProgramId(peek_pid)) {
-                const bool has_romfs = peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
-                const bool can_decrypt_exefs = nca_has_decryptable_exefs(peek_nca);
-                if (can_decrypt_exefs) {
-                    any_applet_decrypted = true;
-                }
-                std::string applet_name;
-                const int exefs_idx = peek_nca.FindSectionByType(runtime::fs::NcaFsType::PartitionFs);
-                if (can_decrypt_exefs && exefs_idx >= 0) {
-                    const auto& sec = peek_nca.Section(exefs_idx);
-                    const u64 need = sec.offset + sec.size;
-                    if (need >= 0xC00 && need <= entry.uncompressed_size && need <= (64ULL << 20)) {
-                        std::vector<u8> exefs_prefix;
-                        if (zip_reader_.ExtractEntryPrefix(entry, static_cast<std::size_t>(need), exefs_prefix) &&
-                            exefs_prefix.size() >= need) {
-                            auto pref_storage = std::make_shared<runtime::fs::MemoryStorage>(
-                                exefs_prefix.data(), exefs_prefix.size());
-                            runtime::fs::Nca exefs_nca;
-                            if (exefs_nca.Open(std::move(pref_storage), keys)) {
-                                applet_name = ReadMainNpdmName(exefs_nca);
-                            }
+            std::string applet_name;
+            const int exefs_idx = peek_nca.FindSectionByType(runtime::fs::NcaFsType::PartitionFs);
+            if (can_decrypt_exefs && exefs_idx >= 0) {
+                const auto& sec = peek_nca.Section(exefs_idx);
+                const u64 need = sec.offset + sec.size;
+                if (need >= 0xC00 && need <= entry.uncompressed_size && need <= (64ULL << 20)) {
+                    std::vector<u8> exefs_prefix;
+                    if (zip_reader_.ExtractEntryPrefix(entry, static_cast<std::size_t>(need), exefs_prefix) &&
+                        exefs_prefix.size() >= need) {
+                        auto pref_storage = std::make_shared<runtime::fs::MemoryStorage>(
+                            exefs_prefix.data(), exefs_prefix.size());
+                        runtime::fs::Nca exefs_nca;
+                        if (exefs_nca.Open(std::move(pref_storage), keys)) {
+                            applet_name = ReadMainNpdmName(exefs_nca);
                         }
                     }
                 }
-                record_applet(peek_pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
-                continue;
             }
-
-            if (peek_type != runtime::fs::NcaContentType::Data &&
-                peek_type != runtime::fs::NcaContentType::PublicData) continue;
-            if (peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
-                record_system_data(peek_pid, entry.name, entry.uncompressed_size);
-            }
-            if (peek_pid != kSystemVersionProgramId &&
-                peek_pid != kTimeZoneBinaryProgramId &&
-                !IsFontSystemDataProgramId(peek_pid)) {
-                continue;
-            }
-
-            auto full_storage = zip_reader_.OpenEntryStorage(entry);
-            if (!full_storage || !nca.Open(std::move(full_storage), keys)) continue;
-            note_missing_key(nca);
-        } else {
-            auto nca_storage = zip_reader_.OpenEntryStorage(entry);
-            if (!nca_storage) continue;
-            if (!nca.Open(std::move(nca_storage), keys)) continue;
-            ++decrypted_nca_count_;
-            note_missing_key(nca);
+            record_applet(peek_pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
+            return true;
         }
 
-        const u64 pid = nca.ProgramId();
-        if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
-            if (pid == kBrowserCoreDllId) {
-                if (entry.uncompressed_size > browser_core_dll_nca_size_) {
-                    browser_core_dll_entry_ = entry.name;
-                    browser_core_dll_nca_size_ = entry.uncompressed_size;
-                }
-                continue;
-            }
-            if (IsSystemAppletProgramId(pid)) {
-                const bool has_romfs = nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
-                const bool can_decrypt_exefs = nca_has_decryptable_exefs(nca);
-                if (can_decrypt_exefs) {
-                    any_applet_decrypted = true;
-                }
-                std::string applet_name = can_decrypt_exefs ? ReadMainNpdmName(nca) : std::string{};
-                record_applet(pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
-            }
-            continue;
+        if (peek_type != runtime::fs::NcaContentType::Data &&
+            peek_type != runtime::fs::NcaContentType::PublicData) return true;
+        if (peek_nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
+            record_system_data(peek_pid, entry.name, entry.uncompressed_size);
+        }
+        if (peek_pid != kSystemVersionProgramId &&
+            peek_pid != kTimeZoneBinaryProgramId &&
+            !IsFontSystemDataProgramId(peek_pid)) {
+            return true;
         }
 
-        if (nca.ContentType() != runtime::fs::NcaContentType::Data &&
-            nca.ContentType() != runtime::fs::NcaContentType::PublicData) continue;
-        if (nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
-            record_system_data(pid, entry.name, entry.uncompressed_size);
+        auto full_storage = zip_reader_.OpenEntryStorage(entry);
+        if (!full_storage || !nca.Open(std::move(full_storage), keys)) return true;
+        note_missing_key(nca);
+    } else {
+        auto nca_storage = zip_reader_.OpenEntryStorage(entry);
+        if (DataPending()) return false;
+        if (!nca_storage) return true;
+        const bool opened = nca.Open(nca_storage, keys);
+        if (DataPending()) return false;
+        if (!opened) return true;
+        if (scan_.data_pending && nca.ContentType() != runtime::fs::NcaContentType::Program &&
+            IsPreloadedSystemData(nca.ProgramId()) && !ReadThrough(*nca_storage)) {
+            return false;
         }
+        ++decrypted_nca_count_;
+        note_missing_key(nca);
+    }
 
-        if (pid == kSystemVersionProgramId) {
-            runtime::fs::RomFs romfs;
-            if (nca.OpenRomFs(romfs)) {
-                ExtractSystemVersion(romfs);
+    const u64 pid = nca.ProgramId();
+    if (nca.ContentType() == runtime::fs::NcaContentType::Program) {
+        if (pid == kBrowserCoreDllId) {
+            if (entry.uncompressed_size > browser_core_dll_nca_size_) {
+                browser_core_dll_entry_ = entry.name;
+                browser_core_dll_nca_size_ = entry.uncompressed_size;
             }
-        } else if (pid == kTimeZoneBinaryProgramId) {
-            runtime::fs::RomFs romfs;
-            if (nca.OpenRomFs(romfs)) {
-                ExtractTimeZoneBinary(romfs);
+            return true;
+        }
+        if (IsSystemAppletProgramId(pid)) {
+            const bool has_romfs = nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0;
+            const bool can_decrypt_exefs = nca_has_decryptable_exefs(nca);
+            std::string applet_name = can_decrypt_exefs ? ReadMainNpdmName(nca) : std::string{};
+            if (DataPending()) return false;
+            if (can_decrypt_exefs) {
+                scan_.any_applet_decrypted = true;
             }
-        } else if (IsFontSystemDataProgramId(pid)) {
-            runtime::fs::RomFs romfs;
-            if (nca.OpenRomFs(romfs)) {
-                if (ExtractSharedFonts(pid, romfs)) {
-                    any_font_added = true;
-                }
+            record_applet(pid, std::move(applet_name), entry.name, entry.uncompressed_size, has_romfs);
+        }
+        return true;
+    }
+
+    if (nca.ContentType() != runtime::fs::NcaContentType::Data &&
+        nca.ContentType() != runtime::fs::NcaContentType::PublicData) return true;
+    if (nca.FindSectionByType(runtime::fs::NcaFsType::RomFs) >= 0) {
+        record_system_data(pid, entry.name, entry.uncompressed_size);
+    }
+
+    if (pid == kSystemVersionProgramId) {
+        runtime::fs::RomFs romfs;
+        if (nca.OpenRomFs(romfs)) {
+            ExtractSystemVersion(romfs);
+        }
+    } else if (pid == kTimeZoneBinaryProgramId) {
+        runtime::fs::RomFs romfs;
+        if (nca.OpenRomFs(romfs)) {
+            ExtractTimeZoneBinary(romfs);
+        }
+    } else if (IsFontSystemDataProgramId(pid)) {
+        runtime::fs::RomFs romfs;
+        if (nca.OpenRomFs(romfs)) {
+            if (ExtractSharedFonts(pid, romfs)) {
+                scan_.any_font_added = true;
             }
         }
     }
+    return true;
+}
 
+bool FirmwarePackage::FinishLoad() {
     std::sort(applets_.begin(), applets_.end(),
               [](const FirmwareAppletInfo& a, const FirmwareAppletInfo& b) {
                   return a.program_id < b.program_id;
               });
 
-    if (any_font_added) {
+    if (scan_.any_font_added) {
         if (!shared_fonts_.Pack(/*release_staged=*/true)) {
             last_error_ = "Failed to pack SharedFonts into 0x1100000 SharedMemory image";
             return false;
         }
     }
 
-    if (!has_system_version_ && !has_timezone_binary_ && !any_font_added &&
-        (applets_.empty() || !any_applet_decrypted)) {
-        if (has_missing_key_gen) {
+    if (!has_system_version_ && !has_timezone_binary_ && !scan_.any_font_added &&
+        (applets_.empty() || !scan_.any_applet_decrypted)) {
+        if (scan_.has_missing_key_gen) {
             char buf[192];
             std::snprintf(buf, sizeof(buf),
                           "Missing master_key_0x%02x required by this firmware; load a newer prod.keys",
-                          static_cast<unsigned>(highest_missing_key_gen));
+                          static_cast<unsigned>(scan_.highest_missing_key_gen));
             last_error_ = buf;
         } else {
             last_error_ = "No recognizable Switch SystemData or System Applet NCAs found in ZIP archive";

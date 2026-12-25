@@ -1,6 +1,7 @@
 #include "emulator/emulator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,16 @@
 namespace wasmnx::emulator {
 
 namespace {
+
+// Small SystemData archives that most programs open. The host keeps them between launches.
+constexpr std::array<u64, 5> kExportedSystemData = {
+    0x0100000000000802ULL,  // MiiModel
+    0x0100000000000807ULL,  // NgWord
+    0x0100000000000809ULL,  // SystemVersion
+    0x010000000000080EULL,  // TimeZoneBinary
+    0x0100000000000823ULL,  // NgWord2
+};
+constexpr u64 kMaxExportedSystemDataBytes = 16ULL * 1024 * 1024;
 
 bool LooksLikeCorruptTitleText(std::string_view text) {
     if (text.empty()) return true;
@@ -524,6 +535,11 @@ bool WasmNxEmulator::LoadFirmwareZipStorage(std::shared_ptr<runtime::fs::IStorag
         last_error_ = "Failed to load firmware ZIP: " + fw->LastError();
         return false;
     }
+    AttachFirmware(std::move(fw));
+    return true;
+}
+
+void WasmNxEmulator::AttachFirmware(std::unique_ptr<firmware::FirmwarePackage> fw) {
     if (fw->HasSystemVersion()) {
         const auto& raw_sv = fw->GetSystemVersion().raw;
         services_.AttachSystemVersion(std::span<const u8>(
@@ -542,7 +558,55 @@ bool WasmNxEmulator::LoadFirmwareZipStorage(std::shared_ptr<runtime::fs::IStorag
     }
     firmware_ = std::move(fw);
     InstallSystemDataRomFsProvider();
+}
+
+bool WasmNxEmulator::BeginLoadFirmwareStreamed(u64 zip_size, std::string_view prod_keys_text) {
+    if (zip_size == 0) {
+        last_error_ = "Firmware ZIP storage is empty";
+        return false;
+    }
+    if (!prod_keys_text.empty()) keys_.LoadProdKeysText(prod_keys_text);
+
+    // The scan mostly reads small headers spread over the archive
+    constexpr u64 kBlockSize = 128ULL << 10;
+    constexpr std::size_t kMaxCachedBlocks = 384;
+    blob_coord_ = std::make_shared<runtime::fs::BlobReadCoordinator>(kBlockSize, kMaxCachedBlocks);
+    streamed_firmware_ = std::make_unique<firmware::FirmwarePackage>();
+    streamed_firmware_->BeginLoad(std::make_shared<runtime::fs::PagedBlobStorage>(blob_coord_, 0u, zip_size),
+                                  [coord = blob_coord_] { return coord->HasPendingRead(); });
+    last_error_.clear();
     return true;
+}
+
+i32 WasmNxEmulator::StepLoadFirmwareStreamed() {
+    if (streamed_firmware_) {
+        switch (streamed_firmware_->StepLoad(keys_)) {
+            case firmware::FirmwarePackage::LoadStep::NeedsData:
+                return 2;
+            case firmware::FirmwarePackage::LoadStep::Failed:
+                last_error_ = "Failed to load firmware ZIP: " + streamed_firmware_->LastError();
+                streamed_firmware_.reset();
+                return 0;
+            case firmware::FirmwarePackage::LoadStep::Done:
+                AttachFirmware(std::move(streamed_firmware_));
+                break;
+        }
+    }
+    if (!firmware_ || !blob_coord_) {
+        last_error_ = "Streamed firmware load not initialized";
+        return 0;
+    }
+    for (const u64 data_id : kExportedSystemData) {
+        if (preloaded_sysdata_.contains(data_id) || !firmware_->HasSystemData(data_id)) continue;
+        auto romfs = firmware_->OpenSystemDataRomFs(data_id, keys_);
+        std::vector<u8> bytes;
+        if (!blob_coord_->HasPendingRead() && romfs && romfs->GetSize() <= kMaxExportedSystemDataBytes) {
+            bytes = romfs->ReadAll();
+        }
+        if (blob_coord_->HasPendingRead()) return 2;
+        preloaded_sysdata_[data_id] = std::make_shared<runtime::fs::MemoryStorage>(std::move(bytes));
+    }
+    return 1;
 }
 
 bool WasmNxEmulator::LoadFirmwareZip(std::span<const u8> zip_bytes, std::string_view prod_keys_text) {
@@ -575,6 +639,9 @@ bool WasmNxEmulator::AttachPreloadedSystemDataRomFs(u64 data_id, std::span<const
 }
 
 std::vector<u8> WasmNxEmulator::ExportSystemDataRomFs(u64 data_id) const {
+    if (auto it = preloaded_sysdata_.find(data_id); it != preloaded_sysdata_.end()) {
+        return it->second->ReadAll();
+    }
     if (!firmware_ || data_id == 0 || !firmware_->HasSystemData(data_id)) {
         return {};
     }
@@ -582,9 +649,8 @@ std::vector<u8> WasmNxEmulator::ExportSystemDataRomFs(u64 data_id) const {
     if (!st) {
         return {};
     }
-    constexpr u64 kMaxPreloadSysDataBytes = 16ULL * 1024 * 1024;
     const u64 sz = st->GetSize();
-    if (sz == 0 || sz > kMaxPreloadSysDataBytes) {
+    if (sz == 0 || sz > kMaxExportedSystemDataBytes) {
         return {};
     }
     return st->ReadAll();
@@ -1481,8 +1547,8 @@ i32 WasmNxEmulator::StepLoadNspStreamed() {
     }
 }
 
-bool WasmNxEmulator::LoadLoadedNsosAndLink(const std::vector<runtime::fs::LoadedNso>& loaded_nsos,
-                                           const std::vector<std::vector<u8>>& raw_nsos,
+bool WasmNxEmulator::LoadLoadedNsosAndLink(std::vector<runtime::fs::LoadedNso>& loaded_nsos,
+                                           std::vector<std::vector<u8>>& raw_nsos,
                                            u64 program_id, u64 stack_size) {
     kernel_.Process().SetProgramId(program_id);
     proc_info_ = {};
@@ -1523,9 +1589,10 @@ bool WasmNxEmulator::LoadLoadedNsosAndLink(const std::vector<runtime::fs::Loaded
         m.name = loaded_nsos[i].name;
         m.base_va = proc_info_.modules[i].base_va;
         m.image_size = proc_info_.modules[i].total_size;
-        m.raw_nso_bytes = raw_nsos[i];
+        m.raw_nso_bytes = std::move(raw_nsos[i]);
         modules_.push_back(std::move(m));
     }
+    loaded_nsos.clear();
 
     ApplyMultiNsoDynamicRelocations();
     return true;
@@ -1549,9 +1616,11 @@ void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
             continue;
         }
         const VAddr base = modules_[i].base_va;
-        for (const auto& sym : parsed_mods[i].symbols) {
-            if (sym.IsDefined() && !sym.name.empty() && sym.offset != 0) {
-                global_symbols.emplace(sym.name, base + sym.offset);
+        if (!has_rtld) {
+            for (const auto& sym : parsed_mods[i].symbols) {
+                if (sym.IsDefined() && !sym.name.empty() && sym.offset != 0) {
+                    global_symbols.emplace(sym.name, base + sym.offset);
+                }
             }
         }
         // Disable NVN inline command-buffer fastpaths if module exports nvnPrivate0 (Switch NVN ABI style)
@@ -1585,6 +1654,7 @@ void WasmNxEmulator::ApplyMultiNsoDynamicRelocations() {
             gpu_.Runtime().SetDeviceInfo(0, 55);
             gpu_.Runtime().SetDeviceInfo(1, 15);
         }
+        if (has_rtld) parsed_mods[i] = {};  // Unpacked images are large and rtld does the linking
     }
 
     if (has_rtld) {
