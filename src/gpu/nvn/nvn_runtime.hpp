@@ -538,6 +538,8 @@ public:
     i32   TextureInitialize(const GuestMemCallbacks& mem, VAddr texture, VAddr builder);
     void  TextureFinalize(const GuestMemCallbacks& mem, VAddr texture);
     i32   TextureGetFlags(const GuestMemCallbacks& mem, VAddr texture);
+    void  TextureGetSwizzle(const GuestMemCallbacks& mem, VAddr texture, VAddr r, VAddr g, VAddr b, VAddr a);
+    i32   TextureGetStorageClass(const GuestMemCallbacks& mem, VAddr texture);
     i32   TextureGetTarget(const GuestMemCallbacks& mem, VAddr texture);
     i32   TextureGetWidth(const GuestMemCallbacks& mem, VAddr texture);
     i32   TextureGetHeight(const GuestMemCallbacks& mem, VAddr texture);
@@ -586,6 +588,12 @@ public:
     void  SamplerBuilderSetReductionFilter(const GuestMemCallbacks& mem, VAddr builder, i32 filter);
     void  SamplerBuilderSetLodSnap(const GuestMemCallbacks& mem, VAddr builder, f32 snap);
     i32   SamplerInitialize(const GuestMemCallbacks& mem, VAddr sampler, VAddr builder);
+    void  SamplerGetMinMagFilter(const GuestMemCallbacks& mem, VAddr sampler, VAddr min_filter, VAddr mag_filter);
+    void  SamplerGetWrapMode(const GuestMemCallbacks& mem, VAddr sampler, VAddr s, VAddr t, VAddr r);
+    void  SamplerGetLodClamp(const GuestMemCallbacks& mem, VAddr sampler, VAddr min_lod, VAddr max_lod);
+    void  SamplerGetCompare(const GuestMemCallbacks& mem, VAddr sampler, VAddr mode, VAddr func);
+    void  SamplerGetBorderColor(const GuestMemCallbacks& mem, VAddr sampler, VAddr color);
+    i32   SamplerGetReductionFilter(const GuestMemCallbacks& mem, VAddr sampler);
     void  SamplerFinalize(const GuestMemCallbacks& mem, VAddr sampler);
 
     i32   SamplerPoolInitialize(const GuestMemCallbacks& mem, VAddr samp_pool, VAddr mem_pool, u64 offset, i32 num_descriptors);

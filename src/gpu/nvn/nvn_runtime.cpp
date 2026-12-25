@@ -1111,13 +1111,20 @@ u64 NvnRuntime::TextureBuilderGetStorageAlignment(const GuestMemCallbacks& mem, 
     return align;
 }
 
-i32 NvnRuntime::TextureBuilderGetStorageClass(const GuestMemCallbacks& mem, VAddr builder) {
-    const i32 flags = mem.Read<i32>(builder + nvn_off::kTexBuilderFlags);
-    const i32 target = mem.Read<i32>(builder + nvn_off::kTexBuilderTarget);
+static i32 StorageClassOf(i32 flags, i32 target) {
     if (target == kNvnTargetBuffer || (flags & (kNvnTexFlagLinear | kNvnTexFlagLinearRenderTarget))) {
         return 0x100;  // Pitch
     }
     return 0x1FE;  // Generic16Bx2 Block Linear
+}
+
+i32 NvnRuntime::TextureBuilderGetStorageClass(const GuestMemCallbacks& mem, VAddr builder) {
+    return StorageClassOf(mem.Read<i32>(builder + nvn_off::kTexBuilderFlags),
+                          mem.Read<i32>(builder + nvn_off::kTexBuilderTarget));
+}
+
+i32 NvnRuntime::TextureGetStorageClass(const GuestMemCallbacks& mem, VAddr t) {
+    return StorageClassOf(mem.Read<i32>(t + nvn_off::kTexFlags), mem.Read<i32>(t + nvn_off::kTexTarget));
 }
 
 u64 NvnRuntime::TextureBuilderGetZCullStorageSize(const GuestMemCallbacks& mem, VAddr builder) {
@@ -2008,6 +2015,52 @@ void NvnRuntime::SamplerBuilderSetReductionFilter(const GuestMemCallbacks& mem, 
 }
 
 void NvnRuntime::SamplerBuilderSetLodSnap(const GuestMemCallbacks& mem, VAddr b, f32 snap) { mem.Write<f32>(b + nvn_off::kSampLodSnap, snap); }
+
+// Games may pass null for a value they don't need.
+template <typename T>
+static void StoreResult(const GuestMemCallbacks& mem, VAddr out, T value) {
+    if (out != 0) mem.Write<T>(out, value);
+}
+
+void NvnRuntime::SamplerGetMinMagFilter(const GuestMemCallbacks& mem, VAddr s, VAddr min_filter, VAddr mag_filter) {
+    const u32 p = mem.Read<u32>(s + nvn_off::kSampPacked);
+    StoreResult<u32>(mem, min_filter, (p >> 16) & 0xF);
+    StoreResult<u32>(mem, mag_filter, (p >> 20) & 0xF);
+}
+
+void NvnRuntime::SamplerGetWrapMode(const GuestMemCallbacks& mem, VAddr sampler, VAddr s, VAddr t, VAddr r) {
+    const u32 p = mem.Read<u32>(sampler + nvn_off::kSampPacked);
+    StoreResult<u32>(mem, s, p & 0xF);
+    StoreResult<u32>(mem, t, (p >> 4) & 0xF);
+    StoreResult<u32>(mem, r, (p >> 8) & 0xF);
+}
+
+void NvnRuntime::SamplerGetLodClamp(const GuestMemCallbacks& mem, VAddr s, VAddr min_lod, VAddr max_lod) {
+    StoreResult<f32>(mem, min_lod, mem.Read<f32>(s + nvn_off::kSampMinLod));
+    StoreResult<f32>(mem, max_lod, mem.Read<f32>(s + nvn_off::kSampMaxLod));
+}
+
+void NvnRuntime::SamplerGetCompare(const GuestMemCallbacks& mem, VAddr s, VAddr mode, VAddr func) {
+    const u32 p = mem.Read<u32>(s + nvn_off::kSampPacked);
+    StoreResult<u32>(mem, mode, (p >> 24) & 3);
+    StoreResult<u32>(mem, func, (p >> 26) & 0x3F);
+}
+
+void NvnRuntime::SamplerGetBorderColor(const GuestMemCallbacks& mem, VAddr s, VAddr color) {
+    if (color == 0) return;
+    u8 buf[16]{};
+    mem.ReadBytes(s + nvn_off::kSampBorder, buf, sizeof(buf));
+    mem.WriteBytes(color, buf, sizeof(buf));
+}
+
+i32 NvnRuntime::SamplerGetReductionFilter(const GuestMemCallbacks& mem, VAddr s) {
+    return static_cast<i32>((mem.Read<u32>(s + nvn_off::kSampPacked) >> 12) & 0xF);
+}
+
+void NvnRuntime::TextureGetSwizzle(const GuestMemCallbacks& mem, VAddr t, VAddr r, VAddr g, VAddr b, VAddr a) {
+    const std::array<VAddr, 4> outs{r, g, b, a};
+    for (u32 i = 0; i < 4; ++i) StoreResult<u32>(mem, outs[i], mem.Read<u8>(t + nvn_off::kTexSwizzle + i));
+}
 
 i32 NvnRuntime::SamplerInitialize(const GuestMemCallbacks& mem, VAddr sampler, VAddr builder) {
     u8 state[48]{};

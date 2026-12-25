@@ -836,6 +836,15 @@ void TestNvnFullLifecycle() {
     call_pc(resolve(device, "nvnSamplerBuilderSetMinMagFilter"), {samp_builder, 1, 1});
     call_pc(resolve(device, "nvnSamplerBuilderSetLodClamp"), {samp_builder}, {0.0f, 8.0f});
     EXPECT_EQ(call_pc(resolve(device, "nvnSamplerInitialize"), {samp, samp_builder}), 1ULL);
+    const VAddr samp_out = guest_alloc(0x20);
+    call_pc(resolve(device, "nvnSamplerGetMinMagFilter"), {samp, samp_out, samp_out + 4});
+    call_pc(resolve(device, "nvnSamplerGetLodClamp"), {samp, 0, samp_out + 8});
+    call_pc(resolve(device, "nvnTextureGetSwizzle"), {sprite_tex, samp_out + 12, 0, 0, samp_out + 16});
+    EXPECT_EQ(mem.Read<u32>(samp_out), 1u);
+    EXPECT_EQ(mem.Read<u32>(samp_out + 4), 1u);
+    EXPECT_EQ(mem.Read<f32>(samp_out + 8), 8.0f);
+    EXPECT_EQ(mem.Read<u32>(samp_out + 12), 2u);
+    EXPECT_EQ(mem.Read<u32>(samp_out + 16), 5u);
     call_pc(resolve(device, "nvnSamplerPoolRegisterSampler"), {spool, 256, samp});
     const u64 tex_handle = call_pc(resolve(device, "nvnDeviceGetTextureHandle"), {device, 256, 256});
     EXPECT_EQ(tex_handle, 256ULL | (256ULL << 20));

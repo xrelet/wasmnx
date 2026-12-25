@@ -267,6 +267,9 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_FN("nvnTextureFinalize", TextureFinalize);
     NVN_NOOP("nvnTextureSetDebugLabel");
     NVN_FN("nvnTextureGetFlags", TextureGetFlags);
+    NVN_FN("nvnTextureGetSwizzle", TextureGetSwizzle);
+    NVN_FIELD("nvnTextureGetDepthStencilMode", i32, nvn_off::kTexDsMode);
+    NVN_FN("nvnTextureGetStorageClass", TextureGetStorageClass);
     NVN_FN("nvnTextureGetTarget", TextureGetTarget);
     NVN_FN("nvnTextureGetWidth", TextureGetWidth);
     NVN_FN("nvnTextureGetHeight", TextureGetHeight);
@@ -324,6 +327,14 @@ void NvnDispatcher::RegisterAllExports() {
     NVN_NOOP("nvnSamplerSetDebugLabel");
     NVN_FIELD("nvnSamplerGetMaxAnisotropy", f32, nvn_off::kSampMaxAniso);
     NVN_FIELD("nvnSamplerGetLodBias", f32, nvn_off::kSampLodBias);
+    NVN_FN("nvnSamplerGetMinMagFilter", SamplerGetMinMagFilter);
+    NVN_FN("nvnSamplerGetWrapMode", SamplerGetWrapMode);
+    NVN_FN("nvnSamplerGetLodClamp", SamplerGetLodClamp);
+    NVN_FN("nvnSamplerGetCompare", SamplerGetCompare);
+    NVN_FN("nvnSamplerGetBorderColor", SamplerGetBorderColor);
+    NVN_FN("nvnSamplerGetBorderColori", SamplerGetBorderColor);
+    NVN_FN("nvnSamplerGetBorderColorui", SamplerGetBorderColor);
+    NVN_FN("nvnSamplerGetReductionFilter", SamplerGetReductionFilter);
 
     NVN_FN("nvnSamplerPoolInitialize", SamplerPoolInitialize);
     NVN_FN("nvnSamplerPoolFinalize", SamplerPoolFinalize);
