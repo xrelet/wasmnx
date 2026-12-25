@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <unordered_set>
 
 #include "common/nso_format.hpp"
@@ -513,6 +514,7 @@ void WasmNxEmulator::InstallSystemDataRomFsProvider() {
 }
 
 WasmNxEmulator::~WasmNxEmulator() {
+    StopReplayThread();
     kernel_.SetBlobCoordinator(nullptr);
 }
 
@@ -2049,6 +2051,84 @@ i32 WasmNxEmulator::ResolvePc(VAddr pc) const {
     return 0;  // Slot 0 = fallback_block
 }
 
+bool WasmNxEmulator::InvokeNvn(abi::CpuContext& ctx, u32 hook_id) {
+    switch (gpu_.CallScope(hook_id)) {
+        case gpu::NvnCallScope::Stateless:
+            return gpu_.Invoke(ctx, gpu_mem_cb_, hook_id);
+        case gpu::NvnCallScope::Recording: {
+            std::lock_guard record_lock(nvn_record_mutex_);
+            return gpu_.Invoke(ctx, gpu_mem_cb_, hook_id);
+        }
+        case gpu::NvnCallScope::Shared: {
+            std::lock_guard lock(nvn_mutex_);
+            std::lock_guard record_lock(nvn_record_mutex_);
+            return gpu_.Invoke(ctx, gpu_mem_cb_, hook_id);
+        }
+        case gpu::NvnCallScope::Queue: {
+            std::unique_lock lock(nvn_mutex_);
+            const bool ok = gpu_.Invoke(ctx, gpu_mem_cb_, hook_id);
+            if (gpu_.Runtime().MustReplayNow()) FinishSubmits(lock);
+            replay_work_.notify_one();
+            return ok;
+        }
+        case gpu::NvnCallScope::Idle:
+            break;
+    }
+    std::unique_lock lock(nvn_mutex_);
+    FinishSubmits(lock);
+    std::lock_guard record_lock(nvn_record_mutex_);
+    return gpu_.Invoke(ctx, gpu_mem_cb_, hook_id);
+}
+
+void WasmNxEmulator::FinishSubmits(std::unique_lock<YieldingMutex>& lock) {
+    gpu::NvnRuntime& runtime = gpu_.Runtime();
+    while (runtime.HasPendingSubmits()) {
+        if (runtime.IsReplaying()) {
+            replay_done_.wait(lock);
+            continue;
+        }
+        runtime.ReplayNextSubmit(gpu_mem_cb_);
+        replay_done_.notify_all();
+        if (on_replayed_) on_replayed_();
+    }
+}
+
+void WasmNxEmulator::StartReplayThread(std::function<void()> on_replayed) {
+    {
+        std::lock_guard lock(nvn_mutex_);
+        if (gpu_.Runtime().DefersSubmits()) return;
+        on_replayed_ = std::move(on_replayed);
+        gpu_.Runtime().DeferSubmits(nvn_mutex_);
+    }
+    // Detached because joining a thread that the browser has not started yet would hang the page.
+    std::thread([this] { ReplayLoop(); }).detach();
+}
+
+void WasmNxEmulator::StopReplayThread() {
+    std::unique_lock lock(nvn_mutex_);
+    replay_stop_ = true;
+    replay_work_.notify_all();
+    replay_done_.wait(lock, [this] { return !replay_running_; });
+}
+
+void WasmNxEmulator::ReplayLoop() {
+    std::unique_lock lock(nvn_mutex_);
+    replay_running_ = !replay_stop_;
+    while (!replay_stop_) {
+        if (!gpu_.Runtime().HasPendingSubmits()) {
+            replay_work_.wait(lock);
+            continue;
+        }
+        try {
+            FinishSubmits(lock);
+        } catch (const std::exception& e) {
+            kernel_.AppendLog(std::string("[GPU] Replaying a submit failed: ") + e.what());
+        }
+    }
+    replay_running_ = false;
+    replay_done_.notify_all();
+}
+
 void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     if (!ctx) return;
     if (hook_id == 0xFFFFu) return;  // Cooperative loop back-edge yield hook
@@ -2061,8 +2141,8 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
     }
     if (hook_id == abi::kHookNvnBootstrapLoader ||
         (hook_id >= abi::kHookNvnBase && hook_id < abi::kHookNvnBase + 0x1000u)) {
-        std::lock_guard lock(nvn_mutex_);
         if (hook_id == abi::kHookNvnBootstrapLoader) {
+            std::lock_guard lock(nvn_mutex_);
             const u32 zero = 0;
             for (VAddr priv_va : nvn_private0_vas_) {
                 memory_.WriteBytes(priv_va, &zero, sizeof(zero));
@@ -2070,10 +2150,10 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
         }
         const u64 x0_in = ctx->x[0];
         const u64 x1_in = ctx->x[1];
-        const bool ok = gpu_.Invoke(*ctx, gpu_mem_cb_, hook_id);
-        const std::string_view name = (hook_id == abi::kHookNvnBootstrapLoader)
-            ? std::string_view("nvnBootstrapLoader")
-            : gpu_.GetExportName(hook_id);
+        const bool ok = InvokeNvn(*ctx, hook_id);
+        const bool traced = trace_.load(std::memory_order_relaxed) && count <= 6000;
+        if (ok && !traced) return;
+        const std::string_view name = gpu_.GetExportName(hook_id);
         if (!ok) {
             char buf[128];
             std::snprintf(buf, sizeof(buf), "[nvn] UNHANDLED hook_id=0x%x (%.*s) x0=0x%llx x1=0x%llx",
@@ -2081,7 +2161,7 @@ void WasmNxEmulator::HandleInterpose(abi::CpuContext* ctx, u32 hook_id) {
                           static_cast<unsigned long long>(x0_in), static_cast<unsigned long long>(x1_in));
             kernel_.AppendLog(buf);
             ctx->x[0] = 0;
-        } else if (trace_.load(std::memory_order_relaxed) && count <= 6000) {
+        } else {
             if (name != "nvnDeviceGetProcAddress") {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf), "[nvn#%llu t=%u] %.*s (0x%x) x0=0x%llx x1=0x%llx -> ret=0x%llx",

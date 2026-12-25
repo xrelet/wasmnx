@@ -228,15 +228,15 @@ void TestMultiCoreConcurrencyStress() {
     // 4. Double-buffered GPU staging bank alternation
     {
         u32 bank0 = 99;
-        auto s0 = emu.DrainGpuCommandsBank(bank0);
+        auto s0 = *emu.DrainGpuCommandsBank(bank0);
         CHECK(bank0 == 0u);
         u32 bank1 = 99;
-        auto s1 = emu.DrainGpuCommandsBank(bank1);
+        auto s1 = *emu.DrainGpuCommandsBank(bank1);
         CHECK(bank1 == 1u);
         emu.CompleteGpuDrain(bank0);
         emu.CompleteGpuDrain(bank1);
         u32 bank2 = 99;
-        auto s2 = emu.DrainGpuCommandsBank(bank2);
+        auto s2 = *emu.DrainGpuCommandsBank(bank2);
         CHECK(bank2 == 0u);
         emu.CompleteGpuDrain(bank2);
         (void)s0; (void)s1; (void)s2;

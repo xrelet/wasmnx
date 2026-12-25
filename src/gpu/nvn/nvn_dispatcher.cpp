@@ -1,5 +1,6 @@
 #include "gpu/nvn/nvn_dispatcher.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <tuple>
 #include <type_traits>
@@ -101,20 +102,69 @@ void NoopHandler(NvnDispatcher&, abi::CpuContext&, GuestMemCallbacks&) {}
 void RetZeroHandler(NvnDispatcher&, abi::CpuContext& ctx, GuestMemCallbacks&) { ctx.x[0] = 0; }
 void RetOneHandler(NvnDispatcher&, abi::CpuContext& ctx, GuestMemCallbacks&) { ctx.x[0] = 1; }
 
+template <size_t N>
+bool StartsWithAny(std::string_view name, const std::string_view (&prefixes)[N]) {
+    return std::ranges::any_of(prefixes, [name](std::string_view prefix) { return name.starts_with(prefix); });
+}
+
+// Calls missing from these lists count as Idle, which is always safe.
+NvnCallScope ScopeOf(std::string_view name) {
+    static constexpr std::string_view kQueue[] = {
+        "nvnQueueSubmitCommands", "nvnQueueFenceSync", "nvnQueueFlush", "nvnQueuePresentTexture",
+    };
+    static constexpr std::string_view kShared[] = {
+        "nvnCommandBufferEndRecording", "nvnCommandBufferSetRenderTargets", "nvnCommandBufferClearTexture",
+        "nvnCommandBufferCopyBufferToTexture", "nvnCommandBufferCopyTextureTo", "nvnCommandBufferDownsample",
+        "nvnCommandBufferCopyCommands", "nvnTextureInitialize", "nvnTextureFinalize", "nvnSamplerInitialize",
+        "nvnSamplerFinalize", "nvnTexturePoolRegisterTexture", "nvnSamplerPoolRegisterSampler",
+        "nvnMemoryPoolMap", "nvnMemoryPoolFlushMappedRange", "nvnBufferInitialize", "nvnWindowAcquireTexture",
+        "nvnDeviceGetCurrentTimestampInNanoseconds",
+    };
+    static constexpr std::string_view kStateless[] = {
+        "nvnDeviceBuilder", "nvnMemoryPoolBuilder", "nvnBufferBuilder", "nvnTextureBuilder", "nvnSamplerBuilder",
+        "nvnQueueBuilder", "nvnWindowBuilder", "nvnEventBuilder", "nvnTextureView", "nvnBlendState",
+        "nvnColorState", "nvnChannelMaskState", "nvnDepthStencilState", "nvnPolygonState", "nvnMultisampleState",
+        "nvnVertexAttribState", "nvnVertexStreamState", "nvnBufferMap", "nvnBufferGet",
+        "nvnBufferFlushMappedRange", "nvnBufferInvalidateMappedRange", "nvnMemoryPoolGet",
+        "nvnMemoryPoolInvalidateMappedRange", "nvnTextureGet", "nvnTextureCompare", "nvnSamplerGet",
+        "nvnSamplerCompare", "nvnDeviceGetTextureHandle", "nvnDeviceGetTexelFetchHandle", "nvnDeviceGetImageHandle",
+        "nvnDeviceGetSeparate", "nvnDeviceGetInteger", "nvnDeviceGetProcAddress",
+        "nvnDeviceGetTimestampInNanoseconds",
+    };
+    if (StartsWithAny(name, kQueue)) return NvnCallScope::Queue;
+    if (name == "nvnMemoryPoolMapVirtual") return NvnCallScope::Idle;
+    if (StartsWithAny(name, kShared)) return NvnCallScope::Shared;
+    if (StartsWithAny(name, kStateless)) return NvnCallScope::Stateless;
+    if (name.starts_with("nvnCommandBuffer")) return NvnCallScope::Recording;
+    return NvnCallScope::Idle;
+}
+
 }  // namespace
 
 NvnDispatcher::NvnDispatcher() {
     RegisterAllExports();
 }
 
-void NvnDispatcher::Register(std::string_view name, HandlerFn handler) {
+void NvnDispatcher::Register(std::string_view name, HandlerFn handler, NvnCallScope scope) {
     const u32 idx = static_cast<u32>(exports_.size());
     const u32 hook_id = (name == "nvnBootstrapLoader")
                             ? abi::kHookNvnBootstrapLoader
                             : (abi::kHookNvnBase + idx);
-    exports_.push_back(ExportEntry{name, hook_id, handler});
+    exports_.push_back(ExportEntry{name, hook_id, handler, scope});
     name_to_index_[name] = idx;
-    hook_to_index_[hook_id] = idx;
+    if (hook_id == abi::kHookNvnBootstrapLoader) bootstrap_index_ = idx;
+}
+
+const NvnDispatcher::ExportEntry* NvnDispatcher::FindExport(u32 hook_id) const {
+    if (hook_id == abi::kHookNvnBootstrapLoader) return &exports_[bootstrap_index_];
+    const u32 idx = hook_id - abi::kHookNvnBase;
+    if (idx >= exports_.size() || exports_[idx].hook_id != hook_id) return nullptr;
+    return &exports_[idx];
+}
+
+NvnCallScope NvnDispatcher::CallScope(u32 hook_id) const {
+    const ExportEntry* entry = FindExport(hook_id);
+    return entry != nullptr ? entry->scope : NvnCallScope::Idle;
 }
 
 VAddr NvnDispatcher::GetProcAddress(std::string_view name) const {
@@ -129,28 +179,25 @@ u32 NvnDispatcher::GetHookId(std::string_view name) const {
 }
 
 std::string_view NvnDispatcher::GetExportName(u32 hook_id) const {
-    auto it = hook_to_index_.find(hook_id);
-    if (it == hook_to_index_.end()) return {};
-    return exports_[it->second].name;
+    const ExportEntry* entry = FindExport(hook_id);
+    return entry != nullptr ? entry->name : std::string_view{};
 }
 
 bool NvnDispatcher::Invoke(abi::CpuContext& ctx, GuestMemCallbacks& mem, u32 hook_id) {
-    auto it = hook_to_index_.find(hook_id);
-    if (it == hook_to_index_.end()) {
-        return false;
-    }
-    exports_[it->second].handler(*this, ctx, mem);
+    const ExportEntry* entry = FindExport(hook_id);
+    if (entry == nullptr) return false;
+    entry->handler(*this, ctx, mem);
     return true;
 }
 
 void NvnDispatcher::RegisterAllExports() {
-#define NVN_FN(sym, method) Register(sym, &MemberInvoker<&NvnRuntime::method>::Invoke)
-#define NVN_NOOP(sym) Register(sym, &NoopHandler)
-#define NVN_RET0(sym) Register(sym, &RetZeroHandler)
-#define NVN_RET1(sym) Register(sym, &RetOneHandler)
-#define NVN_FIELD(sym, type, off) Register(sym, &ReadGuestFieldHandler<type, off>)
+#define NVN_FN(sym, method) Register(sym, &MemberInvoker<&NvnRuntime::method>::Invoke, ScopeOf(sym))
+#define NVN_NOOP(sym) Register(sym, &NoopHandler, NvnCallScope::Stateless)
+#define NVN_RET0(sym) Register(sym, &RetZeroHandler, NvnCallScope::Stateless)
+#define NVN_RET1(sym) Register(sym, &RetOneHandler, NvnCallScope::Stateless)
+#define NVN_FIELD(sym, type, off) Register(sym, &ReadGuestFieldHandler<type, off>, NvnCallScope::Stateless)
 #define NVN_CUSTOM(sym, body)                                                                      \
-    Register(sym, [](NvnDispatcher& d, abi::CpuContext& ctx, GuestMemCallbacks& mem) { body })
+    Register(sym, [](NvnDispatcher& d, abi::CpuContext& ctx, GuestMemCallbacks& mem) { body }, ScopeOf(sym))
 
     // ---- Bootstrap & Device ----
     NVN_CUSTOM("nvnBootstrapLoader", { ctx.x[0] = d.GetProcAddress(mem.ReadCString(ctx.x[0])); (void)d; });
@@ -600,7 +647,8 @@ void NvnDispatcher::RegisterAllExports() {
     // so nvnDeviceGetProcAddress never returns NULL for valid NVN symbols.
     for (const auto& exp : interpose::kNvnExports) {
         if (name_to_index_.find(exp.name) == name_to_index_.end()) {
-            Register(exp.name, exp.return_type == interpose::AbiType::Void ? &NoopHandler : &RetZeroHandler);
+            Register(exp.name, exp.return_type == interpose::AbiType::Void ? &NoopHandler : &RetZeroHandler,
+                     NvnCallScope::Stateless);
         }
     }
 

@@ -3471,6 +3471,125 @@ void TestSliceCache() {
     EXPECT_TRUE(full.Find(0, 16) && !full.Find(16, 16) && full.Find(1ULL << 30, 16));
 }
 
+void TestNvnDeferredSubmits() {
+    std::cout << "[TEST] NVN deferred submits and presents...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr pool_b = kRamBase + 0x2000;
+    const VAddr pool = kRamBase + 0x2100;
+    rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+    rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+    rt.MemoryPoolBuilderSetStorage(mem, pool_b, kRamBase + 0x100000, 0x200000);
+    rt.MemoryPoolBuilderSetFlags(mem, pool_b, kNvnPoolCpuUncached | kNvnPoolGpuCached);
+    EXPECT_EQ(rt.MemoryPoolInitialize(mem, pool, pool_b), 1);
+
+    const VAddr tex_b = kRamBase + 0x3000;
+    const VAddr tex = kRamBase + 0x3200;
+    rt.TextureBuilderSetDefaults(mem, tex_b);
+    rt.TextureBuilderSetDevice(mem, tex_b, dev);
+    rt.TextureBuilderSetTarget(mem, tex_b, kNvnTarget2D);
+    rt.TextureBuilderSetSize2D(mem, tex_b, 64, 64);
+    rt.TextureBuilderSetFormat(mem, tex_b, 53 /* RGBA8 */);
+    rt.TextureBuilderSetStorage(mem, tex_b, pool, 0x40000);
+    EXPECT_EQ(rt.TextureInitialize(mem, tex, tex_b), 1);
+
+    const VAddr win_b = kRamBase + 0x3400;
+    const VAddr win = kRamBase + 0x3600;
+    const VAddr tex_arr = kRamBase + 0x3800;
+    mem.Write<u64>(tex_arr, tex);
+    rt.WindowBuilderSetDefaults(mem, win_b);
+    rt.WindowBuilderSetDevice(mem, win_b, dev);
+    rt.WindowBuilderSetTextures(mem, win_b, 1, tex_arr);
+    EXPECT_EQ(rt.WindowInitialize(mem, win, win_b), 1);
+
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr color = kRamBase + 0x4500;
+    const VAddr sync = kRamBase + 0x4600;
+    const VAddr ctrl = kRamBase + 0x5000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+    EXPECT_EQ(rt.SyncInitialize(mem, sync, dev), 1);
+
+    const auto drain_ops = [&] {
+        std::vector<GpuCmdOp> ops;
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            ops.push_back(static_cast<GpuCmdOp>(hdr.op));
+            off += hdr.byte_size;
+        }
+        return ops;
+    };
+    const auto position = [](const std::vector<GpuCmdOp>& ops, GpuCmdOp op) {
+        return std::find(ops.begin(), ops.end(), op) - ops.begin();
+    };
+    const auto submit_clear = [&] {
+        rt.CommandBufferAddCommandMemory(mem, cb, pool, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        rt.CommandBufferSetRenderTargets(mem, cb, 1, tex_arr, 0, 0, 0);
+        rt.CommandBufferClearColor(mem, cb, 0, color, 0xF);
+        const u64 handle = rt.CommandBufferEndRecording(mem, cb);
+        mem.Write<u64>(sub_arr, handle);
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        // The queued submit has to keep its list alive
+        rt.DeviceFinalizeCommandHandle(handle);
+    };
+
+    // Without deferral a submit is replayed before it returns
+    rt.DrainCommands();
+    submit_clear();
+    EXPECT_TRUE(!rt.HasPendingSubmits());
+    auto ops = drain_ops();
+    EXPECT_TRUE(position(ops, GpuCmdOp::ClearColor) < std::ssize(ops));
+
+    YieldingMutex mutex;
+    std::lock_guard lock(mutex);
+    rt.DeferSubmits(mutex);
+
+    // Everything stays queued until the replay, also when the game drops the texture meanwhile
+    submit_clear();
+    rt.QueueFenceSync(mem, q, sync, 0, 0);
+    rt.QueuePresentTexture(mem, q, win, 0);
+    rt.TextureFinalize(mem, tex);
+    EXPECT_TRUE(rt.HasPendingSubmits());
+    EXPECT_EQ(rt.QueuedPresents(), 1u);
+    EXPECT_EQ(rt.ReplayedPresents(), 0u);
+    EXPECT_EQ(drain_ops().size(), 0u);
+
+    rt.ReplayNextSubmit(mem);
+    EXPECT_TRUE(rt.HasPendingSubmits());
+    EXPECT_EQ(rt.ReplayedPresents(), 0u);
+    rt.ReplayNextSubmit(mem);
+    EXPECT_TRUE(!rt.HasPendingSubmits());
+    EXPECT_EQ(rt.ReplayedPresents(), 1u);
+
+    ops = drain_ops();
+    const auto clear = position(ops, GpuCmdOp::ClearColor);
+    const auto fence = position(ops, GpuCmdOp::SignalSync);
+    const auto present = position(ops, GpuCmdOp::Present);
+    const auto destroy = position(ops, GpuCmdOp::DestroyTexture);
+    EXPECT_TRUE(clear < fence);
+    EXPECT_TRUE(fence < present);
+    EXPECT_TRUE(present < destroy);
+    EXPECT_TRUE(destroy < std::ssize(ops));
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-wgsl") == 0) g_dump_wgsl = true;
@@ -3493,6 +3612,7 @@ int main(int argc, char** argv) {
     TestNvnClearTextureBlendColorAndSwizzleAliases();
     TestNvnMipChainUploadAndPolygonOffset();
     TestNvnConditionalClear();
+    TestNvnDeferredSubmits();
     TestNvnSampleAliasesAndCounters();
     TestNvnLargeShaderVariants();
 

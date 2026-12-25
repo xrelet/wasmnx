@@ -12,6 +12,15 @@
 
 namespace wasmnx::gpu {
 
+/// What an NVN call may run next to.
+enum class NvnCallScope : u8 {
+    Stateless,  // Only touches the game's memory
+    Recording,  // Only touches its own command buffer
+    Shared,     // Touches host objects, also while submitted work is replayed
+    Queue,      // Adds to the submitted work
+    Idle,       // Needs all submitted work to be done
+};
+
 class NvnDispatcher {
 public:
     NvnDispatcher();
@@ -39,6 +48,8 @@ public:
     // Returns true if hook_id was recognized and handled.
     bool Invoke(abi::CpuContext& ctx, GuestMemCallbacks& mem, u32 hook_id);
 
+    NvnCallScope CallScope(u32 hook_id) const;
+
     NvnRuntime& Runtime() { return runtime_; }
     const NvnRuntime& Runtime() const { return runtime_; }
 
@@ -54,9 +65,11 @@ private:
         std::string_view name;
         u32 hook_id;
         HandlerFn handler;
+        NvnCallScope scope;
     };
 
-    void Register(std::string_view name, HandlerFn handler);
+    void Register(std::string_view name, HandlerFn handler, NvnCallScope scope);
+    const ExportEntry* FindExport(u32 hook_id) const;
     void RegisterAllExports();
 
     static f32 GetFloatArg(const abi::CpuContext& ctx, u32 vreg) {
@@ -73,7 +86,7 @@ private:
     NvnRuntime runtime_;
     std::vector<ExportEntry> exports_;
     std::unordered_map<std::string_view, u32> name_to_index_;
-    std::unordered_map<u32, u32> hook_to_index_;
+    u32 bootstrap_index_ = 0;
 };
 
 }  // namespace wasmnx::gpu

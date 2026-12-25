@@ -1369,19 +1369,39 @@ EMSCRIPTEN_KEEPALIVE uint64_t wasmnx_emu_pop_unloaded_dynamic_module() {
     return g_emu ? g_emu->PopPendingUnloadedModule() : 0;
 }
 
-EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_drain_gpu_cmds() {
+/// Returns the size of the stream, or -1 when it can't be drained yet.
+EMSCRIPTEN_KEEPALIVE int32_t wasmnx_emu_drain_gpu_cmds() {
     if (!g_emu) return 0;
     wasmnx::u32 bank = 0;
     auto stream = g_emu->DrainGpuCommandsBank(bank);
-    const uint32_t sz = static_cast<uint32_t>(stream.size());
+    if (!stream) return -1;
+    const int32_t sz = static_cast<int32_t>(stream->size());
     const uint32_t slot = bank & 1u;
-    g_last_gpu_streams[slot] = std::move(stream);
+    g_last_gpu_streams[slot] = std::move(*stream);
     g_last_gpu_bank.store(slot, std::memory_order_release);
     return sz;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_gpu_drain_ready() {
     return (g_emu && g_emu->GpuDrainReady()) ? 1u : 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_start_replay_thread() {
+    if (!g_emu) return;
+    g_emu->StartReplayThread([] {
+        MAIN_THREAD_ASYNC_EM_ASM({
+            if (Module.onGpuReplayed) Module.onGpuReplayed();
+        });
+    });
+}
+
+/// Number of the last frame the game queued for the replay thread, or 0 without one.
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_queued_presents() {
+    return g_emu ? g_emu->Gpu().Runtime().QueuedPresents() : 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE int wasmnx_emu_gpu_frame_ready(uint32_t frame) {
+    return !g_emu || g_emu->GpuFrameReady(frame) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_present_interval() {

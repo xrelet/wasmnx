@@ -609,6 +609,9 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_drain_gpu_cmds(): number;
   /** 0 while a guest core holds the lock that draining needs. */
   _wasmnx_emu_gpu_drain_ready?(): number;
+  _wasmnx_emu_gpu_frame_ready?(frame: number): number;
+  _wasmnx_emu_start_replay_thread?(): void;
+  onGpuReplayed?: () => void;
   _wasmnx_emu_last_gpu_bank?(): number;
   _wasmnx_emu_gpu_cmds_ptr(): bigint;
   _wasmnx_emu_gpu_cmds_ptr_bank?(bank: number): bigint;
@@ -747,6 +750,8 @@ interface LoadedDynamicNroEntry {
   instances: WebAssembly.Instance[];
 }
 
+/** A frame held back at least this long was ready early, so the game keeps up with the display. */
+const SPARE_FRAME_TIME_MS = 4;
 const FRAME_TRACE_INTERVAL_MS = 15_000;
 const FRAME_TRACE_LIMIT = 12;
 
@@ -872,6 +877,8 @@ interface GuestProcessSlot {
   eagerUntilMs: number;
   /** Frame ticks in a row that left the GPU commands undrained. */
   deferredGpuDrains: number;
+  /** Called after each submit or present that the replay thread finishes. */
+  replayWaiters: Array<() => void>;
   videoBridge: NvdecWebCodecsBridge;
 }
 
@@ -5686,6 +5693,7 @@ export class EmulatorHost {
       slot.shaderCache = null;
     }
     slot.stopRequested = true;
+    this.#wakeReplayWaiters(slot);
     slot.activeBlobs = [];
     slot.inFlightBlobReads.clear();
     slot.bcnInPtr = 0;
@@ -6358,11 +6366,13 @@ export class EmulatorHost {
       overlayWatchingHome: false,
       eagerUntilMs: performance.now() + 5000,
       deferredGpuDrains: 0,
+      replayWaiters: [],
       videoBridge: new NvdecWebCodecsBridge((level, msg) => {
         this.#appendLog('GPU', level, `[nvdec] ${msg}`);
       }),
     };
     this.#slots.set(slotId, slot);
+    emu.onGpuReplayed = () => this.#wakeReplayWaiters(slot);
 
     try {
       const attachPreloaded = (): boolean => {
@@ -7180,6 +7190,7 @@ export class EmulatorHost {
                       !slot.stopRequested &&
                       this.#slots.get(slot.id) === slot
                     ) {
+                      await this.#untilGpuFrameReady(slot, 0);
                       this.#gpu?.setActiveSlot(slot.id);
                       await slot.videoBridge.drainPending(emu, this.#gpu, () =>
                         this.#drainGpuCommandsOnly(slot),
@@ -7193,7 +7204,8 @@ export class EmulatorHost {
                     reply();
                   });
               },
-              onPresentOrReadbackRpc: (rpc, reply) => {
+              onPresentOrReadbackRpc: async (rpc, reply) => {
+                await this.#untilGpuFrameReady(slot, rpc.frame);
                 if (slot.stopRequested || this.#slots.get(slot.id) !== slot) {
                   reply();
                   return;
@@ -7692,7 +7704,7 @@ export class EmulatorHost {
         if (presentHookIds.has(hookId)) {
           this.#drainSlotOutputs(slot);
           return new Promise<void>((resolve) => {
-            this.#waitForFrame(slot, resolve);
+            this.#waitForFrame(slot, () => resolve());
             this.#scheduleSlotPump(slot);
           }).then(() => haltIfStopped(ctxBig));
         }
@@ -7740,6 +7752,7 @@ export class EmulatorHost {
     const stillOwned = this.#slots.get(slot.id) === slot;
     const intentional = wasIntentionalStop || slot.stopRequested || !stillOwned;
     slot.stopRequested = true;
+    this.#wakeReplayWaiters(slot);
     this.#wakeAllParked(slot, 1);
     slot.activeThreadCount = 0;
 
@@ -8059,10 +8072,12 @@ export class EmulatorHost {
     }
   }
 
-  #drainGpuCommandsOnly(slot: GuestProcessSlot): void {
-    if (!this.#gpu || !this.#gpu.isReady || slot.stopRequested) return;
+  /** Returns false when a replay is in the middle of a submit, so that nothing could be drained. */
+  #drainGpuCommandsOnly(slot: GuestProcessSlot): boolean {
+    if (!this.#gpu || !this.#gpu.isReady || slot.stopRequested) return true;
     const emu = slot.emu;
     const gpuBytes = emu._wasmnx_emu_drain_gpu_cmds();
+    if (gpuBytes < 0) return false;
     const gpuBank = emu._wasmnx_emu_last_gpu_bank?.() ?? 0;
     try {
       if (gpuBytes > 16) {
@@ -8087,6 +8102,7 @@ export class EmulatorHost {
     } finally {
       emu._wasmnx_emu_gpu_drain_complete?.(gpuBank);
     }
+    return true;
   }
 
   async #drainGpuReadbacks(slot: GuestProcessSlot): Promise<void> {
@@ -8099,7 +8115,7 @@ export class EmulatorHost {
     }
 
     // Flush all pending GPU draws/copies issued before CopyTextureToBuffer
-    this.#drainGpuCommandsOnly(slot);
+    while (!this.#drainGpuCommandsOnly(slot)) await this.#untilGpuFrameReady(slot, 0);
 
     while (
       !slot.stopRequested &&
@@ -8320,6 +8336,7 @@ export class EmulatorHost {
     }
     slot.deferredGpuDrains = 0;
     const gpuBytes = emu._wasmnx_emu_drain_gpu_cmds();
+    if (gpuBytes < 0) return;
     const gpuBank = emu._wasmnx_emu_last_gpu_bank?.() ?? 0;
     try {
       if (gpuBytes > 16 && this.#gpu && this.#gpu.isReady) {
@@ -8582,8 +8599,23 @@ export class EmulatorHost {
   }
 
   /** Holds a guest that presented for as long as its frame stays up, unless it is already behind. */
-  #waitForFrame(slot: GuestProcessSlot, resume: () => void): void {
-    slot.presents.present(slot.emu._wasmnx_emu_present_interval(), resume);
+  #waitForFrame(slot: GuestProcessSlot, resume: (hadTime: boolean) => void): void {
+    const startedAt = performance.now();
+    slot.presents.present(slot.emu._wasmnx_emu_present_interval(), () => {
+      resume(performance.now() - startedAt >= SPARE_FRAME_TIME_MS);
+    });
+  }
+
+  #wakeReplayWaiters(slot: GuestProcessSlot): void {
+    for (const wake of slot.replayWaiters.splice(0)) wake();
+  }
+
+  /** Waits until the replay thread has put this frame into the command stream. */
+  async #untilGpuFrameReady(slot: GuestProcessSlot, frame: number): Promise<void> {
+    const { emu } = slot;
+    while (!slot.stopRequested && emu._wasmnx_emu_gpu_frame_ready?.(frame) === 0) {
+      await new Promise<void>((resolve) => slot.replayWaiters.push(resolve));
+    }
   }
 
   get hidDriver(): HidDriver {

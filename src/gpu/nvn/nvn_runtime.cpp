@@ -154,7 +154,13 @@ bool NvnRuntime::PopPendingReadback(PendingGpuReadback& out) {
     }
     out = pending_readbacks_.front();
     pending_readbacks_.pop_front();
+    pending_readback_count_.fetch_sub(1, std::memory_order_acq_rel);
     return true;
+}
+
+void NvnRuntime::QueueReadback(const PendingGpuReadback& job) {
+    pending_readbacks_.push_back(job);
+    pending_readback_count_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::string NvnRuntime::SerializeReadbackToJson(const PendingGpuReadback& job) {
@@ -1521,11 +1527,34 @@ void NvnRuntime::ReleaseTexturePoolSlotRef(u32 tex_id) {
     if (base_id != 0) {
         if (auto bit = textures_.find(base_id);
             bit != textures_.end() && bit->second.finalized_by_guest && !HasLivePoolSlotRefs(base_id)) {
-            DestroyTextureById(base_id);
+            DestroyTextureWhenIdle(base_id);
         }
     } else if (tit->second.finalized_by_guest && !HasLivePoolSlotRefs(tex_id)) {
+        DestroyTextureWhenIdle(tex_id);
+    }
+}
+
+void NvnRuntime::DestroyTextureWhenIdle(u32 tex_id) {
+    if (HasPendingSubmits()) {
+        retired_tex_ids_.push_back(tex_id);
+    } else {
         DestroyTextureById(tex_id);
     }
+}
+
+void NvnRuntime::DestroyRetiredResources() {
+    for (const u32 tex_id : retired_tex_ids_) {
+        // The game may have started to use the texture again in the meantime.
+        const auto it = textures_.find(tex_id);
+        if (it != textures_.end() && it->second.finalized_by_guest && !HasLivePoolSlotRefs(tex_id)) {
+            DestroyTextureById(tex_id);
+        }
+    }
+    retired_tex_ids_.clear();
+    for (const u32 sampler_id : retired_sampler_ids_) {
+        cmd_writer_.EmitDestroySampler(sampler_id);
+    }
+    retired_sampler_ids_.clear();
 }
 
 void NvnRuntime::TextureFinalize(const GuestMemCallbacks& mem, VAddr texture) {
@@ -1546,7 +1575,7 @@ void NvnRuntime::TextureFinalize(const GuestMemCallbacks& mem, VAddr texture) {
     // NVNtexturePool, so finalizing the CPU NVNtexture header must not destroy any texture still
     // referenced by live TexturePool slots (used heavily by qlaunch, overlay, and agl).
     if (!HasLivePoolSlotRefs(tex_id)) {
-        DestroyTextureById(tex_id);
+        DestroyTextureWhenIdle(tex_id);
     }
 }
 
@@ -2112,7 +2141,11 @@ void NvnRuntime::SamplerFinalize(const GuestMemCallbacks& mem, VAddr sampler) {
     const u32 id = mem.Read<u32>(sampler + nvn_off::kSampHostId);
     if (id != 0) {
         samplers_.erase(id);
-        cmd_writer_.EmitDestroySampler(id);
+        if (HasPendingSubmits()) {
+            retired_sampler_ids_.push_back(id);
+        } else {
+            cmd_writer_.EmitDestroySampler(id);
+        }
         mem.Write<u32>(sampler + nvn_off::kSampHostId, 0);
     }
 }
@@ -3572,6 +3605,8 @@ void NvnRuntime::CommandBufferCopyTextureToBuffer(
     const GuestMemCallbacks& mem, VAddr cmd_buf, VAddr src_tex, VAddr src_view, VAddr src_region, u64 dst, i32 flags) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
     if (!cb || !cb->recording || src_tex == 0 || src_region == 0 || dst == 0) return;
+    // The game reads the copy after a fence, so the submit has to wait for the page to deliver it.
+    readback_window_end_ = submit_seq_ + kReadbackSubmitWindow;
     RecordedCommand c{};
     c.op = RecordedOp::CopyTextureToBuffer;
     c.u0 = EnsureTextureAlive(mem, src_tex);
@@ -4270,7 +4305,7 @@ void NvnRuntime::WaitForSampleReports(u32 seq) {
     if (seq <= completed_sample_report_seq_) return;
     PendingGpuReadback job{};
     job.sample_reports = true;
-    pending_readbacks_.push_back(job);
+    QueueReadback(job);
 }
 
 bool NvnRuntime::EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const {
@@ -4310,6 +4345,7 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
     NvnQueueState& st = queue.state;
 
     for (const auto& cmd : list.commands) {
+        if (replay_lock_ != nullptr && replay_lock_->Contended()) YieldReplay();
         switch (cmd.op) {
             case RecordedOp::BindProgram: {
                 const u32 stages = cmd.u0;
@@ -5039,7 +5075,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                             job.flags = flags;
                             job.format = static_cast<u32>(tex.gpu_format);
                             job.bpp = bpp;
-                            pending_readbacks_.push_back(job);
+                            QueueReadback(job);
+                            readback_window_end_ = submit_seq_ + kReadbackSubmitWindow;
                         }
                     }
                 }
@@ -5061,9 +5098,11 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 for (u64 h : cmd.handles) {
                     auto it = recorded_lists_.find(h);
                     if (it != recorded_lists_.end() && it->second) {
-                        it->second->last_used_seq = ++recorded_list_lru_seq_;
-                        it->second->last_exec_submit_seq = submit_seq_;
-                        ExecuteCommandList(mem, queue, *it->second, depth + 1);
+                        // Another thread may drop the list while the replay lets it in.
+                        const std::shared_ptr<NvnCommandList> called = it->second;
+                        called->last_used_seq = ++recorded_list_lru_seq_;
+                        called->last_exec_submit_seq = submit_seq_;
+                        ExecuteCommandList(mem, queue, *called, depth + 1);
                     }
                 }
                 break;
@@ -5089,21 +5128,90 @@ void NvnRuntime::QueueSubmitCommands(const GuestMemCallbacks& mem, VAddr queue, 
     NvnQueueHost* q = GetQueue(mem, queue);
     if (!q || num_commands <= 0 || handles == 0) return;
 
-    ++submit_seq_;
-    FlushDirtyPoolsAndTextures(mem);
-
+    PendingSubmit submit{};
+    submit.queue_id = q->queue_id;
+    submit.lists.reserve(static_cast<size_t>(num_commands));
     for (i32 i = 0; i < num_commands; ++i) {
         const u64 h = mem.Read<u64>(handles + static_cast<u64>(i) * 8ULL);
         auto it = recorded_lists_.find(h);
-        if (it != recorded_lists_.end() && it->second) {
-            it->second->last_used_seq = ++recorded_list_lru_seq_;
-            it->second->last_exec_submit_seq = submit_seq_;
-            ExecuteCommandList(mem, *q, *it->second, 0);
+        if (it != recorded_lists_.end() && it->second) submit.lists.push_back(it->second);
+    }
+    SwapDirtyLists(submit);
+    pending_submits_.push_back(std::move(submit));
+    pending_submit_count_.fetch_add(1, std::memory_order_acq_rel);
+    if (!DefersSubmits()) ReplayNextSubmit(mem);
+}
+
+bool NvnRuntime::MustReplayNow() const {
+    return pending_submits_.size() >= kMaxPendingSubmits || submit_seq_ < readback_window_end_;
+}
+
+void NvnRuntime::SwapDirtyLists(PendingSubmit& submit) {
+    dirty_pool_ids_.swap(submit.dirty_pool_ids);
+    dirty_tex_ids_.swap(submit.dirty_tex_ids);
+}
+
+void NvnRuntime::YieldReplay() {
+    // Keep what other threads mark as dirty apart from what this replay still has to upload.
+    SwapDirtyLists(*active_submit_);
+    replay_lock_->YieldToWaiters();
+    SwapDirtyLists(*active_submit_);
+}
+
+void NvnRuntime::ReplayNextSubmit(const GuestMemCallbacks& mem) {
+    if (pending_submits_.empty() || replaying_) return;
+    // A deque keeps this reference valid while other threads queue more submits.
+    PendingSubmit& submit = pending_submits_.front();
+    replaying_ = true;
+    active_submit_ = &submit;
+    SwapDirtyLists(submit);
+    try {
+        ReplaySubmit(mem, submit);
+    } catch (...) {
+        EndReplay();
+        throw;
+    }
+    EndReplay();
+}
+
+void NvnRuntime::EndReplay() {
+    // Anything left was marked during the replay and goes out with the next one.
+    const PendingSubmit& submit = *active_submit_;
+    dirty_pool_ids_.insert(dirty_pool_ids_.end(), submit.dirty_pool_ids.begin(), submit.dirty_pool_ids.end());
+    dirty_tex_ids_.insert(dirty_tex_ids_.end(), submit.dirty_tex_ids.begin(), submit.dirty_tex_ids.end());
+    active_submit_ = nullptr;
+    replaying_ = false;
+    pending_submits_.pop_front();
+    pending_submit_count_.fetch_sub(1, std::memory_order_acq_rel);
+    if (pending_submits_.empty()) DestroyRetiredResources();
+}
+
+void NvnRuntime::ReplaySubmit(const GuestMemCallbacks& mem, PendingSubmit& submit) {
+    if (submit.present) {
+        EmitPresentFor(mem, *submit.present);
+        for (const PendingFence& fence : submit.fences) SignalFence(fence);
+        replayed_presents_.fetch_add(1, std::memory_order_acq_rel);
+        return;
+    }
+    ++submit_seq_;
+    FlushDirtyPoolsAndTextures(mem);
+    if (const auto queue = queues_.find(submit.queue_id); queue != queues_.end()) {
+        for (const auto& list : submit.lists) {
+            list->last_used_seq = ++recorded_list_lru_seq_;
+            list->last_exec_submit_seq = submit_seq_;
+            ExecuteCommandList(mem, queue->second, *list, 0);
         }
     }
+    for (const PendingFence& fence : submit.fences) SignalFence(fence);
+}
+
+void NvnRuntime::SignalFence(const PendingFence& fence) {
+    sync_sample_reports_[fence.sync_id] = awaited_sample_report_seq_;
+    cmd_writer_.EmitSignalSync(fence.sync_id, fence.value);
 }
 
 void NvnRuntime::QueueFlush(const GuestMemCallbacks& mem, VAddr) {
+    if (HasPendingSubmits()) return;
     FlushDirtyPoolsAndTextures(mem);
 }
 
@@ -5123,11 +5231,31 @@ void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, 
     } else if (w->num_textures > 0) {
         tex_id = w->texture_ids[0];
     }
-    EnsureHostTextureCreatedById(tex_id);
+    PendingPresent present{};
+    present.tex_id = tex_id;
+    present.crop_x = w->crop_x;
+    present.crop_y = w->crop_y;
+    present.crop_w = w->crop_w;
+    present.crop_h = w->crop_h;
+    present.interval = static_cast<u32>(std::max(0, w->present_interval));
+    present.flags = (window_origin_mode_ == 0) ? kGpuPresentFlagFlipY : 0u;
+    if (!DefersSubmits()) {
+        EmitPresentFor(mem, present);
+        return;
+    }
+    PendingSubmit submit{};
+    submit.present = present;
+    SwapDirtyLists(submit);
+    pending_submits_.push_back(std::move(submit));
+    pending_submit_count_.fetch_add(1, std::memory_order_acq_rel);
+    queued_presents_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void NvnRuntime::EmitPresentFor(const GuestMemCallbacks& mem, const PendingPresent& present) {
+    EnsureHostTextureCreatedById(present.tex_id);
     FlushDirtyPoolsAndTextures(mem);
-    const u16 present_flags = (window_origin_mode_ == 0) ? kGpuPresentFlagFlipY : 0u;
-    cmd_writer_.EmitPresent(tex_id, w->crop_x, w->crop_y, w->crop_w, w->crop_h,
-                            static_cast<u32>(std::max(0, w->present_interval)), present_flags);
+    cmd_writer_.EmitPresent(present.tex_id, present.crop_x, present.crop_y, present.crop_w, present.crop_h,
+                            present.interval, present.flags);
 }
 
 void NvnRuntime::QueueFenceSync(const GuestMemCallbacks& mem, VAddr queue, VAddr sync, i32, i32) {
@@ -5139,8 +5267,12 @@ void NvnRuntime::QueueFenceSync(const GuestMemCallbacks& mem, VAddr queue, VAddr
     mem.Write<u32>(sync + nvn_off::kSyncValLo, static_cast<u32>(val));
     mem.Write<u64>(sync + nvn_off::kSyncValue, val);
     mem.Write<i32>(sync + nvn_off::kSyncType, 1);  // Signaled
-    sync_sample_reports_[sync_id] = awaited_sample_report_seq_;
-    cmd_writer_.EmitSignalSync(sync_id, val);
+    const PendingFence fence{sync_id, val};
+    if (pending_submits_.empty()) {
+        SignalFence(fence);
+    } else {
+        pending_submits_.back().fences.push_back(fence);
+    }
 }
 
 i32 NvnRuntime::QueueWaitSync(const GuestMemCallbacks& mem, VAddr, VAddr sync) {

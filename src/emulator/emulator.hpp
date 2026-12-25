@@ -2,9 +2,12 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -14,6 +17,7 @@
 
 #include "common/abi.hpp"
 #include "common/types.hpp"
+#include "common/yielding_mutex.hpp"
 #include "firmware/firmware.hpp"
 #include "gpu/gles/gles_runtime.hpp"
 #include "gpu/nvn/nvn_dispatcher.hpp"
@@ -236,8 +240,10 @@ public:
         gles_.OnCommandsDrained();
         return gpu_.DrainCommandStream();
     }
-    std::vector<u8> DrainGpuCommandsBank(u32& out_bank) {
+    /// Returns nothing during a replay, because the stream can't be split in the middle of a submit.
+    std::optional<std::vector<u8>> DrainGpuCommandsBank(u32& out_bank) {
         std::lock_guard lock(nvn_mutex_);
+        if (gpu_.Runtime().IsReplaying()) return std::nullopt;
         u32 gles_bank = 0;
         gles_.OnCommandsDrainedBank(gles_bank);
         auto stream = gpu_.DrainCommandStreamBank(out_bank);
@@ -248,7 +254,16 @@ public:
     /// False while a guest core is recording commands, when a drain would have to wait for it.
     bool GpuDrainReady() {
         std::unique_lock lock(nvn_mutex_, std::try_to_lock);
-        return lock.owns_lock();
+        return lock.owns_lock() && !gpu_.Runtime().IsReplaying();
+    }
+    /// Lets submits and presents return to the game while another thread replays their commands.
+    /// `on_replayed` runs on that thread after each one.
+    void StartReplayThread(std::function<void()> on_replayed);
+    /// Whether the frame with this number is in the command stream and the stream can be drained.
+    bool GpuFrameReady(u32 frame) {
+        std::lock_guard lock(nvn_mutex_);
+        const gpu::NvnRuntime& runtime = gpu_.Runtime();
+        return !runtime.IsReplaying() && static_cast<i32>(runtime.ReplayedPresents() - frame) >= 0;
     }
     void CompleteGpuDrain(u32 bank) {
         std::lock_guard lock(nvn_mutex_);
@@ -260,7 +275,6 @@ public:
         gpu_.Runtime().MarkRangeDirtyFromHost(guest_va, size);
     }
     u32 PendingGpuReadbackCount() const {
-        std::lock_guard lock(nvn_mutex_);
         return gpu_.Runtime().PendingReadbackCount();
     }
     bool PopPendingGpuReadback(gpu::PendingGpuReadback& out) {
@@ -369,7 +383,17 @@ private:
 
     // Coarse runtime serialization locks (strict order: svc_mutex_ -> nvn_mutex_ -> kernel/memory)
     mutable std::recursive_mutex svc_mutex_;
-    mutable std::mutex nvn_mutex_;
+    mutable YieldingMutex nvn_mutex_;
+    std::mutex nvn_record_mutex_;  // Taken after nvn_mutex_
+    std::condition_variable_any replay_done_;
+    std::condition_variable_any replay_work_;
+    std::function<void()> on_replayed_;
+    bool replay_running_ = false;
+    bool replay_stop_ = false;
+    void ReplayLoop();
+    void StopReplayThread();
+    bool InvokeNvn(abi::CpuContext& ctx, u32 hook_id);
+    void FinishSubmits(std::unique_lock<YieldingMutex>& lock);
 
     mutable std::mutex dynamic_mod_mutex_;
     std::deque<runtime::HorizonServices::DynamicNroModuleInfo> pending_dynamic_modules_;

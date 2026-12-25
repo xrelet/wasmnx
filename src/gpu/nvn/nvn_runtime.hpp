@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -17,6 +18,7 @@
 #include "common/abi.hpp"
 #include "common/gpu_cmd.hpp"
 #include "common/types.hpp"
+#include "common/yielding_mutex.hpp"
 #include "gpu/nvn/gpu_cmd_writer.hpp"
 #include "gpu/nvn/nvn_mem.hpp"
 #include "gpu/nvn/nvn_types.hpp"
@@ -431,7 +433,23 @@ public:
     void MarkRangeDirtyFromHost(VAddr guest_va, u64 size);
 
     // Pending GPU->CPU texture readbacks enqueued by CopyTextureToBuffer
-    u32 PendingReadbackCount() const { return static_cast<u32>(pending_readbacks_.size()); }
+    u32 PendingReadbackCount() const { return pending_readback_count_.load(std::memory_order_acquire); }
+
+    // ---- Deferred submits ----
+    // On the console a submit returns at once and the GPU works through it later, so games expect the
+    // call to be cheap. With deferral on, submits are queued and the caller replays them afterwards.
+
+    /// `lock` guards this runtime. A replay lets other threads take it between two commands.
+    void DeferSubmits(YieldingMutex& lock) { replay_lock_ = &lock; }
+    bool DefersSubmits() const { return replay_lock_ != nullptr; }
+    /// Includes the submit that is being replayed.
+    bool HasPendingSubmits() const { return pending_submit_count_.load(std::memory_order_acquire) != 0; }
+    bool IsReplaying() const { return replaying_; }
+    /// Whether the last submit has to be replayed before the call returns.
+    bool MustReplayNow() const;
+    void ReplayNextSubmit(const GuestMemCallbacks& mem);
+    u32 QueuedPresents() const { return queued_presents_.load(std::memory_order_acquire); }
+    u32 ReplayedPresents() const { return replayed_presents_.load(std::memory_order_acquire); }
     bool PopPendingReadback(PendingGpuReadback& out);
     void CompleteSampleReport(const GuestMemCallbacks& mem, u64 addr, u64 samples, u32 seq);
     static std::string SerializeReadbackToJson(const PendingGpuReadback& job);
@@ -928,6 +946,51 @@ private:
 
     std::vector<u32> dirty_pool_ids_;
     std::vector<u32> dirty_tex_ids_;
+
+    struct PendingFence {
+        u32 sync_id = 0;
+        u64 value = 0;
+    };
+    struct PendingPresent {
+        u32 tex_id = 0;
+        i32 crop_x = 0;
+        i32 crop_y = 0;
+        i32 crop_w = 0;
+        i32 crop_h = 0;
+        u32 interval = 0;
+        u16 flags = 0;
+    };
+    struct PendingSubmit {
+        u32 queue_id = 0;
+        std::vector<std::shared_ptr<NvnCommandList>> lists;
+        // What was dirty at the time of the submit. Later changes belong to the next one.
+        std::vector<u32> dirty_pool_ids;
+        std::vector<u32> dirty_tex_ids;
+        std::vector<PendingFence> fences;
+        std::optional<PendingPresent> present;  // Set for a present, which has no lists
+    };
+    void ReplaySubmit(const GuestMemCallbacks& mem, PendingSubmit& submit);
+    void EndReplay();
+    void YieldReplay();
+    void SwapDirtyLists(PendingSubmit& submit);
+    void SignalFence(const PendingFence& fence);
+    void EmitPresentFor(const GuestMemCallbacks& mem, const PendingPresent& present);
+    void DestroyTextureWhenIdle(u32 tex_id);
+    void DestroyRetiredResources();
+
+    static constexpr size_t kMaxPendingSubmits = 8;
+    static constexpr u64 kReadbackSubmitWindow = 120;
+    YieldingMutex* replay_lock_ = nullptr;
+    PendingSubmit* active_submit_ = nullptr;
+    bool replaying_ = false;
+    std::deque<PendingSubmit> pending_submits_;
+    std::atomic<u32> pending_submit_count_{0};
+    std::atomic<u32> queued_presents_{0};
+    std::atomic<u32> replayed_presents_{0};
+    // Queued submits may still use these.
+    std::vector<u32> retired_tex_ids_;
+    std::vector<u32> retired_sampler_ids_;
+    u64 readback_window_end_ = 0;  // Submits up to this one may copy textures back to the game
     std::unordered_map<u32, std::vector<u32>> textures_by_pool_;
 
     std::array<i32, 105> device_info_ = kNvnDeviceInfoValues;
@@ -976,6 +1039,8 @@ private:
     std::unordered_map<u32, NvnQueueHost> queues_;
     std::unordered_map<u32, NvnWindowHost> windows_;
     std::deque<PendingGpuReadback> pending_readbacks_;
+    std::atomic<u32> pending_readback_count_{0};
+    void QueueReadback(const PendingGpuReadback& job);
 
     // Shader cache: hash -> shader_id, plus stored CompiledWgslShader
     struct VertexShaderSource {

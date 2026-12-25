@@ -42,6 +42,7 @@ export interface MultiCoreEmuHandle {
   _wasmnx_emu_thread_count(): number;
   _wasmnx_emu_thread_ctx_ptr(idx: number): bigint;
   _wasmnx_emu_spawn_core_worker?(coreId: number): bigint;
+  _wasmnx_emu_start_replay_thread?(): void;
   _wasmnx_emu_is_core_worker_ready?(coreId: number): number;
 }
 
@@ -60,6 +61,8 @@ export interface MultiCorePresentRpc {
   reqId: number;
   hasReadback: boolean;
   isPresent: boolean;
+  /** Number of the presented frame when a replay thread puts it into the command stream, else 0. */
+  frame: number;
 }
 
 export interface MultiCoreMainExitedEvent {
@@ -78,7 +81,8 @@ export interface MultiCoreWorkerTrapEvent {
 
 export interface MultiCoreCallbacks {
   onSvcPostRpc: (rpc: MultiCoreSvcPostRpc, reply: () => void) => void;
-  onPresentOrReadbackRpc: (rpc: MultiCorePresentRpc, reply: () => void) => void;
+  /** `frameHadTime` tells the core that the page held the frame back for its display time. */
+  onPresentOrReadbackRpc: (rpc: MultiCorePresentRpc, reply: (frameHadTime?: boolean) => void) => void;
   onMainExited: (ev: MultiCoreMainExitedEvent) => void;
   onWorkerTrap: (ev: MultiCoreWorkerTrapEvent) => void;
 }
@@ -260,6 +264,8 @@ export class MultiCoreSlotCoordinator {
 
   start(mainCtxPtr: bigint): void {
     if (this.#stopping || this.#disposed) return;
+    // With fewer cores the thread would only take time away from the game.
+    if (this.#workerCount >= MULTICORE_MAX_CORES) this.#emu._wasmnx_emu_start_replay_thread?.();
     const mainCtxStr = mainCtxPtr.toString();
     for (const core of this.#cores) {
       this.#post(
@@ -424,10 +430,10 @@ export class MultiCoreSlotCoordinator {
     });
   }
 
-  #finishRpc(core: CoreChannelState, reqId: number): void {
+  #finishRpc(core: CoreChannelState, reqId: number, frameHadTime?: boolean): void {
     if (this.#disposed || core.stopped) return;
     try {
-      this.#post(core, { type: 'rpc-done', reqId });
+      this.#post(core, { type: 'rpc-done', reqId, frameHadTime });
     } catch {
       // Ignore closed port during teardown.
     }
@@ -473,6 +479,7 @@ export class MultiCoreSlotCoordinator {
               reqId,
               hasReadback: Boolean(data.hasReadback),
               isPresent: Boolean(data.isPresent),
+              frame: Number(data.frame ?? 0),
             },
             reply,
           );
@@ -489,8 +496,9 @@ export class MultiCoreSlotCoordinator {
             reqId,
             hasReadback: Boolean(data.hasReadback),
             isPresent: true,
+            frame: Number(data.frame ?? 0),
           },
-          () => this.#finishRpc(core, reqId),
+          (frameHadTime) => this.#finishRpc(core, reqId, frameHadTime),
         );
         break;
       }

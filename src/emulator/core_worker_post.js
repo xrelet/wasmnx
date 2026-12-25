@@ -125,6 +125,11 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const runQueue = [];
     let resumeQueued = false;
     const pendingRpcs = new Map();
+    // Presents the replay thread takes care of. The game may be one frame ahead of the page.
+    let presentInFlight = false;
+    let framesWithTime = 0;
+    const keepsUp = () => framesWithTime >= 8;
+    const presentWaiters = [];
     const dynamicInstances = new Map();
     let dispatchTable = null;
     let envImports = null;
@@ -646,6 +651,45 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       return undefined;
     };
 
+    const sendQueuedPresent = (frame) => {
+      const reqId = nextRpcId++;
+      presentInFlight = true;
+      pendingRpcs.set(reqId, () => {
+        presentInFlight = false;
+        if (isStopped()) {
+          for (const waiter of presentWaiters.splice(0)) waiter.resolve();
+          return;
+        }
+        if (presentWaiters[0]?.sent) resumePresenter(presentWaiters.shift());
+        const next = presentWaiters[0];
+        if (!next) return;
+        sendQueuedPresent(next.frame);
+        next.sent = true;
+        if (!keepsUp()) resumePresenter(presentWaiters.shift());
+      });
+      port.postMessage({ type: 'present', coreId, reqId, frame });
+    };
+
+    const resumePresenter = ({ tIdx, resolve }) => {
+      runQueue.push({ tIdx, resolve });
+      schedulePump();
+      runNext();
+    };
+
+    // Returns a promise when the game has to wait. A game that keeps up waits for its own frame,
+    // which has less input lag. A slower one goes on with the next frame right away.
+    const queuePresent = (ctxBig, frame) => {
+      const sent = !presentInFlight;
+      if (sent) sendQueuedPresent(frame);
+      if (sent && !keepsUp()) return undefined;
+      return suspendWithPromise(
+        () => new Promise((resolve) => {
+          presentWaiters.push({ tIdx: findThreadIdx(ctxBig), frame, sent, resolve });
+        }),
+        ctxBig,
+      );
+    };
+
     // Waits for a present or readback after a hook, or lets another thread run when it is time.
     const afterHook = (ctxBig, hookId) => {
       if (isStopped()) {
@@ -656,7 +700,11 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
         typeof mod._wasmnx_emu_gpu_readback_count === 'function' &&
         mod._wasmnx_emu_gpu_readback_count() > 0;
       const isPresent = presentHookIds.has(hookId);
-      if (hasReadback || isPresent) {
+      const frame = isPresent ? mod._wasmnx_emu_queued_presents() : 0;
+      if (frame !== 0 && !hasReadback) {
+        const waiting = queuePresent(ctxBig, frame);
+        if (waiting) return waiting;
+      } else if (hasReadback || isPresent) {
         return suspendWithPromise(
           () =>
             sendRpc({
@@ -664,6 +712,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
               op: hasReadback ? 'gpu-readback' : 'present',
               hasReadback,
               isPresent,
+              frame,
             }, ctxBig),
           ctxBig,
         ).then(() => {
@@ -801,6 +850,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           break;
         }
         case 'rpc-done': {
+          if (m.frameHadTime !== undefined) framesWithTime = m.frameHadTime ? framesWithTime + 1 : 0;
           const resolve = pendingRpcs.get(m.reqId);
           if (resolve) {
             pendingRpcs.delete(m.reqId);
