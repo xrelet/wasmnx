@@ -3,8 +3,10 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -120,6 +122,11 @@ class GuestMemory {
 public:
     static constexpr u64 kDefaultRamSize = 256ULL * 1024 * 1024;  // 256 MiB default
 
+    struct HostFree {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    using HostBuffer = std::unique_ptr<void, HostFree>;
+
     explicit GuestMemory(u64 ram_bytes = kDefaultRamSize);
     GuestMemory(u8* external_ram, u64 ram_bytes, u64* external_pt, u64 pt_entries);
     ~GuestMemory();
@@ -130,8 +137,7 @@ public:
     // Raw backing accessors (for WASM64 bridge / recompiler / GPU command reader)
     u8* RamData() { return ram_; }
     const u8* RamData() const { return ram_; }
-    u64 RamSize() const { return ram_size_; }
-    // Lets the guest use up to `max_bytes` by adding memory whenever the free pages run out
+    u64 RamSize() const { return ram_size_; }    // Lets the guest use up to `max_bytes` by adding memory whenever the free pages run out
     void SetMaxRam(u64 max_bytes) { max_ram_bytes_ = max_bytes; }
     // Bound for physical addresses that stays valid when memory is added
     u64 PhysAddressLimit() const { return max_ram_bytes_ != 0 ? ~0ULL : ram_size_.load(); }
@@ -278,7 +284,7 @@ private:
     // Backing buffers
     u8* owned_ram_raw_ = nullptr;
     std::vector<u8*> added_ram_raw_;
-    std::vector<u64> owned_pt_;
+    HostBuffer owned_pt_;
     u8* ram_ = nullptr;
     std::atomic<u64> ram_size_{0};  // End of the last RAM block; blocks can have gaps between them
     u64 max_ram_bytes_ = 0;         // 0 = fixed size

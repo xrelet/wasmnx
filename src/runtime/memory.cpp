@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <new>
+
+#ifdef __EMSCRIPTEN__
+#include <unistd.h>
+#endif
 
 namespace wasmnx::runtime {
 
@@ -13,6 +18,22 @@ constexpr u64 kHeapAlignment = 0x200000ULL;  // 2 MiB Horizon heap granularity
 
 inline bool InRange(VAddr va, u64 size, VAddr reg_base, u64 reg_size) {
     return va >= reg_base && size <= reg_size && (va - reg_base) <= (reg_size - size);
+}
+
+// Large, sparsely used tables: pages nobody has written to should not take up host memory.
+GuestMemory::HostBuffer AllocateZeroed(std::size_t size) {
+#ifdef __EMSCRIPTEN__
+    // Memory above the current break has never been used and is zero already
+    const auto fresh = reinterpret_cast<std::uintptr_t>(sbrk(0));
+    GuestMemory::HostBuffer buffer(std::malloc(size));
+    if (!buffer) throw std::bad_alloc();
+    const auto begin = reinterpret_cast<std::uintptr_t>(buffer.get());
+    if (begin < fresh) std::memset(buffer.get(), 0, std::min<std::size_t>(size, fresh - begin));
+#else
+    GuestMemory::HostBuffer buffer(std::calloc(1, size));
+    if (!buffer) throw std::bad_alloc();
+#endif
+    return buffer;
 }
 
 }  // namespace
@@ -35,8 +56,8 @@ GuestMemory::GuestMemory(u64 ram_bytes) {
     std::memset(ram_, 0, abi::kGuestPhysAllocBase);
 
     pt_entries_ = abi::kPageTableEntries;
-    owned_pt_.resize(static_cast<std::size_t>(pt_entries_), 0);
-    pt_ = owned_pt_.data();
+    owned_pt_ = AllocateZeroed(static_cast<std::size_t>(abi::kPageTableBytes));
+    pt_ = static_cast<u64*>(owned_pt_.get());
 
     InitAllocator();
 }
