@@ -99,7 +99,10 @@ export function ViewportStage({
               style={{ touchAction: 'none' }}
               onPointerDown={(event) => {
                 if (event.button !== 0 && event.pointerType === 'mouse') return;
-                event.currentTarget.setPointerCapture?.(event.pointerId);
+                // A mouse that already belongs to the game has no pointer to capture.
+                if (!document.pointerLockElement) {
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                }
                 onCanvasPointer(event, true);
               }}
               onPointerMove={(event) => {
