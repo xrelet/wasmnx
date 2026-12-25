@@ -1521,6 +1521,12 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_thread_count() {
     return g_emu->Kernel().Process().ThreadCountSafe();
 }
 
+EMSCRIPTEN_KEEPALIVE const char* wasmnx_emu_describe_threads() {
+    static std::string text;
+    text = g_emu ? g_emu->Kernel().DescribeThreads() : std::string{};
+    return text.c_str();
+}
+
 EMSCRIPTEN_KEEPALIVE void* wasmnx_emu_thread_ctx_ptr(uint32_t idx) {
     if (!g_emu) return nullptr;
     auto t = g_emu->Kernel().Process().ThreadAtSafe(idx);

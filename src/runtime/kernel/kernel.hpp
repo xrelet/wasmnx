@@ -89,6 +89,9 @@ public:
     // signaled or whose finite wait deadlines expired. Returns count of Running threads.
     u32 PollWaitingThreads(bool expire_earliest_timeout_if_stalled = false);
 
+    // One line per live thread with what it is doing and waiting for, to diagnose a stuck game.
+    std::string DescribeThreads() const;
+
     // Milliseconds until the earliest deadline the last poll found, or a negative number for none.
     double MsUntilNextDeadline() const;
 

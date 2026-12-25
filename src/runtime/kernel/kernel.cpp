@@ -1266,6 +1266,63 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
     return running;
 }
 
+std::string HorizonKernel::DescribeThreads() const {
+    std::lock_guard lock(mutex_);
+    std::string out;
+    char buf[192];
+    const auto append = [&](const char* format, auto... args) {
+        std::snprintf(buf, sizeof(buf), format, args...);
+        out += buf;
+    };
+    const auto hex = [](u64 value) { return static_cast<unsigned long long>(value); };
+    const u64 now = GetCntpct();
+
+    for (const auto& t : process_->ThreadsSnapshot()) {
+        if (t->State() == ThreadState::Terminated) continue;
+        append("#%u state=%u prio=%d core=%d entry=0x%llx", t->Slot(), static_cast<u32>(t->State()),
+               t->Priority(), t->HostCore(), hex(t->Entry()));
+        if (IsThreadPaused(t->Slot())) out += " paused";
+        if (t->IsSleeping()) out += " sleep";
+        if (t->WaitingMutexAddr() != 0) append(" mutex=0x%llx", hex(t->WaitingMutexAddr()));
+        if (t->WaitingCondVarAddr() != 0) append(" condvar=0x%llx", hex(t->WaitingCondVarAddr()));
+        if (t->WaitingAddress() != 0) append(" address=0x%llx", hex(t->WaitingAddress()));
+        if (t->IsWaitingSync()) {
+            for (const auto& object : t->WaitingSyncObjects()) {
+                if (!object) continue;
+                append(" sync=%u:%llx%s", static_cast<u32>(object->Type()),
+                       hex(reinterpret_cast<uintptr_t>(object.get())), object->IsSignaled() ? "!" : "");
+            }
+        }
+        if (t->HasWaitDeadline()) {
+            const double ms = (static_cast<double>(t->WaitDeadlineTick()) - static_cast<double>(now)) / 19200.0;
+            append(" timeout=%.1fms", ms);
+        }
+        if (const auto it = parked_ipc_.find(t->Slot()); it != parked_ipc_.end()) {
+            const auto session = process_->Handles().Get<KClientSession>(it->second.session_handle);
+            const char* name = session && session->RootService() ? session->RootService()->Name() : nullptr;
+            append(" ipc=%s", name ? name : "?");
+        }
+        if (blob_coord_ && blob_coord_->HasPendingReadForThread(t->Slot())) {
+            const auto read = blob_coord_->PendingForThread(t->Slot());
+            append(" read=%u:0x%llx", read.blob_id, hex(read.offset));
+        }
+        if (pending_svc_by_slot_.contains(t->Slot())) out += " retry";
+        if (const auto* ctx = memory_.GetCpuContext(t->Slot())) {
+            append(" lr=0x%llx bt=", hex(ctx->x[30]));
+            VAddr fp = ctx->x[29];
+            for (int depth = 0; depth < 8 && fp != 0 && (fp & 7) == 0; ++depth) {
+                u64 frame[2] = {0, 0};
+                if (!memory_.ReadBytes(fp, frame, sizeof(frame)) || frame[1] == 0) break;
+                append("%s0x%llx", depth != 0 ? "," : "", hex(frame[1]));
+                if (frame[0] <= fp) break;
+                fp = frame[0];
+            }
+        }
+        out += '\n';
+    }
+    return out;
+}
+
 double HorizonKernel::MsUntilNextDeadline() const {
     constexpr double kTicksPerMs = 19200.0;  // 19.2 MHz
     const u64 deadline = next_deadline_tick_.load(std::memory_order_relaxed);

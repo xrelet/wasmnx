@@ -635,6 +635,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_log_count(): number;
   _wasmnx_emu_get_log(idx: number): bigint;
   _wasmnx_emu_last_error(): bigint;
+  _wasmnx_emu_describe_threads(): bigint;
   _wasmnx_emu_svc_count(): bigint;
   _wasmnx_emu_interpose_count(): bigint;
   _wasmnx_emu_thread_count(): number;
@@ -754,6 +755,7 @@ interface LoadedDynamicNroEntry {
 const SPARE_FRAME_TIME_MS = 4;
 const FRAME_TRACE_INTERVAL_MS = 15_000;
 const FRAME_TRACE_LIMIT = 12;
+const THREAD_REPORT_INTERVAL_MS = 5_000;
 
 function createRecompilerWorker(): Worker {
   return new Worker(new URL('./recompiler_worker.ts', import.meta.url), { type: 'module' });
@@ -786,7 +788,7 @@ class ShaderDumpWriter {
   #queue: Promise<void> = Promise.resolve();
   #failed = false;
 
-  constructor(title: string, kind: 'shaders' | 'frames') {
+  constructor(title: string, kind: 'shaders' | 'frames' | 'threads') {
     this.#session = `${captureName(title)}_${kind}`;
   }
 
@@ -1108,6 +1110,7 @@ export class EmulatorHost {
   #devNsoUploadBusy = false;
   #gpuReportTimer = 0;
   #frameTraceTimer = 0;
+  #threadReportTimer = 0;
   #devLastNsoUpload: string | null = null;
   #rafId = 0;
   #idleTickTimer = 0;
@@ -2985,6 +2988,26 @@ export class EmulatorHost {
         writer.write(`${name}.rgba16f`, pictures, false);
       });
     }, FRAME_TRACE_INTERVAL_MS);
+  }
+
+  // Dev server only: what every guest thread waits for, to see from the file why a game is stuck.
+  #scheduleThreadReports(): void {
+    window.clearInterval(this.#threadReportTimer);
+    if (!import.meta.env?.DEV) return;
+    const writer = new ShaderDumpWriter(this.#devCaptureTitle, 'threads');
+    const filename = `${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+    this.#threadReportTimer = window.setInterval(() => {
+      const emu = this.#slots.get('game')?.emu;
+      if (!emu || this.#runMode !== 'guest') {
+        window.clearInterval(this.#threadReportTimer);
+        return;
+      }
+      const threads = emu.UTF8ToString(Number(emu._wasmnx_emu_describe_threads()));
+      const state = JSON.stringify({ fps: this.#fps, paused: this.#paused, audio: this.#audio.getStats() });
+      const logs = this.#logs.slice(-5).map((entry) => JSON.stringify(entry)).join('\n');
+      const text = `== ${new Date().toISOString()} ${state}\n${threads}${logs}\n`;
+      writer.write(filename, new TextEncoder().encode(text), true);
+    }, THREAD_REPORT_INTERVAL_MS);
   }
 
   async #saveGpuReport(reason: string): Promise<void> {
@@ -8935,6 +8958,7 @@ export class EmulatorHost {
       this.#firstPresentLogged = true;
       this.#recordPhaseTiming('first_present', performance.now() - this.#bootStartedAtMs);
       this.#scheduleFrameTraces();
+      this.#scheduleThreadReports();
     }
   }
 
