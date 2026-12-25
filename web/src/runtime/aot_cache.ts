@@ -1,6 +1,6 @@
 import { canSuspendAcrossTailCalls } from './wasm_feature_probes.ts';
 
-const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v19';
+const RECOMPILER_CACHE_VERSION = 'wasmnx-aot-v20';
 
 /** How games are compiled for this browser. Code for another target has its own cache version. */
 export interface CodegenTarget {

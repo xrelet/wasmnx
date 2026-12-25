@@ -1740,6 +1740,62 @@ private:
         }
     }
 
+    // One refinement step of a reciprocal (2 - a * b) or of a reciprocal square root ((3 - a * b) / 2).
+    // Infinity times zero counts as zero here, so that refining the estimate for zero gives no NaN.
+    // A square root step beyond half of the largest number becomes infinity, as it's halved last.
+    void EmitReciprocalStep(IRInst& inst) {
+        const IROp op = inst.GetOpcode();
+        const bool vector = inst.GetType() == IRType::U128;
+        const bool sqrt = op == IROp::FPRSqrtStepFused32 || op == IROp::FPRSqrtStepFused64 ||
+                          op == IROp::FPVectorRSqrtStepFused32 || op == IROp::FPVectorRSqrtStepFused64;
+        const bool is_64 = op == IROp::FPRecipStepFused64 || op == IROp::FPRSqrtStepFused64 ||
+                           op == IROp::FPVectorRecipStepFused64 || op == IROp::FPVectorRSqrtStepFused64;
+        const auto splat = [&](double value) {
+            if (is_64) {
+                fb_.F64Const(value); fb_.Simd(SimdOp::F64x2Splat);
+            } else {
+                fb_.F32Const(static_cast<float>(value)); fb_.Simd(SimdOp::F32x4Splat);
+            }
+        };
+        const auto push = [&](const IRValue& v) {
+            if (vector) {
+                EmitValV128(v);
+            } else if (is_64) {
+                EmitValF64(v); fb_.Simd(SimdOp::F64x2Splat);
+            } else {
+                EmitValF32(v); fb_.Simd(SimdOp::F32x4Splat);
+            }
+        };
+        const auto compare_self = [&](u32 loc, SimdOp f32_op, SimdOp f64_op) {
+            fb_.LocalGet(loc); fb_.LocalGet(loc);
+            fb_.Simd(is_64 ? f64_op : f32_op);
+        };
+
+        // Either operand may be another step that uses the same locals
+        push(inst.GetArg(0));
+        push(inst.GetArg(1));
+        fb_.LocalSet(loc_tmpv128_b_);
+        fb_.LocalSet(loc_tmpv128_a_);
+        splat(sqrt ? 1.5 : 2.0);
+        fb_.LocalGet(loc_tmpv128_a_);
+        fb_.LocalGet(loc_tmpv128_b_);
+        splat(sqrt ? 3.0 : 2.0);
+        fb_.Simd(is_64 ? SimdOp::F64x2RelaxedNmadd : SimdOp::F32x4RelaxedNmadd);
+        if (sqrt) {
+            splat(0.5);
+            fb_.Simd(is_64 ? SimdOp::F64x2Mul : SimdOp::F32x4Mul);
+        }
+        fb_.LocalTee(loc_tmpv128_c_);
+        compare_self(loc_tmpv128_a_, SimdOp::F32x4Eq, SimdOp::F64x2Eq);
+        compare_self(loc_tmpv128_b_, SimdOp::F32x4Eq, SimdOp::F64x2Eq);
+        fb_.Simd(SimdOp::V128And);
+        compare_self(loc_tmpv128_c_, SimdOp::F32x4Ne, SimdOp::F64x2Ne);
+        fb_.Simd(SimdOp::V128And);
+        fb_.Simd(SimdOp::V128Bitselect);
+        if (!vector) fb_.SimdLane(is_64 ? SimdOp::I64x2ExtractLane : SimdOp::I32x4ExtractLane, 0);
+        fb_.LocalSet(GetOrAllocLocal(&inst));
+    }
+
     // A comparison with NaN is unordered: N=0 Z=0 C=1 V=1
     void EmitFloatCompare(IRInst& compare, IRCond cond) {
         const bool is_64 = compare.GetOpcode() == IROp::FPCompare64;
@@ -4927,51 +4983,17 @@ private:
         case IROp::FPRecipEstimate64:
             EmitFpHelperCall(FpHelperOp::F64RecipEstimate, 0, inst.GetArg(0), IRValue{}, IRValue{}, GetOrAllocLocal(&inst), true);
             break;
-        case IROp::FPRecipStepFused32:
-            // 2.0 - a * b
-            EmitValF32(inst.GetArg(0)); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValF32(inst.GetArg(1)); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.F32Const(2.0f); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.Simd(SimdOp::F32x4RelaxedNmadd);
-            fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
-            fb_.I32ReinterpretF32();
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-        case IROp::FPRecipStepFused64:
-            EmitValF64(inst.GetArg(0)); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValF64(inst.GetArg(1)); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.F64Const(2.0); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.Simd(SimdOp::F64x2RelaxedNmadd);
-            fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
-            fb_.I64ReinterpretF64();
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
         case IROp::FPRSqrtEstimate32:
             EmitFpHelperCall(FpHelperOp::F32RSqrtEstimate, 0, inst.GetArg(0), IRValue{}, IRValue{}, GetOrAllocLocal(&inst), false);
             break;
         case IROp::FPRSqrtEstimate64:
             EmitFpHelperCall(FpHelperOp::F64RSqrtEstimate, 0, inst.GetArg(0), IRValue{}, IRValue{}, GetOrAllocLocal(&inst), true);
             break;
+        case IROp::FPRecipStepFused32:
+        case IROp::FPRecipStepFused64:
         case IROp::FPRSqrtStepFused32:
-            // (3.0 - a * b) * 0.5
-            EmitValF32(inst.GetArg(0)); fb_.Simd(SimdOp::F32x4Splat);
-            EmitValF32(inst.GetArg(1)); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.F32Const(3.0f); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.Simd(SimdOp::F32x4RelaxedNmadd);
-            fb_.SimdLane(SimdOp::F32x4ExtractLane, 0);
-            fb_.F32Const(0.5f); fb_.F32Mul();
-            fb_.I32ReinterpretF32();
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
         case IROp::FPRSqrtStepFused64:
-            EmitValF64(inst.GetArg(0)); fb_.Simd(SimdOp::F64x2Splat);
-            EmitValF64(inst.GetArg(1)); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.F64Const(3.0); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.Simd(SimdOp::F64x2RelaxedNmadd);
-            fb_.SimdLane(SimdOp::F64x2ExtractLane, 0);
-            fb_.F64Const(0.5); fb_.F64Mul();
-            fb_.I64ReinterpretF64();
-            fb_.LocalSet(GetOrAllocLocal(&inst));
+            EmitReciprocalStep(inst);
             break;
         case IROp::FPRecipExponent32:
             EmitFpHelperCall(FpHelperOp::F32RecipExponent, 0, inst.GetArg(0), IRValue{}, IRValue{}, GetOrAllocLocal(&inst), false);
@@ -6416,39 +6438,10 @@ private:
         }
 
         case IROp::FPVectorRecipStepFused32:
-            EmitValV128(inst.GetArg(0));
-            EmitValV128(inst.GetArg(1));
-            fb_.F32Const(2.0f); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.Simd(SimdOp::F32x4RelaxedNmadd);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-
         case IROp::FPVectorRecipStepFused64:
-            EmitValV128(inst.GetArg(0));
-            EmitValV128(inst.GetArg(1));
-            fb_.F64Const(2.0); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.Simd(SimdOp::F64x2RelaxedNmadd);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-
         case IROp::FPVectorRSqrtStepFused32:
-            EmitValV128(inst.GetArg(0));
-            EmitValV128(inst.GetArg(1));
-            fb_.F32Const(3.0f); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.Simd(SimdOp::F32x4RelaxedNmadd);
-            fb_.F32Const(0.5f); fb_.Simd(SimdOp::F32x4Splat);
-            fb_.Simd(SimdOp::F32x4Mul);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
-            break;
-
         case IROp::FPVectorRSqrtStepFused64:
-            EmitValV128(inst.GetArg(0));
-            EmitValV128(inst.GetArg(1));
-            fb_.F64Const(3.0); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.Simd(SimdOp::F64x2RelaxedNmadd);
-            fb_.F64Const(0.5); fb_.Simd(SimdOp::F64x2Splat);
-            fb_.Simd(SimdOp::F64x2Mul);
-            fb_.LocalSet(GetOrAllocLocal(&inst));
+            EmitReciprocalStep(inst);
             break;
 
         case IROp::FPVectorFromHalf32:

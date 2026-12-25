@@ -367,6 +367,24 @@ uint64_t test_nested_longjmp(uint64_t count) {
     return inner * 10 + (uint64_t)value;
 }
 
+// Refines the estimate for zero, where infinity times zero must not become NaN
+__attribute__((noinline))
+uint64_t test_reciprocal_steps(uint64_t inf_bits) {
+    uint32_t inf = (uint32_t)inf_bits;
+    uint32_t recip, rsqrt;
+    __asm__ volatile("fmov s0, %w2\n"
+                     "movi v1.2d, #0\n"
+                     "frecps s2, s0, s1\n"
+                     "fmov %w0, s2\n"
+                     "dup v0.4s, v0.s[0]\n"
+                     "frsqrts v2.4s, v1.4s, v0.4s\n"
+                     "umov %w1, v2.s[3]\n"
+                     : "=&r"(recip), "=&r"(rsqrt)
+                     : "r"(inf)
+                     : "v0", "v1", "v2");
+    return ((uint64_t)recip << 32) | rsqrt;
+}
+
 // Explicit indirect tail call (BR x4 -> WASM multi-value return_call_indirect!)
 __attribute__((noinline))
 uint64_t test_indirect_tail_br(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,

@@ -139,7 +139,7 @@ class Snippet {
         const d = this.v(), n = this.v(), m = this.v(), a = this.v();
         const w = pick(["w", "x"]);
         switch (rnd(13)) {
-        case 0: case 1: return pick(["fadd", "fsub", "fmul", "fdiv", "fnmul"]) + " " + f + d + ", " + f + n + ", " + f + m;
+        case 0: case 1: return pick(["fadd", "fsub", "fmul", "fdiv", "fnmul", "frecps"]) + " " + f + d + ", " + f + n + ", " + f + m;
         case 2: return pick(["fmadd", "fmsub", "fnmadd", "fnmsub"]) + " " + f + d + ", " + f + n + ", " + f + m + ", " + f + a;
         case 3: return pick(["fmax", "fmin", "fmaxnm", "fminnm"]) + " " + f + d + ", " + f + n + ", " + f + m;
         case 4: return pick(["fabs", "fneg", "fsqrt", "fmov", "frintn", "frintp", "frintm", "frintz", "frinta"]) + " " + f + d + ", " + f + n;
@@ -148,7 +148,7 @@ class Snippet {
         case 7: return "fcsel " + f + d + ", " + f + n + ", " + f + m + ", " + pick(CONDS);
         case 8: return pick(["scvtf", "ucvtf"]) + " " + f + d + ", " + w + this.reg();
         case 9: return pick(["fcvtzs", "fcvtzu", "fcvtns", "fcvtps", "fcvtms", "fcvtas"]) + " " + w + this.reg() + ", " + f + n;
-        case 10: return pick(["fadd", "fsub", "fmul", "fdiv", "fmax", "fmin", "fcmeq", "fcmgt", "fcmge", "fmla", "fmls", "faddp"]) + " v" + d + "." + t + ", v" + n + "." + t + ", v" + m + "." + t;
+        case 10: return pick(["fadd", "fsub", "fmul", "fdiv", "fmax", "fmin", "fcmeq", "fcmgt", "fcmge", "fmla", "fmls", "faddp", "frecps"]) + " v" + d + "." + t + ", v" + n + "." + t + ", v" + m + "." + t;
         case 11: return pick(["fabs", "fneg", "fsqrt", "frintn", "frintz"]) + " v" + d + "." + t + ", v" + n + "." + t;
         default: return "cset " + w + this.reg() + ", " + pick(CONDS);
         }

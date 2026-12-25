@@ -616,6 +616,9 @@ function runSuiteOnVM(vm, label) {
         assert.equal(got, 1638n);
 
         // 10b. Indirect tail call (BR x4 -> WASM multi-value return_call_indirect!)
+        // 2.0 and 1.5, never NaN
+        assert.equal(vm.call("test_reciprocal_steps", [0x7f800000n]), 0x40000000_3fc00000n);
+
         const mvLeafVa = vm.findFuncVaddr("mv_leaf");
         const gotBrTail = vm.call("test_indirect_tail_br", [10n, 20n, 30n, 40n, mvLeafVa]);
         // mv_leaf(12, 24, 36, 48) = 36 + 120 + 252 + 528 = 936
