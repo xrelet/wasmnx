@@ -326,7 +326,7 @@ public:
             return false;
         }
         InsertBlockLocked(blob_id, aligned_offset / block_size_, staging_.data(), actual_size);
-        ClearMatchingPendingLocked(blob_id, aligned_offset);
+        ClearLoaderPendingLocked(blob_id, aligned_offset);
         return true;
     }
 
@@ -338,7 +338,7 @@ public:
             return false;
         }
         InsertBlockLocked(blob_id, aligned_offset / block_size_, data, actual_size);
-        ClearMatchingPendingLocked(blob_id, aligned_offset);
+        ClearLoaderPendingLocked(blob_id, aligned_offset);
         return true;
     }
 
@@ -373,13 +373,13 @@ public:
     }
 
 private:
-    void ClearMatchingPendingLocked(u32 blob_id, u64 aligned_offset) {
-        for (auto it = pending_by_thread_.begin(); it != pending_by_thread_.end();) {
-            if (it->second.active && it->second.blob_id == blob_id && it->second.offset == aligned_offset) {
-                it = pending_by_thread_.erase(it);
-            } else {
-                ++it;
-            }
+    // A guest thread's request stays pending until that thread retries it. Another thread may have
+    // asked for the same block, and without its request it would take the empty read for the result.
+    void ClearLoaderPendingLocked(u32 blob_id, u64 aligned_offset) {
+        const auto it = pending_by_thread_.find(kGlobalThreadOwner);
+        if (it == pending_by_thread_.end()) return;
+        if (it->second.blob_id == blob_id && it->second.offset == aligned_offset) {
+            pending_by_thread_.erase(it);
         }
     }
 

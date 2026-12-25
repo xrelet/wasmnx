@@ -511,6 +511,32 @@ void TestReadLargerThanBlockCache() {
     CHECK(coord->HasPendingRead());
 }
 
+// Two guest threads miss the same block. Loading it for one must not hide the miss from the other,
+// which would then take its empty read for the result.
+void TestThreadsWaitingForTheSameBlock() {
+    using runtime::fs::BlobReadCoordinator;
+    constexpr u64 kBlockSize = 256;
+    std::vector<u8> blob(kBlockSize, 0x5a);
+    auto coord = std::make_shared<BlobReadCoordinator>(kBlockSize, 8);
+    const runtime::fs::PagedBlobStorage storage(coord, 0u, blob.size());
+
+    u8 byte = 0;
+    for (const u32 thread : {1u, 2u}) {
+        const BlobReadCoordinator::ScopedRequestThread scope(thread);
+        coord->ClearPending();
+        CHECK(storage.Read(0, &byte, 1) == 0);
+    }
+    CHECK(coord->FeedChunk(0u, 0, blob.data(), kBlockSize));
+    for (const u32 thread : {1u, 2u}) {
+        const BlobReadCoordinator::ScopedRequestThread scope(thread);
+        CHECK(coord->HasPendingReadForThread(thread));
+        coord->ClearPendingForThread(thread);
+        CHECK(storage.Read(0, &byte, 1) == 1);
+        CHECK(byte == 0x5a);
+        CHECK(!coord->HasPendingReadForThread(thread));
+    }
+}
+
 void TestLoadAppletErrorReporting() {
     constexpr u64 kOldAppletPid   = 0x0100000000001005ULL;  // keygen 1 -> master_key_00
     constexpr u64 kNewerAppletPid = 0x0100000000001000ULL;  // keygen 0x16 -> master_key_0x15
@@ -1040,6 +1066,7 @@ int main(int argc, char** argv) {
     TestSyntheticSharedFontPacker();
     TestSyntheticTimeZones();
     TestReadLargerThanBlockCache();
+    TestThreadsWaitingForTheSameBlock();
     TestLoadAppletErrorReporting();
     {
         // Verify synthetic NgWord (0x0807) and NgWord2 (0x0823) SystemData RomFS fallbacks.
