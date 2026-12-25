@@ -1608,6 +1608,11 @@ function blockSizeOf(format: GPUTextureFormat): [number, number] {
   return /^(bc|etc2|eac)/.test(format) ? [4, 4] : [1, 1];
 }
 
+/** The formats a texture copy can move bits between: equal except for sRGB. */
+function sameTexelLayout(a: GPUTextureFormat, b: GPUTextureFormat): boolean {
+  return a.replace('-srgb', '') === b.replace('-srgb', '');
+}
+
 /** One copy outside its texture would invalidate everything else in the command buffer. */
 function copyFits(
   tex: TextureEntry,
@@ -4620,26 +4625,27 @@ export class WebGpuExecutor implements GpuExecutor {
         const layers = Math.max(1, view.getUint32(base + o.d, true));
         const dstWidth = view.getUint16(base + o.dstW, true);
         const dstHeight = view.getUint16(base + o.dstH, true);
-        if (
-          dstWidth !== 0 &&
-          dstHeight !== 0 &&
-          ScaledBlitter.supports(srcTex.texture, dstTex.texture)
-        ) {
+        const scaled = dstWidth !== 0 && dstHeight !== 0;
+        const sameFormat = sameTexelLayout(srcTex.texture.format, dstTex.texture.format);
+        if ((scaled || !sameFormat) && ScaledBlitter.supports(srcTex.texture, dstTex.texture)) {
           this.#scaledBlitter ??= new ScaledBlitter(device);
-          const linear = (pkt.flags & GPU_COPY_FLAG_LINEAR_FILTER) !== 0;
+          const linear = scaled && (pkt.flags & GPU_COPY_FLAG_LINEAR_FILTER) !== 0;
+          const dstSize = scaled ? { width: dstWidth, height: dstHeight } : { width, height };
+          // A converted copy still has to end up in the channel order its views expect
+          const swizzle = sameFormat ? undefined : (dstTex.swizzle ?? undefined);
           for (let i = 0; i < layers; i += 1) {
             this.#scaledBlitter.blit(
               this.#activeEncoder,
               { ...src, layer: src.layer + i, width, height },
-              { ...dst, layer: dst.layer + i, width: dstWidth, height: dstHeight },
+              { ...dst, layer: dst.layer + i, ...dstSize },
               linear,
+              swizzle,
             );
           }
           this.#encoderHasCommands = true;
           this.#recordMipPopulated(dstTex, dstMip);
           return;
         }
-        const sameFormat = srcTex.texture.format === dstTex.texture.format;
         const wholeCopy =
           coversWholeSubresource(src, width, height) && coversWholeSubresource(dst, width, height);
         if (srcTex.isDepth && dstTex.isDepth && !(sameFormat && wholeCopy)) {
@@ -4826,7 +4832,7 @@ export class WebGpuExecutor implements GpuExecutor {
     mip = 0,
     layer = 0,
   ): { view: GPUTextureView; format: GPUTextureFormat; depthSlice?: number } | null {
-    if (!tex.attachmentView) {
+    if (!tex.attachmentView || this.#blockViewInfo(tex, viewFormatOverride)) {
       return this.#resolveBlockShadowAttachment(tex, viewFormatOverride, mip, layer);
     }
     const clampedMip = Math.max(0, Math.min(mip, tex.levels - 1));
@@ -4885,6 +4891,10 @@ export class WebGpuExecutor implements GpuExecutor {
     viewFormatOverride: number,
   ): { format: GPUTextureFormat; blockWidth: number; blockHeight: number; bytesPerBlock: number } | null {
     if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.decodeAstcToRgba8) {
+      return null;
+    }
+    // Swizzled BC4 and BC5 are stored decoded, everything else that can be a target isn't in blocks
+    if (tex.attachmentView && !(tex.swizzleToRgba8 && this.#supportsBc)) {
       return null;
     }
     const texInfo = getGpuFormatInfo(tex.guestFormat);
@@ -4957,6 +4967,22 @@ export class WebGpuExecutor implements GpuExecutor {
     return { view, format: info.format };
   }
 
+  /** Holds rendered blocks while they are decoded. Released once the current commands have run. */
+  #createBlockTexture(
+    device: GPUDevice,
+    format: GPUTextureFormat,
+    size: GPUExtent3DDict,
+  ): GPUTexture {
+    const texture = device.createTexture({
+      label: this.#slotLabel('blocks-decode'),
+      size,
+      format,
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.#deferredDestroyTextures.push(texture);
+    return texture;
+  }
+
   /** Copies blocks rendered in the pass that just ended into their compressed textures. */
   #flushBlockShadowWrites(): void {
     const writes = this.#activePassBlockWrites;
@@ -4987,15 +5013,33 @@ export class WebGpuExecutor implements GpuExecutor {
         { buffer, offset: 0, bytesPerRow, rowsPerImage: blocksY },
         { width: blocksX, height: blocksY, depthOrArrayLayers: 1 },
       );
+      const blockSize = {
+        width: blocksX * info.blockWidth,
+        height: blocksY * info.blockHeight,
+        depthOrArrayLayers: 1,
+      };
+      const decoded = tex.swizzleToRgba8;
+      const target = decoded
+        ? this.#createBlockTexture(device, info.webgpuFormat, blockSize)
+        : tex.texture;
       encoder.copyBufferToTexture(
         { buffer, offset: 0, bytesPerRow, rowsPerImage: blocksY },
-        { texture: tex.texture, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
-        {
-          width: blocksX * info.blockWidth,
-          height: blocksY * info.blockHeight,
-          depthOrArrayLayers: 1,
-        },
+        decoded
+          ? { texture: target }
+          : { texture: target, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
+        blockSize,
       );
+      if (decoded) {
+        const size = { width: Math.max(1, tex.width >> mip), height: Math.max(1, tex.height >> mip) };
+        this.#scaledBlitter ??= new ScaledBlitter(device);
+        this.#scaledBlitter.blit(
+          encoder,
+          { texture: target, mip: 0, layer: 0, x: 0, y: 0, ...size },
+          { texture: tex.texture, mip, layer, x: 0, y: 0, ...size },
+          false,
+          tex.swizzle ?? undefined,
+        );
+      }
       this.#encoderHasCommands = true;
       this.#recordMipPopulated(tex, mip);
     }
@@ -5075,10 +5119,9 @@ export class WebGpuExecutor implements GpuExecutor {
 
     for (let i = 0; i < maxColors; i += 1) {
       const tex = this.#textures.get(this.#rtState.colorTexIds[i] ?? 0);
-      const blockView =
-        tex && !tex.attachmentView
-          ? this.#blockViewInfo(tex, this.#rtState.colorViewFormats[i] ?? 0)
-          : null;
+      const blockView = tex
+        ? this.#blockViewInfo(tex, this.#rtState.colorViewFormats[i] ?? 0)
+        : null;
       if (!tex || (!tex.attachmentView && !blockView) || tex.isDepth) {
         colorTextures.push(null);
         colorMips.push(0);
@@ -5262,7 +5305,10 @@ export class WebGpuExecutor implements GpuExecutor {
     resolved.colorTextures.forEach((tex, i) => {
       if (!tex) return;
       this.#markRenderedThisFrame(tex);
-      if (!tex.attachmentView) {
+      if (
+        !tex.attachmentView ||
+        this.#blockViewInfo(tex, this.#rtState.colorViewFormats[i] ?? 0)
+      ) {
         this.#activePassBlockWrites.push({
           tex,
           mip: Math.max(0, Math.min(resolved.colorMips[i] ?? 0, tex.levels - 1)),

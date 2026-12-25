@@ -16,12 +16,30 @@ struct Params {
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> params: Params;
+override SR: u32 = 2u;
+override SG: u32 = 3u;
+override SB: u32 = 4u;
+override SA: u32 = 5u;
 ${FULLSCREEN_VS}
-@fragment
-fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+fn sourceTexel(pos: vec4f) -> vec2f {
   let texel = params.srcOrigin + (pos.xy - params.dstOrigin) * params.scale;
-  let inside = clamp(texel, params.srcOrigin + 0.5, params.srcEnd - 0.5);
-  return textureSampleLevel(src, samp, inside / vec2f(textureDimensions(src)), 0.0);
+  return clamp(texel, params.srcOrigin + 0.5, params.srcEnd - 0.5);
+}
+
+fn swizzled(v: vec4f) -> vec4f {
+  var codes = array<f32, 6>(0.0, 1.0, v.r, v.g, v.b, v.a);
+  return vec4f(codes[SR], codes[SG], codes[SB], codes[SA]);
+}
+
+@fragment
+fn fsLinear(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let size = vec2f(textureDimensions(src));
+  return swizzled(textureSampleLevel(src, samp, sourceTexel(pos) / size, 0.0));
+}
+
+@fragment
+fn fsNearest(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  return swizzled(textureLoad(src, vec2i(sourceTexel(pos)), 0));
 }
 `;
 
@@ -51,12 +69,18 @@ function layerView({ texture, mip, layer }: Pick<TextureRect, 'texture' | 'mip' 
 
 const MAX_CACHED_PARAMS = 64;
 
-/** Copies between rectangles of different sizes, which copyTextureToTexture cannot do. */
+/** Where each channel comes from: 0 and 1 are constants, 2 to 5 are r, g, b and a. */
+type Swizzle = readonly [number, number, number, number];
+const IDENTITY_SWIZZLE: Swizzle = [2, 3, 4, 5];
+
+const isFloat32 = (format: GPUTextureFormat): boolean => format.endsWith('32float');
+
+/** Copies between different sizes or formats, which copyTextureToTexture cannot do. */
 export class ScaledBlitter {
   #device: GPUDevice;
   #module: GPUShaderModule;
   #pipelines = new Map<string, GPURenderPipeline>();
-  #samplers = new Map<GPUFilterMode, GPUSampler>();
+  #sampler: GPUSampler | null = null;
   #params = new Map<string, GPUBuffer>();
 
   constructor(device: GPUDevice) {
@@ -69,16 +93,29 @@ export class ScaledBlitter {
     if (src.sampleCount !== 1 || dst.sampleCount !== 1) return false;
     if ((dst.usage & GPUTextureUsage.RENDER_ATTACHMENT) === 0) return false;
     return ![src.format, dst.format].some(
-      (format) => isIntegerFormat(format) || /^(depth|stencil)|32float$/.test(format),
+      (format) => isIntegerFormat(format) || /^(depth|stencil)/.test(format),
     );
   }
 
-  blit(encoder: GPUCommandEncoder, src: TextureRect, dst: TextureRect, linear: boolean): void {
+  blit(
+    encoder: GPUCommandEncoder,
+    src: TextureRect,
+    dst: TextureRect,
+    linear: boolean,
+    swizzle: Swizzle = IDENTITY_SWIZZLE,
+  ): void {
     const width = Math.min(dst.width, mipSize(dst.texture.width, dst.mip) - dst.x);
     const height = Math.min(dst.height, mipSize(dst.texture.height, dst.mip) - dst.y);
     if (width <= 0 || height <= 0 || src.width <= 0 || src.height <= 0) return;
 
-    const pipeline = this.#pipeline(dst.texture.format);
+    // 32-bit floats can't be filtered without an optional feature
+    const filtered = linear && !isFloat32(src.texture.format);
+    const pipeline = this.#pipeline(dst.texture.format, filtered, swizzle);
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: layerView(src) },
+      { binding: 2, resource: { buffer: this.#paramBuffer(src, dst) } },
+    ];
+    if (filtered) entries.push({ binding: 1, resource: this.#linearSampler() });
     const pass = encoder.beginRenderPass({
       label: 'scaled-blit',
       colorAttachments: [{ view: layerView(dst), loadOp: 'load', storeOp: 'store' }],
@@ -88,11 +125,7 @@ export class ScaledBlitter {
       0,
       this.#device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: layerView(src) },
-          { binding: 1, resource: this.#sampler(linear ? 'linear' : 'nearest') },
-          { binding: 2, resource: { buffer: this.#paramBuffer(src, dst) } },
-        ],
+        entries,
       }),
     );
     pass.setScissorRect(dst.x, dst.y, width, height);
@@ -129,26 +162,29 @@ export class ScaledBlitter {
     return buffer;
   }
 
-  #sampler(filter: GPUFilterMode): GPUSampler {
-    let sampler = this.#samplers.get(filter);
-    if (!sampler) {
-      sampler = this.#device.createSampler({ magFilter: filter, minFilter: filter });
-      this.#samplers.set(filter, sampler);
-    }
-    return sampler;
+  #linearSampler(): GPUSampler {
+    this.#sampler ??= this.#device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    return this.#sampler;
   }
 
-  #pipeline(format: GPUTextureFormat): GPURenderPipeline {
-    let pipeline = this.#pipelines.get(format);
+  #pipeline(format: GPUTextureFormat, filtered: boolean, swizzle: Swizzle): GPURenderPipeline {
+    const entryPoint = filtered ? 'fsLinear' : 'fsNearest';
+    const key = `${format}:${entryPoint}:${swizzle.join('')}`;
+    let pipeline = this.#pipelines.get(key);
     if (!pipeline) {
       pipeline = this.#device.createRenderPipeline({
-        label: `scaled-blit-${format}`,
+        label: `scaled-blit-${key}`,
         layout: 'auto',
         vertex: { module: this.#module, entryPoint: 'vs' },
-        fragment: { module: this.#module, entryPoint: 'fs', targets: [{ format }] },
+        fragment: {
+          module: this.#module,
+          entryPoint,
+          targets: [{ format }],
+          constants: { SR: swizzle[0], SG: swizzle[1], SB: swizzle[2], SA: swizzle[3] },
+        },
         primitive: { topology: 'triangle-list' },
       });
-      this.#pipelines.set(format, pipeline);
+      this.#pipelines.set(key, pipeline);
     }
     return pipeline;
   }
