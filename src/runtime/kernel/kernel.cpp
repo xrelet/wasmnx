@@ -1252,7 +1252,26 @@ u32 HorizonKernel::PollWaitingThreads(bool expire_earliest_timeout_if_stalled) {
             running = pass(std::max(now, earliest));
         }
     }
+
+    u64 next_deadline = kNoDeadline;
+    for (const auto& t : threads) {
+        if (t && t->State() == ThreadState::Waiting && t->HasWaitDeadline()) {
+            next_deadline = std::min(next_deadline, t->WaitDeadlineTick());
+        }
+    }
+    for (const auto& [slot, parked] : parked_ipc_) {
+        if (parked.has_deadline) next_deadline = std::min(next_deadline, parked.deadline_tick);
+    }
+    next_deadline_tick_.store(next_deadline, std::memory_order_relaxed);
     return running;
+}
+
+double HorizonKernel::MsUntilNextDeadline() const {
+    constexpr double kTicksPerMs = 19200.0;  // 19.2 MHz
+    const u64 deadline = next_deadline_tick_.load(std::memory_order_relaxed);
+    if (deadline == kNoDeadline) return -1.0;
+    const u64 now = GetCntpct();
+    return deadline <= now ? 0.0 : static_cast<double>(deadline - now) / kTicksPerMs;
 }
 
 void HorizonKernel::SvcSignalProcessWideKey(abi::CpuContext* ctx) {

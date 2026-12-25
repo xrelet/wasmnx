@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   MULTICORE_CTRL_BARRIER,
+  MULTICORE_CTRL_MESSAGE_BASE,
   MULTICORE_CTRL_PAUSED,
   MULTICORE_CTRL_STOP,
   MULTICORE_CTRL_THREAD_OWNER_BASE,
@@ -21,6 +22,7 @@ function createFakeMultiCoreEnv(workerCount) {
   const readyCores = new Set();
   const threadCtxs = [0x1000n, 0x1400n, 0x1800n];
   const workerPorts = new Map();
+  const received = {};
   let attachedCtrl = null;
 
   const emu = {
@@ -40,6 +42,7 @@ function createFakeMultiCoreEnv(workerCount) {
           workerPorts.set(coreId, port);
           port.onmessage = (ev) => {
             const m = ev.data;
+            received[coreId] = (received[coreId] ?? 0) + 1;
             if (m.type === 'install-nro' || m.type === 'unload-nro') {
               port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: true });
             } else if (m.type === 'stop') {
@@ -61,6 +64,7 @@ function createFakeMultiCoreEnv(workerCount) {
     ptMem,
     ramI32: i32,
     workerPorts,
+    received,
     getCtrl: () => attachedCtrl,
   };
 }
@@ -190,6 +194,9 @@ test('MultiCoreSlotCoordinator boots 3 cores, routes RPCs/NROs, and halts cleanl
   });
 
   assert.equal(allStopped, true);
+  // A core waiting in place compares this counter with the messages it handled, so none may go uncounted
+  assert.ok(env.received[2] > 0);
+  assert.equal(Atomics.load(ctrl, MULTICORE_CTRL_MESSAGE_BASE + 2), env.received[2]);
   assert.equal(Atomics.load(ctrl, MULTICORE_CTRL_STOP), 1);
   assert.equal(Atomics.load(env.ramI32, (0x1000 + CPU_CTX_OFFSETS.HALT_REASON) >>> 2), 1);
   assert.equal(Atomics.load(env.ramI32, (0x1400 + CPU_CTX_OFFSETS.HALT_REASON) >>> 2), 1);

@@ -17,6 +17,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const CTRL_BARRIER_ACK_BASE = 12;
     const CTRL_THREAD_OWNER_BASE = 16;
     const MAX_TRACKED_THREADS = 256;
+    const CTRL_MESSAGE_BASE = CTRL_THREAD_OWNER_BASE + MAX_TRACKED_THREADS;
     const OFF_PC = 0x100;
     const OFF_HALT_REASON = 0x114;
     const OFF_EXECUTING = 0x384;
@@ -103,6 +104,12 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const MIN_YIELD_FUEL = 16;
     const MAX_YIELD_FUEL = 0x4000;
     const YIELD_CHECK_MS = 2;
+
+    // Workers that run several guest cores keep the event loop free instead of waiting in place.
+    const GUEST_CORES = 3;
+    const canWaitInPlace = workerCount >= GUEST_CORES;
+    const WAKE_SPINS = 500;
+    const MAX_WAIT_IN_PLACE_MS = 8;
     const yieldFuel = new Map();
     let lastYieldCheckMs = 0;
     let lastYieldCheckCtx = null;
@@ -110,6 +117,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const LOWEST_PRIORITY = 63;
     let seenWakeSeq = 0;
     let polledWakeSeq = 0;
+    let receivedMessages = 0;
     const parkedResolvers = new Map();
     const ownedThreads = new Set();
     const threadIdxByCtx = new Map();
@@ -474,6 +482,65 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       }
     };
 
+    const canLaunchThread = () => {
+      const count = Math.min(MAX_TRACKED_THREADS, mod._wasmnx_emu_thread_count());
+      for (let i = 0; i < count; i += 1) {
+        if (Atomics.load(ctrl, CTRL_THREAD_OWNER_BASE + i) !== -1) continue;
+        if (mod._wasmnx_emu_thread_state(i) === 1 && ownerCoreForThread(i) === coreId) return true;
+      }
+      return false;
+    };
+
+    // Whether this core has to leave the current thread for something else.
+    const hasOtherWork = () => {
+      if (isStopped() || isPaused() || isBarrier()) return true;
+      if (runQueue.length > 0 || yieldWaiters.length > 0) return true;
+      if (Atomics.load(ctrl, CTRL_MESSAGE_BASE + coreId) !== receivedMessages) return true;
+      for (const tIdx of parkedResolvers.keys()) {
+        if (mod._wasmnx_emu_thread_state(tIdx) === 1) return true;
+      }
+      return canLaunchThread();
+    };
+
+    // Blocks the core until the wake sequence moves on from `seq`. Most waits end within a few
+    // microseconds, sooner than the system can put the core to sleep and wake it again.
+    const sleepUntilWake = (seq, maxMs) => {
+      for (let i = 0; i < WAKE_SPINS; i += 1) {
+        if (Atomics.load(ctrl, coreId) !== seq) return;
+      }
+      const deadlineMs = mod._wasmnx_emu_next_deadline_ms();
+      Atomics.wait(ctrl, coreId, seq, deadlineMs >= 0 ? Math.min(deadlineMs, maxMs) : maxMs);
+    };
+
+    // Waits for a parked thread without suspending it, which costs a trip through the event loop on
+    // both ends. Returns false when the core has something else to do, so the thread must suspend.
+    const waitInPlace = (ctxBig, tIdx) => {
+      if (!canWaitInPlace || tIdx < 0 || hasOtherWork()) return false;
+      setExecuting(ctxBig, 0);
+      inWasmCount = Math.max(0, inWasmCount - 1);
+      updateBarrierAck();
+      const giveUpAt = performance.now() + MAX_WAIT_IN_PLACE_MS;
+      let woken = false;
+      for (;;) {
+        const seq = Atomics.load(ctrl, coreId);
+        woken = mod._wasmnx_emu_thread_state(tIdx) === 1;
+        if (woken) break;
+        mod._wasmnx_emu_poll_scheduler(0);
+        woken = mod._wasmnx_emu_thread_state(tIdx) === 1;
+        if (woken || hasOtherWork()) break;
+        const remainingMs = giveUpAt - performance.now();
+        if (remainingMs <= 0) break;
+        sleepUntilWake(seq, remainingMs);
+      }
+      setExecuting(ctxBig, 1);
+      inWasmCount += 1;
+      updateBarrierAck();
+      if (!woken || isThreadPaused(ctxBig)) return false;
+      writeHaltReason(ctxBig, 0);
+      sliceStartMs = performance.now();
+      return true;
+    };
+
     const schedulePump = () => {
       if (pumpScheduled || disposed) return;
       if (isStopped()) {
@@ -559,6 +626,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
       }
       if (readHaltReason(ctxBig) === 3) {
         const tIdx = findThreadIdx(ctxBig);
+        if (waitInPlace(ctxBig, tIdx)) return undefined;
         return suspendWithPromise(
           () =>
             new Promise((resolve) => {
@@ -718,6 +786,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
 
     // MessagePort command handler (Main Thread -> Core Worker)
     port.onmessage = async (ev) => {
+      receivedMessages = (receivedMessages + 1) | 0;
       const m = ev.data;
       if (!m || typeof m !== 'object') return;
       switch (m.type) {

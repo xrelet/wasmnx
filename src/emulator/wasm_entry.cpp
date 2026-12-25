@@ -1559,6 +1559,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_poll_scheduler(int expire_if_stalled) {
     return g_emu->Kernel().PollWaitingThreads(expire_if_stalled != 0);
 }
 
+EMSCRIPTEN_KEEPALIVE double wasmnx_emu_next_deadline_ms() {
+    return g_emu ? g_emu->Kernel().MsUntilNextDeadline() : -1.0;
+}
+
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_signal_vsync() {
     if (g_emu) g_emu->Services().SignalVsync();
 }

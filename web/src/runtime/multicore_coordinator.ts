@@ -14,7 +14,9 @@ export const MULTICORE_CTRL_ACTIVE_FIBERS_BASE = 8; // 8..11: active in-WASM fib
 export const MULTICORE_CTRL_BARRIER_ACK_BASE = 12; // 12..15: barrier ack flags
 export const MULTICORE_CTRL_THREAD_OWNER_BASE = 16; // 16..271: thread -> owner coreId (-1 = unclaimed)
 export const MULTICORE_MAX_TRACKED_THREADS = 256;
-export const MULTICORE_CTRL_INT32_COUNT = MULTICORE_CTRL_THREAD_OWNER_BASE + MULTICORE_MAX_TRACKED_THREADS;
+// 272..275: messages sent to each core, so one that sleeps inside a guest call notices them
+export const MULTICORE_CTRL_MESSAGE_BASE = MULTICORE_CTRL_THREAD_OWNER_BASE + MULTICORE_MAX_TRACKED_THREADS;
+export const MULTICORE_CTRL_INT32_COUNT = MULTICORE_CTRL_MESSAGE_BASE + 4;
 export const MULTICORE_MAX_CORES = 3;
 
 export interface CoreDispatchManifestEntry {
@@ -172,7 +174,7 @@ export class MultiCoreSlotCoordinator {
     const workerCount = Math.min(MULTICORE_MAX_CORES, Math.max(1, opts.workerCount | 0));
     const ctrlSab = new SharedArrayBuffer(MULTICORE_CTRL_INT32_COUNT * 4);
     const ctrl = new Int32Array(ctrlSab);
-    ctrl.fill(-1, MULTICORE_CTRL_THREAD_OWNER_BASE, MULTICORE_CTRL_INT32_COUNT);
+    ctrl.fill(-1, MULTICORE_CTRL_THREAD_OWNER_BASE, MULTICORE_CTRL_MESSAGE_BASE);
 
     const cores: CoreChannelState[] = [];
     const readyPromises: Array<Promise<void>> = [];
@@ -260,7 +262,8 @@ export class MultiCoreSlotCoordinator {
     if (this.#stopping || this.#disposed) return;
     const mainCtxStr = mainCtxPtr.toString();
     for (const core of this.#cores) {
-      core.port.postMessage(
+      this.#post(
+        core,
         core.coreId === 0 ? { type: 'start', mainCtxPtr: mainCtxStr } : { type: 'start' },
       );
     }
@@ -385,7 +388,7 @@ export class MultiCoreSlotCoordinator {
     for (const core of this.#cores) {
       if (!core.stopped) {
         try {
-          core.port.postMessage({ type: 'stop' });
+          this.#post(core, { type: 'stop' });
         } catch {
           core.stopped = true;
         }
@@ -403,6 +406,13 @@ export class MultiCoreSlotCoordinator {
     }, 250) as unknown as number;
   }
 
+  #post(core: CoreChannelState, message: Record<string, unknown>): void {
+    core.port.postMessage(message);
+    Atomics.add(this.#ctrl, MULTICORE_CTRL_MESSAGE_BASE + core.coreId, 1);
+    Atomics.add(this.#ctrl, MULTICORE_CTRL_WAKE_BASE + core.coreId, 1);
+    Atomics.notify(this.#ctrl, MULTICORE_CTRL_WAKE_BASE + core.coreId);
+  }
+
   #sendCoreRequest(core: CoreChannelState, payload: Record<string, unknown>): Promise<void> {
     if (this.#stopping || this.#disposed || core.stopped) {
       return Promise.resolve();
@@ -410,14 +420,14 @@ export class MultiCoreSlotCoordinator {
     const reqId = this.#nextHostReqId++;
     return new Promise<void>((resolve, reject) => {
       this.#pendingCoreReplies.set(reqId, { resolve, reject });
-      core.port.postMessage({ ...payload, reqId });
+      this.#post(core, { ...payload, reqId });
     });
   }
 
   #finishRpc(core: CoreChannelState, reqId: number): void {
     if (this.#disposed || core.stopped) return;
     try {
-      core.port.postMessage({ type: 'rpc-done', reqId });
+      this.#post(core, { type: 'rpc-done', reqId });
     } catch {
       // Ignore closed port during teardown.
     }

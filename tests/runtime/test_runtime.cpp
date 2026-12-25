@@ -125,6 +125,28 @@ void TestGuestMemoryAndAliasing() {
     VAddr heap_base = ctx->x[1];
     CHECK(heap_base == abi::kHeapRegionBase);
 
+    // HashBytes notices every change, also paired sign flips, and rejects unmapped memory
+    {
+        std::vector<u8> bytes(0x2345);
+        for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<u8>(i * 7);
+        const VAddr at = heap_base + 0xFF3;
+        CHECK(mem.WriteBytes(at, bytes.data(), bytes.size()));
+        u64 before = 0, after = 0;
+        CHECK(mem.HashBytes(at, bytes.size(), before));
+        CHECK(mem.HashBytes(at, bytes.size(), after) && after == before);
+        for (const std::size_t pos : {std::size_t{0}, std::size_t{0x1000}, bytes.size() - 1}) {
+            CHECK(mem.Write<u8>(at + pos, static_cast<u8>(bytes[pos] ^ 1)));
+            CHECK(mem.HashBytes(at, bytes.size(), after) && after != before);
+            CHECK(mem.Write<u8>(at + pos, bytes[pos]));
+        }
+        for (const std::size_t pos : {std::size_t{0x100C}, std::size_t{0x102C}}) {
+            const u8 top = mem.ReadOr<u8>(at + pos + 8, 0);
+            CHECK(mem.Write<u8>(at + pos + 8, static_cast<u8>(top ^ 0x80)));
+        }
+        CHECK(mem.HashBytes(at, bytes.size(), after) && after != before);
+        CHECK(!mem.HashBytes(0x10, 0x20, after));
+    }
+
     // svcMapPhysicalMemory fills the gaps of a partly mapped range and keeps existing pages
     auto map_physical = [&](VAddr va, u64 size) {
         ctx->x[0] = va;
@@ -1981,11 +2003,15 @@ void TestVgcAndQlaunchRuntime() {
         CHECK(ctx->halt_reason == static_cast<u32>(abi::HaltReason::Yield));
         CHECK(main_t->State() == ThreadState::Waiting);
         CHECK(main_t->IsSleeping());
+        kernel.PollWaitingThreads();
+        CHECK(kernel.MsUntilNextDeadline() >= 0.0 && kernel.MsUntilNextDeadline() <= 10.0);
 
         // PollWaitingThreads(expire_earliest_timeout_if_stalled=true) wakes sleeping thread
         CHECK(kernel.PollWaitingThreads(true) >= 1);
         CHECK(main_t->State() == ThreadState::Running);
         CHECK(!main_t->IsSleeping());
+        kernel.PollWaitingThreads();
+        CHECK(kernel.MsUntilNextDeadline() < 0.0);
 
         // Zero / negative ns -> cooperative yield while staying Running
         for (i64 yield_arg : {0LL, -1LL, -2LL}) {

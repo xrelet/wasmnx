@@ -89,6 +89,9 @@ public:
     // signaled or whose finite wait deadlines expired. Returns count of Running threads.
     u32 PollWaitingThreads(bool expire_earliest_timeout_if_stalled = false);
 
+    // Milliseconds until the earliest deadline the last poll found, or a negative number for none.
+    double MsUntilNextDeadline() const;
+
     // Direct IPC request dispatcher (used by svcSendSyncRequest / svcSendSyncRequestWithUserBuffer)
     Result HandleSyncRequest(Handle session_handle, VAddr msg_buf_va, u64 msg_buf_size,
                              const abi::CpuContext* caller_ctx = nullptr,
@@ -243,6 +246,8 @@ private:
         u64 deadline_tick = 0;
     };
     std::unordered_map<u32, ParkedIpcRequest> parked_ipc_;
+    static constexpr u64 kNoDeadline = ~0ULL;
+    std::atomic<u64> next_deadline_tick_{kNoDeadline};
     bool ParkIpcRequest(abi::CpuContext* ctx, Handle session_handle, VAddr msg_buf_va,
                         u64 msg_buf_size, const IpcDeferral& deferral);
     // Re-runs a parked request whose wait object signaled or deadline passed. Returns true when
