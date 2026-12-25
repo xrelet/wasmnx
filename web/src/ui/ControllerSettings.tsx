@@ -196,8 +196,10 @@ function useWebHidControllers({ webHid }: HidDriver): ControllerInfo[] {
 function WebHidCard({
   driver,
   controllers,
+  pairJoycons,
 }: {
   driver: HidDriver;
+  pairJoycons: boolean;
   controllers: readonly ControllerInfo[];
 }) {
   const { webHid } = driver;
@@ -227,8 +229,7 @@ function WebHidCard({
         <div>
           <h3 class="sys-heading">Nintendo Controllers</h3>
           <p class="sys-meta">
-            Pair the controller with this computer first. A left and a right Joy-Con work as one
-            controller.
+            Pair the controller with this computer first. Hold SL and SR on a Joy-Con to use it alone.
           </p>
         </div>
         <button type="button" class="btn btn-primary" id="btn-ctl-connect" onClick={connect}>
@@ -240,6 +241,22 @@ function WebHidCard({
           {error}
         </p>
       )}
+      <label class="sys-toggle-row" htmlFor="ctl-pair-joycons">
+        <div class="sys-toggle-copy">
+          <span class="sys-field-label">Use Joy-Con as a Pair</span>
+          <span class="sys-field-desc">Turn this off to give each Joy-Con its own player.</span>
+        </div>
+        <input
+          type="checkbox"
+          id="ctl-pair-joycons"
+          checked={pairJoycons}
+          onChange={(event) =>
+            driver.settings.update({
+              pairJoycons: (event.currentTarget as HTMLInputElement).checked,
+            })
+          }
+        />
+      </label>
       <ul class="ctl-devices" aria-live="polite">
         {controllers.length === 0 && <li class="sys-meta">No controller connected yet.</li>}
         {controllers.map((controller, i) => (
@@ -494,7 +511,7 @@ export function ControllerSettings({
                 Controller Type
               </label>
               <span class="sys-field-desc" id="ctl-type-desc">
-                What games see in docked mode. If a game doesn't support your choice, it gets one it does.
+                What games see in docked mode. Automatic uses what each player holds.
               </span>
             </div>
             <select
@@ -520,7 +537,13 @@ export function ControllerSettings({
         <p class="sys-note">Press something to test it. Games get no input while this page is open.</p>
       </div>
 
-      {source === 'webhid' && <WebHidCard driver={driver} controllers={controllers} />}
+      {source === 'webhid' && (
+        <WebHidCard
+          driver={driver}
+          controllers={controllers}
+          pairJoycons={settings.pairJoycons}
+        />
+      )}
 
       <div class="sys-card">
         <h3 class="sys-heading">Options</h3>

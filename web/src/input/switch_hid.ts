@@ -8,6 +8,7 @@ import {
   PadState,
   PadWord,
 } from './pad_state.ts';
+import type { ControllerType } from './controller_settings.ts';
 import type { MotionInput } from './motion.ts';
 import { encodeRumble, type RumbleOutput } from './rumble.ts';
 import {
@@ -115,6 +116,10 @@ const SIMPLE_REPORTS = 5;
 /** A vibration that takes longer than this to send is lost. */
 const RUMBLE_TIMEOUT_MS = 1000;
 
+/** SL and SR. Holding both asks for a Joy-Con to be used alone, like on the console. */
+const LEFT_SIDE_BUTTONS = (1 << 24) | (1 << 25);
+const RIGHT_SIDE_BUTTONS = (1 << 26) | (1 << 27);
+
 export type ControllerStatus = 'connecting' | 'ready' | 'failed';
 
 export interface ControllerInfo {
@@ -207,6 +212,14 @@ class SwitchController {
     } catch {
       this.device.removeEventListener('inputreport', this.#onReport as EventListener);
       return false;
+    }
+  }
+
+  moveTo(player: number): void {
+    this.player = player;
+    this.#base = PadState.laneOffset(player, PadLane.Pad);
+    if (this.status === 'ready') {
+      void this.#command(COMMAND_PLAYER_LIGHTS, [playerLights(player)]).catch(() => {});
     }
   }
 
@@ -350,6 +363,7 @@ class SwitchController {
         : PAD_FLAG_CONNECTED;
     }
     owner.pads.commit(this.player, true);
+    if (this.#holdsSideButtons(lanes[this.#base + PadWord.Buttons]!)) owner.splitPair(this);
     if (reportId === REPORT_FULL && data.byteLength >= MOTION_REPORT_BYTES) {
       this.#readSensors(data, event.timeStamp);
     }
@@ -361,6 +375,17 @@ class SwitchController {
       owner.notify();
     }
   };
+
+  #holdsSideButtons(buttons: number): boolean {
+    switch (this.kind) {
+      case 'left':
+        return (buttons & LEFT_SIDE_BUTTONS) === LEFT_SIDE_BUTTONS;
+      case 'right':
+        return (buttons & RIGHT_SIDE_BUTTONS) === RIGHT_SIDE_BUTTONS;
+      default:
+        return false;
+    }
+  }
 
   #readSensors(data: DataView, timeStamp: number): void {
     const interval = (timeStamp - this.#lastReport) / 1000;
@@ -393,6 +418,9 @@ export class SwitchHidManager implements RumbleOutput {
   readonly motion: MotionInput | null;
   deadzone = 0;
   motionEnabled = true;
+  /** Called when a player holds SL and SR on one half of a pair. */
+  onSplit: () => void = () => {};
+  #pairJoycons = true;
   #rumble = new Uint8Array(8);
   #hid: HidApi | null;
   #controllers: SwitchController[] = [];
@@ -492,14 +520,54 @@ export class SwitchHidManager implements RumbleOutput {
     }
   }
 
-  /** The first player with room: a left and a right Joy-Con share one, a Pro Controller does not. */
+  /** Whether a left and a right Joy-Con share a player. A change deals the players out again. */
+  set pairJoycons(pair: boolean) {
+    if (pair === this.#pairJoycons) return;
+    this.#pairJoycons = pair;
+    const joycons = this.#controllers.filter((c) => c.player >= 0 && c.kind !== 'pro');
+    for (const joycon of joycons) {
+      this.release(joycon);
+      joycon.player = -1;
+    }
+    for (const joycon of joycons) joycon.moveTo(this.assignPlayer(joycon));
+    this.notify();
+  }
+
+  splitPair(controller: SwitchController): void {
+    if (this.#shareController(controller)) this.onSplit();
+  }
+
+  /** What a player holds, or null without a controller. */
+  typeOf(player: number): ControllerType | null {
+    const held = this.#controllers.filter((c) => c.player === player && c.status === 'ready');
+    if (held.length === 0) return null;
+    if (held.length > 1) return 'joycons';
+    switch (held[0]!.kind) {
+      case 'left':
+        return 'joycon-left';
+      case 'right':
+        return 'joycon-right';
+      default:
+        return 'pro';
+    }
+  }
+
+  #shareController(controller: SwitchController): boolean {
+    return this.#controllers.some(
+      (other) => other !== controller && other.player === controller.player,
+    );
+  }
+
+  #canShare(a: SwitchController, b: SwitchController): boolean {
+    return this.#pairJoycons && a.kind !== 'pro' && b.kind !== 'pro' && a.kind !== b.kind;
+  }
+
+  /** The first player with room. */
   assignPlayer(controller: SwitchController): number {
     for (let player = 0; player < PAD_PLAYERS - 1; player += 1) {
       const taken = this.#controllers.some(
         (other) =>
-          other !== controller &&
-          other.player === player &&
-          (other.kind === 'pro' || controller.kind === 'pro' || other.kind === controller.kind),
+          other !== controller && other.player === player && !this.#canShare(other, controller),
       );
       if (!taken) return player;
     }
@@ -543,10 +611,7 @@ export class SwitchHidManager implements RumbleOutput {
     if (controller.player < 0) return;
     const { lanes } = this.pads;
     const base = PadState.laneOffset(controller.player, PadLane.Pad);
-    const shared = this.#controllers.some(
-      (other) => other !== controller && other.player === controller.player,
-    );
-    if (!shared) {
+    if (!this.#shareController(controller)) {
       this.pads.clearLane(controller.player, PadLane.Pad);
     } else if (controller.kind === 'left') {
       lanes[base + PadWord.Buttons]! &= ~LEFT_BUTTONS;

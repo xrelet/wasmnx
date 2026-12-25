@@ -5,8 +5,10 @@ import {
   compileGamepad,
   compileKeys,
   ControllerSettingsStore,
+  controllerTypeOfGamepad,
   inputBit,
   type ControllerSettings,
+  type ControllerType,
   type PreferredGamepad,
 } from './controller_settings.ts';
 import { DeviceMotionSource } from './device_motion.ts';
@@ -152,6 +154,7 @@ export class HidDriver {
   #target: InputTarget | null = null;
   // The gamepad each player holds, by gamepad index. Player 1 has the preferred or first one.
   #padIndices: Array<number | null> = Array.from({ length: PAD_PLAYERS }, () => null);
+  #padTypes: ControllerType[] = Array.from({ length: PAD_PLAYERS }, () => 'auto');
   #gamepad: Gamepad | null = null;
   // Which player slot of the console every controller has, kept when input moves to another guest.
   #assignment: number | null = null;
@@ -167,6 +170,8 @@ export class HidDriver {
   ) {
     this.#settings = settings;
     this.webHid = new SwitchHidManager(this.pads, hid, this.motion);
+    this.webHid.subscribe(() => this.#updateTypes());
+    this.webHid.onSplit = () => settings.update({ pairJoycons: false });
     this.#compile(settings.get());
   }
 
@@ -315,21 +320,26 @@ export class HidDriver {
   #assignPlayers(pads: ReadonlyArray<Gamepad | null>): void {
     const first = this.#gamepad?.index ?? null;
     const players = this.#padIndices;
-    if (players[0] !== first) this.#setPlayerPad(0, first);
+    if (players[0] !== first) this.#setPlayerPad(0, first, this.#gamepad);
     for (let player = 1; player < PAD_PLAYERS; player += 1) {
       const index = players[player]!;
-      if (index !== null && (index === first || !pads[index]?.connected)) this.#setPlayerPad(player, null);
+      if (index !== null && (index === first || !pads[index]?.connected)) {
+        this.#setPlayerPad(player, null, null);
+      }
     }
     for (let i = 0; i < pads.length; i += 1) {
-      if (!pads[i]?.connected || players.includes(i)) continue;
+      const pad = pads[i];
+      if (!pad?.connected || players.includes(i)) continue;
       const free = players.indexOf(null, 1);
       if (free === -1) return;
-      players[free] = i;
+      this.#setPlayerPad(free, i, pad);
     }
   }
 
-  #setPlayerPad(player: number, index: number | null): void {
+  #setPlayerPad(player: number, index: number | null, pad: Gamepad | null): void {
     this.#padIndices[player] = index;
+    this.#padTypes[player] = pad ? controllerTypeOfGamepad(pad.id) : 'auto';
+    this.#updateType(player);
     this.pads.clearLane(player, PadLane.Pad);
     this.pads.commit(player, false);
   }
@@ -379,10 +389,24 @@ export class HidDriver {
   #compile(settings: ControllerSettings): void {
     this.#keyMasks = compileKeys(settings.keys);
     this.#gamepadMasks = compileGamepad(settings.gamepad);
-    this.pads.setControllerType(CONTROLLER_TYPES.indexOf(settings.type));
+    this.webHid.pairJoycons = settings.pairJoycons;
+    this.#updateTypes();
     this.webHid.deadzone = settings.deadzone;
     this.webHid.motionEnabled = settings.controllerMotion;
     this.#rumble.strength = settings.rumble;
+  }
+
+  #updateTypes(): void {
+    for (let player = 0; player < PAD_PLAYERS; player += 1) this.#updateType(player);
+  }
+
+  /** Tells the guest what a player holds, unless the settings name a type. */
+  #updateType(player: number): void {
+    const { type: chosen } = this.#settings.get();
+    const real = this.webHid.typeOf(player);
+    const type = chosen === 'auto' ? (real ?? this.#padTypes[player]!) : chosen;
+    const isSingle = type === 'joycon-left' || type === 'joycon-right';
+    this.pads.setControllerType(player, CONTROLLER_TYPES.indexOf(type), isSingle && type === real);
   }
 
   #apply(settings: ControllerSettings): void {
@@ -424,7 +448,7 @@ export class HidDriver {
   #releaseGamepads(): void {
     this.#gamepad = null;
     for (let player = 0; player < PAD_PLAYERS; player += 1) {
-      if (this.#padIndices[player] !== null) this.#setPlayerPad(player, null);
+      if (this.#padIndices[player] !== null) this.#setPlayerPad(player, null, null);
     }
   }
 }

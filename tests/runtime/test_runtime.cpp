@@ -5839,6 +5839,16 @@ static void TestControllerTypes() {
     CHECK(newest(kJoyDual).attributes == 0x17u);
     services.SetSupportedNpadStyles(0x3u);
     CHECK(style() == 1u);
+
+    // Every player keeps their own type, and a real Joy-Con's buttons stay as they are.
+    services.SetSupportedNpadStyles(0x1Fu);
+    pads[0] = HostPadState{0, 0, 0, 0, 0, flags(HostControllerType::Pro), {}};
+    pads[1] = HostPadState{1u, 0, 0, 0, 32767, flags(HostControllerType::JoyRight) | kHostPadSingleJoyCon, {}};
+    services.PublishPadStates(pads);
+    services.PublishPadStates(pads);
+    CHECK(services.ConnectedNpadStyle(0) == 1u && services.ConnectedNpadStyle(1) == 0x10u);
+    const Sample second = newest(0x5000 + kJoyRight);
+    CHECK(second.buttons == (1u | (1u << 21)) && second.rx == 0 && second.ry == 32767);
     std::printf("  PASS\n");
 }
 

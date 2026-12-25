@@ -9,6 +9,19 @@ export const INPUT_SOURCES: readonly InputSource[] = ['auto', 'keyboard', 'gamep
 export const CONTROLLER_TYPES = ['auto', 'pro', 'joycons', 'joycon-left', 'joycon-right'] as const;
 export type ControllerType = (typeof CONTROLLER_TYPES)[number];
 
+const NINTENDO_PRODUCTS: Readonly<Record<string, ControllerType>> = {
+  '2006': 'joycon-left',
+  '2007': 'joycon-right',
+  '200e': 'joycons',
+  '2009': 'pro',
+};
+
+/** What a gamepad is, from the name the browser gives it. */
+export function controllerTypeOfGamepad(id: string): ControllerType {
+  const product = /057e\W+(?:product\W+)?(20[0-9a-f]{2})/i.exec(id)?.[1];
+  return NINTENDO_PRODUCTS[product?.toLowerCase() ?? ''] ?? 'auto';
+}
+
 /** Bindable inputs. The first 16 are in HID button bit order. */
 export const SWITCH_INPUTS = [
   'A',
@@ -120,6 +133,8 @@ export interface ControllerSettings {
   readonly preferredGamepad: PreferredGamepad | null;
   /** Vibration strength from 0 to 1. */
   readonly rumble: number;
+  /** A left and a right Joy-Con act as one controller. Off, each one belongs to its own player. */
+  readonly pairJoycons: boolean;
   /** Motion sensors of Nintendo controllers. */
   readonly controllerMotion: boolean;
   /** Motion sensors of this phone or tablet. */
@@ -135,6 +150,7 @@ export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
   dpadMovesStick: true,
   preferredGamepad: null,
   rumble: 1,
+  pairJoycons: true,
   controllerMotion: true,
   deviceMotion: false,
 };
@@ -268,6 +284,7 @@ export function parseControllerSettings(raw: unknown): ControllerSettings {
       typeof raw.rumble === 'number' && raw.rumble >= 0 && raw.rumble <= 1
         ? raw.rumble
         : DEFAULT_CONTROLLER_SETTINGS.rumble,
+    pairJoycons: raw.pairJoycons !== false,
     controllerMotion: raw.controllerMotion !== false,
     deviceMotion: raw.deviceMotion === true,
   };

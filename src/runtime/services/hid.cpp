@@ -912,7 +912,7 @@ void HorizonServices::WriteNpadSlotLocked(u32 idx, bool connected, u32 joy_assig
 }
 
 u32 HorizonServices::NpadStyleLocked(u32 npad_index) const {
-    return npad_index == 8u ? kNpadStyleHandheld : npad_style_;
+    return npad_index == 8u ? kNpadStyleHandheld : npad_styles_[npad_index];
 }
 
 u32 HorizonServices::ConnectedNpadStyle(u32 npad_index) const {
@@ -937,18 +937,24 @@ void HorizonServices::SetSupportedNpadStyles(u32 styles) {
     {
         std::lock_guard lock(hid_mutex_);
         npad_supported_styles_ = styles;
-        changed = UpdateNpadStyleLocked();
+        changed = UpdateNpadStylesLocked();
     }
     if (!changed) return;
     SignalHidStyleUpdateEvents();
     SignalHidFooterUpdateEvents();
 }
 
-bool HorizonServices::UpdateNpadStyleLocked() {
-    const u32 style = ResolveNpadStyle(controller_type_, npad_supported_styles_);
-    if (style == npad_style_) return false;
-    npad_style_ = style;
-    for (u32 idx = 0; idx < 8u; ++idx) {
+bool HorizonServices::UpdateNpadStylesLocked() {
+    bool changed = false;
+    for (u32 idx = 0; idx < npad_styles_.size(); ++idx) {
+        const auto owner = std::find(controller_npads_.begin(), controller_npads_.end(), static_cast<i8>(idx));
+        const HostControllerType type = owner == controller_npads_.end()
+                                            ? HostControllerType::Automatic
+                                            : controller_types_[static_cast<std::size_t>(owner - controller_npads_.begin())];
+        const u32 style = ResolveNpadStyle(type, npad_supported_styles_);
+        if (style == npad_styles_[idx]) continue;
+        npad_styles_[idx] = style;
+        changed = true;
         npad_history_start_[idx] = hid_sample_counters_[idx];
         six_axis_history_start_[idx] = hid_six_axis_counters_[idx];
         WriteNpadSlotLocked(idx, npad_connected_[idx], npad_connected_[idx] ? npad_joy_assignment_mode_[idx] : 0u,
@@ -958,7 +964,7 @@ bool HorizonServices::UpdateNpadStyleLocked() {
         still.sampling_number = hid_six_axis_counters_[idx];
         AppendSixAxisSample(*hid_shmem_, idx, ~style & ~kNpadStyleHandheld, false, 1, still);
     }
-    return true;
+    return changed;
 }
 
 void HorizonServices::SyncHidConnectionForOperationMode() {
@@ -1293,7 +1299,8 @@ void HorizonServices::AppendPadInputLocked(u32 npad_index, const HidPadInput& pa
     if (!hid_shmem_ || npad_index >= npad_connected_.size()) return;
     const bool connected = npad_connected_[npad_index];
     const u32 style = NpadStyleLocked(npad_index);
-    const bool single = style == kNpadStyleJoyLeft || style == kNpadStyleJoyRight;
+    // A real Joy-Con already reports its buttons the way games expect them.
+    const bool single = !pad.single_joy_con && (style == kNpadStyleJoyLeft || style == kNpadStyleJoyRight);
     const HidPadInput input =
         single ? ToSingleJoyCon(pad, style == kNpadStyleJoyLeft, npad_joy_hold_type_ == kHoldTypeHorizontal) : pad;
     HidNpadCommonState state{};
@@ -1372,20 +1379,19 @@ void HorizonServices::PublishPadStates(const HostPadStates& states) {
     {
         std::lock_guard lock(hid_mutex_);
         if (!hid_shmem_) return;
-        const auto type = static_cast<HostControllerType>((states[0].flags >> 4) & 7u);
-        if (type != HostControllerType::Unchanged) {
-            controller_type_ = type;
-            changed = UpdateNpadStyleLocked();
-        }
         for (u32 c = 0; c < kHostPadPlayers; ++c) {
+            const auto type = static_cast<HostControllerType>((states[c].flags >> 4) & 7u);
+            if (type != HostControllerType::Unchanged) controller_types_[c] = type;
             changed |= UpdateControllerLocked(c, states[c]);
         }
+        changed |= UpdateNpadStylesLocked();
         for (u32 c = 0; c < kHostPadPlayers; ++c) {
             const HostPadState& pad = states[c];
             const i8 npad = controller_npads_[c];
             if (npad == kNoNpad) continue;
             AppendPadInputLocked(static_cast<u32>(npad),
-                                 HidPadInput{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y});
+                                 HidPadInput{pad.buttons, pad.lstick_x, pad.lstick_y, pad.rstick_x, pad.rstick_y,
+                                             (pad.flags & kHostPadSingleJoyCon) != 0});
         }
     }
     if (changed) {

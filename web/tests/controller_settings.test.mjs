@@ -261,12 +261,12 @@ test('every gamepad is its own player until it disconnects', () => {
     driver.poll();
     assert.equal(word(0, PadWord.Buttons), HidButton.A);
     assert.equal(word(1, PadWord.Buttons), HidButton.B);
-    assert.equal(word(2, PadWord.Flags), 1);
+    assert.equal(word(2, PadWord.Flags) & 1, 1);
 
     pads[2] = null;
     driver.poll();
-    assert.equal(word(1, PadWord.Flags), 0);
-    assert.equal(word(2, PadWord.Flags), 1, 'the third player keeps its place');
+    assert.equal(word(1, PadWord.Flags) & 1, 0);
+    assert.equal(word(2, PadWord.Flags) & 1, 1, 'the third player keeps its place');
 
     pads[1] = gamepad(1, 'Pad 1', [0]);
     driver.poll();
@@ -277,6 +277,26 @@ test('every gamepad is its own player until it disconnects', () => {
     assert.equal(word(0, PadWord.Buttons), HidButton.B);
     assert.equal(word(1, PadWord.Buttons), HidButton.A);
   });
+});
+
+test('each gamepad shows up as what it is unless a type is chosen', () => {
+  const driver = new HidDriver(undefined, null);
+  const type = (player) =>
+    CONTROLLER_TYPES[((driver.pads.merged[player * PAD_WORDS + PadWord.Flags] >> PAD_TYPE_SHIFT) & 7) - 1];
+  const pads = [
+    gamepad(0, 'Pro Controller (STANDARD GAMEPAD Vendor: 057e Product: 2009)'),
+    gamepad(1, '057e-2006-Joy-Con (L)'),
+    gamepad(2, 'Some Pad (Vendor: 1234 Product: 2009)'),
+  ];
+  const target = new EventTarget();
+  driver.attach(target);
+  withGamepads(pads, () => {
+    driver.poll();
+    assert.deepEqual([type(0), type(1), type(2)], ['pro', 'joycon-left', 'auto']);
+    driver.settings.update({ type: 'joycons' });
+    assert.deepEqual([type(0), type(1)], ['joycons', 'joycons']);
+  });
+  driver.detach(target);
 });
 
 test('the player order follows the input to the next guest', () => {

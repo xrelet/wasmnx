@@ -211,6 +211,30 @@ test('granted controllers open, pair up as player 1 and drive the shared state',
   assert.equal(pads.merged[0], 0, 'a closed controller is ignored');
 });
 
+test('SL and SR split a pair, and each controller reports its own kind', async () => {
+  const left = new FakeDevice(0x2006, { type: 1 });
+  const right = new FakeDevice(0x2007, { type: 2 });
+  const pro = new FakeDevice(0x2009, { type: 3 });
+  const pads = new PadState();
+  const manager = new SwitchHidManager(pads, new FakeHid([left, right, pro]));
+  manager.onSplit = () => {
+    manager.pairJoycons = false;
+  };
+  manager.setActive(true);
+  await settled(manager, 3);
+  assert.deepEqual([0, 1, 2].map((p) => manager.typeOf(p)), ['joycons', 'pro', null]);
+
+  right.emitReport(0x30, inputReport({ right: 0x30 }));
+  assert.deepEqual([0, 1, 2].map((p) => manager.typeOf(p)), ['joycon-left', 'pro', 'joycon-right']);
+  right.emitReport(0x30, inputReport({ right: 0x08 }));
+  assert.equal(pads.lanes[PadState.laneOffset(0, PadLane.Pad)], 0);
+  assert.equal(pads.lanes[PadState.laneOffset(2, PadLane.Pad)], 1);
+
+  manager.pairJoycons = true;
+  assert.deepEqual([0, 1, 2].map((p) => manager.typeOf(p)), ['joycons', 'pro', null]);
+  manager.setActive(false);
+});
+
 test('a USB grip half is identified by its device info and a second pad becomes player 2', async () => {
   const grip = new FakeDevice(0x200e, { type: 2, usb: true });
   const pro = new FakeDevice(0x2009, { type: 3, usb: true });
