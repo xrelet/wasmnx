@@ -31,12 +31,17 @@ export function toScreenAxes(x: number, y: number, screenAngle: number): [number
   }
 }
 
+/** Safari, and every browser on iPhone and iPad, reports acceleration with the opposite sign. */
+function gravitySign(): 1 | -1 {
+  const vendor = globalThis.navigator?.vendor ?? '';
+  return vendor.startsWith('Apple') ? 1 : -1;
+}
+
 export class DeviceMotionSource {
   #motion: MotionInput;
   #listening = false;
   #wanted = false;
-  // Safari reports acceleration with the opposite sign. It is also the one that asks first.
-  #gravitySign = -1;
+  #gravitySign = gravitySign();
 
   constructor(motion: MotionInput) {
     this.#motion = motion;
@@ -56,7 +61,6 @@ export class DeviceMotionSource {
     if (!eventClass) return false;
     if (this.#listening) return true;
     if (typeof eventClass.requestPermission === 'function') {
-      this.#gravitySign = 1;
       const answer = await eventClass.requestPermission().catch(() => 'denied');
       if (answer !== 'granted') return false;
     }
