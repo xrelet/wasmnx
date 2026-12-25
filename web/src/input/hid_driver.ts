@@ -13,6 +13,7 @@ import {
 } from './controller_settings.ts';
 import { DeviceMotionSource } from './device_motion.ts';
 import { MotionInput, type MotionTarget } from './motion.ts';
+import { MouseAimSource } from './mouse_aim.ts';
 import {
   PAD_FLAG_CONNECTED,
   PAD_FLAG_HOME,
@@ -143,12 +144,18 @@ export class HidDriver {
   readonly pads = new PadState();
   readonly motion = new MotionInput();
   readonly deviceMotion = new DeviceMotionSource(this.motion);
+  readonly mouse = new MouseAimSource(this.motion, {
+    setKey: (code, pressed) => this.#setKey(code, pressed),
+    setStick: (x, y) => this.#setMouseStick(x, y),
+  });
   readonly webHid: SwitchHidManager;
   #settings: ControllerSettingsStore;
   #unsubSettings: (() => void) | null = null;
   #keyMasks = new Map<string, number>();
   #gamepadMasks: Int32Array = new Int32Array(0);
   #pressedKeys = new Set<string>();
+  #mouseX = 0;
+  #mouseY = 0;
   #attached = false;
   #paused = false;
   #target: InputTarget | null = null;
@@ -202,6 +209,7 @@ export class HidDriver {
 
   #onBlur = (): void => {
     this.#pressedKeys.clear();
+    this.mouse.release();
     this.#updateKeyboard();
   };
 
@@ -286,6 +294,7 @@ export class HidDriver {
   /** While paused the state keeps updating for the settings preview, but the guest sees no input. */
   setGuestInputPaused(paused: boolean): void {
     this.#paused = paused;
+    if (paused) this.mouse.release();
     this.bindTarget(this.#target);
   }
 
@@ -296,6 +305,7 @@ export class HidDriver {
   /** Reads the Gamepad API, the only source without events. The caller publishes the frame's sample. */
   poll(): void {
     const settings = this.#settings.get();
+    this.mouse.tick(performance.now());
     if (settings.source !== 'auto' && settings.source !== 'gamepad') {
       return;
     }
@@ -394,6 +404,8 @@ export class HidDriver {
     this.webHid.deadzone = settings.deadzone;
     this.webHid.motionEnabled = settings.controllerMotion;
     this.#rumble.strength = settings.rumble;
+    this.mouse.sensitivity = settings.mouseSensitivity;
+    this.mouse.mode = this.#readsKeyboard() ? settings.mouseAim : 'off';
   }
 
   #updateTypes(): void {
@@ -426,6 +438,21 @@ export class HidDriver {
     this.#updateKeyboard();
   }
 
+  #setMouseStick(x: number, y: number): void {
+    if (x === this.#mouseX && y === this.#mouseY) return;
+    this.#mouseX = x;
+    this.#mouseY = y;
+    this.#updateKeyboard();
+  }
+
+  /** Takes the mouse for aiming if that is on. Returns whether the game uses the mouse this way. */
+  captureMouse(element: Element): boolean {
+    if (this.mouse.captured) return true;
+    if (this.mouse.mode === 'off' || this.#paused || !this.#target) return false;
+    this.mouse.capture(element);
+    return true;
+  }
+
   #updateKeyboard(): void {
     let mask = 0;
     for (const code of this.#pressedKeys) mask |= this.#keyMasks.get(code) ?? 0;
@@ -439,8 +466,8 @@ export class HidDriver {
     lanes[KEYBOARD_LANE + PadWord.Buttons] = mask & ALL_BUTTONS;
     lanes[KEYBOARD_LANE + PadWord.LX] = lx;
     lanes[KEYBOARD_LANE + PadWord.LY] = ly;
-    lanes[KEYBOARD_LANE + PadWord.RX] = keyAxis(mask, RIGHT_X);
-    lanes[KEYBOARD_LANE + PadWord.RY] = keyAxis(mask, RIGHT_Y);
+    lanes[KEYBOARD_LANE + PadWord.RX] = keyAxis(mask, RIGHT_X) || this.#mouseX;
+    lanes[KEYBOARD_LANE + PadWord.RY] = keyAxis(mask, RIGHT_Y) || this.#mouseY;
     lanes[KEYBOARD_LANE + PadWord.Flags] = (mask & HOME_BIT) !== 0 ? PAD_FLAG_HOME : 0;
     this.pads.commit(0, true);
   }

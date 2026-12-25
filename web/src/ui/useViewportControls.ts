@@ -173,6 +173,9 @@ export function useViewportControls({
     (event: JSX.TargetedPointerEvent<HTMLCanvasElement>, active: boolean): void => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      if (event.pointerType === 'mouse' && active && !touchActiveRef.current) {
+        if (host.hidDriver.captureMouse(canvas)) return;
+      }
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const point = clientToGuestPoint(rect, event.clientX, event.clientY);

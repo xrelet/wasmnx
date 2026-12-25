@@ -9,6 +9,12 @@ export const INPUT_SOURCES: readonly InputSource[] = ['auto', 'keyboard', 'gamep
 export const CONTROLLER_TYPES = ['auto', 'pro', 'joycons', 'joycon-left', 'joycon-right'] as const;
 export type ControllerType = (typeof CONTROLLER_TYPES)[number];
 
+/** What moving the mouse over a running game does. */
+export const MOUSE_AIMS = ['off', 'motion', 'stick'] as const;
+export type MouseAim = (typeof MOUSE_AIMS)[number];
+export const MIN_MOUSE_SENSITIVITY = 0.2;
+export const MAX_MOUSE_SENSITIVITY = 3;
+
 const NINTENDO_PRODUCTS: Readonly<Record<string, ControllerType>> = {
   '2006': 'joycon-left',
   '2007': 'joycon-right',
@@ -88,6 +94,31 @@ export const DEFAULT_KEYS: KeyBindings = {
   DpadRight: ['ArrowRight', 'KeyD'],
 };
 
+/** Movement on WASD with the mouse for aiming and shooting. */
+export const SHOOTER_KEYS: KeyBindings = {
+  ...NO_KEYS,
+  LeftStickUp: ['KeyW'],
+  LeftStickLeft: ['KeyA'],
+  LeftStickDown: ['KeyS'],
+  LeftStickRight: ['KeyD'],
+  ZR: ['MouseLeft'],
+  R: ['MouseRight', 'KeyQ'],
+  StickR: ['MouseMiddle', 'KeyF'],
+  ZL: ['ShiftLeft'],
+  B: ['Space'],
+  A: ['KeyE', 'Enter'],
+  X: ['KeyX'],
+  Y: ['KeyR'],
+  L: ['KeyC'],
+  StickL: ['KeyV'],
+  DpadUp: ['ArrowUp', 'Digit1'],
+  DpadLeft: ['ArrowLeft', 'Digit2'],
+  DpadDown: ['ArrowDown', 'Digit3'],
+  DpadRight: ['ArrowRight', 'Digit4'],
+  Plus: ['KeyP'],
+  Minus: ['KeyO'],
+};
+
 /** Button indices of the W3C standard gamepad, by position. */
 export const DEFAULT_GAMEPAD: GamepadBindings = {
   B: 0,
@@ -139,6 +170,8 @@ export interface ControllerSettings {
   readonly controllerMotion: boolean;
   /** Motion sensors of this phone or tablet. */
   readonly deviceMotion: boolean;
+  readonly mouseAim: MouseAim;
+  readonly mouseSensitivity: number;
 }
 
 export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
@@ -153,15 +186,45 @@ export const DEFAULT_CONTROLLER_SETTINGS: ControllerSettings = {
   pairJoycons: true,
   controllerMotion: true,
   deviceMotion: false,
+  mouseAim: 'off',
+  mouseSensitivity: 1,
 };
 
 /** The settings a game can have its own version of. The rest belongs to the hardware or the player. */
-const GAME_CONTROL_FIELDS = ['source', 'type', 'keys', 'gamepad', 'deadzone', 'dpadMovesStick'] as const;
+const GAME_CONTROL_FIELDS = [
+  'source',
+  'type',
+  'keys',
+  'gamepad',
+  'deadzone',
+  'dpadMovesStick',
+  'mouseAim',
+] as const;
 export type GameControls = Pick<ControllerSettings, (typeof GAME_CONTROL_FIELDS)[number]>;
 
 export function pickGameControls(settings: ControllerSettings): GameControls {
-  const { source, type, keys, gamepad, deadzone, dpadMovesStick } = settings;
-  return { source, type, keys, gamepad, deadzone, dpadMovesStick };
+  const { source, type, keys, gamepad, deadzone, dpadMovesStick, mouseAim } = settings;
+  return { source, type, keys, gamepad, deadzone, dpadMovesStick, mouseAim };
+}
+
+const SHOOTER_CONTROLS: Partial<GameControls> = {
+  source: 'keyboard',
+  keys: SHOOTER_KEYS,
+  dpadMovesStick: false,
+  mouseAim: 'motion',
+};
+
+/** Mouse and keyboard layouts for games that aim with motion, by title ID. */
+const MOUSE_LAYOUTS: Readonly<Record<string, Partial<GameControls>>> = {
+  // Splatoon 2 (Europe, Americas, Japan) and Splatoon 3
+  '0100F8F0000A2000': SHOOTER_CONTROLS,
+  '01003BC0000A0000': SHOOTER_CONTROLS,
+  '01003C700009C000': SHOOTER_CONTROLS,
+  '0100C2500FC20000': SHOOTER_CONTROLS,
+};
+
+export function mouseLayoutFor(titleId: string): Partial<GameControls> | null {
+  return MOUSE_LAYOUTS[titleId.toUpperCase()] ?? null;
 }
 
 /** Puts a key into a slot of an input. A key drives one input, so it leaves its previous one. */
@@ -287,6 +350,13 @@ export function parseControllerSettings(raw: unknown): ControllerSettings {
     pairJoycons: raw.pairJoycons !== false,
     controllerMotion: raw.controllerMotion !== false,
     deviceMotion: raw.deviceMotion === true,
+    mouseAim: MOUSE_AIMS.find((aim) => aim === raw.mouseAim) ?? 'off',
+    mouseSensitivity:
+      typeof raw.mouseSensitivity === 'number' &&
+      raw.mouseSensitivity >= MIN_MOUSE_SENSITIVITY &&
+      raw.mouseSensitivity <= MAX_MOUSE_SENSITIVITY
+        ? raw.mouseSensitivity
+        : DEFAULT_CONTROLLER_SETTINGS.mouseSensitivity,
   };
 }
 
@@ -381,6 +451,8 @@ export function inputLabel(input: SwitchInput): string {
 }
 
 export function keyLabel(code: string): string {
+  const mouse = /^Mouse(.+)$/.exec(code)?.[1];
+  if (mouse) return `${mouse} mouse button`;
   const plain = /^(?:Key|Digit)(.)$/.exec(code);
   if (plain) return plain[1]!;
   const sided = /^(Arrow|Shift|Control|Alt)(Up|Down|Left|Right)$/.exec(code);

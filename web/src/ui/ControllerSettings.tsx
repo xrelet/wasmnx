@@ -10,6 +10,7 @@ import {
   INPUT_SOURCES,
   isAssignableKey,
   keyLabel,
+  mouseLayoutFor,
   KEYS_PER_INPUT,
   MAX_DEADZONE,
   pickGameControls,
@@ -21,11 +22,13 @@ import {
 } from '../input/controller_settings';
 import { selectGamepad, type HidDriver } from '../input/hid_driver';
 import { PAD_FLAG_HOME, PadWord, STICK_MAX } from '../input/pad_state';
+import { MOUSE_BUTTONS } from '../input/mouse_aim';
 import type { ControllerInfo } from '../input/switch_hid';
 import { canRumble } from '../input/rumble';
 import { gameOverrides } from '../runtime/game_overrides';
 import type { OperationModeSetting } from '../runtime/system_settings';
 import { MotionCard, RumbleCard } from './ControllerSensors';
+import { MouseCard } from './MouseCard';
 import { IconClose } from './Icons';
 import { useGameOverrides } from './useGameOverrides';
 
@@ -279,8 +282,31 @@ function GameControlsCard({ settings }: { settings: Settings }) {
   const { games, selected } = useGameOverrides();
   if (!selected) return null;
   const ownControls = games[selected.titleId]?.controls !== undefined;
+  const layout = mouseLayoutFor(selected.titleId);
   return (
     <div class="sys-card">
+      {layout && (
+        <div class="sys-field-row">
+          <div class="sys-toggle-copy">
+            <span class="sys-field-label">Mouse and Keyboard Layout</span>
+            <span class="sys-field-desc">
+              Aim with the mouse, move with WASD and shoot with a click. Made for {selected.name}.
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn"
+            id="btn-mouse-layout"
+            onClick={() =>
+              gameOverrides.update(selected.titleId, {
+                controls: pickGameControls({ ...settings, ...layout }),
+              })
+            }
+          >
+            Use This Layout
+          </button>
+        </div>
+      )}
       <label class="sys-toggle-row" htmlFor="chk-game-controls">
         <div class="sys-toggle-copy">
           <span class="sys-field-label">Separate Controls for {selected.name}</span>
@@ -326,6 +352,7 @@ export function ControllerSettings({
   const [capture, setCapture] = useState<Capture | null>(null);
   const [notice, setNotice] = useState('');
   const captureRef = useRef<Capture | null>(null);
+  const skipClick = useRef(false);
   captureRef.current = capture;
 
   const { source } = settings;
@@ -339,6 +366,27 @@ export function ControllerSettings({
 
   useEffect(() => setCapture(null), [shownTable]);
   useEffect(() => () => gameOverrides.setEdited(null), []);
+
+  const assignCaptured = ({ input, slot }: Capture, code: string): void => {
+    const { keys, movedFrom } = assignKey(driver.settings.get().keys, input, slot, code);
+    driver.settings.update({ keys });
+    setNotice(
+      movedFrom
+        ? `${keyLabel(code)} moved from ${inputLabel(movedFrom)} to ${inputLabel(input)}.`
+        : '',
+    );
+    setCapture(null);
+  };
+
+  // With mouse aiming on, a mouse button pressed on the listening entry is assigned to it.
+  const takesMouse = capture?.device === 'keyboard' && settings.mouseAim !== 'off';
+  const onBindMouseDown = (event: MouseEvent, listening: boolean): void => {
+    const code = MOUSE_BUTTONS[event.button];
+    if (!listening || !takesMouse || !code) return;
+    event.preventDefault();
+    skipClick.current = event.button === 0;
+    assignCaptured(capture, code);
+  };
 
   // Takes the key before the page's own shortcuts see it, until it is released again.
   useEffect(() => {
@@ -359,19 +407,7 @@ export function ControllerSettings({
         setNotice(`${keyLabel(event.code) || 'That key'} cannot be assigned. Press another key.`);
         return;
       }
-      const { keys, movedFrom } = assignKey(
-        driver.settings.get().keys,
-        current.input,
-        current.slot,
-        event.code,
-      );
-      driver.settings.update({ keys });
-      setNotice(
-        movedFrom
-          ? `${keyLabel(event.code)} moved from ${inputLabel(movedFrom)} to ${inputLabel(current.input)}.`
-          : '',
-      );
-      setCapture(null);
+      assignCaptured(current, event.code);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
@@ -440,10 +476,11 @@ export function ControllerSettings({
     );
   };
 
+  const keyPrompt = settings.mouseAim === 'off' ? 'Press a key' : 'Press a key or click here';
   const bindButton = (input: SwitchInput, slot: number, bound: string | null) => {
     const listening = isListening(input, slot);
     const device = shownTable!;
-    const waiting = device === 'keyboard' ? 'Press a key' : 'Press a button';
+    const waiting = device === 'keyboard' ? keyPrompt : 'Press a button';
     return (
       <button
         key={slot}
@@ -455,7 +492,14 @@ export function ControllerSettings({
             ? `${waiting} for ${inputLabel(input)}, or Escape to cancel`
             : `${inputLabel(input)}: ${bound ?? 'not set'}. Change`
         }
-        onClick={() => startCapture(device, input, slot)}
+        onMouseDown={(event) => onBindMouseDown(event, listening)}
+        onContextMenu={(event) => {
+          if (settings.mouseAim !== 'off') event.preventDefault();
+        }}
+        onClick={() => {
+          if (skipClick.current) skipClick.current = false;
+          else startCapture(device, input, slot);
+        }}
       >
         {listening ? waiting : (bound ?? (slot === 0 ? 'Not set' : 'Add'))}
       </button>
@@ -626,6 +670,7 @@ export function ControllerSettings({
         </div>
       </div>
 
+      {usesKeyboard && <MouseCard driver={driver} settings={settings} />}
       <MotionCard driver={driver} settings={settings} />
       {source !== 'keyboard' && (
         <RumbleCard

@@ -64,8 +64,10 @@ export class MotionSensor {
     gy: number,
     gz: number,
     seconds: number,
+    drifts = true,
   ): void {
-    this.#trackDrift(ax, ay, az, gx, gy, gz, seconds);
+    if (drifts) this.#trackDrift(ax, ay, az, gx, gy, gz, seconds);
+    else this.#drift.fill(0);
     const wx = gx - this.#drift[0]!;
     const wy = gy - this.#drift[1]!;
     const wz = gz - this.#drift[2]!;
@@ -111,16 +113,18 @@ export class MotionSensor {
       wy += GRAVITY_GAIN * (uz * vx - ux * vz);
       wz += GRAVITY_GAIN * (ux * vy - uy * vx);
     }
-    const h = seconds / 2;
+    const speed = Math.hypot(wx, wy, wz);
+    const c = Math.cos((speed * seconds) / 2);
+    const h = speed === 0 ? 0 : Math.sin((speed * seconds) / 2) / speed;
     const w = this.#qw;
     const x = this.#qx;
     const y = this.#qy;
     const z = this.#qz;
     this.#setOrientation(
-      w - h * (x * wx + y * wy + z * wz),
-      x + h * (w * wx + y * wz - z * wy),
-      y + h * (w * wy + z * wx - x * wz),
-      z + h * (w * wz + x * wy - y * wx),
+      c * w - h * (x * wx + y * wy + z * wz),
+      c * x + h * (w * wx + y * wz - z * wy),
+      c * y + h * (w * wy + z * wx - x * wz),
+      c * z + h * (w * wz + x * wy - y * wx),
     );
   }
 
@@ -188,7 +192,7 @@ export class MotionSensor {
   }
 }
 
-export type MotionSource = 'controller' | 'device';
+export type MotionSource = 'controller' | 'device' | 'mouse';
 const CONTROLLER_TIMEOUT_MS = 500;
 
 /** Feeds the sensor of player 1 and hands every sample to the guest that has input. */
@@ -222,10 +226,10 @@ export class MotionInput {
   ): void {
     const now = performance.now();
     // A controller with its own sensors wins over the phone it is connected to.
-    if (source === 'controller') this.#lastController = now;
+    if (source !== 'device') this.#lastController = now;
     else if (now - this.#lastController < CONTROLLER_TIMEOUT_MS) return;
     this.#lastSample = now;
-    this.sensor.update(ax, ay, az, gx, gy, gz, seconds);
+    this.sensor.update(ax, ay, az, gx, gy, gz, seconds, source !== 'mouse');
     const target = this.#target;
     if (!target?.motionPtr || !target.publishMotion) return;
     const buffer = target.memory.buffer;
