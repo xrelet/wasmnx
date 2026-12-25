@@ -1,5 +1,7 @@
 #include "runtime/memory.hpp"
 
+#include "common/content_hash.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
@@ -1268,6 +1270,20 @@ bool GuestMemory::ReadBytes(VAddr va, void* dst, u64 size) const {
         cur += chunk;
         remaining -= chunk;
     }
+    return true;
+}
+
+bool GuestMemory::HashBytes(VAddr va, u64 size, u64& out) const {
+    ContentHash hash;
+    for (u64 pos = 0; pos < size;) {
+        const VAddr cur = va + pos;
+        PAddr pa = 0;
+        if (!Translate(cur, pa, abi::kPteValid | abi::kPteRead)) return false;
+        const u64 chunk = std::min(size - pos, abi::kPageSize - (cur & abi::kPageMask));
+        hash.Add(ram_ + pa, static_cast<std::size_t>(chunk));
+        pos += chunk;
+    }
+    out = hash.Value();
     return true;
 }
 

@@ -417,9 +417,8 @@ public:
 
 private:
     void AppendRaw(const void* data, size_t len) {
-        const size_t old_size = buf_.size();
-        buf_.resize(old_size + len);
-        std::memcpy(buf_.data() + old_size, data, len);
+        const u8* bytes = static_cast<const u8*>(data);
+        buf_.insert(buf_.end(), bytes, bytes + len);
     }
 
     void SyncHeader() {

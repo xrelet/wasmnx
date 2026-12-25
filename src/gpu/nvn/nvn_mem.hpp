@@ -16,6 +16,8 @@ struct GuestMemCallbacks {
     bool (*read_fn)(void* user_data, VAddr va, void* dst, size_t size) = nullptr;
     bool (*write_fn)(void* user_data, VAddr va, const void* src, size_t size) = nullptr;
     PAddr (*translate_fn)(void* user_data, VAddr va) = nullptr;
+    // Optional: hashes guest memory in place, page by page
+    bool (*hash_fn)(void* user_data, VAddr va, u64 size, u64& out) = nullptr;
 
     bool ReadBytes(VAddr va, void* dst, size_t size) const {
         if (size == 0) return true;
@@ -27,6 +29,10 @@ struct GuestMemCallbacks {
         if (size == 0) return true;
         if (va == 0 || !write_fn) return false;
         return write_fn(user_data, va, src, size);
+    }
+
+    bool HashBytes(VAddr va, u64 size, u64& out) const {
+        return va != 0 && hash_fn && hash_fn(user_data, va, size, out);
     }
 
     PAddr Translate(VAddr va) const {

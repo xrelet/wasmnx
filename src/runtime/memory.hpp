@@ -214,6 +214,7 @@ public:
 
     // Safe guest memory access across page boundaries
     bool ReadBytes(VAddr va, void* dst, u64 size) const;
+    bool HashBytes(VAddr va, u64 size, u64& out) const;
     bool WriteBytes(VAddr va, const void* src, u64 size);
     bool ZeroBytes(VAddr va, u64 size);
     bool ReadCString(VAddr va, std::string& out, u64 max_len = 512) const;

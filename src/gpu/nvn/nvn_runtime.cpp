@@ -1,5 +1,7 @@
 #include "gpu/nvn/nvn_runtime.hpp"
 
+#include "common/content_hash.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -3907,20 +3909,15 @@ PAddr NvnRuntime::StageOrResolveGuestRange(const GuestMemCallbacks& mem, VAddr c
     return first_pa != 0 ? first_pa : fallback_ram_offset;
 }
 
-static u64 HashBytesFast64(const u8* data, size_t size) {
-    u64 h = 0xcbf29ce484222325ULL;
-    const size_t n64 = size / 8;
-    for (size_t i = 0; i < n64; ++i) {
-        u64 w = 0;
-        std::memcpy(&w, data + i * 8, 8);
-        h ^= w;
-        h *= 0x100000001b3ULL;
+// Hashes a copy of [va, va + size) the way GuestMemCallbacks::HashBytes hashes the original.
+static u64 HashGuestCopy(VAddr va, const u8* data, u64 size) {
+    ContentHash hash;
+    for (u64 pos = 0; pos < size;) {
+        const u64 chunk = std::min<u64>(size - pos, 0x1000ULL - ((va + pos) & 0xFFFULL));
+        hash.Add(data + pos, static_cast<size_t>(chunk));
+        pos += chunk;
     }
-    for (size_t i = n64 * 8; i < size; ++i) {
-        h ^= data[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
+    return hash.Value();
 }
 
 void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const ResolvedBuffer& res,
@@ -3946,27 +3943,29 @@ void NvnRuntime::EnsureBufferSliceUploaded(const GuestMemCallbacks& mem, const R
             // Content-hash dedup (reads guest RAM once; skips upload & copies straight to staging on miss).
             constexpr u64 kMaxHashSlice = 4ULL << 20;
             if (upload_sz <= kMaxHashSlice) {
-                if (slice_scratch_.size() < upload_sz) {
-                    slice_scratch_.resize(static_cast<size_t>(upload_sz));
+                u64 current = 0;
+                if (known && mem.HashBytes(res.cpu_va, upload_sz, current) && current == known->content_hash) {
+                    known->submit_seq = submit_seq_;
+                    known->flush_epoch = pool.cpu_flush_epoch;
+                    return;
                 }
-                if (mem.ReadBytes(res.cpu_va, slice_scratch_.data(), static_cast<size_t>(upload_sz))) {
-                    const u64 h = HashBytesFast64(slice_scratch_.data(), static_cast<size_t>(upload_sz));
+                // The guest may still be writing, so the remembered hash has to come from the copy.
+                u8* staged = upload_staging_enabled_ ? AllocUploadStaging(static_cast<size_t>(upload_sz)) : nullptr;
+                u8* copy = staged;
+                if (!copy) {
+                    if (slice_scratch_.size() < upload_sz) slice_scratch_.resize(static_cast<size_t>(upload_sz));
+                    copy = slice_scratch_.data();
+                }
+                if (mem.ReadBytes(res.cpu_va, copy, static_cast<size_t>(upload_sz))) {
+                    const u64 h = HashGuestCopy(res.cpu_va, copy, upload_sz);
                     if (known && known->content_hash == h) {
                         known->submit_seq = submit_seq_;
                         known->flush_epoch = pool.cpu_flush_epoch;
                         return;
                     }
-                    PAddr ram_off = 0;
-                    if (upload_staging_enabled_) {
-                        if (u8* dst = AllocUploadStaging(static_cast<size_t>(upload_sz))) {
-                            std::memcpy(dst, slice_scratch_.data(), static_cast<size_t>(upload_sz));
-                            ram_off = static_cast<PAddr>(reinterpret_cast<uintptr_t>(dst));
-                        }
-                    }
-                    if (ram_off == 0) {
-                        ram_off = StageOrResolveGuestRange(
-                            mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
-                    }
+                    const PAddr ram_off = staged
+                        ? static_cast<PAddr>(reinterpret_cast<uintptr_t>(staged))
+                        : StageOrResolveGuestRange(mem, res.cpu_va, upload_sz, res.ram_offset, /*force_snapshot*/ true);
                     cmd_writer_.EmitUploadBufferData(res.pool_id, res.offset, upload_sz, ram_off);
                     pool.uploaded_cpu_slices.Store(res.offset, upload_sz,
                                                    {submit_seq_, h, pool.cpu_flush_epoch});

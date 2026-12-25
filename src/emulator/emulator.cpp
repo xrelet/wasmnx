@@ -107,6 +107,10 @@ bool GpuMemWrite(void* user, VAddr va, const void* src, size_t size) {
     return static_cast<runtime::GuestMemory*>(user)->WriteBytes(va, src, size);
 }
 
+bool GpuMemHash(void* user, VAddr va, u64 size, u64& out) {
+    return static_cast<runtime::GuestMemory*>(user)->HashBytes(va, size, out);
+}
+
 PAddr GpuMemTranslate(void* user, VAddr va) {
     auto* mem = static_cast<runtime::GuestMemory*>(user);
     PAddr pa = 0;
@@ -440,6 +444,7 @@ WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_pr
     gpu_mem_cb_.read_fn = &GpuMemRead;
     gpu_mem_cb_.write_fn = &GpuMemWrite;
     gpu_mem_cb_.translate_fn = &GpuMemTranslate;
+    gpu_mem_cb_.hash_fn = &GpuMemHash;
     gpu_.Runtime().EnableUploadStaging(32ULL * 1024 * 1024);
     gles_.EnableUploadStaging(4ULL * 1024 * 1024);
 
