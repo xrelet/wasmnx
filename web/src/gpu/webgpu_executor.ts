@@ -52,6 +52,7 @@ import {
 import type { PipelineCache } from './pipeline_cache.ts';
 import { BindGroupCache, BindGroupDraft, BindKind } from './bind_group_cache.ts';
 import { FrameTrace, type FrameTraceResult } from './frame_trace.ts';
+import { TargetHistory } from './target_history.ts';
 import { VertexRepackCache, type VertexRepackSource } from './vertex_repack_cache.ts';
 
 export type {
@@ -1805,14 +1806,13 @@ export class WebGpuExecutor implements GpuExecutor {
   #pipelineCaches = new Map<string, PipelineCache>();
   #pipelineToken = 0;
   #failedPipelineKeys = new Set<string>();
-  // Present count, and per render target the last two Present counts it was drawn in.
   #presentFrame = 0;
   // Slots whose current frame lacks draws that still wait for a pipeline, and since when each has
   // been showing its last complete frame instead.
   #incompleteSlots = new Set<string>();
   #trace: FrameTrace | null = null;
   #heldSince = new Map<string, number>();
-  #passHistory = new WeakMap<TextureEntry, [number, number]>();
+  readonly #targetHistory = new TargetHistory<TextureEntry>();
   // Uncompressed per-mip stand-ins for block-compressed textures that the guest renders into
   // through a block-sized view (e.g. BC3 viewed as RGBA32UI for real-time compression), and the
   // subresources rendered in the active pass that still have to be copied back.
@@ -5359,7 +5359,7 @@ export class WebGpuExecutor implements GpuExecutor {
     }
     resolved.colorTextures.forEach((tex, i) => {
       if (!tex) return;
-      this.#markRenderedThisFrame(tex);
+      this.#targetHistory.mark(tex, this.#presentFrame);
       if (
         !tex.attachmentView ||
         this.#blockViewInfo(tex, this.#rtState.colorViewFormats[i] ?? 0)
@@ -5371,7 +5371,7 @@ export class WebGpuExecutor implements GpuExecutor {
         });
       }
     });
-    if (resolved.depthTexture) this.#markRenderedThisFrame(resolved.depthTexture);
+    if (resolved.depthTexture) this.#targetHistory.mark(resolved.depthTexture, this.#presentFrame);
 
     const colorAttachments: Array<GPURenderPassColorAttachment | null> =
       resolved.colorTextures.map((tex, i) => {
@@ -6125,7 +6125,8 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (cached) {
       return cached;
     }
-    if (this.#pendingPipelines.has(key)) {
+    const canMissDraws = this.#canMissDraws(resolved);
+    if (canMissDraws && this.#pendingPipelines.has(key)) {
       this.#incompleteSlots.add(this.#activeSlotId);
       return null;
     }
@@ -6639,12 +6640,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       if (depthStencil) desc.depthStencil = depthStencil;
       return desc;
     };
-    const asyncCompile =
-      typeof device.createRenderPipelineAsync === 'function' &&
-      !this.#samples?.counting &&
-      resolved.colorTextures.every((t) => !t || this.#renderedRecently(t)) &&
-      (!resolved.depthTexture || this.#renderedRecently(resolved.depthTexture));
-    if (asyncCompile) {
+    if (canMissDraws && typeof device.createRenderPipelineAsync === 'function') {
       const token = ++this.#pipelineToken;
       this.#pendingPipelines.set(key, token);
       this.#incompleteSlots.add(this.#activeSlotId);
@@ -6669,6 +6665,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       return null;
     }
 
+    this.#pendingPipelines.delete(key);
     const entry = store(
       this.#createChecked(
         device,
@@ -6744,16 +6741,6 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     this.#failedPipelineKeys.clear();
   }
 
-  #markRenderedThisFrame(tex: TextureEntry): void {
-    const h = this.#passHistory.get(tex);
-    if (!h) {
-      this.#passHistory.set(tex, [this.#presentFrame, -1]);
-    } else if (h[0] !== this.#presentFrame) {
-      h[1] = h[0];
-      h[0] = this.#presentFrame;
-    }
-  }
-
   /**
    * Whether to keep showing the slot's previous frame because this one has draws missing. Frames
    * with holes flicker, a slightly longer look at a complete one does not.
@@ -6770,12 +6757,12 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     return now - since < MAX_FRAME_HOLD_MS;
   }
 
-  /** True when the texture was a render target in one of the last two frames before this one. */
-  #renderedRecently(tex: TextureEntry): boolean {
-    const h = this.#passHistory.get(tex);
-    if (!h) return false;
-    const last = h[0] === this.#presentFrame ? h[1] : h[0];
-    return last >= 0 && this.#presentFrame - last <= 2;
+  /** Whether a draw may be left out while its pipeline compiles, as the next frames repeat it. */
+  #canMissDraws(resolved: ResolvedAttachments): boolean {
+    if (this.#samples?.counting) return false;
+    const steady = (tex: TextureEntry | null | undefined): boolean =>
+      !tex || this.#targetHistory.isSteady(tex, this.#presentFrame);
+    return resolved.colorTextures.every(steady) && steady(resolved.depthTexture);
   }
 
   #getDummyTextureView(
