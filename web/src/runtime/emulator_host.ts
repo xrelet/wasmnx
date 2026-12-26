@@ -25,6 +25,9 @@ import {
 } from './key_vault';
 import { FrameClock, PresentPacer } from './frame_clock';
 import { CPU_CTX_OFFSETS, parseNsoHeader } from './memory_layout';
+import partLoaderUrl from './core_part_loader.ts?worker&url';
+import { GameCode } from './game_code';
+import type { StoredCode } from './stored_code';
 import { probePlatformFeatures, type PlatformFeatureReport } from './platform_probes';
 import { probeWasmFeatures, type WasmFeatureResult } from './wasm_feature_probes';
 import {
@@ -401,6 +404,29 @@ interface GuestFuncMeta {
 
 interface GuestModuleMeta {
   functions: GuestFuncMeta[];
+}
+
+interface CompiledCode {
+  wasmBytes: ArrayBuffer;
+  stored: StoredCode | null;
+  meta: GuestModuleMeta;
+  functionCount: number;
+  byteLength: number;
+}
+
+function readCompiledCode({ stored, wasmBytes, metadataJson }: RecompileNsoResponse): CompiledCode | null {
+  if (stored) {
+    return {
+      wasmBytes: new ArrayBuffer(0),
+      stored,
+      meta: { functions: [] },
+      functionCount: stored.addresses.length,
+      byteLength: stored.file.size,
+    };
+  }
+  if (!wasmBytes || !metadataJson) return null;
+  const meta = JSON.parse(metadataJson) as GuestModuleMeta;
+  return { wasmBytes, stored: null, meta, functionCount: meta.functions.length, byteLength: wasmBytes.byteLength };
 }
 
 interface WasmNxEmulatorModule {
@@ -867,6 +893,8 @@ interface GuestProcessSlot {
   dispatchTable: WebAssembly.Table | null;
   envImports: WebAssembly.ModuleImports | null;
   multicore: MultiCoreSlotCoordinator | null;
+  /** Set when the program's code is loaded from storage in pieces. */
+  gameCode: GameCode | null;
   rpcChain: Promise<void>;
   nextDispatchSlot: number;
   dynamicModules: Map<bigint, LoadedDynamicNroEntry>;
@@ -1416,6 +1444,12 @@ export class EmulatorHost {
     } finally {
       emu._free(ptr);
     }
+  }
+
+  /** Phones close the page when it uses too much memory, so they only keep the code a game uses. */
+  #shouldSaveCodeMemory(): boolean {
+    const { browser, touch } = this.#capabilities.platform;
+    return touch || browser === 'ios-webkit' || this.#settingsStore.getSnapshot().resolved.lowEndMode;
   }
 
   probeCapabilities(): PlatformCapabilities {
@@ -2859,6 +2893,12 @@ export class EmulatorHost {
   }
 
   async clearAotCache(): Promise<void> {
+    // A game that loads its code from storage would lose it
+    if (this.#slots.get('game')?.gameCode) {
+      this.#appendLog('AOT', 'warn', 'Close the game before clearing the cache.');
+      this.#emitTelemetry();
+      return;
+    }
     await this.#aotCache.clear();
     await this.#shaderCacheStore.clear();
     this.#aotCachedEntries = [];
@@ -4682,6 +4722,7 @@ export class EmulatorHost {
     onProgress: (stage: RecompileStage) => void,
     shardIndex = 0,
     shardCount = 1,
+    keepInStorage = false,
   ): Promise<{ cancelled: boolean; response: RecompileNsoResponse | null }> {
     const id = this.#nextRequestId;
     this.#nextRequestId += 1;
@@ -4747,6 +4788,7 @@ export class EmulatorHost {
           baseVaddr,
           shardIndex,
           shardCount,
+          keepInStorage,
         },
         [copy],
       );
@@ -5866,6 +5908,8 @@ export class EmulatorHost {
     if (slot.isApplication) this.#forgetApplicationCapture();
     const mc = slot.multicore;
     slot.multicore = null;
+    slot.gameCode?.stop();
+    slot.gameCode = null;
     if (mc) {
       mc.stop(() => this.#finalizeSlotDisposal(slot));
     } else if (slot.activeJspiTasks <= 0) {
@@ -6475,6 +6519,7 @@ export class EmulatorHost {
       dispatchTable: null,
       envImports: null,
       multicore: null,
+      gameCode: null,
       rpcChain: Promise.resolve(),
       nextDispatchSlot: 1,
       dynamicModules: new Map(),
@@ -7032,8 +7077,14 @@ export class EmulatorHost {
         shardIndex: number;
         name: string;
         wasmBytes: ArrayBuffer;
+        /** Set instead of `wasmBytes` and `meta.functions` when the code stays in storage. */
+        stored: StoredCode | null;
         meta: GuestModuleMeta;
       }
+
+      const singleCore = gameOverrides.get(slot.titleIdHex).singleCore === true;
+      const canUseMultiCore = slotId === 'game' && !singleCore && isMultiCoreSupported(emu);
+      const keepCodeInStorage = canUseMultiCore && this.#shouldSaveCodeMemory();
 
       const compiledSlots: Array<CompiledMod | undefined> = new Array(tasks.length);
       const workers = silent
@@ -7064,6 +7115,7 @@ export class EmulatorHost {
             },
             task.shardIndex,
             task.shardCount,
+            keepCodeInStorage,
           );
 
           if (result.cancelled || (!silent && this.#isBootCancelled(gen))) return;
@@ -7119,7 +7171,8 @@ export class EmulatorHost {
             continue;
           }
 
-          if (!resp || !resp.ok || !resp.wasmBytes || !resp.metadataJson) {
+          const code = resp?.ok ? readCompiledCode(resp) : null;
+          if (!resp || !code) {
             const errMsg = resp?.error ?? `AOT recompilation failed for ${task.name}`;
             if (!silent) {
               moduleProgress[taskIdx] = { ...moduleProgress[taskIdx]!, stage: 'error' };
@@ -7139,15 +7192,15 @@ export class EmulatorHost {
             return;
           }
 
-          const meta = JSON.parse(resp.metadataJson) as GuestModuleMeta;
           const elapsedMs = Math.round(resp.elapsedMs);
           compiledSlots[taskIdx] = {
             index: task.modIndex,
             taskIdx,
             shardIndex: task.shardIndex,
             name: task.name,
-            wasmBytes: resp.wasmBytes,
-            meta,
+            wasmBytes: code.wasmBytes,
+            stored: code.stored,
+            meta: code.meta,
           };
 
           if (!silent) {
@@ -7156,8 +7209,8 @@ export class EmulatorHost {
               stage: resp.cacheHit ? 'cached' : 'ready',
               cacheHit: resp.cacheHit,
               elapsedMs,
-              funcCount: meta.functions.length,
-              wasmBytes: resp.wasmBytes.byteLength,
+              funcCount: code.functionCount,
+              wasmBytes: code.byteLength,
             };
             this.#bootProgress = { ...this.#bootProgress, modules: moduleProgress };
             this.#recomputeCompileProgress();
@@ -7165,18 +7218,18 @@ export class EmulatorHost {
               fileName: task.name,
               format: 'NSO0',
               buildIdHex: resp.buildIdHex.slice(0, 16) || task.baseVaHex,
-              sizeBytes: resp.wasmBytes.byteLength,
+              sizeBytes: code.byteLength,
               status: resp.cacheHit ? 'cached' : 'recompiled',
               compileMs: elapsedMs,
-              detail: `${resp.cacheHit ? 'Cached' : 'Recompiled'} (${meta.functions.length} funcs, ${(
-                resp.wasmBytes.byteLength /
+              detail: `${resp.cacheHit ? 'Cached' : 'Recompiled'} (${code.functionCount} funcs, ${(
+                code.byteLength /
                 (1024 * 1024)
               ).toFixed(2)} MiB) in ${elapsedMs} ms`,
             });
             this.#appendLog(
               'AOT',
               'info',
-              `${task.name}: ${resp.cacheHit ? 'cache hit' : 'recompiled'} (${meta.functions.length} funcs) in ${elapsedMs} ms.`,
+              `${task.name}: ${resp.cacheHit ? 'cache hit' : 'recompiled'} (${code.functionCount} funcs) in ${elapsedMs} ms.`,
             );
             this.#emitTelemetry();
           }
@@ -7218,8 +7271,6 @@ export class EmulatorHost {
         }
       }
       const lowEndActive = this.#settingsStore.getSnapshot().resolved.lowEndMode;
-      const singleCore = gameOverrides.get(slot.titleIdHex).singleCore === true;
-      const canUseMultiCore = slotId === 'game' && !singleCore && isMultiCoreSupported(emu);
       const workerCount = canUseMultiCore ? computeMultiCoreWorkerCount(lowEndActive) : 0;
 
       updateProgress(
@@ -7260,7 +7311,22 @@ export class EmulatorHost {
 
           for (let i = 0; i < compiledMods.length; i += 1) {
             const cm = compiledMods[i]!;
-            const mod = await WebAssembly.compile(cm.wasmBytes);
+            let mod: WebAssembly.Module;
+            if (cm.stored) {
+              slot.gameCode ??= new GameCode(this.#aotCache);
+              const { addresses } = cm.stored;
+              mod = await slot.gameCode.add(cm.stored, {
+                first: nextSlot,
+                firstLoader: nextSlot + addresses.length,
+              });
+              if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
+              for (let f = 0; f < addresses.length; f += 1) {
+                emu._wasmnx_emu_register_dispatch(addresses[f]!, nextSlot + f);
+              }
+              nextSlot += addresses.length * 2;
+            } else {
+              mod = await WebAssembly.compile(cm.wasmBytes);
+            }
             cm.wasmBytes = new ArrayBuffer(0);
             nsoModules.push(mod);
             if (cm.index === 0 && entryModuleIndex < 0) {
@@ -7316,7 +7382,9 @@ export class EmulatorHost {
             dispatchManifest,
             entryModuleIndex,
             totalSlots: nextSlot,
+            code: slot.gameCode?.forCores(partLoaderUrl) ?? null,
             callbacks: {
+              onCodePart: (moduleIndex, byteLength) => slot.gameCode?.partLoaded(moduleIndex, byteLength),
               onSvcPostRpc: (rpc, reply) => {
                 slot.rpcChain = slot.rpcChain
                   .then(async () => {
@@ -7417,6 +7485,7 @@ export class EmulatorHost {
           precompiledTramp = null;
           precompiledNsoModules = null;
           slot.multicore = multiCoreCoordinator;
+          slot.gameCode?.start((moduleIndex, module) => multiCoreCoordinator!.installMainCode(moduleIndex, module));
           slot.nextDispatchSlot = nextSlot;
           singleThreadUseJspi = true;
         } catch (mcErr) {
@@ -7426,10 +7495,13 @@ export class EmulatorHost {
             `Multi-core worker initialization failed (${this.#formatError(mcErr)}); falling back to main-thread JSPI.`,
           );
           multiCoreCoordinator = null;
+          slot.gameCode?.stop();
+          slot.gameCode = null;
           const canFallbackFromPrecompiled =
             precompiledTramp !== null &&
             precompiledNsoModules !== null &&
-            precompiledNsoModules.length === compiledMods.length;
+            precompiledNsoModules.length === compiledMods.length &&
+            compiledMods.every((c) => c.stored === null);
           if (
             !canFallbackFromPrecompiled &&
             (compiledMods.length === 0 || compiledMods.some((c) => c.wasmBytes.byteLength === 0))

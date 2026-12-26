@@ -1,4 +1,5 @@
 import { AotCache, aotModuleId, getCodegenTarget, type CodegenTarget } from './aot_cache';
+import { openStoredCode, storeCodeLayout, type StoredCode } from './stored_code';
 import { NRO_MAGIC, parseNsoHeader, type ParsedNsoHeader } from './memory_layout';
 
 export type RecompileStage = 'cache-check' | 'loading-compiler' | 'compiling' | 'caching';
@@ -18,6 +19,8 @@ export interface RecompileNsoRequest {
   baseVaddr: string;
   shardIndex: number;
   shardCount: number;
+  /** Answer with `stored` instead of the code itself when the browser can read it from storage in pieces. */
+  keepInStorage: boolean;
 }
 
 export interface RecompileNsoResponse {
@@ -31,6 +34,7 @@ export interface RecompileNsoResponse {
   storageBackend: string;
   header: ParsedNsoHeader | null;
   wasmBytes?: ArrayBuffer;
+  stored?: StoredCode;
   metadataJson?: string;
   oversizedShardsNeeded?: number;
   error?: string;
@@ -177,6 +181,28 @@ function postProgress(id: number, fileName: string, stage: RecompileStage): void
   self.postMessage(msg);
 }
 
+function postStored(
+  req: RecompileNsoRequest,
+  header: ParsedNsoHeader,
+  stored: StoredCode,
+  cacheHit: boolean,
+  start: number,
+): void {
+  const resp: RecompileNsoResponse = {
+    type: 'recompile-result',
+    id: req.id,
+    ok: true,
+    fileName: req.fileName,
+    buildIdHex: header.buildIdHex,
+    cacheHit,
+    elapsedMs: performance.now() - start,
+    storageBackend: cache.getStorageBackend(),
+    header,
+    stored,
+  };
+  self.postMessage(resp);
+}
+
 async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   const start = performance.now();
   const bytes = new Uint8Array(req.nsoBytes);
@@ -204,6 +230,13 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
   postProgress(req.id, req.fileName, 'cache-check');
   const moduleId = aotModuleId(header.buildIdHex, baseVaddr, shardIndex, shardCount);
   const backend = await cache.init();
+  if (req.keepInStorage) {
+    const stored = await openStoredCode(cache, moduleId, target);
+    if (stored) {
+      postStored(req, header, stored, true, start);
+      return;
+    }
+  }
   const cached = await cache.get(moduleId, target.cacheVersion);
   if (cached && cached.meta.metadataJson) {
     if (cached.wasmBytes.byteLength > MAX_SAFE_WASM_MODULE_BYTES && shardCount === 1) {
@@ -223,6 +256,13 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
       };
       self.postMessage(resp);
       return;
+    }
+    if (req.keepInStorage && (await storeCodeLayout(cache, moduleId, target, cached.wasmBytes, cached.meta.metadataJson))) {
+      const stored = await openStoredCode(cache, moduleId, target);
+      if (stored) {
+        postStored(req, header, stored, true, start);
+        return;
+      }
     }
     const transferable = toTransferable(cached.wasmBytes);
     const resp: RecompileNsoResponse = {
@@ -279,6 +319,13 @@ async function handleRequest(req: RecompileNsoRequest): Promise<void> {
     postProgress(req.id, req.fileName, 'caching');
     try {
       await cache.put(moduleId, emitted, req.fileName, target.cacheVersion, metadataJson);
+      if (req.keepInStorage && (await storeCodeLayout(cache, moduleId, target, emitted, metadataJson))) {
+        const stored = await openStoredCode(cache, moduleId, target);
+        if (stored) {
+          postStored(req, header, stored, false, start);
+          return;
+        }
+      }
     } catch {
       // Cache persistence is best-effort and should not abort an otherwise valid build.
     }

@@ -2,6 +2,8 @@
 // Each worker runs an Emscripten pthread instance sharing linear memory ("ram")
 // and PageTable memory ("pt"), executing guest fibers with M:N JSPI scheduling.
 
+import type { CoreCode } from './core_part_loader';
+
 // Exact mirror of CpuContext::halt_reason offset in src/common/abi.hpp (verified in tests)
 const CPU_CTX_HALT_REASON_OFFSET = 0x114;
 
@@ -85,6 +87,8 @@ export interface MultiCoreCallbacks {
   onPresentOrReadbackRpc: (rpc: MultiCorePresentRpc, reply: (frameHadTime?: boolean) => void) => void;
   onMainExited: (ev: MultiCoreMainExitedEvent) => void;
   onWorkerTrap: (ev: MultiCoreWorkerTrapEvent) => void;
+  /** A core has loaded another part of the game's code from storage. */
+  onCodePart: (moduleIndex: number, byteLength: number) => void;
 }
 
 export interface MultiCoreCreateOptions {
@@ -97,6 +101,8 @@ export interface MultiCoreCreateOptions {
   dispatchManifest: CoreDispatchManifestEntry[][];
   entryModuleIndex: number;
   totalSlots: number;
+  /** Code that the cores load from storage when it is first called. */
+  code: CoreCode | null;
   callbacks: MultiCoreCallbacks;
 }
 
@@ -173,7 +179,7 @@ export class MultiCoreSlotCoordinator {
   }
 
   static async create(opts: MultiCoreCreateOptions): Promise<MultiCoreSlotCoordinator> {
-    const { emu, ptMem, trampModule, trampMeta, nsoModules, dispatchManifest, entryModuleIndex, totalSlots } =
+    const { emu, ptMem, trampModule, trampMeta, nsoModules, dispatchManifest, entryModuleIndex, totalSlots, code } =
       opts;
     const workerCount = Math.min(MULTICORE_MAX_CORES, Math.max(1, opts.workerCount | 0));
     const ctrlSab = new SharedArrayBuffer(MULTICORE_CTRL_INT32_COUNT * 4);
@@ -240,6 +246,7 @@ export class MultiCoreSlotCoordinator {
             dispatchManifest,
             entryModuleIndex,
             totalSlots,
+            code,
             coreWakeSab: ctrlSab,
           },
           [channel.port2],
@@ -309,6 +316,14 @@ export class MultiCoreSlotCoordinator {
           newTotalSlots,
         }),
       ),
+    );
+  }
+
+  /** Replaces the main module of a program on every core. */
+  async installMainCode(moduleIndex: number, module: WebAssembly.Module): Promise<void> {
+    if (this.#stopping || this.#disposed) return;
+    await Promise.all(
+      this.#cores.map((core) => this.#sendCoreRequest(core, { type: 'code-main', moduleIndex, module })),
     );
   }
 
@@ -500,6 +515,15 @@ export class MultiCoreSlotCoordinator {
           },
           (frameHadTime) => this.#finishRpc(core, reqId, frameHadTime),
         );
+        break;
+      }
+      case 'code-part': {
+        if (this.#stopping) break;
+        const { moduleIndex, part, module, byteLength } = data;
+        for (const other of this.#cores) {
+          if (other !== core && !other.stopped) this.#post(other, { type: 'code-part', moduleIndex, part, module });
+        }
+        this.#callbacks.onCodePart(Number(moduleIndex), Number(byteLength));
         break;
       }
       case 'main-exited': {

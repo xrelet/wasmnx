@@ -6,6 +6,13 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    title: 'Next version',
+    changes: [
+      'Phones only keep the parts of a game that it uses in memory. The second start of a game needs the least.',
+      'System Settings in the Home Menu shows the right WasmNX version.',
+    ],
+  },
+  {
     title: '0.3.2',
     changes: [
       'Mario Kart 8 Deluxe no longer shows pink characters and karts on iPhone and other phones.',

@@ -132,6 +132,7 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
     const presentWaiters = [];
     const dynamicInstances = new Map();
     let dispatchTable = null;
+    let partLoader = null;
     let envImports = null;
     let promisingRun = null;
 
@@ -887,6 +888,21 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           }
           break;
         }
+        case 'code-part': {
+          partLoader?.addShared(m.moduleIndex, m.part, m.module);
+          break;
+        }
+        case 'code-main': {
+          try {
+            // The module puts its functions into the table by itself
+            await WebAssembly.instantiate(m.module, { env: envImports });
+            partLoader?.dropParts(m.moduleIndex);
+            port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: true });
+          } catch (err) {
+            port.postMessage({ type: 'rpc-done', coreId, reqId: m.reqId, ok: false, error: formatError(err) });
+          }
+          break;
+        }
         case 'unload-nro': {
           if (dispatchTable) {
             const end = Math.min(dispatchTable.length, m.slotStart + m.slotCount);
@@ -915,6 +931,17 @@ if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
           if (typeof fn === 'function') {
             dispatchTable.set(entry.slot, fn);
           }
+        }
+
+        if (initMsg.code) {
+          await import(initMsg.code.loaderUrl);
+          partLoader = globalThis.__wasmnxCreatePartLoader({
+            code: initMsg.code,
+            table: dispatchTable,
+            env: envImports,
+            share: (moduleIndex, part, module, byteLength) =>
+              port.postMessage({ type: 'code-part', moduleIndex, part, module, byteLength }),
+          });
         }
 
         let entryInst = null;

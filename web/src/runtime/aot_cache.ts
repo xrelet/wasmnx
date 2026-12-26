@@ -40,6 +40,9 @@ export interface AotCacheLookup {
   meta: AotCacheEntryMeta;
 }
 
+/** `layout` maps the code inside a module, `used` marks the functions that games have called. */
+export type AotExtraKind = 'layout' | 'used';
+
 export type AotStorageBackend = 'opfs' | 'indexeddb' | 'memory';
 
 const OPFS_DIR_NAME = 'wasmnx-aot-v2';
@@ -220,6 +223,53 @@ export class AotCache {
     memCopy.set(wasmBytes);
     this.#memoryStore.set(cacheKey, { wasmBytes: memCopy, meta });
     return meta;
+  }
+
+  /** The compiled code as a file that can be read in pieces, where the browser's storage allows that. */
+  async openModule(
+    moduleId: string,
+    recompilerVersion: string,
+  ): Promise<{ file: File; metadataJson: string } | null> {
+    await this.init();
+    if (!this.#opfsDir) return null;
+    const cacheKey = makeAotCacheKey(moduleId, recompilerVersion);
+    try {
+      const metaHandle = await this.#opfsDir.getFileHandle(`${cacheKey}.json`);
+      const meta = JSON.parse(await (await metaHandle.getFile()).text()) as AotCacheEntryMeta;
+      const file = await (await this.#opfsDir.getFileHandle(`${cacheKey}.wasm`)).getFile();
+      if (!meta.metadataJson || file.size !== meta.byteLength) return null;
+      return { file, metadataJson: meta.metadataJson };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Reads a small file kept next to a compiled module. */
+  async readExtra(moduleId: string, recompilerVersion: string, kind: AotExtraKind): Promise<ArrayBuffer | null> {
+    await this.init();
+    if (!this.#opfsDir) return null;
+    try {
+      const name = `${makeAotCacheKey(moduleId, recompilerVersion)}.${kind}`;
+      const handle = await this.#opfsDir.getFileHandle(name);
+      return await (await handle.getFile()).arrayBuffer();
+    } catch {
+      return null;
+    }
+  }
+
+  async writeExtra(
+    moduleId: string,
+    recompilerVersion: string,
+    kind: AotExtraKind,
+    bytes: Uint8Array<ArrayBuffer>,
+  ): Promise<void> {
+    await this.init();
+    if (!this.#opfsDir) return;
+    const name = `${makeAotCacheKey(moduleId, recompilerVersion)}.${kind}`;
+    const handle = await this.#opfsDir.getFileHandle(name, { create: true });
+    const stream = await handle.createWritable();
+    await stream.write(bytes);
+    await stream.close();
   }
 
   async listEntries(): Promise<AotCacheEntryMeta[]> {
