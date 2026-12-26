@@ -25,21 +25,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     )
 endif()
 
-if(BUILD_TESTING AND NOT EMSCRIPTEN)
-    add_library(wasmnx_bc7decomp STATIC
-        bc7decomp.cpp
+add_library(wasmnx_bc7decomp STATIC
+    bc7decomp.cpp
+)
+target_include_directories(wasmnx_bc7decomp SYSTEM PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_compile_features(wasmnx_bc7decomp PUBLIC cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(wasmnx_bc7decomp PRIVATE
+        -O2
+        -Wno-unused-parameter
+        -Wno-unused-variable
+        -Wno-sign-compare
+        -Wno-pedantic
     )
-    target_include_directories(wasmnx_bc7decomp SYSTEM PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_compile_features(wasmnx_bc7decomp PUBLIC cxx_std_17)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(wasmnx_bc7decomp PRIVATE
-            -O2
-            -Wno-unused-parameter
-            -Wno-unused-variable
-            -Wno-sign-compare
-            -Wno-pedantic
-        )
-    endif()
 endif()

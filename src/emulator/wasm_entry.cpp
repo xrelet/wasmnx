@@ -15,6 +15,7 @@
 
 #include "common/abi.hpp"
 #include "emulator/emulator.hpp"
+#include "gpu/texture/bc_transcoder.hpp"
 #include "gpu/texture/bcn_encoder.hpp"
 #include "runtime/ldn/virtual_network.hpp"
 #include "runtime/services/friend_service.hpp"
@@ -1495,6 +1496,19 @@ EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bcn_encode_rgba8(uint32_t mode,
     }
     const auto fmt = static_cast<wasmnx::gpu::BcnRecompressFormat>(mode);
     return wasmnx::gpu::EncodeRgba8ToBcn(rgba_ptr, width, height, fmt, out_ptr, out_cap);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bc_to_astc(uint32_t format, uint32_t swizzle, const uint8_t* src,
+                                                uint32_t src_row_bytes, uint32_t blocks_x, uint32_t blocks_y,
+                                                uint8_t* out, uint32_t out_cap) {
+    return wasmnx::gpu::TranscodeBcToAstc4x4(src, src_row_bytes, blocks_x, blocks_y,
+                                             static_cast<wasmnx::gpu::BcSourceFormat>(format), swizzle, out, out_cap);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bc_unpack(uint32_t channels, uint32_t is_signed, const uint8_t* src,
+                                               uint32_t src_row_bytes, uint32_t blocks_x, uint32_t blocks_y,
+                                               uint8_t* out, uint32_t out_cap) {
+    return wasmnx::gpu::UnpackBc4Or5(src, src_row_bytes, blocks_x, blocks_y, channels, is_signed != 0, out, out_cap);
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_log_count() {

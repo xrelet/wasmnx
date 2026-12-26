@@ -30,6 +30,8 @@ import { IntegerTextureResolver, ScaledBlitter } from './texture_blit.ts';
 import {
   type AstcRecompressMode,
   type BcnEncodeFn,
+  type BcStorage,
+  type BcTranscodeFn,
   type GpuBackendKind,
   type GpuErrorCallback,
   type GpuExecutor,
@@ -38,6 +40,7 @@ import {
   type VideoCropRect,
 } from './gpu_executor.ts';
 import { decodeAstcToRgba8 } from './astc_decode.ts';
+import { bcStorageFor, bcStorageTextureFormat, packSwizzle } from './bc_storage.ts';
 import {
   convert16BitToRgba8,
   convertRg11b10FloatToRgba16Float,
@@ -975,6 +978,7 @@ interface TextureEntry {
   swizzleToRgba16f: FloatSwizzleSourceKind | null;
   decodeAstcToRgba8: boolean;
   recompressAstcToBcn: 'bc3' | 'bc7' | null;
+  bcStorage: BcStorage | null;
   promoteRg11b10ToRgba16f: boolean;
   promoteSnormToFloat16: 0 | 1 | 2 | 4;
   depthClearGen: number;
@@ -1829,6 +1833,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #overlayVisible = false;
   #astcRecompressMode: AstcRecompressMode = 'bc7';
   #bcnEncoder: BcnEncodeFn | null = null;
+  #bcTranscoder: BcTranscodeFn | null = null;
 
   #pools = new Map<number, PoolEntry>();
   #textures = new Map<number, TextureEntry>();
@@ -2702,6 +2707,26 @@ export class WebGpuExecutor implements GpuExecutor {
   setOverlaySlot(slotId: string | null, visible: boolean): void {
     this.#overlaySlotId = slotId;
     this.#overlayVisible = visible && slotId !== null;
+  }
+
+  setBcTranscoder(transcode: BcTranscodeFn | null): void {
+    this.#bcTranscoder = transcode;
+  }
+
+  #convertBc(
+    tex: TextureEntry,
+    data: Uint8Array,
+    rowBytes: number,
+    blocksX: number,
+    blocksY: number,
+  ): { data: Uint8Array; bytesPerRow: number; bytesPerUnit: number } | null {
+    const storage = tex.bcStorage;
+    if (!storage || !this.#bcTranscoder) return null;
+    const swizzle = tex.swizzle && tex.guestFormat === GpuFormat.BC4RUnorm ? packSwizzle(tex.swizzle) : 0;
+    const converted = this.#bcTranscoder(storage, data, rowBytes, blocksX, blocksY, swizzle);
+    if (!converted) return null;
+    if (storage.kind === 'astc') return { data: converted, bytesPerRow: blocksX * 16, bytesPerUnit: 16 };
+    return { data: converted, bytesPerRow: blocksX * 4 * storage.channels, bytesPerUnit: storage.channels };
   }
 
   setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void {
@@ -3660,8 +3685,13 @@ export class WebGpuExecutor implements GpuExecutor {
         }
 
         const fmtInfo = getGpuFormatInfo(guestFormat);
+        const bcStorage =
+          this.#supportsBc || !this.#bcTranscoder || target === GpuTextureTarget.Tex1D || target === GpuTextureTarget.Tex3D
+            ? null
+            : bcStorageFor(guestFormat, swizzle, this.#supportsAstc);
         const swizzleToRgba8 =
-          (swizzle !== null &&
+          bcStorage === null &&
+          ((swizzle !== null &&
             (guestFormat === GpuFormat.BC4RUnorm ||
               guestFormat === GpuFormat.BC5RGUnorm ||
               guestFormat === GpuFormat.R8Unorm ||
@@ -3670,8 +3700,8 @@ export class WebGpuExecutor implements GpuExecutor {
               guestFormat === GpuFormat.RGBA8UnormSrgb ||
               guestFormat === GpuFormat.BGRA8Unorm ||
               guestFormat === GpuFormat.BGRA8UnormSrgb)) ||
-          (!this.#supportsBc &&
-            (guestFormat === GpuFormat.BC4RUnorm || guestFormat === GpuFormat.BC5RGUnorm));
+            (!this.#supportsBc &&
+              (guestFormat === GpuFormat.BC4RUnorm || guestFormat === GpuFormat.BC5RGUnorm)));
         const swizzleToRgba16f: FloatSwizzleSourceKind | null =
           !swizzleToRgba8 && swizzle !== null
             ? guestFormat === GpuFormat.R16Float
@@ -3707,6 +3737,7 @@ export class WebGpuExecutor implements GpuExecutor {
             ? this.#astcRecompressMode
             : null;
         const unsupportedCompressed =
+          bcStorage === null &&
           !swizzleToRgba8 &&
           !swizzleToRgba16f &&
           !decodeAstc &&
@@ -3733,6 +3764,9 @@ export class WebGpuExecutor implements GpuExecutor {
                 : unsupportedCompressed
                   ? 'rgba8unorm'
                   : fmtInfo.webgpuFormat;
+        if (bcStorage) {
+          webgpuFormat = bcStorageTextureFormat(bcStorage, fmtInfo.webgpuFormat.endsWith('-srgb'));
+        }
         if (webgpuFormat === 'depth32float-stencil8' && !this.#supportsDepth32FloatStencil8) {
           webgpuFormat = 'depth24plus-stencil8';
         }
@@ -3751,7 +3785,7 @@ export class WebGpuExecutor implements GpuExecutor {
               ? '3d'
               : '2d';
         let promoteSnormToFloat16: 0 | 1 | 2 | 4 = 0;
-        if (dimension !== '1d' && NON_RENDERABLE_FORMATS.has(webgpuFormat)) {
+        if (dimension !== '1d' && !bcStorage && NON_RENDERABLE_FORMATS.has(webgpuFormat)) {
           // Core WebGPU disallows RENDER_ATTACHMENT on snorm8 formats; promote 2D/3D snorm8
           // textures to filterable, blendable, renderable float16 formats so G-buffer passes work.
           if (webgpuFormat === 'r8snorm') {
@@ -3784,10 +3818,11 @@ export class WebGpuExecutor implements GpuExecutor {
 
         const isCompressed =
           recompressAstcToBcn !== null ||
-          (!swizzleToRgba8 && !decodeAstc && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined);
+          bcStorage?.kind === 'astc' ||
+          (!bcStorage && !swizzleToRgba8 && !decodeAstc && !unsupportedCompressed && fmtInfo.requiresFeature !== undefined);
         const allocBlockW = recompressAstcToBcn !== null ? 4 : fmtInfo.blockWidth;
         const allocBlockH = recompressAstcToBcn !== null ? 4 : fmtInfo.blockHeight;
-        const allocBytesPerBlock = recompressAstcToBcn !== null ? 16 : fmtInfo.bytesPerBlock;
+        const allocBytesPerBlock = recompressAstcToBcn !== null || bcStorage ? 16 : fmtInfo.bytesPerBlock;
         const maxDimX =
           dimension === '1d'
             ? this.#maxTextureDim1D
@@ -3959,6 +3994,7 @@ export class WebGpuExecutor implements GpuExecutor {
           swizzleToRgba16f,
           decodeAstcToRgba8: decodeAstc,
           recompressAstcToBcn,
+          bcStorage,
           promoteRg11b10ToRgba16f,
           promoteSnormToFloat16,
           depthClearGen: 0,
@@ -4035,6 +4071,7 @@ export class WebGpuExecutor implements GpuExecutor {
         const mipH = tex.target === GpuTextureTarget.Tex1D ? 1 : Math.max(1, tex.height >> mipLevel);
         const fmtInfo = getGpuFormatInfo(tex.guestFormat);
         const isCompressed =
+          !tex.bcStorage &&
           !tex.swizzleToRgba8 &&
           !tex.decodeAstcToRgba8 &&
           !tex.isFallbackCompressed &&
@@ -4061,7 +4098,20 @@ export class WebGpuExecutor implements GpuExecutor {
         let outBpb = fmtInfo.bytesPerBlock;
         let outBlocksX = blocksX;
         let outBlocksY = blocksY;
-        if (tex.swizzleToRgba8) {
+        if (tex.bcStorage) {
+          const converted = this.#convertBc(tex, data, bytesPerRow, blocksX, blocksY);
+          if (!converted) return;
+          data = converted.data;
+          bytesPerRow = converted.bytesPerRow;
+          outBpb = converted.bytesPerUnit;
+          if (tex.bcStorage.kind === 'astc') {
+            outBlockW = 4;
+            outBlockH = 4;
+          } else {
+            outBlocksX = mipW;
+            outBlocksY = mipH;
+          }
+        } else if (tex.swizzleToRgba8) {
           if (tex.guestFormat === GpuFormat.BC4RUnorm) {
             data = decodeBc4ToRgba8(data, mipW, mipH, tex.swizzle);
           } else if (tex.guestFormat === GpuFormat.BC5RGUnorm) {
@@ -4528,6 +4578,7 @@ export class WebGpuExecutor implements GpuExecutor {
           srcRowBytes !== alignUp256(srcRowBytes);
 
         if (
+          dstTex.bcStorage ||
           dstTex.swizzleToRgba8 ||
           dstTex.decodeAstcToRgba8 ||
           dstTex.swizzleToRgba16f !== null ||
@@ -4551,7 +4602,9 @@ export class WebGpuExecutor implements GpuExecutor {
             this.#flushEncoderBeforeQueueWrite(device);
             const isCompressed =
               dstTex.recompressAstcToBcn !== null ||
-              (!dstTex.swizzleToRgba8 &&
+              dstTex.bcStorage?.kind === 'astc' ||
+              (!dstTex.bcStorage &&
+                !dstTex.swizzleToRgba8 &&
                 !dstTex.decodeAstcToRgba8 &&
                 !dstTex.isFallbackCompressed &&
                 fmtInfo.requiresFeature !== undefined);
@@ -4576,7 +4629,13 @@ export class WebGpuExecutor implements GpuExecutor {
               let outBpr = srcRowBytes;
               let outRows = rowsPerImage;
 
-              if (dstTex.swizzleToRgba8) {
+              if (dstTex.bcStorage) {
+                const converted = this.#convertBc(dstTex, data, srcRowBytes, blocksX, blocksY);
+                if (!converted) continue;
+                data = converted.data;
+                outBpr = converted.bytesPerRow;
+                outRows = dstTex.bcStorage.kind === 'astc' ? blocksY : blocksY * 4;
+              } else if (dstTex.swizzleToRgba8) {
                 if (dstTex.guestFormat === GpuFormat.BC4RUnorm) {
                   data = decodeBc4ToRgba8(data, w, h, dstTex.swizzle);
                 } else if (dstTex.guestFormat === GpuFormat.BC5RGUnorm) {
@@ -4695,6 +4754,7 @@ export class WebGpuExecutor implements GpuExecutor {
             return;
           }
           if (
+            dstTex.bcStorage ||
             dstTex.swizzleToRgba8 ||
             dstTex.decodeAstcToRgba8 ||
             dstTex.swizzleToRgba16f !== null ||
@@ -5032,7 +5092,7 @@ export class WebGpuExecutor implements GpuExecutor {
     tex: TextureEntry,
     viewFormatOverride: number,
   ): { format: GPUTextureFormat; blockWidth: number; blockHeight: number; bytesPerBlock: number } | null {
-    if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.decodeAstcToRgba8) {
+    if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.bcStorage || tex.decodeAstcToRgba8) {
       return null;
     }
     // Swizzled BC4 and BC5 are stored decoded, everything else that can be a target isn't in blocks
@@ -9723,6 +9783,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#texUploadScratch = new Uint8Array(0);
     this.#currentGuestRam = null;
     this.#bcnEncoder = null;
+    this.#bcTranscoder = null;
     this.#selfTestInitialized = false;
     if (this.#context && typeof this.#context.unconfigure === 'function') {
       try {

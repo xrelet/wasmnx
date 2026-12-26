@@ -1,5 +1,5 @@
 import { AudrenSink, type AudrenStats } from '../audio/audren_sink';
-import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
+import type { BcStorage, GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { controllerSettings } from '../input/controller_settings';
@@ -635,6 +635,26 @@ interface WasmNxEmulatorModule {
     width: number,
     height: number,
     outPtr: bigint,
+    outCap: number,
+  ): number;
+  _wasmnx_bc_to_astc(
+    format: number,
+    swizzle: number,
+    src: bigint,
+    srcRowBytes: number,
+    blocksX: number,
+    blocksY: number,
+    out: bigint,
+    outCap: number,
+  ): number;
+  _wasmnx_bc_unpack(
+    channels: number,
+    isSigned: number,
+    src: bigint,
+    srcRowBytes: number,
+    blocksX: number,
+    blocksY: number,
+    out: bigint,
     outCap: number,
   ): number;
   _wasmnx_emu_log_count(): number;
@@ -5384,6 +5404,73 @@ export class EmulatorHost {
     this.#gpu.setAstcRecompression(mode, (targetFmt, rgba, width, height) =>
       this.#encodeRgba8ToBcn(targetFmt, rgba, width, height),
     );
+    this.#gpu.setBcTranscoder?.((storage, data, rowBytes, blocksX, blocksY, swizzle) =>
+      this.#transcodeBc(storage, data, rowBytes, blocksX, blocksY, swizzle),
+    );
+  }
+
+  #textureCodecSlot(): GuestProcessSlot | null {
+    if (this.#bcnEncodeSlot && !this.#bcnEncodeSlot.stopRequested) return this.#bcnEncodeSlot;
+    return (
+      this.#getForegroundSlot() ?? Array.from(this.#slots.values()).find((s) => !s.stopRequested) ?? null
+    );
+  }
+
+  #reserveTextureScratch(slot: GuestProcessSlot, inBytes: number, outBytes: number): boolean {
+    const emu = slot.emu;
+    if (slot.bcnInCap < inBytes) {
+      if (slot.bcnInPtr !== 0) emu._free(slot.bcnInPtr);
+      const nextCap = Math.max(inBytes, 256 * 1024);
+      slot.bcnInPtr = emu._malloc(nextCap);
+      slot.bcnInCap = slot.bcnInPtr !== 0 ? nextCap : 0;
+    }
+    if (slot.bcnOutCap < outBytes) {
+      if (slot.bcnOutPtr !== 0) emu._free(slot.bcnOutPtr);
+      const nextCap = Math.max(outBytes, 64 * 1024);
+      slot.bcnOutPtr = emu._malloc(nextCap);
+      slot.bcnOutCap = slot.bcnOutPtr !== 0 ? nextCap : 0;
+    }
+    return (inBytes === 0 || slot.bcnInPtr !== 0) && slot.bcnOutPtr !== 0;
+  }
+
+  /** The result is only valid until the next conversion. */
+  #transcodeBc(
+    storage: BcStorage,
+    data: Uint8Array,
+    rowBytes: number,
+    blocksX: number,
+    blocksY: number,
+    swizzle: number,
+  ): Uint8Array | null {
+    // Most textures are still in the memory of their program and don't have to be copied first
+    const owner = Array.from(this.#slots.values()).find((s) => s.emu.wasmMemory.buffer === data.buffer);
+    const slot = owner ?? this.#textureCodecSlot();
+    if (!slot) return null;
+    if (data.byteLength < rowBytes * blocksY) return null;
+    const emu = slot.emu;
+    const blockBytes = storage.kind === 'astc' ? 16 : 16 * storage.channels;
+    const outBytes = blocksX * blocksY * blockBytes;
+    if (!this.#reserveTextureScratch(slot, owner ? 0 : data.byteLength, outBytes)) return null;
+    let src = data.byteOffset;
+    if (!owner) {
+      src = slot.bcnInPtr;
+      new Uint8Array(emu.wasmMemory.buffer, src, data.byteLength).set(data);
+    }
+    const out = BigInt(slot.bcnOutPtr);
+    const written =
+      storage.kind === 'astc'
+        ? emu._wasmnx_bc_to_astc(storage.format, swizzle, BigInt(src), rowBytes, blocksX, blocksY, out, outBytes)
+        : emu._wasmnx_bc_unpack(
+            storage.channels,
+            storage.signed ? 1 : 0,
+            BigInt(src),
+            rowBytes,
+            blocksX,
+            blocksY,
+            out,
+            outBytes,
+          );
+    return written === outBytes ? new Uint8Array(emu.wasmMemory.buffer, slot.bcnOutPtr, outBytes) : null;
   }
 
   #encodeRgba8ToBcn(
@@ -5392,11 +5479,7 @@ export class EmulatorHost {
     width: number,
     height: number,
   ): Uint8Array | null {
-    const slot =
-      (this.#bcnEncodeSlot && !this.#bcnEncodeSlot.stopRequested ? this.#bcnEncodeSlot : null) ??
-      this.#getForegroundSlot() ??
-      Array.from(this.#slots.values()).find((s) => !s.stopRequested) ??
-      null;
+    const slot = this.#textureCodecSlot();
     if (!slot) return null;
     const encodeFn = slot.emu._wasmnx_bcn_encode_rgba8;
     if (typeof encodeFn !== 'function') return null;
@@ -5407,21 +5490,7 @@ export class EmulatorHost {
     if (outBytes <= 0 || rgba.byteLength < width * height * 4) return null;
 
     const emu = slot.emu;
-    if (slot.bcnInCap < rgba.byteLength) {
-      if (slot.bcnInPtr !== 0) emu._free(slot.bcnInPtr);
-      const nextCap = Math.max(rgba.byteLength, 256 * 1024);
-      slot.bcnInPtr = emu._malloc(nextCap);
-      slot.bcnInCap = slot.bcnInPtr !== 0 ? nextCap : 0;
-    }
-    if (slot.bcnOutCap < outBytes) {
-      if (slot.bcnOutPtr !== 0) emu._free(slot.bcnOutPtr);
-      const nextCap = Math.max(outBytes, 64 * 1024);
-      slot.bcnOutPtr = emu._malloc(nextCap);
-      slot.bcnOutCap = slot.bcnOutPtr !== 0 ? nextCap : 0;
-    }
-    if (slot.bcnInPtr === 0 || slot.bcnOutPtr === 0) {
-      return null;
-    }
+    if (!this.#reserveTextureScratch(slot, rgba.byteLength, outBytes)) return null;
 
     new Uint8Array(emu.wasmMemory.buffer, slot.bcnInPtr, rgba.byteLength).set(rgba);
     const written = encodeFn(

@@ -17,6 +17,7 @@
 #include "gpu/nvn/slice_cache.hpp"
 #include "gpu/shader/maxwell_decoder.hpp"
 #include "gpu/shader/wgsl_compiler.hpp"
+#include "gpu/texture/bc_transcoder.hpp"
 #include "gpu/texture/bcn_encoder.hpp"
 #include "gpu/texture/block_linear.hpp"
 #ifdef WASMNX_HAS_BCN_TESTS
@@ -1563,6 +1564,35 @@ void TestBcnTextureRecompression() {
     EXPECT_TRUE(psnr_bc3 > 38.0);
     EXPECT_TRUE(psnr_bc7f > 44.0);
     EXPECT_TRUE(psnr_bc7q >= psnr_bc7f);
+#endif
+}
+
+void TestBcTranscoding() {
+    std::printf("[TEST] BC textures convert for GPUs without BC...\n");
+#if defined(WASMNX_HAS_BCN_TESTS)
+    // Red to blue, one texel of each of the four colors per row
+    const std::array<u8, 8> bc1{0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4};
+    std::array<u8, 16> astc{};
+    EXPECT_TRUE(TranscodeBcToAstc4x4(bc1.data(), 8, 1, 1, BcSourceFormat::Bc1, 0, astc.data(), 16) == 16);
+    EXPECT_TRUE((astc[0] | ((astc[1] & 7) << 8)) == 0x042);  // 4x4 texels, 2-bit weights
+    EXPECT_TRUE(((astc[1] >> 5) | ((astc[2] & 1) << 3)) == 8);  // Two RGB endpoints
+    EXPECT_TRUE(TranscodeBcToAstc4x4(bc1.data(), 8, 1, 1, BcSourceFormat::Bc1, 0, astc.data(), 15) == 0);
+    EXPECT_TRUE(TranscodeBcToAstc4x4(bc1.data(), 4, 1, 1, BcSourceFormat::Bc1, 0, astc.data(), 16) == 0);
+
+    std::array<u8, 16> bc3{};
+    bc3[0] = 255;
+    bc3[2] = 0x01;  // The first texel is transparent, the others are opaque
+    std::copy(bc1.begin(), bc1.end(), bc3.begin() + 8);
+    EXPECT_TRUE(TranscodeBcToAstc4x4(bc3.data(), 16, 1, 1, BcSourceFormat::Bc3, 0, astc.data(), 16) == 16);
+    EXPECT_TRUE((astc[0] | ((astc[1] & 7) << 8)) == 0x442);  // Alpha has its own weights
+
+    // Signed and unsigned channels unpack to exactly what the hardware reads
+    const std::array<u8, 16> bc5{0x81, 0x7F, 0x08, 0, 0, 0, 0, 0, 200, 100, 0x0A, 0, 0, 0, 0, 0};
+    std::array<u8, 32> rg{};
+    EXPECT_TRUE(UnpackBc4Or5(bc5.data(), 16, 1, 1, 2, true, rg.data(), 32) == 32);
+    EXPECT_TRUE(rg[0] == 0x81 && rg[2] == 0x7F && rg[4] == 0x81);
+    EXPECT_TRUE(UnpackBc4Or5(bc5.data(), 16, 1, 1, 2, false, rg.data(), 32) == 32);
+    EXPECT_TRUE(rg[1] == 186 && rg[3] == 100 && rg[5] == 200);
 #endif
 }
 
@@ -3726,6 +3756,7 @@ int main(int argc, char** argv) {
     TestNvnCopyTextureToBufferReadback();
     TestNvnCpuNoAccessShaderPoolCb1Upload();
     TestBcnTextureRecompression();
+    TestBcTranscoding();
     TestNvnCommandListReclamation();
     TestNvnDeferredAndSeparateBindings();
     TestNvnTextureDeduplicationAndPoolFinalize();

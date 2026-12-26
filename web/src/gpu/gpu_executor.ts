@@ -11,6 +11,19 @@ export type BcnEncodeFn = (
   height: number,
 ) => Uint8Array | null;
 
+/** What a BC texture is stored as on a GPU that can't read BC. */
+export type BcStorage =
+  | { kind: 'astc'; format: 1 | 2 | 3 | 4 | 7 }
+  | { kind: 'unpacked'; channels: 1 | 2; signed: boolean };
+export type BcTranscodeFn = (
+  storage: BcStorage,
+  data: Uint8Array,
+  rowBytes: number,
+  blocksX: number,
+  blocksY: number,
+  swizzle: number,
+) => Uint8Array | null;
+
 export interface VideoCropRect {
   x: number;
   y: number;
@@ -63,6 +76,7 @@ export interface GpuExecutor {
   setPartialSlot(slotId: string | null, visible: boolean): void;
   setOverlaySlot(slotId: string | null, visible: boolean): void;
   setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void;
+  setBcTranscoder?(transcode: BcTranscodeFn | null): void;
   attachPipelineCache?(slotId: string, cache: PipelineCache): Promise<number>;
   resetSlot(slotId: string): void;
   compositeNow(): void;
