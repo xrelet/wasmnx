@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    title: '0.3.1',
+    changes: [
+      'Mario Kart 8 Deluxe and other large games need much less memory, which helps most on phones.',
+      'Phones that left many game textures black now show them.',
+      'The Home Menu and Quick Settings use less memory next to a running game.',
+    ],
+  },
+  {
     title: '0.3.0',
     changes: [
       'Game settings show every version found in your Game Folder and let you pick which one starts.',
