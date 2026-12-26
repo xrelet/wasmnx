@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import type { VirtualPadState } from '../input/hid_driver';
 import {
   clampTouchOffset,
+  fitPicture,
   type TouchGroup,
   type TouchLayouts,
   type TouchOffset,
@@ -9,10 +10,13 @@ import {
 } from '../input/touch_layout';
 import { TouchPadController } from '../input/touch_pad';
 import { IconHome } from './Icons';
+import { cameraSide } from './immersive';
 
 export interface TouchControllerProps {
   haptics: boolean;
   layouts: TouchLayouts;
+  /** Landscape: shrink the picture to the free space between the controls. */
+  shrinkPicture: boolean;
   /** The controls are dragged around instead of sent to the game. */
   editing: boolean;
   onInput: (state: VirtualPadState) => void;
@@ -44,8 +48,33 @@ function applyLayout(root: HTMLElement, layouts: TouchLayouts): void {
   }
 }
 
+/** Fits the picture between the controls and the toolbar, or lets it fill the frame again. */
+function placePicture(root: HTMLElement, shrink: boolean): void {
+  const frame = root.parentElement;
+  if (!frame) return;
+  const area = root.getBoundingClientRect();
+  const boxes = [...frame.querySelectorAll('[data-move], .play-toolbar')].map((el) => {
+    const box = el.getBoundingClientRect();
+    return { left: box.left - area.left, top: box.top - area.top, width: box.width, height: box.height };
+  });
+  const picture =
+    shrink && touchOrientation() === 'landscape' ? fitPicture(area.width, area.height, boxes) : null;
+  frame.toggleAttribute('data-shrunk', picture !== null);
+  for (const side of ['left', 'top', 'width', 'height'] as const) {
+    if (picture) {
+      frame.style.setProperty(`--picture-${side}`, `${picture[side]}px`);
+    } else {
+      frame.style.removeProperty(`--picture-${side}`);
+    }
+  }
+}
+
 /** Lets one finger at a time drag a control. Returns a function that stops it. */
-function enableDragging(root: HTMLElement, onMove: TouchControllerProps['onMove']): () => void {
+function enableDragging(
+  root: HTMLElement,
+  onDragged: () => void,
+  onMove: TouchControllerProps['onMove'],
+): () => void {
   let drag: { id: number; el: HTMLElement; x: number; y: number; start: TouchOffset; offset: TouchOffset } | null =
     null;
   const onDown = (event: PointerEvent): void => {
@@ -61,6 +90,7 @@ function enableDragging(root: HTMLElement, onMove: TouchControllerProps['onMove'
     if (drag?.id !== event.pointerId) return;
     const wanted = { x: drag.start.x + event.clientX - drag.x, y: drag.start.y + event.clientY - drag.y };
     drag.offset = placeGroup(root, drag.el, wanted);
+    onDragged();
   };
   const onEnd = (event: PointerEvent): void => {
     if (drag?.id !== event.pointerId) return;
@@ -109,7 +139,14 @@ function PadButton({ name, label, class: extra, group }: PadButtonProps) {
 // On-screen Switch controller for touch devices. It is a pointer surface only:
 // keyboard and gamepad players already have direct mappings, so the overlay
 // stays out of the accessibility tree.
-export function TouchController({ haptics, layouts, editing, onInput, onMove }: TouchControllerProps) {
+export function TouchController({
+  haptics,
+  layouts,
+  shrinkPicture,
+  editing,
+  onInput,
+  onMove,
+}: TouchControllerProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<TouchPadController | null>(null);
   const onInputRef = useRef(onInput);
@@ -123,7 +160,7 @@ export function TouchController({ haptics, layouts, editing, onInput, onMove }: 
       return;
     }
     if (editing) {
-      return enableDragging(root, onMove);
+      return enableDragging(root, () => placePicture(root, shrinkPicture), onMove);
     }
     const controller = new TouchPadController(root, (state) => onInputRef.current(state), {
       haptics: hapticsRef.current,
@@ -134,18 +171,29 @@ export function TouchController({ haptics, layouts, editing, onInput, onMove }: 
       controller.detach();
       controllerRef.current = null;
     };
-  }, [editing, onMove]);
+  }, [editing, onMove, shrinkPicture]);
 
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) {
       return;
     }
-    applyLayout(root, layouts);
-    const observer = new ResizeObserver(() => applyLayout(root, layouts));
+    const update = (): void => {
+      root.dataset.camera = cameraSide() ?? '';
+      applyLayout(root, layouts);
+      placePicture(root, shrinkPicture);
+    };
+    update();
+    const observer = new ResizeObserver(update);
     observer.observe(root);
-    return () => observer.disconnect();
-  }, [layouts]);
+    // Turning a phone from one side to the other changes no sizes.
+    window.addEventListener('orientationchange', update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('orientationchange', update);
+      placePicture(root, false);
+    };
+  }, [layouts, shrinkPicture, editing]);
 
   useEffect(() => {
     controllerRef.current?.setHaptics(haptics);

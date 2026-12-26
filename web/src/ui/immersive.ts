@@ -1,5 +1,5 @@
 // Browser plumbing for play mode: element fullscreen with the WebKit prefix,
-// landscape lock, pinch-zoom blocking and the screen wake lock.
+// landscape lock, zoom and selection blocking, and the screen wake lock.
 
 interface WebkitDocument extends Document {
   webkitFullscreenElement?: Element | null;
@@ -125,22 +125,39 @@ export function prefersTouchControls(): boolean {
   return coarse || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
 }
 
-let savedViewportContent: string | null = null;
-
-/** Blocks page zoom while playing so pinches and double taps reach the game. */
-export function setPageZoomBlocked(blocked: boolean): void {
-  const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
-  if (!meta) {
-    return;
+/**
+ * The side of an iPhone held sideways that has the camera, null when upright and on other devices.
+ * iOS reports the same safe area on both sides, so the stylesheet needs to know which one is real.
+ */
+export function cameraSide(): 'left' | 'right' | null {
+  if (!/iPhone/.test(navigator.userAgent)) {
+    return null;
   }
-  if (blocked) {
-    if (savedViewportContent === null) {
-      savedViewportContent = meta.content;
-      meta.content = `${meta.content}, maximum-scale=1, user-scalable=no`;
-    }
-  } else if (savedViewportContent !== null) {
-    meta.content = savedViewportContent;
-    savedViewportContent = null;
+  switch (window.orientation) {
+    case 90:
+      return 'left';
+    case -90:
+      return 'right';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Keeps iOS from selecting text or showing its magnifier when a finger rests on the game or the
+ * controls. Only canceling the touch itself does that. Pointer events still arrive.
+ */
+export function preventTouchSelection(event: TouchEvent): void {
+  const target = event.target;
+  if (target instanceof Element && target.matches('.viewport-frame, #gpu-canvas, .touch-controller, .touch-controller *')) {
+    event.preventDefault();
+  }
+}
+
+/** iOS ignores user-scalable=no in browser tabs. Canceling the gesture stops the pinch there. */
+export function blockPinchZoom(): void {
+  if (navigator.maxTouchPoints > 0) {
+    document.addEventListener('gesturestart', (event) => event.preventDefault());
   }
 }
 

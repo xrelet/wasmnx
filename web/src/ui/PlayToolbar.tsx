@@ -1,16 +1,19 @@
-import { IconExitFullscreen, IconFullscreen, IconGamepad, IconMove, IconSettings } from './Icons';
+import { IconExitFullscreen, IconFullscreen, IconGamepad, IconMove, IconSettings, IconShrinkPicture } from './Icons';
 
 export interface PlayToolbarProps {
   isFullscreen: boolean;
   fullscreenSupported: boolean;
   touchCapable: boolean;
   touchControlsOn: boolean;
+  /** The picture is shrunk to fit between the on-screen controls. */
+  pictureShrunk: boolean;
   /** The on-screen controls are being moved. */
   movingControls: boolean;
   onOpenControls: () => void;
   onExit: () => void;
   onRequestFullscreen: () => void;
   onToggleTouchControls: () => void;
+  onToggleShrinkPicture: () => void;
   onMoveControls: () => void;
   onMoveControlsDone: () => void;
   onResetControls: () => void;
@@ -21,11 +24,13 @@ export function PlayToolbar({
   fullscreenSupported,
   touchCapable,
   touchControlsOn,
+  pictureShrunk,
   movingControls,
   onOpenControls,
   onExit,
   onRequestFullscreen,
   onToggleTouchControls,
+  onToggleShrinkPicture,
   onMoveControls,
   onMoveControlsDone,
   onResetControls,
@@ -73,6 +78,19 @@ export function PlayToolbar({
           onClick={onToggleTouchControls}
         >
           <IconGamepad size={18} />
+        </button>
+      )}
+      {touchCapable && touchControlsOn && (
+        <button
+          type="button"
+          class={`play-toolbar-btn is-landscape-only ${pictureShrunk ? 'is-active' : ''}`.trim()}
+          id="btn-play-shrink"
+          aria-pressed={pictureShrunk}
+          aria-label="Keep controls off the picture"
+          title="Keep controls off the picture"
+          onClick={onToggleShrinkPicture}
+        >
+          <IconShrinkPicture size={18} />
         </button>
       )}
       {touchCapable && touchControlsOn && (

@@ -9,8 +9,8 @@ import {
   FULLSCREEN_CHANGE_EVENTS,
   lockLandscape,
   prefersTouchControls,
+  preventTouchSelection,
   requestElementFullscreen,
-  setPageZoomBlocked,
   unlockOrientation,
 } from './immersive';
 
@@ -78,16 +78,17 @@ export function useViewportControls({
   useEffect(() => {
     const playing = playMode !== 'off';
     document.documentElement.classList.toggle('is-playing', playing);
-    setPageZoomBlocked(playing);
     if (!playing) {
       unlockOrientation();
+      return;
     }
+    document.addEventListener('touchstart', preventTouchSelection, { passive: false });
+    return () => document.removeEventListener('touchstart', preventTouchSelection);
   }, [playMode]);
 
   useEffect(
     () => () => {
       document.documentElement.classList.remove('is-playing');
-      setPageZoomBlocked(false);
     },
     [],
   );

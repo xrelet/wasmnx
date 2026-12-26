@@ -38,33 +38,36 @@ import { useViewportControls } from './useViewportControls';
 
 const TOUCH_CONTROLS_KEY = 'wasmnx.touchControls';
 
+const SHRINK_PICTURE_KEY = 'wasmnx.shrinkPicture';
 const INSPECTOR_KEY = 'wasmnx.inspector';
 
-function readInspectorPreference(): boolean {
-  try {
-    return localStorage.getItem(INSPECTOR_KEY) === 'on';
-  } catch {
-    return false;
-  }
+function readPreference(key: string, fallback: boolean): boolean {
+  const saved = browserStorage()?.getItem(key);
+  return saved ? saved === 'on' : fallback;
 }
 
-function readTouchControlsPreference(): boolean {
+function savePreference(key: string, enabled: boolean): void {
   try {
-    return localStorage.getItem(TOUCH_CONTROLS_KEY) !== 'off';
+    browserStorage()?.setItem(key, enabled ? 'on' : 'off');
   } catch {
-    return true;
+    // Storage is optional.
   }
 }
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [touchCapable] = useState<boolean>(prefersTouchControls);
-  const [touchControlsOn, setTouchControlsOn] = useState<boolean>(readTouchControlsPreference);
+  const [touchControlsOn, setTouchControlsOn] = useState<boolean>(() =>
+    readPreference(TOUCH_CONTROLS_KEY, true),
+  );
+  const [pictureShrunk, setPictureShrunk] = useState<boolean>(() =>
+    readPreference(SHRINK_PICTURE_KEY, false),
+  );
   const [touchLayouts, setTouchLayouts] = useState<TouchLayouts>(() => loadTouchLayouts(browserStorage()));
   const [movingControls, setMovingControls] = useState<boolean>(false);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
 
-  const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(readInspectorPreference);
+  const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(() => readPreference(INSPECTOR_KEY, false));
   const [tourSteps, setTourSteps] = useState<readonly TourStep[]>(() =>
     unseenTourSteps(browserStorage()),
   );
@@ -216,12 +219,15 @@ export function App() {
   const toggleTouchControls = useCallback(() => {
     setTouchControlsOn((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem(TOUCH_CONTROLS_KEY, next ? 'on' : 'off');
-      } catch {
-        // Storage is optional.
-      }
+      savePreference(TOUCH_CONTROLS_KEY, next);
       return next;
+    });
+  }, []);
+
+  const toggleShrinkPicture = useCallback(() => {
+    setPictureShrunk((prev) => {
+      savePreference(SHRINK_PICTURE_KEY, !prev);
+      return !prev;
     });
   }, []);
 
@@ -245,11 +251,7 @@ export function App() {
   const setInspector = useCallback((enabled: boolean) => {
     setInspectorEnabled(enabled);
     if (!enabled) setDrawerOpen(false);
-    try {
-      localStorage.setItem(INSPECTOR_KEY, enabled ? 'on' : 'off');
-    } catch {
-      // Storage is optional.
-    }
+    savePreference(INSPECTOR_KEY, enabled);
   }, []);
 
   const handleViewErrorLogs = useCallback(() => {
@@ -375,6 +377,8 @@ export function App() {
                     onExit={() => void viewport.exitPlayMode()}
                     onRequestFullscreen={() => void viewport.requestElementFullscreen()}
                     onToggleTouchControls={toggleTouchControls}
+                    pictureShrunk={pictureShrunk}
+                    onToggleShrinkPicture={toggleShrinkPicture}
                     movingControls={movingControls}
                     onMoveControls={() => setMovingControls(true)}
                     onMoveControlsDone={() => setMovingControls(false)}
@@ -385,6 +389,7 @@ export function App() {
                   <TouchController
                     haptics
                     layouts={touchLayouts}
+                    shrinkPicture={pictureShrunk}
                     editing={movingControls}
                     onInput={handleVirtualPad}
                     onMove={moveTouchGroup}

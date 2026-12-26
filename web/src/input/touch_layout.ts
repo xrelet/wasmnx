@@ -75,3 +75,37 @@ export function clampTouchOffset(offset: TouchOffset, box: Box, areaWidth: numbe
     y: clamp(offset.y, box.top, box.height, areaHeight),
   };
 }
+
+function overlaps(a: Box, b: Box): boolean {
+  return (
+    a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height
+  );
+}
+
+/** The largest 16:9 picture that fits in an area without touching any of the boxes. */
+export function fitPicture(areaWidth: number, areaHeight: number, boxes: readonly Box[]): Box | null {
+  const lefts = [0, ...boxes.map((box) => box.left + box.width)];
+  const rights = [areaWidth, ...boxes.map((box) => box.left)];
+  const tops = [0, ...boxes.map((box) => box.top + box.height)];
+  const bottoms = [areaHeight, ...boxes.map((box) => box.top)];
+  let best: Box | null = null;
+  for (const left of lefts) {
+    for (const right of rights) {
+      for (const top of tops) {
+        for (const bottom of bottoms) {
+          const free = { left, top, width: right - left, height: bottom - top };
+          const width = Math.min(free.width, (free.height * 16) / 9);
+          if (width <= (best?.width ?? 0) || boxes.some((box) => overlaps(free, box))) continue;
+          const height = (width * 9) / 16;
+          best = {
+            left: left + (free.width - width) / 2,
+            top: top + (free.height - height) / 2,
+            width,
+            height,
+          };
+        }
+      }
+    }
+  }
+  return best;
+}

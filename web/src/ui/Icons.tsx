@@ -174,6 +174,14 @@ export function IconFullscreen(props: IconProps) {
   );
 }
 
+export function IconShrinkPicture(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 8h8v8H8zM4 5v14M20 5v14" stroke="currentColor" stroke-width="2" stroke-linecap="square" />
+    </Svg>
+  );
+}
+
 export function IconMove(props: IconProps) {
   return (
     <Svg {...props}>
