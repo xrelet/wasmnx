@@ -442,6 +442,7 @@ bool Nca::Open(std::shared_ptr<IStorage> storage, const KeyStore& keys) {
         }
     }
 
+    header_ = dec_hdr;
     content_type_ = static_cast<NcaContentType>(dec_hdr[0x205]);
     u8 key_gen_1 = dec_hdr[0x206];
     key_index_ = dec_hdr[0x207];

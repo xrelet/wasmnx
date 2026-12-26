@@ -96,7 +96,7 @@ export async function buildWasm() {
   lines.push(
     `export EM_CACHE="${emCache}"`,
     `emcmake cmake -S "${ROOT_DIR}" -B "${BUILD_WASM_DIR}" -DCMAKE_BUILD_TYPE=Release`,
-    `cmake --build "${BUILD_WASM_DIR}" --target wasmnx_emulator wasmnx_recomp_wasm --parallel ${DEFAULT_JOBS}`,
+    `cmake --build "${BUILD_WASM_DIR}" --target wasmnx_emulator wasmnx_recomp_wasm wasmnx_package_wasm --parallel ${DEFAULT_JOBS}`,
   );
 
   await runProcess('bash', ['-lc', lines.join('\n')]);
@@ -107,6 +107,8 @@ export async function buildWasm() {
     'wasmnx_emulator.wasm',
     'wasmnx_recomp_wasm.mjs',
     'wasmnx_recomp_wasm.wasm',
+    'wasmnx_package.mjs',
+    'wasmnx_package.wasm',
   ];
   for (const fileName of browserArtifacts) {
     const srcPath = join(BUILD_WASM_DIR, fileName);

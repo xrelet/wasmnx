@@ -92,6 +92,11 @@ public:
     bool HasRightsId() const { return has_rights_id_; }
     const Key128& RightsId() const { return rights_id_; }
     bool HasCtrKey() const { return has_ctr_key_; }
+    const Key128& CtrKey() const { return ctr_key_; }
+
+    static constexpr std::size_t kHeaderSize = 0xC00;
+    using Header = std::array<u8, kHeaderSize>;
+    const Header& DecryptedHeader() const { return header_; }
 
     // True if this NCA is a Patch/Update NCA (TitleID ends in 0x800 or contains BKTR patch sections)
     bool IsPatch() const {
@@ -126,6 +131,7 @@ public:
 private:
     bool open_ = false;
     std::shared_ptr<IStorage> storage_;
+    Header header_{};
 
     NcaContentType content_type_ = NcaContentType::Program;
     u64 program_id_ = 0;
