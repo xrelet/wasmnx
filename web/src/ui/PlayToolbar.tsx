@@ -1,14 +1,19 @@
-import { IconExitFullscreen, IconFullscreen, IconGamepad, IconSettings } from './Icons';
+import { IconExitFullscreen, IconFullscreen, IconGamepad, IconMove, IconSettings } from './Icons';
 
 export interface PlayToolbarProps {
   isFullscreen: boolean;
   fullscreenSupported: boolean;
   touchCapable: boolean;
   touchControlsOn: boolean;
+  /** The on-screen controls are being moved. */
+  movingControls: boolean;
   onOpenControls: () => void;
   onExit: () => void;
   onRequestFullscreen: () => void;
   onToggleTouchControls: () => void;
+  onMoveControls: () => void;
+  onMoveControlsDone: () => void;
+  onResetControls: () => void;
 }
 
 export function PlayToolbar({
@@ -16,11 +21,33 @@ export function PlayToolbar({
   fullscreenSupported,
   touchCapable,
   touchControlsOn,
+  movingControls,
   onOpenControls,
   onExit,
   onRequestFullscreen,
   onToggleTouchControls,
+  onMoveControls,
+  onMoveControlsDone,
+  onResetControls,
 }: PlayToolbarProps) {
+  if (movingControls) {
+    return (
+      <div class="play-toolbar" role="toolbar" aria-label="Move controls">
+        <span class="play-toolbar-hint">Drag to move</span>
+        <button type="button" class="play-toolbar-btn is-text" id="btn-play-move-reset" onClick={onResetControls}>
+          Reset
+        </button>
+        <button
+          type="button"
+          class="play-toolbar-btn is-text is-active"
+          id="btn-play-move-done"
+          onClick={onMoveControlsDone}
+        >
+          Done
+        </button>
+      </div>
+    );
+  }
   return (
     <div class="play-toolbar" role="toolbar" aria-label="Play mode">
       {fullscreenSupported && !isFullscreen && (
@@ -46,6 +73,18 @@ export function PlayToolbar({
           onClick={onToggleTouchControls}
         >
           <IconGamepad size={18} />
+        </button>
+      )}
+      {touchCapable && touchControlsOn && (
+        <button
+          type="button"
+          class="play-toolbar-btn"
+          id="btn-play-move"
+          aria-label="Move controls"
+          title="Move controls"
+          onClick={onMoveControls}
+        >
+          <IconMove size={18} />
         </button>
       )}
       <button

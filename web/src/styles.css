@@ -531,6 +531,20 @@ html.is-playing .error-toast {
   color: #44e5d2;
 }
 
+.play-toolbar-btn.is-text {
+  width: auto;
+  padding: 0 14px;
+  font: 600 14px/1 var(--font-sans);
+}
+
+.play-toolbar-hint {
+  align-self: center;
+  padding: 0 8px 0 12px;
+  color: #f5f5f5;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
 /* On-screen controller. Landscape: the controls sit over the sides of the
    picture. Portrait: the picture is on top and the controls fill the space
    below. Only the controls take pointer input; the rest of the overlay lets
@@ -569,6 +583,24 @@ html.is-playing .error-toast {
 .touch-controller [data-control] {
   pointer-events: auto;
   touch-action: none;
+}
+
+/* Moving the controls: every group can be dragged and nothing reaches the game. */
+.touch-controller.is-editing {
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-controller.is-editing [data-move] {
+  pointer-events: auto;
+  cursor: move;
+  outline: 1.5px dashed var(--tc-accent);
+  outline-offset: 4px;
+}
+
+.touch-controller [data-dragging] {
+  z-index: 1;
+  outline-style: solid;
 }
 
 .touch-shoulders {
@@ -809,6 +841,14 @@ html.is-playing .error-toast {
       "sys sys";
     row-gap: clamp(10px, 3vmin, 24px);
     padding-top: var(--tc-gap);
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .touch-shoulders.is-left {
+    justify-self: start;
+  }
+
+  .viewport-frame.is-playing.has-touch-controls .touch-shoulders.is-right {
+    justify-self: end;
   }
 
   .viewport-frame.is-playing.has-touch-controls .touch-dpad {
@@ -2792,6 +2832,15 @@ html.is-playing .error-toast {
   }
 }
 
+/* A phone held sideways: the whole picture and the play button fit under the top bar. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .viewport-frame:not(.is-playing, .has-overlay) {
+    width: min(100%, (100dvh - 150px) * 16 / 9);
+    min-height: 0;
+    margin: 0 auto;
+  }
+}
+
 /* State 3: Mobile (< 640px) */
 @media (max-width: 639px) {
   body {
@@ -3805,10 +3854,18 @@ html.is-playing .error-toast {
   gap: 10px;
 }
 
+/* The play button under the picture does the same. */
+@media (max-width: 639px) and (hover: none) {
+  #btn-fullscreen {
+    display: none;
+  }
+}
+
 /* Badge tooltips need a pointer that can hover, so touch screens get the legend. */
 @media (hover: none), (max-width: 639px) {
   .compat-legend {
     display: block;
+    margin-top: 16px;
   }
 
   .sys-vgc-compat[data-tooltip]::after {
@@ -4793,22 +4850,18 @@ html.is-playing .error-toast {
     margin-left: auto;
   }
 
-  /* One swipeable row of actions instead of two or three wrapped rows. The row
-     bleeds to the screen edges so a clipped button signals there is more. */
+  /* One row of actions. Opening files and the theme have their place on the Library and
+     Console Settings pages, and touch screens have the play button under the picture. */
   .toolbar {
     display: flex;
     flex-wrap: nowrap;
     gap: 6px;
-    width: calc(100% + 20px);
-    margin: 0 -10px;
-    padding: 0 10px;
+    width: 100%;
     justify-content: flex-start;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
   }
 
-  .toolbar::-webkit-scrollbar {
+  #btn-open-files,
+  #btn-topbar-theme {
     display: none;
   }
 
@@ -4816,6 +4869,12 @@ html.is-playing .error-toast {
     flex: none;
     width: 44px;
     height: 44px;
+  }
+
+  .toolbar .icon-btn {
+    flex: 1 1 44px;
+    min-width: 36px;
+    max-width: 64px;
   }
 
   .toolbar-sep {

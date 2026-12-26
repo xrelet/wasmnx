@@ -816,7 +816,6 @@ export function ConsoleWorkspace({
               {nothingFound && <div class="sys-empty">No titles match "{searchQuery}".</div>}
               {!libraryEmpty && !nothingFound && (
                 <>
-                  <CompatLegend />
                   <div class="sys-vgc-grid" role="list" aria-label="Game list ordered by recently played">
                     {showHomeTitleCard && (
                       <button
@@ -929,6 +928,7 @@ export function ConsoleWorkspace({
                       );
                     })}
                   </div>
+                  <CompatLegend />
 
                   {library.titles.length === 0 && (
                     <div class="sys-empty-hero">

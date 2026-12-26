@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { VirtualPadState } from '../input/hid_driver';
+import {
+  loadTouchLayouts,
+  saveTouchLayouts,
+  type TouchGroup,
+  type TouchLayout,
+  type TouchLayouts,
+  type TouchOffset,
+  type TouchOrientation,
+} from '../input/touch_layout';
 import { LdnRoomPanel } from '../net/LdnRoomPanel';
 import { RoomNoticeOverlay } from '../net/RoomNoticeOverlay';
 import type { SystemSettingsPatch } from '../runtime/emulator_host';
@@ -17,7 +26,7 @@ import { SetupWizard } from './SetupWizard';
 import { StatusBar } from './StatusBar';
 import { TabLockModal } from './TabLockModal';
 import { TopBar } from './TopBar';
-import { TouchController } from './TouchController';
+import { TouchController, touchOrientation } from './TouchController';
 import { ViewportStage } from './ViewportStage';
 import { WebAppletModal } from './WebAppletModal';
 import { useEmulatorFiles } from './useEmulatorFiles';
@@ -51,6 +60,8 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [touchCapable] = useState<boolean>(prefersTouchControls);
   const [touchControlsOn, setTouchControlsOn] = useState<boolean>(readTouchControlsPreference);
+  const [touchLayouts, setTouchLayouts] = useState<TouchLayouts>(() => loadTouchLayouts(browserStorage()));
+  const [movingControls, setMovingControls] = useState<boolean>(false);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
 
   const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(readInspectorPreference);
@@ -180,6 +191,26 @@ export function App() {
   const handleVirtualPad = useCallback(
     (state: VirtualPadState) => host.setVirtualPadInput(state),
     [host],
+  );
+
+  useEffect(() => {
+    if (!showTouchControls) setMovingControls(false);
+  }, [showTouchControls]);
+
+  const updateTouchLayout = useCallback(
+    (orientation: TouchOrientation, change: (layout: TouchLayout) => TouchLayout) => {
+      setTouchLayouts((prev) => {
+        const next = { ...prev, [orientation]: change(prev[orientation]) };
+        saveTouchLayouts(browserStorage(), next);
+        return next;
+      });
+    },
+    [],
+  );
+  const moveTouchGroup = useCallback(
+    (orientation: TouchOrientation, group: TouchGroup, offset: TouchOffset) =>
+      updateTouchLayout(orientation, (layout) => ({ ...layout, [group]: offset })),
+    [updateTouchLayout],
   );
 
   const toggleTouchControls = useCallback(() => {
@@ -344,10 +375,20 @@ export function App() {
                     onExit={() => void viewport.exitPlayMode()}
                     onRequestFullscreen={() => void viewport.requestElementFullscreen()}
                     onToggleTouchControls={toggleTouchControls}
+                    movingControls={movingControls}
+                    onMoveControls={() => setMovingControls(true)}
+                    onMoveControlsDone={() => setMovingControls(false)}
+                    onResetControls={() => updateTouchLayout(touchOrientation(), () => ({}))}
                   />
                 )}
                 {playing && showTouchControls && (
-                  <TouchController haptics onInput={handleVirtualPad} />
+                  <TouchController
+                    haptics
+                    layouts={touchLayouts}
+                    editing={movingControls}
+                    onInput={handleVirtualPad}
+                    onMove={moveTouchGroup}
+                  />
                 )}
               </>
             }
@@ -356,7 +397,7 @@ export function App() {
               <div class="play-cta">
                 <button
                   type="button"
-                  class="btn btn-primary"
+                  class="btn"
                   id="btn-enter-play"
                   onClick={() => void viewport.toggleFullscreen()}
                 >
