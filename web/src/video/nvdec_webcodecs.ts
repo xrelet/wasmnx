@@ -77,25 +77,34 @@ interface AvcVideoDecoderConfig extends VideoDecoderConfig {
   avc?: { format: 'annexb' | 'avc' };
 }
 
+type CodecFamily = 'h264' | 'vp8' | 'vp9';
+
 interface PendingDecodeEntry {
   surfaceKey: string;
+  queuedAt: number;
   resolve: () => void;
   promise: Promise<void>;
 }
 
+interface GopChunk {
+  data: Uint8Array<ArrayBuffer>;
+  timestamp: number;
+}
+
 interface CodecDecoderState {
   decoder: VideoDecoder;
-  codecFamily: 'h264' | 'vp8' | 'vp9';
+  codecFamily: CodecFamily;
+  software: boolean;
+  // The decoder reported an error or stopped responding, and has to be replaced.
+  failed: boolean;
   configuredCodecStr: string;
   configuredWidth: number;
   configuredHeight: number;
   needsKeyframe: boolean;
   pendingTimestamps: Map<number, PendingDecodeEntry>;
   hiddenTimestamps: Set<number>;
-  // Set when frames have to leave the decoder's memory, which keeps them in order.
-  detaching: Promise<void> | null;
-  // H.264 chunks since the last keyframe, or null when there are too many to decode again.
-  gop: Uint8Array<ArrayBuffer>[] | null;
+  // The chunks since the last keyframe, or null when there are too many to decode again.
+  gop: GopChunk[] | null;
   gopBytes: number;
   reorderFrames: number;
   lastError: string | null;
@@ -115,6 +124,11 @@ const MAX_GOP_BYTES = 32 * 1024 * 1024;
 const FRAME_INTERVAL_US = 16667;
 // The game waits while a decoder finishes, so one that got stuck is given up after this long.
 const DECODER_TIMEOUT_MS = 2000;
+// Decoders may hold back a few pictures until they get more data, but not this many.
+const MAX_HELD_BACK_FRAMES = 8;
+// Hardware decoders have a few output buffers and stop until one is returned, while games keep many
+// decoded pictures. Only the newest ones stay in the decoder's memory.
+const MAX_ATTACHED_FRAMES = 2;
 const NAL_START_CODE_BYTES = 3;
 const NAL_TYPE_SPS = 7;
 const VIC_FMT_A8R8G8B8 = 32;
@@ -144,32 +158,33 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
   }
 }
 
-/**
- * Moves a frame out of the decoder's memory. Hardware decoders have a few output buffers and stop
- * until one is returned, while the games keep many decoded pictures.
- */
-async function detachFrame(frame: VideoFrame): Promise<VideoFrame> {
-  // Opaque frames can't be read
-  if (!frame.format) return frame;
+/** Copies a frame out of the decoder's memory, or returns null if that isn't possible. */
+async function copyFrame(frame: VideoFrame): Promise<VideoFrame | null> {
+  const { format, timestamp, displayWidth, displayHeight, colorSpace, visibleRect } = frame;
   try {
+    // Opaque frames can't be read, only drawn
+    if (!format) {
+      const bitmap = await createImageBitmap(frame);
+      const drawn = new globalThis.VideoFrame(bitmap, { timestamp });
+      bitmap.close();
+      return drawn;
+    }
+    const codedWidth = visibleRect?.width ?? frame.codedWidth;
+    const codedHeight = visibleRect?.height ?? frame.codedHeight;
     const data = new Uint8Array(frame.allocationSize());
-    const copied = frame.copyTo(data);
-    if (!(await settlesWithin(copied, DECODER_TIMEOUT_MS))) return frame;
-    const rect = frame.visibleRect;
-    const detached = new globalThis.VideoFrame(data, {
-      format: frame.format,
-      codedWidth: rect?.width ?? frame.codedWidth,
-      codedHeight: rect?.height ?? frame.codedHeight,
-      displayWidth: frame.displayWidth,
-      displayHeight: frame.displayHeight,
-      timestamp: frame.timestamp,
-      layout: await copied,
-      colorSpace: frame.colorSpace,
+    const layout = await frame.copyTo(data);
+    return new globalThis.VideoFrame(data, {
+      format,
+      codedWidth,
+      codedHeight,
+      displayWidth,
+      displayHeight,
+      timestamp,
+      layout,
+      colorSpace,
     });
-    frame.close();
-    return detached;
   } catch {
-    return frame;
+    return null;
   }
 }
 
@@ -254,8 +269,11 @@ function swizzleBlockLinear(
 }
 
 export class NvdecWebCodecsBridge {
-  #decoders = new Map<'h264' | 'vp8' | 'vp9', CodecDecoderState>();
-  #softwareSupport = new Map<string, boolean>();
+  #decoders = new Map<CodecFamily, CodecDecoderState>();
+  #brokenHardware = new Set<CodecFamily>();
+  #support = new Map<string, boolean>();
+  // Frames that still use a decoder's output buffers, oldest first.
+  #attached: VideoFrame[] = [];
   #surfaces = new Map<string, VideoFrame>();
   #vp9PresentQueue: VideoFrame[] = [];
   #lastVp9Frame: VideoFrame | null = null;
@@ -341,22 +359,63 @@ export class NvdecWebCodecsBridge {
     }
   }
 
-  async #hasSoftwareDecoder(codec: string): Promise<boolean> {
-    const known = this.#softwareSupport.get(codec);
+  #isHeld(frame: VideoFrame): boolean {
+    if (frame === this.#lastVp9Frame || this.#vp9PresentQueue.includes(frame)) return true;
+    for (const held of this.#surfaces.values()) {
+      if (held === frame) return true;
+    }
+    return false;
+  }
+
+  #limitAttachedFrames(newest: VideoFrame): void {
+    this.#attached = this.#attached.filter((frame) => this.#isHeld(frame));
+    this.#attached.push(newest);
+    while (this.#attached.length > MAX_ATTACHED_FRAMES) {
+      void this.#detachFrame(this.#attached.shift()!);
+    }
+  }
+
+  async #detachFrame(frame: VideoFrame): Promise<void> {
+    const copy = await copyFrame(frame);
+    if (!copy) return;
+    if (this.#replaceHeldFrame(frame, copy)) frame.close();
+    else copy.close();
+  }
+
+  #replaceHeldFrame(frame: VideoFrame, copy: VideoFrame): boolean {
+    if (frame === this.#lastVp9Frame) {
+      this.#lastVp9Frame = copy;
+      return true;
+    }
+    const queued = this.#vp9PresentQueue.indexOf(frame);
+    if (queued >= 0) {
+      this.#vp9PresentQueue[queued] = copy;
+      return true;
+    }
+    for (const [key, held] of this.#surfaces) {
+      if (held !== frame) continue;
+      this.#surfaces.set(key, copy);
+      return true;
+    }
+    return false;
+  }
+
+  async #supports(config: VideoDecoderConfig): Promise<boolean> {
+    const key = `${config.codec} ${config.codedWidth}x${config.codedHeight} ${config.hardwareAcceleration}`;
+    const known = this.#support.get(key);
     if (known !== undefined) return known;
     let supported = false;
     try {
-      const config: VideoDecoderConfig = { codec, hardwareAcceleration: 'prefer-software' };
       supported = (await globalThis.VideoDecoder.isConfigSupported(config)).supported === true;
     } catch {
       // Not supported
     }
-    this.#softwareSupport.set(codec, supported);
+    this.#support.set(key, supported);
     return supported;
   }
 
   async #getOrCreateDecoder(
-    codecFamily: 'h264' | 'vp8' | 'vp9',
+    codecFamily: CodecFamily,
     codecStr: string,
     width: number,
     height: number,
@@ -369,116 +428,140 @@ export class NvdecWebCodecsBridge {
       return null;
     }
 
-    let state = this.#decoders.get(codecFamily);
-    const needsRecreate = !state || state.decoder.state === 'closed';
+    let state = this.#decoders.get(codecFamily) ?? null;
+    if (state?.failed) state = await this.#recover(state);
+    if (!state || state.decoder.state === 'closed') state = this.#createDecoder(codecFamily);
 
-    if (needsRecreate) {
-      const pendingTimestamps = new Map<number, PendingDecodeEntry>();
-      const hiddenTimestamps = new Set<number>();
-      const created: CodecDecoderState = {
-        decoder: null as unknown as VideoDecoder,
-        codecFamily,
-        configuredCodecStr: '',
-        configuredWidth: 0,
-        configuredHeight: 0,
-        needsKeyframe: true,
-        pendingTimestamps,
-        hiddenTimestamps,
-        detaching: null,
-        gop: null,
-        gopBytes: 0,
-        reorderFrames: 0,
-        lastError: null,
-      };
+    const configured =
+      state.configuredCodecStr === codecStr &&
+      state.configuredWidth === width &&
+      state.configuredHeight === height &&
+      state.decoder.state !== 'unconfigured';
+    if (configured || (await this.#configure(state, codecStr, width, height))) return state;
+    return null;
+  }
 
-      const present = (surfaceKey: string, frame: VideoFrame): void => {
-        if (codecFamily === 'vp9') this.#pushVp9PresentFrame(frame);
-        else this.#storeSurfaceFrame(surfaceKey, frame);
-      };
-      const deliver = (frame: VideoFrame): void => {
-        // The decoder may have been given up while the frame was copied
-        if (this.#decoders.get(codecFamily) !== created) {
-          frame.close();
-          return;
-        }
-        this.#decodedFrames += 1;
-        const ts = frame.timestamp;
-        // If the decoder changed the timestamp, the frame belongs to the oldest pending slot
-        const key = created.pendingTimestamps.has(ts) ? ts : created.pendingTimestamps.keys().next().value;
-        const entry = key === undefined ? undefined : created.pendingTimestamps.get(key);
-        if (key === undefined || !entry) {
-          if (codecFamily === 'vp9') this.#pushVp9PresentFrame(frame);
-          else frame.close();
-          return;
-        }
-        created.pendingTimestamps.delete(key);
-        present(entry.surfaceKey, frame);
-        entry.resolve();
-      };
+  #createDecoder(codecFamily: CodecFamily): CodecDecoderState {
+    const created: CodecDecoderState = {
+      decoder: null as unknown as VideoDecoder,
+      codecFamily,
+      software: false,
+      failed: false,
+      configuredCodecStr: '',
+      configuredWidth: 0,
+      configuredHeight: 0,
+      needsKeyframe: true,
+      pendingTimestamps: new Map(),
+      hiddenTimestamps: new Set(),
+      gop: null,
+      gopBytes: 0,
+      reorderFrames: 0,
+      lastError: null,
+    };
+    created.decoder = new globalThis.VideoDecoder({
+      output: (frame: VideoFrame) => this.#handleOutput(created, frame),
+      error: (err: DOMException) => {
+        created.lastError = err?.message || String(err);
+        created.needsKeyframe = true;
+        created.failed = true;
+        this.#log('error', `VideoDecoder (${codecFamily}) error: ${created.lastError}`);
+        // Browsers take decoders away from pages in the background, which says nothing about the hardware
+        if (!created.software && err?.name !== 'QuotaExceededError') this.#brokenHardware.add(codecFamily);
+        for (const pending of created.pendingTimestamps.values()) pending.resolve();
+      },
+    });
+    this.#decoders.set(codecFamily, created);
+    return created;
+  }
 
-      created.decoder = new globalThis.VideoDecoder({
-        output: (frame: VideoFrame) => {
-          if (created.hiddenTimestamps.delete(frame.timestamp)) {
-            frame.close();
-            return;
-          }
-          if (!created.detaching) {
-            deliver(frame);
-            return;
-          }
-          const detached = detachFrame(frame);
-          created.detaching = created.detaching.then(async () => deliver(await detached));
-        },
-        error: (err: DOMException) => {
-          created.lastError = err?.message || String(err);
-          created.needsKeyframe = true;
-          this.#log('error', `VideoDecoder (${codecFamily}) error: ${created.lastError}`);
-          for (const pending of created.pendingTimestamps.values()) {
-            pending.resolve();
-          }
-          created.pendingTimestamps.clear();
-          created.hiddenTimestamps.clear();
-        },
-      });
-
-      this.#decoders.set(codecFamily, created);
-      state = created;
+  #handleOutput(state: CodecDecoderState, frame: VideoFrame): void {
+    const isCurrent = this.#decoders.get(state.codecFamily) === state;
+    if (!isCurrent || state.hiddenTimestamps.delete(frame.timestamp)) {
+      frame.close();
+      return;
     }
+    this.#decodedFrames += 1;
+    const pending = state.pendingTimestamps;
+    // If the decoder changed the timestamp, the frame belongs to the oldest pending slot
+    const key = pending.has(frame.timestamp) ? frame.timestamp : pending.keys().next().value;
+    const entry = key === undefined ? undefined : pending.get(key);
+    if (key !== undefined) pending.delete(key);
 
-    const activeState = state!;
-    const dimsChanged =
-      activeState.configuredCodecStr !== codecStr ||
-      activeState.configuredWidth !== width ||
-      activeState.configuredHeight !== height ||
-      activeState.decoder.state === 'unconfigured';
+    if (state.codecFamily === 'vp9') {
+      this.#pushVp9PresentFrame(frame);
+    } else if (entry) {
+      this.#storeSurfaceFrame(entry.surfaceKey, frame);
+    } else {
+      frame.close();
+      return;
+    }
+    if (!state.software) this.#limitAttachedFrames(frame);
+    entry?.resolve();
+  }
 
-    if (dimsChanged) {
-      const config: AvcVideoDecoderConfig = {
-        codec: codecStr,
-        codedWidth: Math.max(16, width),
-        codedHeight: Math.max(16, height),
-        optimizeForLatency: true,
-      };
-      if (codecFamily === 'h264') {
-        config.avc = { format: 'annexb' };
+  // Decodes in hardware if the browser can, and in software only after the hardware failed.
+  async #configure(
+    state: CodecDecoderState,
+    codecStr: string,
+    width: number,
+    height: number,
+  ): Promise<boolean> {
+    const config: AvcVideoDecoderConfig = {
+      codec: codecStr,
+      codedWidth: Math.max(16, width),
+      codedHeight: Math.max(16, height),
+      optimizeForLatency: true,
+    };
+    if (state.codecFamily === 'h264') {
+      config.avc = { format: 'annexb' };
+    }
+    const hardware: AvcVideoDecoderConfig = { ...config, hardwareAcceleration: 'prefer-hardware' };
+    const software: AvcVideoDecoderConfig = { ...config, hardwareAcceleration: 'prefer-software' };
+    let chosen = config;
+    state.software = this.#brokenHardware.has(state.codecFamily) && (await this.#supports(software));
+    if (state.software) chosen = software;
+    else if (await this.#supports(hardware)) chosen = hardware;
+    try {
+      state.decoder.configure(chosen);
+      state.configuredCodecStr = codecStr;
+      state.configuredWidth = width;
+      state.configuredHeight = height;
+      state.needsKeyframe = true;
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#log('error', `VideoDecoder.configure(${codecStr}) failed: ${msg}`);
+      return false;
+    }
+  }
+
+  /**
+   * Replaces a failed decoder and decodes the current GOP again, so the video goes on where it stopped.
+   * Without that GOP, or when there is no other decoder to try, the next keyframe starts a new one.
+   */
+  async #recover(state: CodecDecoderState): Promise<CodecDecoderState | null> {
+    const lost = new Map(state.pendingTimestamps);
+    state.pendingTimestamps.clear();
+    this.#dropDecoder(state);
+
+    let next: CodecDecoderState | null = null;
+    if (state.gop && !state.software) {
+      next = this.#createDecoder(state.codecFamily);
+      const { configuredCodecStr, configuredWidth, configuredHeight } = state;
+      const configured = await this.#configure(next, configuredCodecStr, configuredWidth, configuredHeight);
+      const canRetry = next.software || !this.#brokenHardware.has(state.codecFamily);
+      if (configured && canRetry) {
+        next.gop = state.gop;
+        next.gopBytes = state.gopBytes;
+        next.reorderFrames = state.reorderFrames;
+        this.#replayGop(next, lost);
       }
-      const inSoftware = await this.#hasSoftwareDecoder(codecStr);
-      if (inSoftware) config.hardwareAcceleration = 'prefer-software';
-      activeState.detaching = inSoftware ? null : (activeState.detaching ?? Promise.resolve());
-      try {
-        activeState.decoder.configure(config);
-        activeState.configuredCodecStr = codecStr;
-        activeState.configuredWidth = width;
-        activeState.configuredHeight = height;
-        activeState.needsKeyframe = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.#log('error', `VideoDecoder.configure(${codecStr}) failed: ${msg}`);
-        return null;
+      if (next.software) {
+        this.#log('warn', `The hardware ${state.codecFamily} decoder failed, so video is decoded in software.`);
       }
     }
-
-    return activeState;
+    for (const entry of lost.values()) entry.resolve();
+    return next;
   }
 
   #pushVp9PresentFrame(frame: VideoFrame): void {
@@ -507,14 +590,14 @@ export class NvdecWebCodecsBridge {
     const chunkData = new Uint8Array(job.data_size);
     chunkData.set(rawView);
 
-    if (job.codec === 'h264') {
-      this.#trackGop(state, job, chunkData);
-    }
+    const gopChunk: GopChunk = { data: chunkData, timestamp: 0 };
+    this.#trackGop(state, job, gopChunk);
     if (state.needsKeyframe && !job.is_keyframe) {
       return;
     }
 
     const timestampUs = this.#takeTimestamp();
+    gopChunk.timestamp = timestampUs;
 
     // Hidden VP9 alt-ref frames update decoder DPB state without producing a VideoFrame output.
     if (job.is_hidden) {
@@ -547,6 +630,7 @@ export class NvdecWebCodecsBridge {
 
     state.pendingTimestamps.set(timestampUs, {
       surfaceKey: job.surface_key,
+      queuedAt: performance.now(),
       resolve: resolveFrame,
       promise: framePromise,
     });
@@ -580,11 +664,11 @@ export class NvdecWebCodecsBridge {
 
   // Keeps the chunks a decoder needs to pick up in the middle of a GOP, and restarts it there after a flush
   // or when the stream turns out to reorder frames.
-  #trackGop(state: CodecDecoderState, job: VideoDecodeJobPayload, chunk: Uint8Array<ArrayBuffer>): void {
+  #trackGop(state: CodecDecoderState, job: VideoDecodeJobPayload, chunk: GopChunk): void {
     const reorderFrames = job.reorder_frames ?? 0;
     if (job.is_keyframe) {
       state.gop = [chunk];
-      state.gopBytes = chunk.byteLength;
+      state.gopBytes = chunk.data.byteLength;
       state.reorderFrames = reorderFrames;
       return;
     }
@@ -593,9 +677,9 @@ export class NvdecWebCodecsBridge {
 
     if (reorderFrames > state.reorderFrames) {
       state.reorderFrames = reorderFrames;
-      const sps = leadingSps(chunk);
+      const sps = leadingSps(chunk.data);
       if (sps) {
-        state.gop = gop.map((earlier) => withSps(earlier, sps));
+        state.gop = gop.map((earlier) => ({ ...earlier, data: withSps(earlier.data, sps) }));
         void this.#flushDecoder(state);
       }
     }
@@ -604,23 +688,29 @@ export class NvdecWebCodecsBridge {
     }
 
     state.gop?.push(chunk);
-    state.gopBytes += chunk.byteLength;
+    state.gopBytes += chunk.data.byteLength;
     if (gop.length >= MAX_GOP_CHUNKS || state.gopBytes > MAX_GOP_BYTES) {
       state.gop = null;
     }
   }
 
-  // Every frame decoded here was already delivered, so the output is dropped.
-  #replayGop(state: CodecDecoderState): void {
+  // Frames that were already delivered are dropped. The ones in `lost` still have to reach their surface.
+  #replayGop(state: CodecDecoderState, lost?: Map<number, PendingDecodeEntry>): void {
     const gop = state.gop;
     if (!gop || state.decoder.state !== 'configured') return;
     try {
-      gop.forEach((data, index) => {
+      gop.forEach((chunk, index) => {
         const timestamp = this.#takeTimestamp();
-        state.hiddenTimestamps.add(timestamp);
-        state.decoder.decode(
-          new globalThis.EncodedVideoChunk({ type: index === 0 ? 'key' : 'delta', timestamp, data }),
-        );
+        const entry = lost?.get(chunk.timestamp);
+        if (entry) {
+          lost?.delete(chunk.timestamp);
+          state.pendingTimestamps.set(timestamp, entry);
+        } else {
+          state.hiddenTimestamps.add(timestamp);
+        }
+        chunk.timestamp = timestamp;
+        const type = index === 0 ? 'key' : 'delta';
+        state.decoder.decode(new globalThis.EncodedVideoChunk({ type, timestamp, data: chunk.data }));
       });
       state.needsKeyframe = false;
     } catch (err) {
@@ -632,18 +722,31 @@ export class NvdecWebCodecsBridge {
 
   // The next chunk after a flush has to be a keyframe, also while the flush is still running.
   async #flushDecoder(state: CodecDecoderState): Promise<void> {
-    if (state.decoder.state !== 'configured') return;
-    state.needsKeyframe = true;
-    try {
-      const flushed = state.decoder.flush().then(() => state.detaching);
-      if (!(await settlesWithin(flushed, DECODER_TIMEOUT_MS))) {
-        this.#log('warn', `VideoDecoder (${state.codecFamily}) stopped responding and was restarted.`);
-        this.#dropDecoder(state);
+    if (state.decoder.state === 'configured') {
+      state.needsKeyframe = true;
+      try {
+        if (!(await settlesWithin(state.decoder.flush(), DECODER_TIMEOUT_MS))) this.#giveUpOn(state);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.#log('warn', `VideoDecoder.flush failed: ${msg}`);
     }
+    if (!state.failed || this.#decoders.get(state.codecFamily) !== state) return;
+    const next = await this.#recover(state);
+    if (next && next.pendingTimestamps.size > 0) await this.#flushDecoder(next);
+  }
+
+  #giveUpOn(state: CodecDecoderState): void {
+    this.#log('warn', `VideoDecoder (${state.codecFamily}) stopped responding.`);
+    state.failed = true;
+    if (!state.software) this.#brokenHardware.add(state.codecFamily);
+  }
+
+  /** VP9 is never flushed, so a stuck decoder shows by the pictures it owes. */
+  #isStuck(state: CodecDecoderState): boolean {
+    if (state.pendingTimestamps.size <= MAX_HELD_BACK_FRAMES) return false;
+    const oldest = state.pendingTimestamps.values().next().value;
+    return oldest !== undefined && performance.now() - oldest.queuedAt > DECODER_TIMEOUT_MS;
   }
 
   /** Closes a decoder. The next keyframe starts a new one. */
@@ -662,10 +765,13 @@ export class NvdecWebCodecsBridge {
   async #ensureSurfaceReady(surfaceKey: string): Promise<VideoFrame | undefined> {
     // Wait briefly for any in-flight decode targeting this surfaceKey (or any pending VP9 frame
     // when the presentation queue is empty) WITHOUT calling flush() mid-GOP.
-    for (const state of this.#decoders.values()) {
-      if (state.pendingTimestamps.size === 0 || state.decoder.state !== 'configured') {
+    for (const state of [...this.#decoders.values()]) {
+      if (state.pendingTimestamps.size === 0) continue;
+      if (state.failed) {
+        await this.#flushDecoder(state);
         continue;
       }
+      if (state.decoder.state !== 'configured') continue;
       let targetEntry: PendingDecodeEntry | null = null;
       for (const entry of state.pendingTimestamps.values()) {
         // The game may have decoded into the surface more than once: the newest frame counts.
@@ -698,7 +804,10 @@ export class NvdecWebCodecsBridge {
             break;
           }
         }
-        if (stillPending && state.decoder.state === 'configured' && state.codecFamily !== 'vp9') {
+        if (stillPending && state.codecFamily === 'vp9' && this.#isStuck(state)) {
+          this.#giveUpOn(state);
+        }
+        if (state.failed || (stillPending && state.codecFamily !== 'vp9')) {
           await this.#flushDecoder(state);
         }
       }
@@ -720,7 +829,7 @@ export class NvdecWebCodecsBridge {
     }
 
     // Last resort: flush any remaining non-empty H.264/VP8 decoder in case timestamp order deferred output
-    for (const state of this.#decoders.values()) {
+    for (const state of [...this.#decoders.values()]) {
       if (
         state.codecFamily !== 'vp9' &&
         state.pendingTimestamps.size > 0 &&
@@ -844,10 +953,12 @@ export class NvdecWebCodecsBridge {
         this.#nv12RawScratch = new Uint8Array(allocSz);
       }
       const raw = this.#nv12RawScratch.subarray(0, allocSz);
-      const layouts = (await frame.copyTo(raw)) as PlaneLayout[] | undefined;
-
+      // The frame may be closed once its copy starts
+      const fmt = frame.format;
       const srcW = Math.max(2, frame.codedWidth || frame.displayWidth || dstW);
       const srcH = Math.max(2, frame.codedHeight || frame.displayHeight || dstH);
+      const layouts = (await frame.copyTo(raw)) as PlaneLayout[] | undefined;
+
       const copyW = Math.min(dstW, srcW);
       const copyH = Math.min(dstH, srcH);
       const copyChromaW = Math.min(chromaW, Math.ceil(srcW / 2));
@@ -864,7 +975,6 @@ export class NvdecWebCodecsBridge {
       const lumaOut = this.#nv12LumaScratch.subarray(0, lumaBytes);
       const chromaOut = this.#nv12ChromaScratch.subarray(0, chromaBytes);
 
-      const fmt = frame.format;
       const hasLayouts = Array.isArray(layouts) && layouts.length >= 2;
       const yOffset = hasLayouts ? layouts[0]!.offset : 0;
       const yStride = hasLayouts ? layouts[0]!.stride : srcW;
@@ -1035,6 +1145,7 @@ export class NvdecWebCodecsBridge {
       }
     }
     this.#surfaces.clear();
+    this.#attached = [];
 
     for (const frame of this.#vp9PresentQueue) {
       try {

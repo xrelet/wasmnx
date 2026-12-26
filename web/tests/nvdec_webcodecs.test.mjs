@@ -995,9 +995,9 @@ test('H.264 stream that starts reordering restarts the GOP with the new SPS', as
   }
 });
 
-// A hardware decoder: no software support, a few output buffers, and nothing comes out while all are in use.
-function createHardwareDecoderEnv(buffers) {
-  const env = { decoders: 0, open: 0, maxOpen: 0, stuck: false };
+// Hardware decoding has a few output buffers and stops while all are in use. Software has no such limit.
+function createHardwareDecoderEnv(buffers, { software = true } = {}) {
+  const env = { modes: [], open: 0, maxOpen: 0, stuck: false, fail: null };
 
   class HardwareFrame extends MockVideoFrame {
     format = 'RGBA';
@@ -1020,20 +1020,29 @@ function createHardwareDecoderEnv(buffers) {
   class HardwareVideoDecoder {
     state = 'unconfigured';
     #output;
+    #error;
     #queue = [];
+    #software = false;
 
-    constructor({ output }) {
+    constructor({ output, error }) {
       this.#output = output;
-      env.decoders += 1;
-      env.pump = () => this.#pump();
+      this.#error = error;
     }
 
     static async isConfigSupported(config) {
-      return { supported: config.hardwareAcceleration !== 'prefer-software', config };
+      return { supported: software || config.hardwareAcceleration !== 'prefer-software', config };
     }
 
-    configure() {
+    configure(config) {
       this.state = 'configured';
+      this.#software = config.hardwareAcceleration === 'prefer-software';
+      env.modes.push(config.hardwareAcceleration);
+      if (this.#software) return;
+      env.pump = () => this.#pump();
+      env.fail = (name) => {
+        this.close();
+        this.#error(new DOMException('Decoder failed', name));
+      };
     }
 
     decode(chunk) {
@@ -1054,13 +1063,19 @@ function createHardwareDecoderEnv(buffers) {
     }
 
     #pump() {
-      while (!env.stuck && this.#queue.length > 0) {
+      while ((this.#software || !env.stuck) && this.#queue.length > 0) {
         if (typeof this.#queue[0] === 'function') {
           this.#queue.shift()();
           continue;
         }
-        if (env.open >= buffers) return;
+        if (!this.#software && env.open >= buffers) return;
         const chunk = this.#queue.shift();
+        if (this.#software) {
+          this.#output(
+            new MockVideoFrame({ timestamp: chunk.timestamp, width: 16, height: 16, tag: chunk.data[0] }),
+          );
+          continue;
+        }
         env.open += 1;
         env.maxOpen = Math.max(env.maxOpen, env.open);
         this.#output(
@@ -1104,12 +1119,13 @@ const hardwareBlitJob = (index) => ({
   dst_height: 16,
 });
 
-test('More pictures than a hardware decoder has buffers do not stall it', async () => {
-  const { env, HardwareVideoDecoder, DetachedFrame } = createHardwareDecoderEnv(4);
+async function runHardwareDecoder({ env, HardwareVideoDecoder, DetachedFrame }, run) {
   const shown = [];
+  const warnings = [];
   const gpu = {
     isReady: true,
     blitExternalVideoFrame(_texture, frame) {
+      assert.equal(frame.closed, false);
       shown.push(frame);
       return true;
     },
@@ -1117,37 +1133,71 @@ test('More pictures than a hardware decoder has buffers do not stall it', async 
   await withVideoGlobals(
     { VideoDecoder: HardwareVideoDecoder, VideoFrame: DetachedFrame, EncodedVideoChunk: MockEncodedVideoChunk },
     async () => {
-      const count = 12;
-      const jobs = Array.from({ length: count }, (_, i) => hardwareDecodeJob(i));
-      const bridge = new NvdecWebCodecsBridge();
-      await bridge.drainPending(createMockEmu([...jobs, ...jobs.map((_, i) => hardwareBlitJob(i))]), gpu);
-
-      assert.equal(shown.length, count);
-      assert.ok(shown.every((frame) => frame instanceof DetachedFrame && !frame.closed));
-      assert.equal(new Set(shown.map((frame) => frame.timestamp)).size, count);
-      assert.equal(env.open, 0);
-      assert.ok(env.maxOpen <= 4);
-      assert.equal(env.decoders, 1);
+      const bridge = new NvdecWebCodecsBridge((level, message) => warnings.push(message));
+      const drain = (...jobs) => bridge.drainPending(createMockEmu(jobs), gpu);
+      await run({ env, drain, shown, warnings });
       bridge.dispose();
     },
   );
+}
+
+const firstPixel = async (frame) => {
+  const pixels = new Uint8Array(1);
+  await frame.copyTo(pixels);
+  return pixels[0];
+};
+
+test('More pictures than a hardware decoder has buffers do not stall it', async () => {
+  await runHardwareDecoder(createHardwareDecoderEnv(4), async ({ env, drain, shown }) => {
+    const indices = Array.from({ length: 12 }, (_, i) => i);
+    await drain(...indices.map(hardwareDecodeJob), ...indices.map(hardwareBlitJob));
+    assert.deepEqual(await Promise.all(shown.map(firstPixel)), indices.map((i) => i + 1));
+    assert.ok(env.open <= 2);
+    assert.ok(env.maxOpen <= 4);
+    assert.deepEqual(env.modes, ['prefer-hardware']);
+  });
 });
 
-test('A decoder that stops responding is replaced and does not block the game', async () => {
-  const { env, HardwareVideoDecoder, DetachedFrame } = createHardwareDecoderEnv(4);
-  const warnings = [];
-  await withVideoGlobals(
-    { VideoDecoder: HardwareVideoDecoder, VideoFrame: DetachedFrame, EncodedVideoChunk: MockEncodedVideoChunk },
-    async () => {
-      const bridge = new NvdecWebCodecsBridge((level, message) => warnings.push(message));
-      env.stuck = true;
-      await bridge.drainPending(createMockEmu([hardwareDecodeJob(0), hardwareBlitJob(0)]), null);
-      assert.equal(warnings.length, 1);
+test('A stuck hardware decoder is replaced by software without losing pictures', async () => {
+  await runHardwareDecoder(createHardwareDecoderEnv(4), async ({ env, drain, shown }) => {
+    await drain(hardwareDecodeJob(0), hardwareBlitJob(0));
+    env.stuck = true;
+    await drain(hardwareDecodeJob(1), hardwareDecodeJob(2), hardwareBlitJob(1), hardwareBlitJob(2));
+    await drain(hardwareDecodeJob(3), hardwareBlitJob(3));
+    assert.deepEqual(await Promise.all(shown.map(firstPixel)), [1, 2, 3, 4]);
+    assert.deepEqual(env.modes, ['prefer-hardware', 'prefer-software']);
+  });
+});
 
-      env.stuck = false;
-      await bridge.drainPending(createMockEmu([hardwareDecodeJob(0)]), null);
-      assert.equal(env.decoders, 2);
-      bridge.dispose();
-    },
-  );
+test('A hardware decoder that reports an error is replaced by software', async () => {
+  await runHardwareDecoder(createHardwareDecoderEnv(4), async ({ env, drain, shown }) => {
+    env.stuck = true;
+    await drain(hardwareDecodeJob(0), hardwareDecodeJob(1));
+    env.fail('EncodingError');
+    await drain(hardwareBlitJob(1), hardwareDecodeJob(2), hardwareBlitJob(2));
+    assert.deepEqual(await Promise.all(shown.map(firstPixel)), [2, 3]);
+    assert.deepEqual(env.modes, ['prefer-hardware', 'prefer-software']);
+  });
+});
+
+test('A decoder the browser took away from a background page is started in hardware again', async () => {
+  await runHardwareDecoder(createHardwareDecoderEnv(4), async ({ env, drain, shown }) => {
+    await drain(hardwareDecodeJob(0));
+    env.fail('QuotaExceededError');
+    await drain(hardwareDecodeJob(1), hardwareBlitJob(1));
+    assert.deepEqual(await Promise.all(shown.map(firstPixel)), [2]);
+    assert.deepEqual(env.modes, ['prefer-hardware', 'prefer-hardware']);
+  });
+});
+
+test('A stuck decoder does not block the game when there is no software decoder', async () => {
+  const hardwareOnly = createHardwareDecoderEnv(4, { software: false });
+  await runHardwareDecoder(hardwareOnly, async ({ env, drain, shown }) => {
+    env.stuck = true;
+    await drain(hardwareDecodeJob(0), hardwareBlitJob(0));
+    env.stuck = false;
+    await drain(hardwareDecodeJob(0), hardwareBlitJob(0));
+    assert.deepEqual(await Promise.all(shown.map(firstPixel)), [1]);
+    assert.ok(env.modes.every((mode) => mode === 'prefer-hardware'));
+  });
 });
