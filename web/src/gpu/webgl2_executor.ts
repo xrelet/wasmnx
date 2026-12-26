@@ -27,6 +27,7 @@ import {
   type VideoCropRect,
 } from './gpu_executor.ts';
 import type { SampleReportCallback } from './sample_counter.ts';
+import type { TargetPixelsCallback } from './target_reader.ts';
 import { decodeAstcToRgba8 } from './astc_decode.ts';
 import {
   convert16BitToRgba8,
@@ -913,6 +914,7 @@ export class WebGl2Executor implements GpuExecutor {
   #slots = new Map<string, GlProcessSlot>();
   #activeSlotId = 'default';
   #sampleReportCallback: SampleReportCallback | null = null;
+  #targetPixelsCallback: TargetPixelsCallback | null = null;
   #foregroundSlotId = 'default';
   #partialSlotId: string | null = null;
   #partialVisible = false;
@@ -1050,7 +1052,11 @@ export class WebGl2Executor implements GpuExecutor {
     this.#sampleReportCallback = onReports;
   }
 
-  async finishSampleReports(): Promise<void> {}
+  setTargetPixelsCallback(onPixels: TargetPixelsCallback | null): void {
+    this.#targetPixelsCallback = onPixels;
+  }
+
+  async finishReports(): Promise<void> {}
 
   #reportError(message: string): void {
     this.#lastError = message;
@@ -3468,6 +3474,14 @@ export class WebGl2Executor implements GpuExecutor {
         ]);
         return;
       }
+
+      case GpuCmdOp.ReadTexture:
+        // Reading pixels here would stall every frame
+        this.#targetPixelsCallback?.(this.#activeSlotId, {
+          seq: view.getUint32(base + GPU_CMD_OFFSETS.ReadTexture.seq, true),
+          pixels: null,
+        });
+        return;
 
       case GpuCmdOp.ClearColor: {
         const o = GPU_CMD_OFFSETS.ClearColor;

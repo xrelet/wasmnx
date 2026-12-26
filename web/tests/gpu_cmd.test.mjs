@@ -146,6 +146,8 @@ test('gpu_cmd.hpp struct sizes and field byte offsets match C++ ABI', () => {
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBias, 0x48);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBiasSlope, 0x4c);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.depthBiasClamp, 0x50);
+  assert.deepEqual(GPU_CMD_OFFSETS.ReadTexture, { texId: 0x08, width: 0x0c, height: 0x10, seq: 0x14 });
+  assert.equal(GPU_CMD_SIZES.ReadTexture, 24);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.stencil, 0x54);
   assert.equal(GPU_CMD_OFFSETS.SetPipelineState.stencilRef, 0x5c);
   assert.equal(GPU_CMD_OFFSETS.BindBuffer.offset, 0x18);

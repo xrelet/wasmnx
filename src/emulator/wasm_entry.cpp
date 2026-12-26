@@ -1480,6 +1480,10 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_complete_sample_report(uint64_t gpu_addr, u
     if (g_emu) g_emu->CompleteSampleReport(gpu_addr, samples, seq);
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_complete_target_read(uint32_t seq, const uint8_t* pixels, uint32_t size) {
+    if (g_emu) g_emu->CompleteTargetRead(seq, {pixels, pixels ? size : 0u});
+}
+
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_bcn_encode_rgba8(uint32_t mode,
                                                       const uint8_t* rgba_ptr,
                                                       uint32_t width,

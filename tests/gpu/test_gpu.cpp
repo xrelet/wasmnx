@@ -2905,6 +2905,7 @@ void TestNvnMipChainUploadAndPolygonOffset() {
     rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
     rt.PolygonStateSetPolygonOffsetEnables(mem, poly, static_cast<i32>(nvn_off::kPolyOffsetFillBit));
     rt.CommandBufferBindPolygonState(mem, cb, poly);
+    rt.CommandBufferSetDepthClamp(mem, cb, 1);
     rt.CommandBufferDrawArrays(mem, cb, 4, 0, 3, 0, 1);
     rt.CommandBufferDrawArrays(mem, cb, 7 /* quads */, 8, 8, 0, 1);
     rt.CommandBufferDrawArrays(mem, cb, 6 /* triangle fan */, 0, 5, 0, 1);
@@ -2970,6 +2971,8 @@ void TestNvnMipChainUploadAndPolygonOffset() {
         EXPECT_EQ(pipelines[2].stencil_ref, 5u);
         // The offset only applies once the polygon state enables it for filled polygons.
         EXPECT_TRUE(pipelines[0].depth_bias == 0.0f && pipelines[0].depth_bias_slope == 0.0f);
+        EXPECT_TRUE((pipelines[0].hdr.flags & kGpuPipelineFlagDepthClamp) == 0);
+        EXPECT_TRUE((pipelines[1].hdr.flags & kGpuPipelineFlagDepthClamp) != 0);
         EXPECT_TRUE(pipelines[1].depth_bias == 64.0f && pipelines[1].depth_bias_slope == 1.5f &&
                     pipelines[1].depth_bias_clamp == 0.25f);
     }
@@ -3234,7 +3237,8 @@ void TestNvnSampleAliasesAndCounters() {
     // Waiting for the fence holds the game until the count is there, and only until then.
     EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
     PendingGpuReadback wait{};
-    EXPECT_TRUE(rt.PopPendingReadback(wait) && wait.sample_reports);
+    EXPECT_TRUE(rt.PopPendingReadback(wait) && wait.reports);
+    rt.CompleteSampleReport(mem, hidden.address, 0, hidden.seq);
     rt.CompleteSampleReport(mem, drawn.address, 1234, drawn.seq);
     EXPECT_EQ(mem.Read<u64>(storage + kReport), 1234ull);
     EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
@@ -3246,6 +3250,125 @@ void TestNvnSampleAliasesAndCounters() {
     EXPECT_EQ(rt.PendingReadbackCount(), 0u);
     rt.QueueFinish(mem, q);
     EXPECT_EQ(rt.PendingReadbackCount(), 1u);
+}
+
+// Games read what they draw into small linear targets in cached memory without a copy command.
+void TestNvnCpuReadTargets() {
+    std::cout << "[TEST] NVN render targets read by the CPU...\n";
+    constexpr VAddr kRamBase = 0x10000000ULL;
+    FlatGuestMemory ram(4ULL * 1024 * 1024, kRamBase);
+    GuestMemCallbacks mem = ram.Callbacks();
+    NvnRuntime rt;
+
+    const VAddr dev_b = kRamBase + 0x1000;
+    const VAddr dev = kRamBase + 0x1200;
+    rt.DeviceBuilderSetDefaults(mem, dev_b);
+    EXPECT_EQ(rt.DeviceInitialize(mem, dev, dev_b), 1);
+
+    const VAddr storage = kRamBase + 0x100000;
+    const auto init_pool = [&](VAddr obj, u64 offset, i32 cpu_access) {
+        const VAddr pool_b = kRamBase + 0x2000;
+        rt.MemoryPoolBuilderSetDefaults(mem, pool_b);
+        rt.MemoryPoolBuilderSetDevice(mem, pool_b, dev);
+        rt.MemoryPoolBuilderSetStorage(mem, pool_b, storage + offset, 0x80000);
+        rt.MemoryPoolBuilderSetFlags(mem, pool_b, cpu_access | kNvnPoolGpuCached);
+        EXPECT_EQ(rt.MemoryPoolInitialize(mem, obj, pool_b), 1);
+        rt.MemoryPoolMap(mem, obj);
+    };
+    const VAddr cached = kRamBase + 0x2100;
+    const VAddr uncached = kRamBase + 0x2300;
+    constexpr u64 kUncachedOffset = 0x80000;
+    init_pool(cached, 0, kNvnPoolCpuCached);
+    init_pool(uncached, kUncachedOffset, kNvnPoolCpuUncached);
+
+    const VAddr qb = kRamBase + 0x4000;
+    const VAddr q = kRamBase + 0x4100;
+    const VAddr cb = kRamBase + 0x4200;
+    const VAddr rt_arr = kRamBase + 0x4300;
+    const VAddr sub_arr = kRamBase + 0x4400;
+    const VAddr sync = kRamBase + 0x4500;
+    const VAddr ctrl = kRamBase + 0x5000;
+    rt.QueueBuilderSetDefaults(mem, qb);
+    rt.QueueBuilderSetDevice(mem, qb, dev);
+    EXPECT_EQ(rt.QueueInitialize(mem, q, qb), 1);
+    EXPECT_EQ(rt.CommandBufferInitialize(mem, cb, dev), 1);
+    EXPECT_EQ(rt.SyncInitialize(mem, sync, dev), 1);
+
+    constexpr u64 kTexOffset = 0x40000;
+    constexpr u32 kStride = 128;
+    const auto init_tex = [&](VAddr obj, VAddr pool, i32 size, i32 stride) {
+        const VAddr tb = kRamBase + 0x3000;
+        rt.TextureBuilderSetDefaults(mem, tb);
+        rt.TextureBuilderSetDevice(mem, tb, dev);
+        rt.TextureBuilderSetTarget(mem, tb, kNvnTarget2D);
+        rt.TextureBuilderSetSize2D(mem, tb, size, size);
+        rt.TextureBuilderSetFormat(mem, tb, 37 /* RGBA8 */);
+        rt.TextureBuilderSetFlags(mem, tb, kNvnTexFlagLinearRenderTarget);
+        rt.TextureBuilderSetStride(mem, tb, stride);
+        rt.TextureBuilderSetStorage(mem, tb, pool, kTexOffset);
+        EXPECT_EQ(rt.TextureInitialize(mem, obj, tb), 1);
+    };
+    const VAddr small = kRamBase + 0x3100;
+    const VAddr write_only = kRamBase + 0x3200;
+    const VAddr large = kRamBase + 0x3300;
+    init_tex(small, cached, 2, kStride);
+    init_tex(write_only, uncached, 2, kStride);
+    init_tex(large, cached, 200, 1024);
+
+    const auto draw_into = [&](VAddr tex) {
+        rt.DrainCommands();
+        rt.CommandBufferAddCommandMemory(mem, cb, cached, 0x0, 0x4000);
+        rt.CommandBufferAddControlMemory(mem, cb, ctrl, 0x1000);
+        rt.CommandBufferBeginRecording(mem, cb);
+        mem.Write<u64>(rt_arr, tex);
+        rt.CommandBufferSetRenderTargets(mem, cb, 1, rt_arr, 0, 0, 0);
+        rt.CommandBufferDrawArrays(mem, cb, 4 /* triangles */, 0, 3, 0, 1);
+        mem.Write<u64>(sub_arr, rt.CommandBufferEndRecording(mem, cb));
+        rt.QueueSubmitCommands(mem, q, 1, sub_arr);
+        rt.QueueFenceSync(mem, q, sync, 0, 0);
+        std::vector<GpuCmdReadTexture> reads;
+        const auto stream = rt.DrainCommands();
+        for (size_t off = sizeof(GpuCmdStreamHeader); off + sizeof(GpuCmdHeader) <= stream.size();) {
+            GpuCmdHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            if (hdr.byte_size < sizeof(GpuCmdHeader)) break;
+            if (static_cast<GpuCmdOp>(hdr.op) == GpuCmdOp::ReadTexture) {
+                std::memcpy(&reads.emplace_back(), stream.data() + off, sizeof(GpuCmdReadTexture));
+            }
+            off += hdr.byte_size;
+        }
+        return reads;
+    };
+
+    EXPECT_TRUE(draw_into(write_only).empty());
+    EXPECT_TRUE(draw_into(large).empty());
+
+    // The first result is waited for: the game may need it only once.
+    const auto first = draw_into(small);
+    EXPECT_EQ(first.size(), size_t{1});
+    if (first.size() != 1) return;
+    EXPECT_TRUE(first[0].width == 2 && first[0].height == 2);
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    PendingGpuReadback wait{};
+    EXPECT_TRUE(rt.PopPendingReadback(wait) && wait.reports);
+    mem.Write<u32>(storage + kTexOffset + 8, 0x55555555u);
+    const std::array<u32, 4> pixels{1, 2, 3, 4};
+    rt.CompleteTargetRead(mem, first[0].seq, {reinterpret_cast<const u8*>(pixels.data()), sizeof(pixels)});
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset), 1u);
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset + 4), 2u);
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset + 8), 0x55555555u);  // Between the rows
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset + kStride), 3u);
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset + kStride + 4), 4u);
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    EXPECT_EQ(rt.PendingReadbackCount(), 0u);
+
+    // Redrawn right away, it may lag behind. A host without an answer changes nothing.
+    const auto second = draw_into(small);
+    EXPECT_EQ(second.size(), size_t{1});
+    EXPECT_EQ(rt.SyncWait(mem, sync, 0), 0);
+    EXPECT_EQ(rt.PendingReadbackCount(), 0u);
+    if (second.size() == 1) rt.CompleteTargetRead(mem, second[0].seq, {});
+    EXPECT_EQ(mem.Read<u32>(storage + kTexOffset), 1u);
 }
 
 // Some engines clear a target only on its first bind: a report in memory says whether that happened.
@@ -3614,6 +3737,7 @@ int main(int argc, char** argv) {
     TestNvnConditionalClear();
     TestNvnDeferredSubmits();
     TestNvnSampleAliasesAndCounters();
+    TestNvnCpuReadTargets();
     TestNvnLargeShaderVariants();
 
     if (g_failures == 0) {

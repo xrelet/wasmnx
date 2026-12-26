@@ -192,7 +192,7 @@ std::string NvnRuntime::SerializeReadbackToJson(const PendingGpuReadback& job) {
     s += std::to_string(job.format);
     s += ",\"bpp\":";
     s += std::to_string(job.bpp);
-    s += job.sample_reports ? ",\"sampleReports\":true}" : "}";
+    s += job.reports ? ",\"reports\":true}" : "}";
     return s;
 }
 
@@ -236,6 +236,7 @@ void NvnRuntime::MarkTextureGpuRendered(NvnTextureInfo& tex) {
     tex.initial_pool_upload = false;
     tex.render_gen += 1;
     tex.last_render_seq = ++render_seq_;
+    NoteCpuReadTarget(tex);
     EnsureHostTextureCreated(tex);
     if (first_render && tex.base_tex_id == 0) {
         const u32 base_id = tex.tex_id;
@@ -3439,6 +3440,15 @@ void NvnRuntime::CommandBufferSetStencilMask(const GuestMemCallbacks& mem, VAddr
     RecordStencilValue(mem, cmd_buf, RecordedOp::SetStencilMask, faces, mask);
 }
 
+void NvnRuntime::CommandBufferSetDepthClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable) {
+    auto* cb = GetCmdBuf(mem, cmd_buf);
+    if (!cb || !cb->recording) return;
+    RecordedCommand c{};
+    c.op = RecordedOp::SetDepthClamp;
+    c.u0 = (enable & 0xFF) != 0 ? 1u : 0u;
+    cb->active_list->commands.push_back(std::move(c));
+}
+
 void NvnRuntime::CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units,
                                                     f32 clamp) {
     auto* cb = GetCmdBuf(mem, cmd_buf);
@@ -4241,7 +4251,9 @@ void NvnRuntime::FlushGraphicsStateBeforeDraw(const GuestMemCallbacks& mem, NvnQ
             p.stencil_masks = st.stencil_read_mask[face] | (static_cast<u32>(st.stencil_write_mask[face]) << 8);
             p.stencil_ref = st.stencil_ref[face];
         }
-        cmd_writer_.EmitSetPipelineState(p, kGpuPipelineFlagPerRtWriteMask);
+        u16 flags = kGpuPipelineFlagPerRtWriteMask;
+        if (st.depth_clamp) flags |= kGpuPipelineFlagDepthClamp;
+        cmd_writer_.EmitSetPipelineState(p, flags);
         st.pipeline_dirty = false;
         st.last_topology = static_cast<u32>(topo);
     }
@@ -4297,14 +4309,62 @@ void NvnRuntime::CompleteSampleReport(const GuestMemCallbacks& mem, u64 addr, u6
     WriteReport(mem, addr, samples);
     if (sample_answer_times_.size() >= kMaxSampleAnswerTimes) sample_answer_times_.clear();
     sample_answer_times_[addr] = std::chrono::steady_clock::now();
-    completed_sample_report_seq_ = std::max(completed_sample_report_seq_, seq);
+    open_reports_.erase(seq);
+}
+
+// Games draw into small linear targets in cached memory to read the result with the CPU, without a copy command.
+void NvnRuntime::NoteCpuReadTarget(const NvnTextureInfo& tex) {
+    constexpr u64 kMaxBytes = 64ULL << 10;
+    if ((tex.flags & kNvnTexFlagLinearRenderTarget) == 0 || tex.nvn_target != kNvnTarget2D || tex.cpu_va == 0) return;
+    if (static_cast<u64>(tex.stride) * tex.height > kMaxBytes) return;
+    const auto pool = pools_.find(tex.pool_id);
+    if (pool == pools_.end() || !pool->second.cpu_mapped || (pool->second.flags & kNvnPoolCpuCached) == 0) return;
+    if (std::ranges::find(cpu_read_targets_, tex.tex_id) == cpu_read_targets_.end()) {
+        cpu_read_targets_.push_back(tex.tex_id);
+    }
+}
+
+void NvnRuntime::ReadBackCpuTargets() {
+    for (const u32 tex_id : cpu_read_targets_) {
+        const auto it = textures_.find(tex_id);
+        if (it == textures_.end()) continue;
+        NvnTextureInfo& tex = it->second;
+        const u32 row_bytes = tex.width * std::max(1u, GetNvnFormatInfo(tex.nvn_format).bytes_per_block);
+        cmd_writer_.EmitReadTexture(tex_id, tex.width, tex.height, ++report_seq_);
+        open_reports_.insert(report_seq_);
+        target_reads_[report_seq_] = TargetRead{tex_id, tex.cpu_va, row_bytes, std::max(tex.stride, row_bytes), tex.height};
+        // What is drawn all the time can be a few frames old, which is much faster than waiting for the GPU
+        const bool is_first = tex.last_read_back_submit == 0;
+        if (is_first || submit_seq_ - tex.last_read_back_submit > kReadbackSubmitWindow) {
+            awaited_report_seq_ = report_seq_;
+        }
+        tex.last_read_back_submit = submit_seq_;
+    }
+    cpu_read_targets_.clear();
+}
+
+void NvnRuntime::CompleteTargetRead(const GuestMemCallbacks& mem, u32 seq, std::span<const u8> pixels) {
+    open_reports_.erase(seq);
+    const auto read = target_reads_.extract(seq);
+    if (read.empty() || pixels.empty()) return;
+    const TargetRead& target = read.mapped();
+    const auto it = textures_.find(target.tex_id);
+    // The game may have reused the memory in the meantime
+    if (it == textures_.end() || it->second.cpu_va != target.cpu_va) return;
+    const auto pool = pools_.find(it->second.pool_id);
+    if (pool == pools_.end() || pixels.size() < static_cast<size_t>(target.row_bytes) * target.height) return;
+    for (u32 row = 0; row < target.height; ++row) {
+        mem.WriteBytes(target.cpu_va + static_cast<u64>(row) * target.stride,
+                       pixels.data() + static_cast<size_t>(row) * target.row_bytes, target.row_bytes);
+    }
+    pool->second.uploaded_cpu_slices.Invalidate(it->second.pool_offset, static_cast<u64>(target.stride) * target.height);
 }
 
 // The host holds the calling thread until it has handled the queued readback
-void NvnRuntime::WaitForSampleReports(u32 seq) {
-    if (seq <= completed_sample_report_seq_) return;
+void NvnRuntime::WaitForReports(u32 seq) {
+    if (open_reports_.empty() || *open_reports_.begin() > seq) return;
     PendingGpuReadback job{};
-    job.sample_reports = true;
+    job.reports = true;
     QueueReadback(job);
 }
 
@@ -4446,6 +4506,10 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 break;
             case RecordedOp::SetStencilMask:
                 SetStencilFaces(st, st.stencil_write_mask, cmd);
+                break;
+            case RecordedOp::SetDepthClamp:
+                st.pipeline_dirty = st.pipeline_dirty || st.depth_clamp != (cmd.u0 != 0);
+                st.depth_clamp = cmd.u0 != 0;
                 break;
             case RecordedOp::SetPolygonOffset:
                 if (st.polygon_offset_factor == cmd.f0 && st.polygon_offset_units == cmd.f1 &&
@@ -4767,13 +4831,14 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                     WriteReport(mem, cmd.a0, 0);
                 } else {
                     if (cmd.u0 == kNvnCounterSamplesPassed) {
-                        cmd_writer_.EmitReportSamples(cmd.a0, st.samples_passed, ++sample_report_seq_);
+                        cmd_writer_.EmitReportSamples(cmd.a0, st.samples_passed, ++report_seq_);
+                        open_reports_.insert(report_seq_);
                         // A count that is taken every frame can be a few frames old, which is much
                         // faster than waiting for the GPU
                         const auto answered = sample_answer_times_.find(cmd.a0);
                         if (answered == sample_answer_times_.end() ||
                             std::chrono::steady_clock::now() - answered->second > kSampleAnswerLifetime) {
-                            awaited_sample_report_seq_ = sample_report_seq_;
+                            awaited_report_seq_ = report_seq_;
                         }
                     }
                     unmeasured_reports_.insert(cmd.a0);
@@ -5114,7 +5179,8 @@ void NvnRuntime::ExecuteCommandList(const GuestMemCallbacks& mem, NvnQueueHost& 
                 mem.Write<u32>(cmd.a0 + nvn_off::kSyncValLo, static_cast<u32>(val));
                 mem.Write<u64>(cmd.a0 + nvn_off::kSyncValue, val);
                 mem.Write<i32>(cmd.a0 + nvn_off::kSyncType, 1);  // Signaled
-                sync_sample_reports_[sync_id] = awaited_sample_report_seq_;
+                ReadBackCpuTargets();
+                sync_reports_[sync_id] = awaited_report_seq_;
                 cmd_writer_.EmitSignalSync(sync_id, val);
                 break;
             }
@@ -5202,11 +5268,12 @@ void NvnRuntime::ReplaySubmit(const GuestMemCallbacks& mem, PendingSubmit& submi
             ExecuteCommandList(mem, queue->second, *list, 0);
         }
     }
+    ReadBackCpuTargets();
     for (const PendingFence& fence : submit.fences) SignalFence(fence);
 }
 
 void NvnRuntime::SignalFence(const PendingFence& fence) {
-    sync_sample_reports_[fence.sync_id] = awaited_sample_report_seq_;
+    sync_reports_[fence.sync_id] = awaited_report_seq_;
     cmd_writer_.EmitSignalSync(fence.sync_id, fence.value);
 }
 
@@ -5217,7 +5284,7 @@ void NvnRuntime::QueueFlush(const GuestMemCallbacks& mem, VAddr) {
 
 void NvnRuntime::QueueFinish(const GuestMemCallbacks& mem, VAddr) {
     FlushDirtyPoolsAndTextures(mem);
-    WaitForSampleReports(sample_report_seq_);
+    WaitForReports(report_seq_);
 }
 
 void NvnRuntime::QueuePresentTexture(const GuestMemCallbacks& mem, VAddr queue, VAddr window, i32 tex_index) {
@@ -5433,14 +5500,14 @@ i32 NvnRuntime::SyncSetSyncpointsNVX(const GuestMemCallbacks&, VAddr, VAddr, i32
 }
 
 void NvnRuntime::SyncFinalize(const GuestMemCallbacks& mem, VAddr sync) {
-    sync_sample_reports_.erase(mem.Read<u32>(sync + nvn_off::kSyncHostId));
+    sync_reports_.erase(mem.Read<u32>(sync + nvn_off::kSyncHostId));
 }
 
 i32 NvnRuntime::SyncWait(const GuestMemCallbacks& mem, VAddr sync, u64) {
     const i32 type = mem.Read<i32>(sync + nvn_off::kSyncType);
     if (type == 0) return 3;  // FAILED (never fenced)
-    const auto reports = sync_sample_reports_.find(mem.Read<u32>(sync + nvn_off::kSyncHostId));
-    if (reports != sync_sample_reports_.end()) WaitForSampleReports(reports->second);
+    const auto reports = sync_reports_.find(mem.Read<u32>(sync + nvn_off::kSyncHostId));
+    if (reports != sync_reports_.end()) WaitForReports(reports->second);
     return 0;                 // ALREADY_SIGNALED
 }
 

@@ -628,6 +628,7 @@ interface WasmNxEmulatorModule {
   _wasmnx_emu_gpu_readback_count?(): number;
   _wasmnx_emu_gpu_pop_readback_json?(): bigint;
   _wasmnx_emu_complete_sample_report?(gpuAddress: bigint, samples: bigint, seq: number): void;
+  _wasmnx_emu_complete_target_read?(seq: number, pixels: bigint, size: number): void;
   _wasmnx_bcn_encode_rgba8?(
     mode: number,
     rgbaPtr: bigint,
@@ -1519,6 +1520,16 @@ export class EmulatorHost {
       for (const report of reports) {
         slot.emu._wasmnx_emu_complete_sample_report?.(report.address, report.samples, report.seq);
       }
+    });
+    executor.setTargetPixelsCallback((slotId, { seq, pixels }) => {
+      const slot = this.#slots.get(slotId as ProcessSlotId);
+      if (!slot || slot.stopRequested) return;
+      const emu = slot.emu;
+      const size = pixels?.byteLength ?? 0;
+      const ptr = size > 0 ? emu._malloc(size) : 0;
+      if (ptr !== 0 && pixels) new Uint8Array(emu.wasmMemory.buffer, ptr, size).set(pixels);
+      emu._wasmnx_emu_complete_target_read?.(seq, BigInt(ptr), ptr !== 0 ? size : 0);
+      if (ptr !== 0) emu._free(ptr);
     });
     return executor;
   }
@@ -8196,7 +8207,7 @@ export class EmulatorHost {
         flags: number;
         format: number;
         bpp?: number;
-        sampleReports?: boolean;
+        reports?: boolean;
       };
       try {
         job = JSON.parse(jsonStr);
@@ -8204,8 +8215,8 @@ export class EmulatorHost {
         continue;
       }
 
-      if (job.sampleReports) {
-        await this.#gpu?.finishSampleReports(slot.id);
+      if (job.reports) {
+        await this.#gpu?.finishReports(slot.id);
         continue;
       }
 

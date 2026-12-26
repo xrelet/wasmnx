@@ -1,6 +1,7 @@
 import {
   GPU_CMD_OFFSETS,
   GPU_CMD_SIZES,
+  GPU_PIPELINE_FLAG_DEPTH_CLAMP,
   GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK,
   GPU_COPY_FLAG_APPLY_DST_SWIZZLE,
   GPU_COPY_FLAG_LINEAR_FILTER,
@@ -24,6 +25,7 @@ import {
 } from './gpu_cmd_types.ts';
 import { coversWholeSubresource, DepthBlitter } from './depth_blit.ts';
 import { countsSamplesExactly, SampleCounter, type SampleReportCallback } from './sample_counter.ts';
+import { TargetReader, type TargetPixelsCallback } from './target_reader.ts';
 import { IntegerTextureResolver, ScaledBlitter } from './texture_blit.ts';
 import {
   type AstcRecompressMode,
@@ -1146,6 +1148,7 @@ interface PipelineStateSnapshot {
   blendOpA: number;
   colorWriteMask: number;
   perRtWriteMask: boolean;
+  depthClamp: boolean;
   depthBias: number;
   depthBiasSlope: number;
   depthBiasClamp: number;
@@ -1590,6 +1593,7 @@ function pipelineStateKey(ps: PipelineStateSnapshot): string {
     blend.alphaOp,
     ps.colorWriteMask,
     ps.perRtWriteMask ? 1 : 0,
+    ps.depthClamp ? 1 : 0,
   ].join('|');
 }
 
@@ -1661,6 +1665,7 @@ function decodePipelineState(view: DataView, pkt: StreamPacketCursor): PipelineS
     blendOpA: view.getUint32(base + o.blendOpA, true),
     colorWriteMask: view.getUint32(base + o.colorWriteMask, true),
     perRtWriteMask: (pkt.flags & GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK) !== 0,
+    depthClamp: (pkt.flags & GPU_PIPELINE_FLAG_DEPTH_CLAMP) !== 0,
     depthBias: view.getFloat32(base + o.depthBias, true),
     depthBiasSlope: view.getFloat32(base + o.depthBiasSlope, true),
     depthBiasClamp: view.getFloat32(base + o.depthBiasClamp, true),
@@ -1749,6 +1754,37 @@ class PacketInterner<T> {
     else this.#buckets.set(hash, [entry]);
     this.#size += 1;
     return entry;
+  }
+}
+
+function readbackBytesPerPixel(format: GPUTextureFormat): number {
+  switch (format) {
+    case 'r8unorm':
+    case 'r8snorm':
+    case 'r8uint':
+    case 'r8sint':
+      return 1;
+    case 'rg8unorm':
+    case 'rg8snorm':
+    case 'rg8uint':
+    case 'rg8sint':
+    case 'r16float':
+    case 'r16uint':
+    case 'r16sint':
+      return 2;
+    case 'rgba16float':
+    case 'rgba16uint':
+    case 'rgba16sint':
+    case 'rg32float':
+    case 'rg32uint':
+    case 'rg32sint':
+      return 8;
+    case 'rgba32float':
+    case 'rgba32uint':
+    case 'rgba32sint':
+      return 16;
+    default:
+      return 4;
   }
 }
 
@@ -1945,6 +1981,7 @@ export class WebGpuExecutor implements GpuExecutor {
     blendOpA: 0,
     colorWriteMask: 0xf,
     perRtWriteMask: false,
+    depthClamp: false,
     depthBias: 0,
     depthBiasSlope: 0,
     depthBiasClamp: 0,
@@ -1969,6 +2006,8 @@ export class WebGpuExecutor implements GpuExecutor {
   #samples: SampleCounter | null = null;  // Of the active slot, once it has asked for a count
   #countsExactly: { device: GPUDevice; result: Promise<boolean> } | null = null;
   #sampleReportCallback: SampleReportCallback | null = null;
+  #targetReaders = new Map<string, TargetReader>();
+  #targetPixelsCallback: TargetPixelsCallback | null = null;
   #activePass: GPURenderPassEncoder | null = null;
   #activePassTargetKey = '';
   #activePassWidth = 1280;
@@ -2016,8 +2055,40 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#sampleReportCallback = onReports;
   }
 
-  async finishSampleReports(slotId: string): Promise<void> {
-    await this.#sampleCounters.get(slotId)?.settled();
+  setTargetPixelsCallback(onPixels: TargetPixelsCallback | null): void {
+    this.#targetPixelsCallback = onPixels;
+  }
+
+  async finishReports(slotId: string): Promise<void> {
+    await Promise.all([
+      this.#sampleCounters.get(slotId)?.settled(),
+      this.#targetReaders.get(slotId)?.settled(),
+    ]);
+  }
+
+  #ensureTargetReader(device: GPUDevice): TargetReader {
+    const slotId = this.#activeSlotId;
+    let reader = this.#targetReaders.get(slotId);
+    if (!reader) {
+      reader = new TargetReader(device, (target) => this.#targetPixelsCallback?.(slotId, target));
+      this.#targetReaders.set(slotId, reader);
+    }
+    return reader;
+  }
+
+  #readTarget(device: GPUDevice, texId: number, width: number, height: number, seq: number): void {
+    const reader = this.#ensureTargetReader(device);
+    const tex = this.#textures.get(texId);
+    const readable = tex && !tex.isDepth && !tex.isStencil && tex.width === width && tex.height === height;
+    if (!readable || !this.#activeEncoder) {
+      reader.skip(seq);
+      return;
+    }
+    this.#flushPendingClears(device);
+    this.#endActiveRenderPass();
+    const bytesPerPixel = readbackBytesPerPixel(tex.webgpuFormat);
+    reader.read(this.#activeEncoder, { texture: tex.texture, width, height, bytesPerPixel }, seq);
+    this.#encoderHasCommands = true;
   }
 
   #ensureSampleCounter(device: GPUDevice): SampleCounter {
@@ -2476,6 +2547,7 @@ export class WebGpuExecutor implements GpuExecutor {
         blendOpA: 0,
         colorWriteMask: 0xf,
         perRtWriteMask: false,
+        depthClamp: false,
         depthBias: 0,
         depthBiasSlope: 0,
         depthBiasClamp: 0,
@@ -2566,6 +2638,8 @@ export class WebGpuExecutor implements GpuExecutor {
     this.#sampleCounters.delete(slot.id);
     if (counter && counter === this.#samples) this.#samples = null;
     counter?.destroy();
+    this.#targetReaders.get(slot.id)?.destroy();
+    this.#targetReaders.delete(slot.id);
     for (const pool of slot.pools.values()) {
       pool.buffer?.destroy();
       this.#repackCache.dropPool(pool.uid);
@@ -2946,6 +3020,7 @@ export class WebGpuExecutor implements GpuExecutor {
       throw err;
     } finally {
       this.#samples?.submitted();
+      this.#targetReaders.get(this.#activeSlotId)?.dropped();
       this.#activePass = null;
       this.#activeEncoder = null;
       this.#encoderHasCommands = false;
@@ -3303,6 +3378,18 @@ export class WebGpuExecutor implements GpuExecutor {
           this.#activePass,
           view.getBigUint64(base + o.address, true),
           view.getBigUint64(base + o.estimate, true),
+          view.getUint32(base + o.seq, true),
+        );
+        return;
+      }
+
+      case GpuCmdOp.ReadTexture: {
+        const o = GPU_CMD_OFFSETS.ReadTexture;
+        this.#readTarget(
+          device,
+          view.getUint32(base + o.texId, true),
+          view.getUint32(base + o.width, true),
+          view.getUint32(base + o.height, true),
           view.getUint32(base + o.seq, true),
         );
         return;
@@ -5930,6 +6017,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
       this.#flushDeferredDestroys();
     }
     this.#samples?.submitted();
+    this.#targetReaders.get(this.#activeSlotId)?.submitted();
   }
 
   #flushEncoderBeforeQueueWrite(device: GPUDevice): void {
@@ -6574,6 +6662,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (effectiveStripIndexFormat) {
       primitive.stripIndexFormat = effectiveStripIndexFormat;
     }
+    if (ps.depthClamp && this.#supportsDepthClipControl) primitive.unclippedDepth = true;
 
     const hasColorTargets = targets.some((t) => t !== null);
     let fragmentSource: ShaderSource | null = null;
@@ -9322,41 +9411,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const rw = Math.max(1, Math.min(width | 0, mipW - rx));
     const rh = Math.max(1, Math.min(height | 0, mipH - ry));
 
-    let bpp = 4;
-    switch (tex.webgpuFormat) {
-      case 'r8unorm':
-      case 'r8snorm':
-      case 'r8uint':
-      case 'r8sint':
-        bpp = 1;
-        break;
-      case 'rg8unorm':
-      case 'rg8snorm':
-      case 'rg8uint':
-      case 'rg8sint':
-      case 'r16float':
-      case 'r16uint':
-      case 'r16sint':
-        bpp = 2;
-        break;
-      case 'rgba16float':
-      case 'rgba16uint':
-      case 'rgba16sint':
-      case 'rg32float':
-      case 'rg32uint':
-      case 'rg32sint':
-        bpp = 8;
-        break;
-      case 'rgba32float':
-      case 'rgba32uint':
-      case 'rgba32sint':
-        bpp = 16;
-        break;
-      default:
-        bpp = 4;
-        break;
-    }
-
+    const bpp = readbackBytesPerPixel(tex.webgpuFormat);
     const tightBytesPerRow = rw * bpp;
     const alignedBytesPerRow = (tightBytesPerRow + 255) & ~255;
     const stagingSize = alignedBytesPerRow * rh;

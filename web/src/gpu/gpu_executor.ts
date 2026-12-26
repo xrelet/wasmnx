@@ -1,5 +1,6 @@
 import type { PipelineCache } from './pipeline_cache.ts';
 import type { SampleReportCallback } from './sample_counter.ts';
+import type { TargetPixelsCallback } from './target_reader.ts';
 
 export type GpuBackendKind = 'webgpu' | 'webgl2';
 export type AstcRecompressMode = 'off' | 'bc3' | 'bc7';
@@ -53,8 +54,10 @@ export interface GpuExecutor {
   ensureDeviceReady(): Promise<boolean>;
   /** Receives the sample counts games ask for. */
   setSampleReportCallback(onReports: SampleReportCallback | null): void;
-  /** Resolves once every count the slot has asked for so far was handed to the callback. */
-  finishSampleReports(slotId: string): Promise<void>;
+  /** Receives what games drew into textures that they read with the CPU. */
+  setTargetPixelsCallback(onPixels: TargetPixelsCallback | null): void;
+  /** Resolves once every count and target the slot has asked for so far was handed to its callback. */
+  finishReports(slotId: string): Promise<void>;
   setActiveSlot(slotId: string): void;
   setForegroundSlot(slotId: string): void;
   setPartialSlot(slotId: string | null, visible: boolean): void;

@@ -15,6 +15,7 @@ inline constexpr u32 kGpuCmdStreamMagic   = 0x574E5847u;  // "WNXG"
 inline constexpr u32 kGpuCmdStreamVersion = 1;
 inline constexpr u16 kGpuPresentFlagFlipY = 1u << 0;
 inline constexpr u16 kGpuPipelineFlagPerRtWriteMask = 1u << 0;
+inline constexpr u16 kGpuPipelineFlagDepthClamp = 1u << 1;  // Keep what lies in front of the near or behind the far plane
 inline constexpr u16 kGpuCopyFlagApplyDstSwizzle = 1u << 0;
 inline constexpr u16 kGpuCopyFlagLinearFilter = 1u << 1;
 
@@ -52,6 +53,7 @@ enum class GpuCmdOp : u16 {
     SetBlendConstant     = 30,  // r, g, b, a (f32x4)
     ResetSamples         = 31,  // Restarts the count of samples that pass the depth and stencil tests
     ReportSamples        = 32,  // address, estimate, seq
+    ReadTexture          = 33,  // tex_id, width, height, seq
 };
 
 struct GpuCmdHeader {
@@ -357,6 +359,15 @@ struct GpuCmdReportSamples {
     u32 reserved;
 };
 static_assert(sizeof(GpuCmdReportSamples) == 32);
+
+struct GpuCmdReadTexture {
+    GpuCmdHeader hdr;
+    u32 tex_id;
+    u32 width;
+    u32 height;
+    u32 seq;
+};
+static_assert(sizeof(GpuCmdReadTexture) == 24);
 
 struct GpuCmdClearDepthStencil {
     GpuCmdHeader hdr;

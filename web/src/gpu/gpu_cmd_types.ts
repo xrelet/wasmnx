@@ -3,6 +3,7 @@ export const GPU_CMD_STREAM_VERSION = 1;
 export const GPU_CMD_STREAM_HEADER_SIZE = 16;
 export const GPU_PRESENT_FLAG_FLIP_Y = 1;
 export const GPU_PIPELINE_FLAG_PER_RT_WRITE_MASK = 1;
+export const GPU_PIPELINE_FLAG_DEPTH_CLAMP = 2;
 export const GPU_COPY_FLAG_APPLY_DST_SWIZZLE = 1;
 export const GPU_COPY_FLAG_LINEAR_FILTER = 2;
 
@@ -40,10 +41,11 @@ export const GpuCmdOp = {
   SetBlendConstant: 30,
   ResetSamples: 31,
   ReportSamples: 32,
+  ReadTexture: 33,
 } as const;
 export type GpuCmdOp = (typeof GpuCmdOp)[keyof typeof GpuCmdOp];
 
-export const GPU_CMD_OP_MAX = GpuCmdOp.ReportSamples;
+export const GPU_CMD_OP_MAX = GpuCmdOp.ReadTexture;
 
 export const GpuFormat = {
   Unknown: 0,
@@ -262,6 +264,7 @@ export const GPU_CMD_SIZES = {
   SetBlendConstant: 24,
   ResetSamples: 8,
   ReportSamples: 32,
+  ReadTexture: 24,
 } as const;
 
 export const GPU_CMD_OFFSETS = {
@@ -408,6 +411,7 @@ export const GPU_CMD_OFFSETS = {
   SignalSync: { syncId: 0x08, value: 0x10 },
   SetBlendConstant: { r: 0x08, g: 0x0c, b: 0x10, a: 0x14 },
   ReportSamples: { address: 0x08, estimate: 0x10, seq: 0x18 },
+  ReadTexture: { texId: 0x08, width: 0x0c, height: 0x10, seq: 0x14 },
 } as const;
 
 export interface GpuFormatInfo {
@@ -1526,6 +1530,16 @@ export class GpuCmdStreamBuilder {
     const o = GPU_CMD_OFFSETS.ReportSamples;
     this.#view.setBigUint64(base + o.address, address, true);
     this.#view.setBigUint64(base + o.estimate, estimate, true);
+    this.#view.setUint32(base + o.seq, seq, true);
+    return this;
+  }
+
+  readTexture(texId: number, width: number, height: number, seq: number): this {
+    const base = this.#beginPacket(GpuCmdOp.ReadTexture, GPU_CMD_SIZES.ReadTexture);
+    const o = GPU_CMD_OFFSETS.ReadTexture;
+    this.#view.setUint32(base + o.texId, texId, true);
+    this.#view.setUint32(base + o.width, width, true);
+    this.#view.setUint32(base + o.height, height, true);
     this.#view.setUint32(base + o.seq, seq, true);
     return this;
   }

@@ -337,6 +337,15 @@ public:
         WriteFixed(GpuCmdOp::ReportSamples, pkt);
     }
 
+    void EmitReadTexture(u32 tex_id, u32 width, u32 height, u32 seq) {
+        GpuCmdReadTexture pkt{};
+        pkt.tex_id = tex_id;
+        pkt.width = width;
+        pkt.height = height;
+        pkt.seq = seq;
+        WriteFixed(GpuCmdOp::ReadTexture, pkt);
+    }
+
     void EmitClearDepthStencil(f32 depth, u32 stencil, u32 mask) {
         GpuCmdClearDepthStencil pkt{};
         pkt.depth = depth;

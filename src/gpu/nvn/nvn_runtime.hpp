@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -86,6 +87,7 @@ enum class RecordedOp : u16 {
     ClearTexture,
     SetBlendColor,
     SetPolygonOffset,
+    SetDepthClamp,
     SetStencilRef,
     SetStencilValueMask,
     SetStencilMask,
@@ -207,6 +209,7 @@ struct NvnTextureInfo {
     bool host_video_owned = false;
     bool gpu_rendered = false;
     u64 render_gen = 0;
+    u64 last_read_back_submit = 0;
     u64 synced_render_gen = 0;
     // Same-memory aliases (identical layout, different swizzle): newest render seen by this texture.
     u64 last_render_seq = 0;
@@ -288,7 +291,7 @@ struct PendingGpuReadback {
     u32 flags = 0;
     u32 format = 0;
     u32 bpp = 4;
-    bool sample_reports = false;  // Only waits for the sample counts reported so far
+    bool reports = false;  // Only waits for the sample counts and target contents asked for so far
 };
 
 // A program too big to translate whole. Each set of uniform values that picks other paths gets its own shader.
@@ -318,6 +321,7 @@ struct NvnQueueState {
     u32 cull_mode = 0;
     bool front_face_ccw = true;  // NVN default: CCW
     bool polygon_offset_fill = false;
+    bool depth_clamp = false;
     f32 polygon_offset_factor = 0.0f, polygon_offset_units = 0.0f, polygon_offset_clamp = 0.0f;
     u32 depth_test = 0;
     u32 depth_write = 1;
@@ -452,6 +456,8 @@ public:
     u32 ReplayedPresents() const { return replayed_presents_.load(std::memory_order_acquire); }
     bool PopPendingReadback(PendingGpuReadback& out);
     void CompleteSampleReport(const GuestMemCallbacks& mem, u64 addr, u64 samples, u32 seq);
+    // The pixels asked for by a ReadTexture command, without padding. Empty if the host has none.
+    void CompleteTargetRead(const GuestMemCallbacks& mem, u32 seq, std::span<const u8> pixels);
     static std::string SerializeReadbackToJson(const PendingGpuReadback& job);
 
     // ---- Device ----
@@ -741,6 +747,7 @@ public:
     void CommandBufferSetStencilValueMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask);
     void CommandBufferSetStencilMask(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 faces, i32 mask);
     void RecordStencilValue(const GuestMemCallbacks& mem, VAddr cmd_buf, RecordedOp op, i32 faces, i32 value);
+    void CommandBufferSetDepthClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 enable);
     void CommandBufferSetPolygonOffsetClamp(const GuestMemCallbacks& mem, VAddr cmd_buf, f32 factor, f32 units, f32 clamp);
     void CommandBufferDrawArrays(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 first, i32 count, i32 base_inst, i32 inst_count);
     void CommandBufferDrawElements(const GuestMemCallbacks& mem, VAddr cmd_buf, i32 mode, i32 type, i32 count, u64 index_buf, i32 base_vtx, i32 base_inst, i32 inst_count);
@@ -854,7 +861,9 @@ private:
     void WriteBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, const void* data, u64 size);
     void FillBufferFromGpu(const GuestMemCallbacks& mem, const ResolvedBuffer& dst, u64 size, u32 value);
     void WriteReport(const GuestMemCallbacks& mem, u64 addr, u64 value);
-    void WaitForSampleReports(u32 seq);
+    void WaitForReports(u32 seq);
+    void NoteCpuReadTarget(const NvnTextureInfo& tex);
+    void ReadBackCpuTargets();
     bool EvaluateRenderCondition(const GuestMemCallbacks& mem, i32 mode, u64 addr) const;
     void CopyCommandListCommands(std::vector<RecordedCommand>& dst, const NvnCommandList& src, u32 depth);
     u32 ResolveBoundTextureId(u32 tex_id);
@@ -998,10 +1007,14 @@ private:
     i32 depth_mode_ = 0;          // 0 = NearIsMinusW, 1 = NearIsZero
     u64 timestamp_ns_ = 1000000ULL;
     std::unordered_set<u64> unmeasured_reports_;  // Addresses of counters without a result yet
-    u32 sample_report_seq_ = 0;
-    u32 completed_sample_report_seq_ = 0;
-    u32 awaited_sample_report_seq_ = 0;  // Last one that games may only read once it is answered
-    std::unordered_map<u32, u32> sync_sample_reports_;  // Sync id -> last awaited report before it
+    // Sample counts and target contents the host still has to answer, by sequence number
+    std::set<u32> open_reports_;
+    u32 report_seq_ = 0;
+    u32 awaited_report_seq_ = 0;  // Last one that games may only read once it is answered
+    std::unordered_map<u32, u32> sync_reports_;  // Sync id -> last awaited report before it
+    struct TargetRead { u32 tex_id; VAddr cpu_va; u32 row_bytes; u32 stride; u32 height; };
+    std::unordered_map<u32, TargetRead> target_reads_;  // By sequence number
+    std::vector<u32> cpu_read_targets_;  // Drawn to since they were last read back
     std::unordered_map<u64, std::chrono::steady_clock::time_point> sample_answer_times_;  // By report address
     u64 debug_id_counter_ = 1;
     u32 fast_clear_count_ = 0;
