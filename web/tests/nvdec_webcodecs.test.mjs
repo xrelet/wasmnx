@@ -994,3 +994,160 @@ test('H.264 stream that starts reordering restarts the GOP with the new SPS', as
     globalThis.EncodedVideoChunk = prevChunk;
   }
 });
+
+// A hardware decoder: no software support, a few output buffers, and nothing comes out while all are in use.
+function createHardwareDecoderEnv(buffers) {
+  const env = { decoders: 0, open: 0, maxOpen: 0, stuck: false };
+
+  class HardwareFrame extends MockVideoFrame {
+    format = 'RGBA';
+
+    close() {
+      if (!this.closed) env.open -= 1;
+      super.close();
+      env.pump();
+    }
+  }
+
+  class DetachedFrame extends MockVideoFrame {
+    format = 'RGBA';
+
+    constructor(data, { codedWidth, codedHeight, timestamp }) {
+      super({ timestamp, width: codedWidth, height: codedHeight, pixels: data });
+    }
+  }
+
+  class HardwareVideoDecoder {
+    state = 'unconfigured';
+    #output;
+    #queue = [];
+
+    constructor({ output }) {
+      this.#output = output;
+      env.decoders += 1;
+      env.pump = () => this.#pump();
+    }
+
+    static async isConfigSupported(config) {
+      return { supported: config.hardwareAcceleration !== 'prefer-software', config };
+    }
+
+    configure() {
+      this.state = 'configured';
+    }
+
+    decode(chunk) {
+      this.#queue.push(chunk);
+      this.#pump();
+    }
+
+    flush() {
+      return new Promise((resolve) => {
+        this.#queue.push(resolve);
+        this.#pump();
+      });
+    }
+
+    close() {
+      this.state = 'closed';
+      this.#queue = [];
+    }
+
+    #pump() {
+      while (!env.stuck && this.#queue.length > 0) {
+        if (typeof this.#queue[0] === 'function') {
+          this.#queue.shift()();
+          continue;
+        }
+        if (env.open >= buffers) return;
+        const chunk = this.#queue.shift();
+        env.open += 1;
+        env.maxOpen = Math.max(env.maxOpen, env.open);
+        this.#output(
+          new HardwareFrame({ timestamp: chunk.timestamp, width: 16, height: 16, tag: chunk.data[0] }),
+        );
+      }
+    }
+  }
+
+  return { env, HardwareVideoDecoder, DetachedFrame };
+}
+
+async function withVideoGlobals(globals, run) {
+  const previous = Object.keys(globals).map((name) => [name, globalThis[name]]);
+  Object.assign(globalThis, globals);
+  try {
+    await run();
+  } finally {
+    for (const [name, value] of previous) globalThis[name] = value;
+  }
+}
+
+const hardwareDecodeJob = (index) => ({
+  kind: 'decode',
+  codec: 'h264',
+  codec_str: 'avc1.64002a',
+  is_keyframe: index === 0,
+  surface_key: `0x${index.toString(16)}000`,
+  width: 16,
+  height: 16,
+  payloadBytes: new Uint8Array([index + 1]),
+});
+
+const hardwareBlitJob = (index) => ({
+  kind: 'vic_blit',
+  surface_key: `0x${index.toString(16)}000`,
+  crop_w: 16,
+  crop_h: 16,
+  dst_tex_id: 1,
+  dst_width: 16,
+  dst_height: 16,
+});
+
+test('More pictures than a hardware decoder has buffers do not stall it', async () => {
+  const { env, HardwareVideoDecoder, DetachedFrame } = createHardwareDecoderEnv(4);
+  const shown = [];
+  const gpu = {
+    isReady: true,
+    blitExternalVideoFrame(_texture, frame) {
+      shown.push(frame);
+      return true;
+    },
+  };
+  await withVideoGlobals(
+    { VideoDecoder: HardwareVideoDecoder, VideoFrame: DetachedFrame, EncodedVideoChunk: MockEncodedVideoChunk },
+    async () => {
+      const count = 12;
+      const jobs = Array.from({ length: count }, (_, i) => hardwareDecodeJob(i));
+      const bridge = new NvdecWebCodecsBridge();
+      await bridge.drainPending(createMockEmu([...jobs, ...jobs.map((_, i) => hardwareBlitJob(i))]), gpu);
+
+      assert.equal(shown.length, count);
+      assert.ok(shown.every((frame) => frame instanceof DetachedFrame && !frame.closed));
+      assert.equal(new Set(shown.map((frame) => frame.timestamp)).size, count);
+      assert.equal(env.open, 0);
+      assert.ok(env.maxOpen <= 4);
+      assert.equal(env.decoders, 1);
+      bridge.dispose();
+    },
+  );
+});
+
+test('A decoder that stops responding is replaced and does not block the game', async () => {
+  const { env, HardwareVideoDecoder, DetachedFrame } = createHardwareDecoderEnv(4);
+  const warnings = [];
+  await withVideoGlobals(
+    { VideoDecoder: HardwareVideoDecoder, VideoFrame: DetachedFrame, EncodedVideoChunk: MockEncodedVideoChunk },
+    async () => {
+      const bridge = new NvdecWebCodecsBridge((level, message) => warnings.push(message));
+      env.stuck = true;
+      await bridge.drainPending(createMockEmu([hardwareDecodeJob(0), hardwareBlitJob(0)]), null);
+      assert.equal(warnings.length, 1);
+
+      env.stuck = false;
+      await bridge.drainPending(createMockEmu([hardwareDecodeJob(0)]), null);
+      assert.equal(env.decoders, 2);
+      bridge.dispose();
+    },
+  );
+});
