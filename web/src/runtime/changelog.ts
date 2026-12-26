@@ -6,7 +6,7 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    title: 'Next version',
+    title: '0.3.4',
     changes: [
       'Shadows in Mario Kart 8 Deluxe and other games look right on iPhone and other phones.',
       'Phones and Low-End mode use less memory for textures, most of all while a race or level loads.',
