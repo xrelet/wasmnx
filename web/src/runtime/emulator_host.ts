@@ -420,6 +420,7 @@ interface WasmNxEmulatorModule {
 
   _wasmnx_emu_create(ramBytes: bigint, serviceProfile: number): number;
   _wasmnx_emu_destroy(): void;
+  _wasmnx_emu_reduce_memory_use(): void;
   _wasmnx_emu_release_boot_scratch?(): void;
   _wasmnx_emu_program_id?(): bigint;
   _wasmnx_emu_savedata_dirty?(): number;
@@ -1159,9 +1160,9 @@ export class EmulatorHost {
   } | null = null;
   #preloadedFirmware: {
     systemVersionRaw: Uint8Array;
-    sharedFontBytes: Uint8Array;
+    sharedFont: Blob;
     sharedFontTable: Uint8Array;
-    sysDataRomFs: Array<{ dataId: bigint; bytes: Uint8Array }>;
+    sysDataRomFs: Array<{ dataId: bigint; data: Blob }>;
   } | null = null;
   #firmwareProbePromise: Promise<{ displayTitle: string | null; displayVersion: string | null }> | null = null;
   #aotCachedEntries: AotCacheEntryMeta[] = [];
@@ -3851,7 +3852,10 @@ export class EmulatorHost {
       const fontSz = emu._wasmnx_emu_export_shared_font_size?.() ?? 0;
       const tblPtr = Number(emu._wasmnx_emu_export_shared_font_table_ptr?.() ?? 0n);
       if (fontPtr !== 0 && fontSz > 0 && tblPtr !== 0) {
-        const sysDataRomFs: Array<{ dataId: bigint; bytes: Uint8Array }> = [];
+        // Blobs can live outside the page's memory, and these are only needed when a program starts
+        const copyToBlob = (ptr: number, size: number): Blob =>
+          new Blob([new Uint8Array(emu.wasmMemory.buffer, ptr, size).slice()]);
+        const sysDataRomFs: Array<{ dataId: bigint; data: Blob }> = [];
         if (
           typeof emu._wasmnx_emu_export_sysdata_romfs_size === 'function' &&
           typeof emu._wasmnx_emu_export_sysdata_romfs_ptr === 'function'
@@ -3870,7 +3874,7 @@ export class EmulatorHost {
               if (ptr !== 0) {
                 sysDataRomFs.push({
                   dataId,
-                  bytes: new Uint8Array(emu.wasmMemory.buffer, ptr, sz).slice(),
+                  data: copyToBlob(ptr, sz),
                 });
               }
             }
@@ -3879,7 +3883,7 @@ export class EmulatorHost {
         this.#preloadedFirmware = {
           systemVersionRaw:
             svPtr !== 0 ? new Uint8Array(emu.wasmMemory.buffer, svPtr, 0x100).slice() : new Uint8Array(0),
-          sharedFontBytes: new Uint8Array(emu.wasmMemory.buffer, fontPtr, fontSz).slice(),
+          sharedFont: copyToBlob(fontPtr, fontSz),
           sharedFontTable: new Uint8Array(emu.wasmMemory.buffer, tblPtr, 21 * 4).slice(),
           sysDataRomFs,
         };
@@ -6402,6 +6406,9 @@ export class EmulatorHost {
       this.#disposeEmulatorModule(emu);
       throw new Error(`wasmnx_emu_create failed: ${reason}`);
     }
+    if (slotId !== 'game' || this.#settingsStore.getSnapshot().resolved.lowEndMode) {
+      emu._wasmnx_emu_reduce_memory_use();
+    }
     if (this.#verboseTrace) {
       emu._wasmnx_emu_set_trace(1);
     }
@@ -6510,7 +6517,7 @@ export class EmulatorHost {
     emu.onGpuReplayed = () => this.#wakeReplayWaiters(slot);
 
     try {
-      const attachPreloaded = (): boolean => {
+      const attachPreloaded = async (): Promise<boolean> => {
         if (
           !this.#preloadedFirmware ||
           typeof emu._wasmnx_emu_attach_preloaded_firmware !== 'function'
@@ -6519,14 +6526,14 @@ export class EmulatorHost {
         }
         const pre = this.#preloadedFirmware;
         const svPtr = pre.systemVersionRaw.byteLength > 0 ? this.#allocBytes(emu, pre.systemVersionRaw) : 0;
-        const fontPtr = this.#allocBytes(emu, pre.sharedFontBytes);
+        const fontPtr = this.#allocBytes(emu, new Uint8Array(await pre.sharedFont.arrayBuffer()));
         const tblPtr = this.#allocBytes(emu, pre.sharedFontTable);
         try {
           emu._wasmnx_emu_attach_preloaded_firmware(
             BigInt(svPtr),
             pre.systemVersionRaw.byteLength,
             BigInt(fontPtr),
-            pre.sharedFontBytes.byteLength,
+            pre.sharedFont.size,
             BigInt(tblPtr),
           );
         } finally {
@@ -6536,13 +6543,13 @@ export class EmulatorHost {
         }
         if (typeof emu._wasmnx_emu_attach_preloaded_sysdata === 'function') {
           for (const entry of pre.sysDataRomFs) {
-            if (entry.bytes.byteLength === 0) continue;
-            const sdPtr = this.#allocBytes(emu, entry.bytes);
+            if (entry.data.size === 0) continue;
+            const sdPtr = this.#allocBytes(emu, new Uint8Array(await entry.data.arrayBuffer()));
             try {
               emu._wasmnx_emu_attach_preloaded_sysdata(
                 entry.dataId,
                 BigInt(sdPtr),
-                entry.bytes.byteLength,
+                entry.data.size,
               );
             } finally {
               emu._free(sdPtr);
@@ -6562,7 +6569,7 @@ export class EmulatorHost {
         await this.#probeAndPersistFirmwareMetadata();
         if ((!silent && this.#isBootCancelled(gen)) || this.#slots.get(slotId) !== slot) return;
       }
-      if (target.kind !== 'applet' && attachPreloaded()) {
+      if (target.kind !== 'applet' && (await attachPreloaded())) {
         this.#appendLog('SYS', 'info', 'Attached the system fonts to pl:u.');
       }
 
@@ -6600,7 +6607,7 @@ export class EmulatorHost {
 
         // Load only the applet and the system data it can open, not the whole archive.
         let appletZip: Blob = this.#firmware;
-        if (this.#firmwareManifest && attachPreloaded()) {
+        if (this.#firmwareManifest && (await attachPreloaded())) {
           const manifest = this.#firmwareManifest;
           const pidHex = target.programId.toString(16).padStart(16, '0');
           const wanted = new Set<string>();

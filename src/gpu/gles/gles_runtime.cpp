@@ -429,13 +429,14 @@ GlesRuntime::GlesRuntime(GpuCmdWriter& external_writer, u32 resource_id_base)
 void GlesRuntime::EnableUploadStaging(size_t bytes) {
     const size_t per_bank = bytes > 0 ? std::max<size_t>(bytes / 2u, 4096u) : 0u;
     for (u32 b = 0; b < 2u; ++b) {
-        upload_staging_[b].assign(per_bank, 0);
+        upload_staging_[b] = {};
         upload_staging_cursor_[b] = 0;
         overflow_staging_[b].clear();
         overflow_slab_cursor_[b] = 0;
         staging_bank_in_use_[b] = false;
     }
     active_staging_bank_ = 0;
+    staging_bank_bytes_ = per_bank;
 }
 
 u8* GlesRuntime::AllocUploadStaging(size_t size) {
@@ -447,6 +448,7 @@ u8* GlesRuntime::AllocUploadStaging(size_t size) {
     auto& overflow_cursor = overflow_slab_cursor_[bank];
 
     const size_t aligned = (size + 15u) & ~size_t{15u};
+    if (primary.empty()) primary.resize(staging_bank_bytes_);
     if (cursor + aligned <= primary.size()) {
         u8* dst = primary.data() + cursor;
         cursor += aligned;

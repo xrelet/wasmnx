@@ -475,13 +475,14 @@ public:
     void EnableUploadStaging(size_t bytes) {
         const size_t per_bank = bytes > 0 ? std::max<size_t>(bytes / 2u, 4096u) : 0u;
         for (u32 b = 0; b < 2u; ++b) {
-            upload_staging_[b].assign(per_bank, 0);
+            upload_staging_[b] = {};
             upload_staging_cursor_[b] = 0;
             overflow_staging_[b].clear();
             overflow_slab_cursor_[b] = 0;
             staging_bank_in_use_[b] = false;
         }
         active_staging_bank_ = 0;
+        staging_bank_bytes_ = per_bank;
         upload_staging_enabled_ = (per_bank > 0);
     }
     void DeviceSetWindowOriginMode(const GuestMemCallbacks& mem, VAddr device, i32 mode);
@@ -905,7 +906,8 @@ private:
     bool upload_staging_enabled_ = false;
     u32 active_staging_bank_ = 0;
     std::array<bool, 2> staging_bank_in_use_{false, false};
-    std::array<std::vector<u8>, 2> upload_staging_;
+    size_t staging_bank_bytes_ = 0;
+    std::array<std::vector<u8>, 2> upload_staging_;  // Allocated on first use
     std::array<size_t, 2> upload_staging_cursor_{0, 0};
     std::array<std::vector<std::vector<u8>>, 2> overflow_staging_;
     std::array<size_t, 2> overflow_slab_cursor_{0, 0};

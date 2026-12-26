@@ -151,6 +151,9 @@ public:
                         std::string_view prod_keys_text,
                         std::string_view title_keys_text);
 
+    // Smaller buffers and file cache, for applets and phones. Call before loading a program.
+    void ReduceMemoryUse();
+
     // Zero-full-RAM on-demand streamed NSP loading (reads 1 MiB blocks via BlobReadCoordinator)
     bool BeginLoadNspStreamed(u64 base_size, u64 update_size,
                               std::string_view prod_keys_text,
@@ -347,6 +350,7 @@ private:
         Done,
     };
 
+    bool low_memory_ = false;
     std::shared_ptr<runtime::fs::BlobReadCoordinator> blob_coord_;
     StreamedLoadStage streamed_stage_ = StreamedLoadStage::Idle;
     std::shared_ptr<runtime::fs::PagedBlobStorage> streamed_base_storage_;

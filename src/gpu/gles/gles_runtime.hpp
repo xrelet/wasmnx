@@ -836,7 +836,8 @@ private:
     // Staging & scratch arenas (double-buffered for concurrent multi-core recording + GPU drain)
     u32 active_staging_bank_ = 0;
     std::array<bool, 2> staging_bank_in_use_{false, false};
-    std::array<std::vector<u8>, 2> upload_staging_;
+    size_t staging_bank_bytes_ = 0;
+    std::array<std::vector<u8>, 2> upload_staging_;  // Allocated on first use
     std::array<size_t, 2> upload_staging_cursor_{0, 0};
     std::array<std::vector<std::vector<u8>>, 2> overflow_staging_;
     std::array<size_t, 2> overflow_slab_cursor_{0, 0};

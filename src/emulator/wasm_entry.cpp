@@ -158,6 +158,10 @@ EMSCRIPTEN_KEEPALIVE int wasmnx_emu_create(uint64_t ram_bytes, uint32_t system_a
     }
 }
 
+EMSCRIPTEN_KEEPALIVE void wasmnx_emu_reduce_memory_use() {
+    if (g_emu) g_emu->ReduceMemoryUse();
+}
+
 EMSCRIPTEN_KEEPALIVE void wasmnx_emu_destroy() {
     for (auto& ready : g_core_worker_ready) {
         ready.store(0u, std::memory_order_release);

@@ -3844,6 +3844,7 @@ u8* NvnRuntime::AllocUploadStaging(size_t size) {
     auto& overflow_cursor = overflow_slab_cursor_[bank];
 
     const size_t aligned = (size + 15u) & ~size_t{15u};
+    if (primary.empty()) primary.resize(staging_bank_bytes_);
     // Fast path: fits in primary pre-allocated staging bank without wrapping/clobbering earlier packets.
     if (cursor + aligned <= primary.size()) {
         u8* dst = primary.data() + cursor;
@@ -3857,8 +3858,7 @@ u8* NvnRuntime::AllocUploadStaging(size_t size) {
         overflow_cursor += aligned;
         return dst;
     }
-    constexpr size_t kMinOverflowSlab = 16ULL * 1024 * 1024;
-    const size_t slab_bytes = std::max(aligned, kMinOverflowSlab);
+    const size_t slab_bytes = std::max(aligned, staging_bank_bytes_);
     overflow.emplace_back(slab_bytes);
     overflow_cursor = aligned;
     return overflow.back().data();

@@ -434,6 +434,11 @@ void PatchFirmwareAppletMainNso(u64 program_id, runtime::fs::LoadedNso& nso,
 
 }  // namespace
 
+void WasmNxEmulator::ReduceMemoryUse() {
+    low_memory_ = true;
+    gpu_.Runtime().EnableUploadStaging(8ULL * 1024 * 1024);
+}
+
 WasmNxEmulator::WasmNxEmulator(u64 ram_bytes, runtime::ServiceProfile service_profile)
     : memory_(ram_bytes),
       kernel_(memory_),
@@ -1296,7 +1301,9 @@ bool WasmNxEmulator::BeginLoadNspStreamed(u64 base_size, u64 update_size,
     if (!prod_keys_text.empty()) keys_.LoadProdKeysText(prod_keys_text);
     if (!title_keys_text.empty()) keys_.LoadTitleKeysText(title_keys_text);
 
-    blob_coord_ = std::make_shared<runtime::fs::BlobReadCoordinator>();
+    using Coordinator = runtime::fs::BlobReadCoordinator;
+    blob_coord_ = std::make_shared<Coordinator>(Coordinator::kDefaultBlockSize,
+                                                low_memory_ ? 8 : Coordinator::kDefaultMaxCachedBlocks);
     kernel_.SetBlobCoordinator(blob_coord_.get());
 
     streamed_base_storage_ = std::make_shared<runtime::fs::PagedBlobStorage>(blob_coord_, 0u, base_size);
