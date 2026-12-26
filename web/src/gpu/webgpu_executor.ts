@@ -58,6 +58,7 @@ import {
 } from './tegra_swizzle.ts';
 import type { PipelineCache } from './pipeline_cache.ts';
 import { BindGroupCache, BindGroupDraft, BindKind } from './bind_group_cache.ts';
+import { filterInShader, isFloat32Format, type ManualFilter } from './manual_filter.ts';
 import { FrameTrace, type FrameTraceResult } from './frame_trace.ts';
 import { TargetHistory } from './target_history.ts';
 import { VertexRepackCache, type VertexRepackSource } from './vertex_repack_cache.ts';
@@ -94,6 +95,8 @@ export interface WgslBindingInfo {
   writable?: boolean;
   textureDimension?: WgslTextureDimension;
   isDepthTexture?: boolean;
+  /** The shader filters this texture itself, so formats the GPU can't filter fit too. */
+  filtersInShader?: boolean;
   isIntegerTexture?: boolean;
   isMultisampled?: boolean;
 }
@@ -1001,6 +1004,7 @@ interface SamplerEntry {
   uid: number;
   sampler: GPUSampler;
   isComparison: boolean;
+  filter: ManualFilter;
 }
 
 interface ShaderSource {
@@ -1025,6 +1029,7 @@ interface ShaderEntry {
   stage: GpuShaderStage;
   module: GPUShaderModule;
   wgsl: string;
+  unfilteredWgsl: string;
   bindings: WgslBindingInfo[];
   vertexInputs: WgslVertexInputInfo[];
   stageOutputs: WgslStageLocationInfo[];
@@ -1034,6 +1039,7 @@ interface ShaderEntry {
   failed: boolean;
   reportedCompileError: boolean;
   patchedVariants: Map<string, ShaderSource>;
+  shaderFilters: Map<number, ManualFilter>;
 }
 
 interface ByteRepackAttrib {
@@ -1767,6 +1773,17 @@ class PacketInterner<T> {
   }
 }
 
+const STAGE_ONLY: Partial<Record<GpuShaderStage, readonly GpuShaderStage[]>> = {
+  [GpuShaderStage.Vertex]: [GpuShaderStage.Vertex],
+  [GpuShaderStage.Fragment]: [GpuShaderStage.Fragment],
+  [GpuShaderStage.Compute]: [GpuShaderStage.Compute],
+};
+
+/** Games rebuild positions from depth, which takes more than 16 bits. */
+const DEPTH_COPY_FORMAT = 'r32float';
+
+const DEFAULT_FILTER: ManualFilter = { linear: true, wrapU: 'clamp-to-edge', wrapV: 'clamp-to-edge' };
+
 const HALF_FLOAT_FORMATS: Partial<
   Record<GPUTextureFormat, { format: GPUTextureFormat; channels: 1 | 2 | 4 }>
 > = {
@@ -1952,7 +1969,6 @@ export class WebGpuExecutor implements GpuExecutor {
   #videoBlitParamsScratch = new Float32Array(4);
   #depthResolveModule: GPUShaderModule | null = null;
   #depthResolvePipeline: GPURenderPipeline | null = null;
-  #depthResolveFormat: GPUTextureFormat = 'r32float';
   #uploadScratch = new Uint8Array(0);
   #texUploadScratch = new Uint8Array(0);
   #deferredDestroyTextures: GPUTexture[] = [];
@@ -3859,9 +3875,14 @@ export class WebGpuExecutor implements GpuExecutor {
             webgpuFormat = 'rgba16float';
           }
         }
-        // Most phone GPUs can't filter 32-bit floats, and games rely on it for shadow maps
+        // Shaders filter plain 32-bit textures themselves where the GPU can't. Exponential shadow
+        // maps hold values far beyond the 16-bit range. The rest makes do with half floats.
+        const filteredInShader =
+          target === GpuTextureTarget.Tex2D && levels === 1 && (webgpuFormat === 'r32float' || webgpuFormat === 'rg32float');
         const halfFloat =
-          this.#supportsFloat32Filterable || dimension === '1d' ? undefined : HALF_FLOAT_FORMATS[webgpuFormat];
+          this.#supportsFloat32Filterable || dimension === '1d' || filteredInShader
+            ? undefined
+            : HALF_FLOAT_FORMATS[webgpuFormat];
         const halfFloatChannels = halfFloat?.channels ?? 0;
         if (halfFloat) webgpuFormat = halfFloat.format;
         const rawDepthOrLayers =
@@ -4389,6 +4410,7 @@ export class WebGpuExecutor implements GpuExecutor {
             uid: this.#nextSamplerUid++,
             sampler: device.createSampler(desc),
             isComparison: compareMode !== 0,
+            filter: { linear: minFilter === 'linear' || magFilter === 'linear', wrapU: wrapS, wrapV: wrapT },
           };
           this.#samplerCache.set(key, entry);
         }
@@ -4495,6 +4517,7 @@ export class WebGpuExecutor implements GpuExecutor {
             return module;
           },
           wgsl,
+          unfilteredWgsl: wgsl,
           bindings,
           vertexInputs,
           stageOutputs: stageOut.outputs,
@@ -4504,23 +4527,14 @@ export class WebGpuExecutor implements GpuExecutor {
           failed: oversized,
           reportedCompileError: false,
           patchedVariants: new Map(),
+          shaderFilters: new Map(),
         };
 
         // Only a redefined shader id can invalidate cached pipelines; evicting everything on each
         // new shader forced every live pipeline to recompile while a level streams in shaders.
         const replaced = this.#shaders.has(shaderId);
         this.#shaders.set(shaderId, entry);
-        if (replaced) {
-          const rpPrefix = `${this.#activeSlotId}|`;
-          const sid = String(shaderId);
-          this.#evictRenderPipelines((key) => {
-            if (!key.startsWith(rpPrefix)) return false;
-            const parts = key.split('|', 3);
-            return parts[1] === sid || parts[2] === sid;
-          });
-          this.#computePipelines.delete(`${this.#activeSlotId}:${shaderId}`);
-          this.#bindGroupCache.clear();
-        }
+        if (replaced) this.#dropPipelinesOf(shaderId);
         return;
       }
 
@@ -7014,6 +7028,74 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     return entry;
   }
 
+  #dropPipelinesOf(shaderId: number): void {
+    const rpPrefix = `${this.#activeSlotId}|`;
+    const sid = String(shaderId);
+    this.#evictRenderPipelines((key) => {
+      if (!key.startsWith(rpPrefix)) return false;
+      const parts = key.split('|', 3);
+      return parts[1] === sid || parts[2] === sid;
+    });
+    this.#computePipelines.delete(`${this.#activeSlotId}:${shaderId}`);
+    this.#bindGroupCache.clear();
+  }
+
+  /**
+   * Most phone GPUs can't filter 32-bit floats, and games rely on it for shadow maps. A shader
+   * that gets such a texture is replaced for good by one that filters it itself.
+   */
+  #withShaderFilters(device: GPUDevice, shader: ShaderEntry): ShaderEntry {
+    if (this.#supportsFloat32Filterable) return shader;
+    const stages = STAGE_ONLY[shader.stage];
+    if (!stages) return shader;
+    let filters: Map<number, ManualFilter> | null = null;
+    for (const info of shader.bindings) {
+      if (info.kind !== 'texture' || info.group !== 1 || info.isDepthTexture || info.isIntegerTexture) continue;
+      if (info.textureDimension !== '2d' && info.textureDimension !== '2d-array') continue;
+      if (shader.shaderFilters.has(info.binding)) continue;
+      const bound = this.#lookupTextureSamplerBinding(stages, info.binding >> 1);
+      const tex = bound && this.#textures.get(bound.texId);
+      if (!bound || !tex || tex.target !== GpuTextureTarget.Tex2D) continue;
+      if (!tex.isDepth && !isFloat32Format(tex.webgpuFormat)) continue;
+      filters ??= new Map(shader.shaderFilters);
+      filters.set(info.binding, this.#samplers.get(bound.samplerId)?.filter ?? DEFAULT_FILTER);
+    }
+    if (!filters) return shader;
+
+    const wgsl = filterInShader(shader.unfilteredWgsl, filters);
+    if (wgsl === null) {
+      for (const [binding, filter] of filters) shader.shaderFilters.set(binding, filter);
+      return shader;
+    }
+    const source = lazyShader(device, this.#slotLabel(`shader-${shader.id}-s${shader.stage}-filter`), wgsl);
+    const bindings = parseWgslBindings(wgsl);
+    for (const info of bindings) {
+      if (info.group === 1 && filters.has(info.binding)) info.filtersInShader = true;
+    }
+    const entry: ShaderEntry = {
+      id: shader.id,
+      stage: shader.stage,
+      get module(): GPUShaderModule {
+        return source.module;
+      },
+      wgsl,
+      unfilteredWgsl: shader.unfilteredWgsl,
+      bindings,
+      vertexInputs: shader.vertexInputs,
+      stageOutputs: shader.stageOutputs,
+      stageOutputsAuthoritative: shader.stageOutputsAuthoritative,
+      returnStructName: shader.returnStructName,
+      stageInputs: shader.stageInputs,
+      failed: shader.failed,
+      reportedCompileError: shader.reportedCompileError,
+      patchedVariants: new Map(),
+      shaderFilters: filters,
+    };
+    this.#shaders.set(shader.id, entry);
+    this.#dropPipelinesOf(shader.id);
+    return entry;
+  }
+
   #evictRenderPipelines(match: (key: string) => boolean): void {
     this.#pipelineLookups.clear();
     for (const key of this.#renderPipelines.keys()) {
@@ -7475,7 +7557,6 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (this.#depthResolvePipeline) {
       return this.#depthResolvePipeline;
     }
-    this.#depthResolveFormat = this.#supportsFloat32Filterable ? 'r32float' : 'r16float';
     if (!this.#depthResolveModule) {
       this.#depthResolveModule = device.createShaderModule({
         label: 'wasmnx-depth-to-color-resolve',
@@ -7503,7 +7584,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       });
     }
     this.#depthResolvePipeline = device.createRenderPipeline({
-      label: `wasmnx-depth-to-color-${this.#depthResolveFormat}`,
+      label: `wasmnx-depth-to-color-${DEPTH_COPY_FORMAT}`,
       layout: 'auto',
       vertex: {
         module: this.#depthResolveModule,
@@ -7512,7 +7593,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       fragment: {
         module: this.#depthResolveModule,
         entryPoint: 'fs_main',
-        targets: [{ format: this.#depthResolveFormat }],
+        targets: [{ format: DEPTH_COPY_FORMAT }],
       },
       primitive: { topology: 'triangle-list' },
     });
@@ -7544,7 +7625,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           size: { width: tex.width, height: tex.height, depthOrArrayLayers: 1 },
           mipLevelCount: 1,
           dimension: '2d',
-          format: this.#depthResolveFormat,
+          format: DEPTH_COPY_FORMAT,
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         });
         tex.depthColorResolveView = tex.depthColorResolveTex.createView({
@@ -7879,9 +7960,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         const isUnfilterableFloat32 =
           tex !== undefined &&
           !this.#supportsFloat32Filterable &&
-          (tex.webgpuFormat === 'r32float' ||
-            tex.webgpuFormat === 'rg32float' ||
-            tex.webgpuFormat === 'rgba32float');
+          !req.filtersInShader &&
+          isFloat32Format(tex.webgpuFormat);
         const texDim = tex ? textureTargetToViewDimension(tex.target) : null;
         const canReinterpretAs2dArray =
           tex !== undefined && reqDim === '2d-array' && texDim === '2d';
@@ -7893,9 +7973,12 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           !reqDepth &&
           tex.target === GpuTextureTarget.Tex2D &&
           (reqDim === '2d' || reqDim === '2d-array');
+        // A shader that only loads texels can read the depth texture without a colour copy of it
+        const readsDepthDirectly =
+          isDepthSampledAsColor && req.filtersInShader === true && activeDepthAttachmentId !== tex?.id;
         const texCompatible =
           tex !== undefined &&
-          tex.isDepth === reqDepth &&
+          (tex.isDepth === reqDepth || readsDepthDirectly) &&
           !isUnfilterableFloat32 &&
           (texDim === reqDim || canReinterpretAs2dArray || canReinterpretAsCubeArray);
 
@@ -7909,13 +7992,16 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
             const dummyView = this.#getDummyTextureView(device, reqDim, false);
             draft1.addResource(BindKind.DummyTexture, req.binding, dummyTextureId(reqDim, false), dummyView);
           }
-        } else if (isDepthSampledAsColor && tex) {
-          const resolvedView = this.#prepareDepthAsColorView(
-            device,
-            tex,
-            canReinterpretAs2dArray,
-            resolvedDepthTexIds ?? (resolvedDepthTexIds = new Set()),
-          );
+        } else if (isDepthSampledAsColor && !readsDepthDirectly && tex) {
+          const canReadCopy = this.#supportsFloat32Filterable || req.filtersInShader === true;
+          const resolvedView = canReadCopy
+            ? this.#prepareDepthAsColorView(
+                device,
+                tex,
+                canReinterpretAs2dArray,
+                resolvedDepthTexIds ?? (resolvedDepthTexIds = new Set()),
+              )
+            : null;
           if (resolvedView) {
             const kind = canReinterpretAs2dArray ? BindKind.DepthAsColor2dArray : BindKind.DepthAsColor;
             draft1.addResource(kind, req.binding, tex.id, resolvedView);
@@ -8961,14 +9047,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (count === 0) {
       return;
     }
-    const vs = this.#shaders.get(this.#pipelineState.vsId);
+    let vs = this.#shaders.get(this.#pipelineState.vsId);
     if (!vs || vs.failed) {
       return;
     }
-    const fs = this.#shaders.get(this.#pipelineState.fsId);
+    let fs = this.#shaders.get(this.#pipelineState.fsId);
     if (fs?.failed) {
       return;
     }
+    vs = this.#withShaderFilters(device, vs);
+    if (fs) fs = this.#withShaderFilters(device, fs);
     const rp = this.#getOrCreateRenderPipeline(device, vs, fs, topology);
     if (!rp) {
       return;
@@ -9023,14 +9111,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!pool || !poolBuf) {
       return;
     }
-    const vs = this.#shaders.get(this.#pipelineState.vsId);
+    let vs = this.#shaders.get(this.#pipelineState.vsId);
     if (!vs || vs.failed) {
       return;
     }
-    const fs = this.#shaders.get(this.#pipelineState.fsId);
+    let fs = this.#shaders.get(this.#pipelineState.fsId);
     if (fs?.failed) {
       return;
     }
+    vs = this.#withShaderFilters(device, vs);
+    if (fs) fs = this.#withShaderFilters(device, fs);
     const effectiveType: GPUIndexFormat =
       indexType === GpuIndexType.Uint32 ? 'uint32' : 'uint16';
     const indexAlign = effectiveType === 'uint32' ? 4 : 2;
@@ -9111,10 +9201,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     groupsY: number,
     groupsZ: number,
   ): void {
-    const cs = this.#shaders.get(csId);
-    if (!this.#activeEncoder || !cs || cs.failed || groupsX === 0 || groupsY === 0 || groupsZ === 0) {
+    const guestCs = this.#shaders.get(csId);
+    if (!this.#activeEncoder || !guestCs || guestCs.failed || groupsX === 0 || groupsY === 0 || groupsZ === 0) {
       return;
     }
+    const cs = this.#withShaderFilters(device, guestCs);
     const cpKey = `${this.#activeSlotId}:${csId}`;
     let entry = this.#computePipelines.get(cpKey);
     if (!entry) {
