@@ -14,9 +14,11 @@ export type BcnEncodeFn = (
 /** What a BC texture is stored as on a GPU that can't read BC. */
 export type BcStorage =
   | { kind: 'astc'; format: 1 | 2 | 3 | 4 | 7 }
-  | { kind: 'unpacked'; channels: 1 | 2; signed: boolean };
+  | { kind: 'unpacked'; channels: 1 | 2; signed: boolean }
+  /** A texture that a game renders blocks into, which only works uncompressed. */
+  | { kind: 'rgba8'; format: 1 | 2 | 3 | 4 | 7 };
 export type BcTranscodeFn = (
-  storage: BcStorage,
+  storage: Exclude<BcStorage, { kind: 'rgba8' }>,
   data: Uint8Array,
   rowBytes: number,
   blocksX: number,

@@ -1,5 +1,5 @@
 import { AudrenSink, type AudrenStats } from '../audio/audren_sink';
-import type { BcStorage, GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
+import type { BcTranscodeFn, GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_executor';
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { controllerSettings } from '../input/controller_settings';
@@ -5439,7 +5439,7 @@ export class EmulatorHost {
 
   /** The result is only valid until the next conversion. */
   #transcodeBc(
-    storage: BcStorage,
+    storage: Parameters<BcTranscodeFn>[0],
     data: Uint8Array,
     rowBytes: number,
     blocksX: number,

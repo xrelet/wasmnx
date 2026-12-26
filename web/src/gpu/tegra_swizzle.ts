@@ -643,6 +643,27 @@ const SNORM8_TO_F16_LUT = (() => {
   return lut;
 })();
 
+/** Returns tightly packed rows. Texels missing from `src` are 0. */
+export function convertFloat32ToFloat16(
+  src: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number,
+  channels: 1 | 2 | 4,
+): Uint8Array {
+  const perRow = width * channels;
+  const out = new Uint16Array(perRow * height);
+  const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * bytesPerRow;
+    const available = Math.min(perRow, Math.floor((src.byteLength - rowStart) / 4));
+    for (let i = 0; i < available; i += 1) {
+      out[y * perRow + i] = float32ToFloat16Bits(view.getFloat32(rowStart + i * 4, true));
+    }
+  }
+  return new Uint8Array(out.buffer);
+}
+
 export function convertSnorm8ToFloat16(
   src: Uint8Array,
   width: number,

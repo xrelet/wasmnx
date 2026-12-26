@@ -40,10 +40,12 @@ import {
   type VideoCropRect,
 } from './gpu_executor.ts';
 import { decodeAstcToRgba8 } from './astc_decode.ts';
+import { BcBlockDecoder } from './bc_block_decoder.ts';
 import { bcStorageFor, bcStorageTextureFormat, packSwizzle } from './bc_storage.ts';
 import {
   convert16BitToRgba8,
   convertRg11b10FloatToRgba16Float,
+  convertFloat32ToFloat16,
   convertSnorm8ToFloat16,
   decodeBc4ToRgba8,
   decodeBc5ToRgba8,
@@ -979,8 +981,12 @@ interface TextureEntry {
   decodeAstcToRgba8: boolean;
   recompressAstcToBcn: 'bc3' | 'bc7' | null;
   bcStorage: BcStorage | null;
+  /** 1 for each `mip * layers + layer` without data in an ASTC texture, null once all have some. */
+  emptyAstcParts: Uint8Array | null;
   promoteRg11b10ToRgba16f: boolean;
   promoteSnormToFloat16: 0 | 1 | 2 | 4;
+  /** Channel count if 32-bit floats are stored as 16-bit ones, else 0. */
+  halfFloatChannels: 0 | 1 | 2 | 4;
   depthClearGen: number;
   stencilClearGen: number;
   syncedDepthClearGen: number;
@@ -1761,6 +1767,14 @@ class PacketInterner<T> {
   }
 }
 
+const HALF_FLOAT_FORMATS: Partial<
+  Record<GPUTextureFormat, { format: GPUTextureFormat; channels: 1 | 2 | 4 }>
+> = {
+  r32float: { format: 'r16float', channels: 1 },
+  rg32float: { format: 'rg16float', channels: 2 },
+  rgba32float: { format: 'rgba16float', channels: 4 },
+};
+
 function readbackBytesPerPixel(format: GPUTextureFormat): number {
   switch (format) {
     case 'r8unorm':
@@ -1964,6 +1978,7 @@ export class WebGpuExecutor implements GpuExecutor {
   #depthBlitter: DepthBlitter | null = null;
   #scaledBlitter: ScaledBlitter | null = null;
   #integerResolver: IntegerTextureResolver | null = null;
+  #blockDecoder: BcBlockDecoder | null = null;
   #reportedFallbacks = new Set<string>();
   #fallbackShaders: FallbackShader[] = [];
   #swizzleBlitModule: GPUShaderModule | null = null;
@@ -2723,10 +2738,55 @@ export class WebGpuExecutor implements GpuExecutor {
     const storage = tex.bcStorage;
     if (!storage || !this.#bcTranscoder) return null;
     const swizzle = tex.swizzle && tex.guestFormat === GpuFormat.BC4RUnorm ? packSwizzle(tex.swizzle) : 0;
-    const converted = this.#bcTranscoder(storage, data, rowBytes, blocksX, blocksY, swizzle);
+    const target = storage.kind === 'rgba8' ? { kind: 'astc' as const, format: storage.format } : storage;
+    const converted = this.#bcTranscoder(target, data, rowBytes, blocksX, blocksY, swizzle);
     if (!converted) return null;
+    if (storage.kind === 'rgba8') {
+      const srgb = tex.webgpuFormat.endsWith('-srgb');
+      const texels = decodeAstcToRgba8(converted, blocksX * 4, blocksY * 4, 4, 4, srgb);
+      return { data: texels, bytesPerRow: blocksX * 16, bytesPerUnit: 4 };
+    }
     if (storage.kind === 'astc') return { data: converted, bytesPerRow: blocksX * 16, bytesPerUnit: 16 };
     return { data: converted, bytesPerRow: blocksX * 4 * storage.channels, bytesPerUnit: storage.channels };
+  }
+
+  /** Marks a write to an ASTC texture. A partial one leaves the rest black instead of invalid. */
+  #markAstcWrite(device: GPUDevice, tex: TextureEntry, mip: number, layer: number, whole: boolean): void {
+    const part = mip * tex.layers + layer;
+    if (!tex.emptyAstcParts?.[part]) return;
+    if (!whole) this.#writeEmptyBlocks(device, tex, mip, layer);
+    tex.emptyAstcParts[part] = 0;
+  }
+
+  /**
+   * Games sample textures they never filled. Zeroed BC blocks are black, but zeroed ASTC blocks are
+   * invalid, which GPUs show as magenta.
+   */
+  #fillEmptyAstcParts(device: GPUDevice, tex: TextureEntry): void {
+    const parts = tex.emptyAstcParts;
+    if (!parts) return;
+    tex.emptyAstcParts = null;
+    for (let part = 0; part < parts.length; part += 1) {
+      if (parts[part]) {
+        this.#writeEmptyBlocks(device, tex, Math.floor(part / tex.layers), part % tex.layers);
+      }
+    }
+  }
+
+  #writeEmptyBlocks(device: GPUDevice, tex: TextureEntry, mip: number, layer: number): void {
+    const sourceBytes = getGpuFormatInfo(tex.guestFormat).bytesPerBlock;
+    const block = this.#convertBc(tex, new Uint8Array(sourceBytes), sourceBytes, 1, 1)?.data.slice(0, 16);
+    if (!block) return;
+    const blocksX = Math.ceil(Math.max(1, tex.width >> mip) / 4);
+    const blocksY = Math.ceil(Math.max(1, tex.height >> mip) / 4);
+    const data = new Uint8Array(blocksX * blocksY * 16);
+    for (let at = 0; at < data.length; at += 16) data.set(block, at);
+    device.queue.writeTexture(
+      { texture: tex.texture, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
+      data,
+      { bytesPerRow: blocksX * 16, rowsPerImage: blocksY },
+      { width: blocksX * 4, height: blocksY * 4, depthOrArrayLayers: 1 },
+    );
   }
 
   setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void {
@@ -3799,6 +3859,11 @@ export class WebGpuExecutor implements GpuExecutor {
             webgpuFormat = 'rgba16float';
           }
         }
+        // Most phone GPUs can't filter 32-bit floats, and games rely on it for shadow maps
+        const halfFloat =
+          this.#supportsFloat32Filterable || dimension === '1d' ? undefined : HALF_FLOAT_FORMATS[webgpuFormat];
+        const halfFloatChannels = halfFloat?.channels ?? 0;
+        if (halfFloat) webgpuFormat = halfFloat.format;
         const rawDepthOrLayers =
           dimension === '1d'
             ? 1
@@ -3995,8 +4060,13 @@ export class WebGpuExecutor implements GpuExecutor {
           decodeAstcToRgba8: decodeAstc,
           recompressAstcToBcn,
           bcStorage,
+          emptyAstcParts:
+            bcStorage?.kind === 'astc'
+              ? new Uint8Array(clampedLevels * depthOrArrayLayers).fill(1)
+              : null,
           promoteRg11b10ToRgba16f,
           promoteSnormToFloat16,
+          halfFloatChannels,
           depthClearGen: 0,
           stencilClearGen: 0,
           syncedDepthClearGen: 0,
@@ -4195,6 +4265,12 @@ export class WebGpuExecutor implements GpuExecutor {
           outBpb = 8;
           outBlocksX = mipW;
           outBlocksY = mipH;
+        } else if (tex.halfFloatChannels !== 0) {
+          data = convertFloat32ToFloat16(data, mipW, mipH, bytesPerRow, tex.halfFloatChannels);
+          outBpb = tex.halfFloatChannels * 2;
+          bytesPerRow = mipW * outBpb;
+          outBlocksX = mipW;
+          outBlocksY = mipH;
         } else if (tex.promoteSnormToFloat16 !== 0) {
           data = convertSnorm8ToFloat16(
             data,
@@ -4251,6 +4327,7 @@ export class WebGpuExecutor implements GpuExecutor {
             : outBlockH > 1
               ? outBlocksY * outBlockH
               : mipH;
+        this.#markAstcWrite(device, tex, mipLevel, arrayLayer, true);
         device.queue.writeTexture(
           { texture: tex.texture, mipLevel, origin: { x: 0, y: 0, z: arrayLayer } },
           uploadView,
@@ -4585,6 +4662,7 @@ export class WebGpuExecutor implements GpuExecutor {
           fmtInfo.softwareConvert ||
           dstTex.promoteRg11b10ToRgba16f ||
           dstTex.promoteSnormToFloat16 > 0 ||
+          dstTex.halfFloatChannels > 0 ||
           isTightlyPackedNvnUpload
         ) {
           let srcRamOff = -1;
@@ -4721,6 +4799,10 @@ export class WebGpuExecutor implements GpuExecutor {
                 }
                 outBpr = w * 4;
                 outRows = h;
+              } else if (dstTex.halfFloatChannels !== 0) {
+                data = convertFloat32ToFloat16(data, w, h, srcRowBytes, dstTex.halfFloatChannels);
+                outBpr = w * dstTex.halfFloatChannels * 2;
+                outRows = h;
               } else if (dstTex.promoteSnormToFloat16 !== 0) {
                 data = convertSnorm8ToFloat16(
                   data,
@@ -4743,6 +4825,8 @@ export class WebGpuExecutor implements GpuExecutor {
               if (needBytes > data.byteLength) {
                 uploadView.fill(0, data.byteLength, needBytes);
               }
+              const coversMip = w >= dstTex.width >> mip && h >= dstTex.height >> mip;
+              this.#markAstcWrite(device, dstTex, mip, z + layer + slice, coversMip);
               device.queue.writeTexture(
                 { texture: dstTex.texture, mipLevel: mip, origin: { x, y, z: z + layer + slice } },
                 uploadView,
@@ -4760,7 +4844,8 @@ export class WebGpuExecutor implements GpuExecutor {
             dstTex.swizzleToRgba16f !== null ||
             fmtInfo.softwareConvert ||
             dstTex.promoteRg11b10ToRgba16f ||
-            dstTex.promoteSnormToFloat16 > 0
+            dstTex.promoteSnormToFloat16 > 0 ||
+            dstTex.halfFloatChannels > 0
           ) {
             return;
           }
@@ -4873,6 +4958,9 @@ export class WebGpuExecutor implements GpuExecutor {
             !copyFits(dstTex, dst, width, height, layers)
           ) {
             return;
+          }
+          for (let i = 0; i < layers; i += 1) {
+            this.#markAstcWrite(device, dstTex, dst.mip, dst.layer + i, coversWholeSubresource(dst, width, height));
           }
           this.#activeEncoder.copyTextureToTexture(
             {
@@ -5092,11 +5180,15 @@ export class WebGpuExecutor implements GpuExecutor {
     tex: TextureEntry,
     viewFormatOverride: number,
   ): { format: GPUTextureFormat; blockWidth: number; blockHeight: number; bytesPerBlock: number } | null {
-    if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.bcStorage || tex.decodeAstcToRgba8) {
+    if (viewFormatOverride === 0 || tex.isFallbackCompressed || tex.decodeAstcToRgba8) {
       return null;
     }
-    // Swizzled BC4 and BC5 are stored decoded, everything else that can be a target isn't in blocks
-    if (tex.attachmentView && !(tex.swizzleToRgba8 && this.#supportsBc)) {
+    const storedDecoded = tex.swizzleToRgba8 || tex.bcStorage !== null;
+    if (storedDecoded && !this.#supportsBc && !this.#canDecodeBlocksOnGpu(tex)) {
+      return null;
+    }
+    // Everything else that can be a target isn't in blocks
+    if (tex.attachmentView && !storedDecoded) {
       return null;
     }
     const texInfo = getGpuFormatInfo(tex.guestFormat);
@@ -5169,6 +5261,48 @@ export class WebGpuExecutor implements GpuExecutor {
     return { view, format: info.format };
   }
 
+  #canDecodeBlocksOnGpu(tex: TextureEntry): boolean {
+    return BcBlockDecoder.supports(tex.guestFormat) && (tex.attachmentView !== null || tex.bcStorage?.kind !== 'unpacked');
+  }
+
+  /** ASTC can't be rendered to, so a texture that turns out to be a target becomes uncompressed. */
+  #makeBlockTarget(device: GPUDevice, encoder: GPUCommandEncoder, tex: TextureEntry): void {
+    const storage = tex.bcStorage;
+    if (storage?.kind !== 'astc') return;
+    const hadData = tex.emptyAstcParts === null || tex.emptyAstcParts.includes(0);
+    this.#fillEmptyAstcParts(device, tex);
+    const old = tex.texture;
+    const srgb = tex.webgpuFormat.endsWith('-srgb');
+    tex.bcStorage = { kind: 'rgba8', format: storage.format };
+    tex.webgpuFormat = bcStorageTextureFormat(tex.bcStorage, srgb);
+    tex.texture = device.createTexture({
+      label: old.label,
+      size: { width: old.width, height: old.height, depthOrArrayLayers: old.depthOrArrayLayers },
+      mipLevelCount: old.mipLevelCount,
+      format: tex.webgpuFormat,
+      usage: old.usage | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    if (hadData) {
+      this.#scaledBlitter ??= new ScaledBlitter(device);
+      for (let mip = 0; mip < tex.levels; mip += 1) {
+        const size = { width: Math.max(1, tex.width >> mip), height: Math.max(1, tex.height >> mip) };
+        for (let layer = 0; layer < tex.layers; layer += 1) {
+          const rect = { mip, layer, x: 0, y: 0, ...size };
+          this.#scaledBlitter.blit(encoder, { texture: old, ...rect }, { texture: tex.texture, ...rect }, false);
+        }
+      }
+    }
+    this.#deferredDestroyTextures.push(old);
+    if (tex.feedbackCopy) this.#deferredDestroyTextures.push(tex.feedbackCopy);
+    tex.feedbackCopy = null;
+    tex.feedbackCopyView = null;
+    tex.feedbackCopyView2dArray = null;
+    tex.view = this.#createSamplingView(tex);
+    tex.view2dArray = null;
+    tex.viewCubeArray = null;
+    this.#bindGroupCache.clear();
+  }
+
   /** Holds rendered blocks while they are decoded. Released once the current commands have run. */
   #createBlockTexture(
     device: GPUDevice,
@@ -5206,7 +5340,7 @@ export class WebGpuExecutor implements GpuExecutor {
         this.#blockCopyBuffer = device.createBuffer({
           label: 'wasmnx-block-copy',
           size: Math.max(size, 64 * 1024),
-          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
         });
       }
       const buffer = this.#blockCopyBuffer;
@@ -5215,6 +5349,16 @@ export class WebGpuExecutor implements GpuExecutor {
         { buffer, offset: 0, bytesPerRow, rowsPerImage: blocksY },
         { width: blocksX, height: blocksY, depthOrArrayLayers: 1 },
       );
+      if (!this.#supportsBc) {
+        this.#makeBlockTarget(device, encoder, tex);
+        this.#blockDecoder ??= new BcBlockDecoder(device);
+        const swizzle = info.webgpuFormat.startsWith('bc4') || info.webgpuFormat.startsWith('bc5') ? tex.swizzle : null;
+        const target = { texture: tex.texture, mip, layer };
+        this.#blockDecoder.decode(encoder, buffer, bytesPerRow, tex.guestFormat, target, swizzle);
+        this.#encoderHasCommands = true;
+        this.#recordMipPopulated(tex, mip);
+        continue;
+      }
       const blockSize = {
         width: blocksX * info.blockWidth,
         height: blocksY * info.blockHeight,
@@ -7331,7 +7475,7 @@ fn fs_main() -> @location(${rtIndex}) vec4<f32> {
     if (this.#depthResolvePipeline) {
       return this.#depthResolvePipeline;
     }
-    this.#depthResolveFormat = this.#supportsFloat32Filterable ? 'r32float' : 'rgba16float';
+    this.#depthResolveFormat = this.#supportsFloat32Filterable ? 'r32float' : 'r16float';
     if (!this.#depthResolveModule) {
       this.#depthResolveModule = device.createShaderModule({
         label: 'wasmnx-depth-to-color-resolve',
@@ -7756,7 +7900,9 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
           (texDim === reqDim || canReinterpretAs2dArray || canReinterpretAsCubeArray);
 
         if (tex && !req.isIntegerTexture && !reqDepth && IntegerTextureResolver.handles(tex.texture)) {
-          const floatView = this.#prepareIntegerAsFloatView(device, tex, reqDim);
+          const floatView = this.#supportsFloat32Filterable
+            ? this.#prepareIntegerAsFloatView(device, tex, reqDim)
+            : null;
           if (floatView) {
             draft1.addResource(BindKind.IntegerAsFloat, req.binding, tex.id, floatView);
           } else {
@@ -7820,6 +7966,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
               draft1.addResource(BindKind.DummyTexture, req.binding, dummyTextureId(reqDim, true), dummyView);
             }
           } else {
+            this.#fillEmptyAstcParts(device, tex);
             let view = tex.view;
             let kind: BindKind = BindKind.Texture;
             if (canReinterpretAs2dArray) {
@@ -9763,6 +9910,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.#depthBlitter = null;
     this.#scaledBlitter = null;
     this.#integerResolver = null;
+    this.#blockDecoder = null;
     this.#blitPipeline = null;
     this.#blitAlphaPipeline = null;
     this.#captureBlitPipeline = null;

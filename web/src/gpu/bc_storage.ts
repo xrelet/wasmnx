@@ -30,6 +30,7 @@ export function bcStorageFor(
 }
 
 export function bcStorageTextureFormat(storage: BcStorage, srgb: boolean): GPUTextureFormat {
+  if (storage.kind === 'rgba8') return srgb ? 'rgba8unorm-srgb' : 'rgba8unorm';
   if (storage.kind === 'astc') return srgb ? 'astc-4x4-unorm-srgb' : 'astc-4x4-unorm';
   if (storage.channels === 2) return storage.signed ? 'rg8snorm' : 'rg8unorm';
   return storage.signed ? 'r8snorm' : 'r8unorm';
