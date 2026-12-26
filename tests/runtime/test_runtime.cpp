@@ -5649,6 +5649,33 @@ static void TestGuestMemoryGrows() {
 #endif
 }
 
+static void TestZeroWritesStayUnbacked() {
+    std::printf("[TEST] Writing zeros to untouched memory takes no space...\n");
+    constexpr u64 kSize = 8ULL << 20;
+    GuestMemory mem(32ULL << 20);
+    CHECK(mem.MapPages(abi::kHeapRegionBase, kSize, MemoryState::Normal, MemoryPermission::ReadWrite).IsSuccess());
+    const u64 before = mem.UsedPhysicalBytes();
+    const std::vector<u8> zeros(kSize, 0);
+    CHECK(mem.WriteBytes(abi::kHeapRegionBase, zeros.data(), kSize));
+    CHECK(mem.UsedPhysicalBytes() == before);
+
+    // Data still lands, and zeros written over it still clear it
+    const VAddr va = abi::kHeapRegionBase + 0x3008;
+    u64 value = 0x1122334455667788ULL;
+    CHECK(mem.WriteBytes(va, &value, sizeof(value)));
+    CHECK(mem.UsedPhysicalBytes() > before);
+    CHECK(mem.ReadBytes(va, &value, sizeof(value)) && value == 0x1122334455667788ULL);
+    value = 0;
+    CHECK(mem.WriteBytes(va, &value, sizeof(value)));
+    value = 1;
+    CHECK(mem.ReadBytes(va, &value, sizeof(value)) && value == 0);
+
+    // Read-only memory still refuses zeros
+    const VAddr locked = abi::kHeapRegionBase + 2 * kSize;
+    CHECK(mem.MapPages(locked, kSize, MemoryState::Normal, MemoryPermission::Read).IsSuccess());
+    CHECK(!mem.WriteBytes(locked, zeros.data(), 8));
+}
+
 void TestPadStatePublishing() {
     std::printf("[Test 19] Pad state hand-off and HID ring samples under concurrent readers...\n");
     static_assert(offsetof(HostPadState, buttons) == 0x00);
@@ -5883,6 +5910,7 @@ int main() {
     TestControllerAssignment();
     TestGuestMemoryAndAliasing();
     TestGuestMemoryGrows();
+    TestZeroWritesStayUnbacked();
     TestMotionAndVibration();
     TestHostHelpers();
     TestKernelAndServices();

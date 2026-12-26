@@ -1287,6 +1287,23 @@ bool GuestMemory::HashBytes(VAddr va, u64 size, u64& out) const {
     return true;
 }
 
+bool GuestMemory::CanSkipZeroWrite(VAddr va, const u8* src, u64 size) {
+    if (src[0] != 0 || std::memcmp(src, src + 1, static_cast<std::size_t>(size - 1)) != 0) return false;
+    const u64 page = va >> abi::kPageShift;
+    std::atomic<u64>& entry = zero_writes_[page % zero_writes_.size()];
+    u64 seen = entry.load(std::memory_order_relaxed);
+    if ((seen >> 16) != page) {
+        // The first write to a page checks that writing is allowed at all
+        std::lock_guard lock(mutex_);
+        const MappedRegion* reg = FindRegionLocked(va);
+        if (!reg || !HasPerm(reg->permission, MemoryPermission::Write)) return false;
+        seen = page << 16;
+    }
+    if ((seen & 0xFFFF) >= kMaxSkippedZeroWrites) return false;
+    entry.store(seen + 1, std::memory_order_relaxed);
+    return true;
+}
+
 bool GuestMemory::WriteBytes(VAddr va, const void* src, u64 size) {
     if (size == 0) return true;
     const u8* in = static_cast<const u8*>(src);
@@ -1296,6 +1313,13 @@ bool GuestMemory::WriteBytes(VAddr va, const void* src, u64 size) {
         PAddr pa = 0;
         if (!Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
             if (cur < abi::kVaSize && (ReadPte(cur) & kPteDemandZero) != 0) {
+                const u64 chunk = std::min(remaining, abi::kPageSize - (cur & abi::kPageMask));
+                if (CanSkipZeroWrite(cur, in, chunk)) {
+                    in += chunk;
+                    cur += chunk;
+                    remaining -= chunk;
+                    continue;
+                }
                 std::lock_guard lock(mutex_);
                 if (!MaterializeDemandZeroLocked(cur) ||
                     !Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {

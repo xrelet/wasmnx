@@ -268,6 +268,9 @@ private:
     void ClearPte(VAddr page_va);
     bool MaterializeDemandZeroLocked(VAddr page_va);
     bool TranslateWritable(VAddr va, PAddr& out_pa);
+    // Games clear whole heaps they never use. Zeros written to a page that is not backed yet change
+    // nothing, so they don't have to give it memory.
+    bool CanSkipZeroWrite(VAddr va, const u8* src, u64 size);
     Result MapDemandZeroPagesLocked(VAddr va, u64 size, MemoryState state, MemoryPermission perm,
                                     MemoryAttribute attr = MemoryAttribute::None);
 
@@ -296,6 +299,12 @@ private:
     u64 total_phys_pages_ = 0;
     u64 backed_phys_pages_ = 0;
     u64 used_phys_pages_ = 0;
+
+    // Skipped zero writes per page (page number << 16 | count). Skipping is slower than writing, so
+    // a page that keeps getting zeros is backed after all. The limit covers clearing it twice in
+    // 16-byte steps.
+    static constexpr u64 kMaxSkippedZeroWrites = 512;
+    std::array<std::atomic<u64>, 1024> zero_writes_{};
     PAddr zero_page_pa_ = 0;
     std::vector<u32> page_refcounts_;
     std::vector<u64> free_page_stack_;
