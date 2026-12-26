@@ -3574,14 +3574,24 @@ void TestShaderTranslationCache() {
 
     ShaderTranslationCache next;
     next.Load(stored);
-    const auto a = next.Find(key_of({1}), GpuShaderStage::Fragment);
-    const auto b = next.Find(key_of({2}), GpuShaderStage::Fragment);
+    const auto a = next.Take(key_of({1}), GpuShaderStage::Fragment);
+    const auto b = next.Take(key_of({2}), GpuShaderStage::Fragment);
     EXPECT_TRUE(a && a->success && a->wgsl == "fn a() {}" && a->used_cbuf_mask == 5 && a->used_ssbo_mask == 2);
     EXPECT_TRUE(a && a->textures.size() == 2 && a->textures[1].cbuf_offset == 0x28 && a->textures[1].is_bindless);
     EXPECT_TRUE(b && b->wgsl == "fn b() {}!" && b->stage == GpuShaderStage::Fragment);
-    EXPECT_TRUE(!next.Find(key_of({3}), GpuShaderStage::Fragment));
+    EXPECT_TRUE(!next.Take(key_of({3}), GpuShaderStage::Fragment));
+    EXPECT_TRUE(!next.Take(key_of({1}), GpuShaderStage::Fragment));  // Only once
     next.Load(std::span(stored).first(stored.size() - 1));
-    EXPECT_TRUE(next.Find(key_of({1}), GpuShaderStage::Fragment) && !next.Find(key_of({2}), GpuShaderStage::Fragment));
+    EXPECT_TRUE(next.Take(key_of({1}), GpuShaderStage::Fragment) && !next.Take(key_of({2}), GpuShaderStage::Fragment));
+
+    // Large amounts come in parts that each load on their own
+    shader.wgsl.assign(300 << 10, 'x');
+    for (u8 i = 0; i < 3; ++i) first.Add(key_of({4, i}), shader);
+    ShaderTranslationCache parts;
+    size_t count = 0;
+    for (std::vector<u8> part; !(part = first.TakePending()).empty(); ++count) parts.Load(part);
+    EXPECT_EQ(count, 3u);
+    for (u8 i = 0; i < 3; ++i) EXPECT_TRUE(parts.Take(key_of({4, i}), GpuShaderStage::Fragment).has_value());
 }
 
 void TestSliceCache() {

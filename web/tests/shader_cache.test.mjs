@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { PipelineCache } from '../src/gpu/pipeline_cache.ts';
-import { concatBytes, packChunk, unpackChunks } from '../src/runtime/shader_cache.ts';
+import { concatBytes, packChunk, splitChunks, unpackChunk } from '../src/runtime/shader_cache.ts';
 
 const recipe = (vertexWgsl, fragmentWgsl, cullMode = 'none') => ({
   vertexWgsl,
@@ -71,6 +71,6 @@ test('a pipeline the game already asked for is not compiled ahead', async () => 
 test('shader cache chunks survive packing and reject damage', async () => {
   const parts = [new Uint8Array([1, 2, 3]), new Uint8Array(70000).fill(9)];
   const file = concatBytes(await Promise.all(parts.map(packChunk)));
-  assert.deepEqual(await unpackChunks(file), parts);
-  await assert.rejects(unpackChunks(file.subarray(0, file.byteLength - 1)));
+  assert.deepEqual(await Promise.all(splitChunks(file).map(unpackChunk)), parts);
+  assert.throws(() => splitChunks(file.subarray(0, file.byteLength - 1)));
 });

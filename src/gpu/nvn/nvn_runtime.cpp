@@ -2270,7 +2270,7 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     CompiledWgslShader compiled{};
     std::string yuzu_err;
 #ifdef WASMNX_HAS_YUZU_SHADER_WGSL
-    if (auto cached = translation_cache_.Find(key, stage)) {
+    if (auto cached = translation_cache_.Take(key, stage)) {
         compiled = std::move(*cached);
     } else if (stage == GpuShaderStage::Vertex || stage == GpuShaderStage::Fragment || stage == GpuShaderStage::Compute) {
         try {
@@ -2319,6 +2319,7 @@ u32 NvnRuntime::CompileOrCacheShader(GpuShaderStage stage, std::span<const u8> s
     shader_hash_to_id_[key] = shader_id;
     if (!allow_large || !yuzu_err.empty()) shader_dump_.Add(shader_id, opts, shader_bytes, cb1_bytes, yuzu_err);
     cmd_writer_.EmitCreateShaderModule(shader_id, static_cast<u32>(stage), compiled.wgsl);
+    compiled.wgsl = {};  // The host has it now, and all of them together take a lot of memory
     compiled_shaders_[shader_id] = std::move(compiled);
     return shader_id;
 }

@@ -16,7 +16,7 @@ import {
   type AotStorageBackend,
 } from './aot_cache';
 import { base64ToBytes } from './base64';
-import { ShaderCacheStore, type ShaderCacheKind } from './shader_cache';
+import { ShaderCacheStore, concatBytes, type ShaderCacheKind } from './shader_cache';
 import { PipelineCache } from '../gpu/pipeline_cache';
 import {
   KeyVault,
@@ -5227,16 +5227,18 @@ export class EmulatorHost {
     const { emu } = slot;
     const version = emu.UTF8ToString(Number(emu._wasmnx_emu_shader_cache_version()));
     try {
-      const [wgsl, recorded] = await Promise.all([
-        this.#shaderCacheStore.read(titleId, 'wgsl', version),
-        this.#shaderCacheStore.read(titleId, 'pipelines', version),
+      const recordedParts: Uint8Array[] = [];
+      await Promise.all([
+        this.#shaderCacheStore.read(titleId, 'wgsl', version, (part) => {
+          if (slot.stopRequested) return;
+          const ptr = this.#allocBytes(emu, part);
+          emu._wasmnx_emu_load_shader_cache(BigInt(ptr), part.byteLength);
+          emu._free(ptr);
+        }),
+        this.#shaderCacheStore.read(titleId, 'pipelines', version, (part) => recordedParts.push(part)),
       ]);
       if (slot.stopRequested) return;
-      if (wgsl && wgsl.byteLength > 0) {
-        const ptr = this.#allocBytes(emu, wgsl);
-        emu._wasmnx_emu_load_shader_cache(BigInt(ptr), wgsl.byteLength);
-        emu._free(ptr);
-      }
+      const recorded = recordedParts.length > 0 ? concatBytes(recordedParts) : null;
 
       let pipelines: PipelineCache | null = null;
       if (this.#gpu?.attachPipelineCache) {
@@ -5277,20 +5279,21 @@ export class EmulatorHost {
     const cache = slot.shaderCache;
     if (!cache) return;
     const { emu } = slot;
-    const write = (kind: ShaderCacheKind, bytes: Uint8Array): void => {
-      this.#shaderCacheStore.append(cache.titleId, kind, cache.version, bytes).catch((err: unknown) => {
+    const write = (kind: ShaderCacheKind, parts: Uint8Array[]): void => {
+      this.#shaderCacheStore.append(cache.titleId, kind, cache.version, parts).catch((err: unknown) => {
         this.#appendLog('GPU', 'warn', `Could not store shaders of ${slot.name}: ${this.#formatError(err)}`);
       });
     };
-    const size = emu._wasmnx_emu_take_shader_cache();
-    if (size > 0) {
+    const parts: Uint8Array[] = [];
+    for (let size; (size = emu._wasmnx_emu_take_shader_cache()) > 0; ) {
       const ptr = Number(emu._wasmnx_emu_shader_cache_ptr());
-      write('wgsl', new Uint8Array(emu.wasmMemory.buffer, ptr, size).slice());
+      parts.push(new Uint8Array(emu.wasmMemory.buffer, ptr, size).slice());
     }
+    if (parts.length > 0) write('wgsl', parts);
     const recorded = cache.pipelines?.takePending();
     if (recorded) {
       const bytes = new TextEncoder().encode(recorded);
-      write('pipelines', bytes);
+      write('pipelines', [bytes]);
       cache.dump?.write('pipelines.txt', bytes, true);
     }
     if (!cache.dump) return;

@@ -262,7 +262,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_load_shader_cache(const uint8_t* ptr, uint3
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_shader_cache() {
-    g_new_shader_cache_entries.clear();
+    g_new_shader_cache_entries = {};
     if (g_emu) g_new_shader_cache_entries = g_emu->Gpu().Runtime().TranslationCache().TakePending();
     return static_cast<uint32_t>(g_new_shader_cache_entries.size());
 }
@@ -276,7 +276,7 @@ EMSCRIPTEN_KEEPALIVE void wasmnx_emu_enable_shader_dump() {
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t wasmnx_emu_take_shader_dump() {
-    g_shader_dump.clear();
+    g_shader_dump = {};
     if (g_emu) g_shader_dump = g_emu->Gpu().Runtime().Dump().Take();
     return static_cast<uint32_t>(g_shader_dump.size());
 }

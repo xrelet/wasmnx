@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -45,23 +46,20 @@ public:
     // Changes whenever the translator does, so the host can drop translations of an older one.
     static const char* Version();
 
+    // Adds to what was loaded before.
     void Load(std::span<const u8> entries);
-    std::optional<CompiledWgslShader> Find(const ShaderKey& key, GpuShaderStage stage) const;
+    // Removes a loaded translation. Callers remember the shader they create from it.
+    std::optional<CompiledWgslShader> Take(const ShaderKey& key, GpuShaderStage stage);
     void Add(const ShaderKey& key, const CompiledWgslShader& shader);
-    // Entries added since the last call, in the format Load takes.
+    // The oldest part of what was added, in the format Load takes. Empty once there is no more.
     std::vector<u8> TakePending();
 
 private:
-    struct Slice {
-        size_t offset;
-        size_t size;
-    };
-
-    mutable std::mutex mutex_;
-    std::vector<u8> loaded_;
-    std::unordered_map<ShaderKey, Slice, ShaderKeyHash> index_;
-    std::vector<u8> pending_;
-    size_t added_bytes_ = 0;
+    std::mutex mutex_;
+    // Separate allocations, so that memory of taken translations can be used again
+    std::unordered_map<ShaderKey, std::vector<u8>, ShaderKeyHash> loaded_;
+    std::deque<std::vector<u8>> pending_;
+    size_t total_bytes_ = 0;
 };
 
 // Original programs, collected for debugging while enabled. The host drains it like the cache.

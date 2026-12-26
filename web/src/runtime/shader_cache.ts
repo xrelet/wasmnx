@@ -18,7 +18,8 @@ export async function packChunk(bytes: Uint8Array): Promise<Uint8Array> {
   return out;
 }
 
-export async function unpackChunks(file: Uint8Array): Promise<Uint8Array[]> {
+/** The compressed chunks of a file. */
+export function splitChunks(file: Uint8Array): Uint8Array[] {
   const view = new DataView(file.buffer, file.byteOffset, file.byteLength);
   const packed: Uint8Array[] = [];
   for (let pos = 0; pos < file.byteLength; ) {
@@ -27,8 +28,11 @@ export async function unpackChunks(file: Uint8Array): Promise<Uint8Array[]> {
     packed.push(file.subarray(pos + 4, pos + 4 + size));
     pos += 4 + size;
   }
-  return Promise.all(packed.map((chunk) => pipe(chunk, new DecompressionStream('gzip'))));
+  return packed;
 }
+
+export const unpackChunk = (chunk: Uint8Array): Promise<Uint8Array> =>
+  pipe(chunk, new DecompressionStream('gzip'));
 
 export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
@@ -44,14 +48,25 @@ export class ShaderCacheStore {
   #dir: Promise<FileSystemDirectoryHandle | null> | null = null;
   #queue: Promise<unknown> = Promise.resolve();
 
-  /** The stored bytes, or null when there are none for this version. */
-  read(titleId: string, kind: ShaderCacheKind, version: string): Promise<Uint8Array | null> {
-    return this.#enqueue(async (dir) => {
+  /**
+   * Passes the stored parts on one by one, since all of them together can take a lot of memory.
+   * There are none when another version wrote the file.
+   */
+  async read(
+    titleId: string,
+    kind: ShaderCacheKind,
+    version: string,
+    onPart: (part: Uint8Array) => void,
+  ): Promise<void> {
+    await this.#enqueue(async (dir) => {
       const name = `${titleId}.${kind}`;
       try {
         const file = await (await dir.getFileHandle(name)).getFile();
-        const [header, ...chunks] = await unpackChunks(new Uint8Array(await file.arrayBuffer()));
-        if (header && new TextDecoder().decode(header) === version) return concatBytes(chunks);
+        const [header, ...parts] = splitChunks(new Uint8Array(await file.arrayBuffer()));
+        if (header && new TextDecoder().decode(await unpackChunk(header)) === version) {
+          for (const part of parts) onPart(await unpackChunk(part));
+          return null;
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'NotFoundError') return null;
       }
@@ -65,13 +80,14 @@ export class ShaderCacheStore {
     titleId: string,
     kind: ShaderCacheKind,
     version: string,
-    bytes: Uint8Array,
+    parts: readonly Uint8Array[],
   ): Promise<void> {
     await this.#enqueue(async (dir) => {
       const handle = await dir.getFileHandle(`${titleId}.${kind}`, { create: true });
       const { size } = await handle.getFile();
-      const chunks = [await packChunk(bytes)];
-      if (size === 0) chunks.unshift(await packChunk(new TextEncoder().encode(version)));
+      const chunks: Uint8Array[] = [];
+      if (size === 0) chunks.push(await packChunk(new TextEncoder().encode(version)));
+      for (const part of parts) chunks.push(await packChunk(part));
       const stream = await handle.createWritable({ keepExistingData: true });
       await stream.write({
         type: 'write',

@@ -13,6 +13,7 @@ namespace wasmnx::gpu {
 namespace {
 
 constexpr size_t kMaxCacheBytes = 96u << 20;
+constexpr size_t kPendingPartBytes = 512u << 10;
 
 struct EntryHeader {
     ShaderKey key;
@@ -104,25 +105,29 @@ const char* ShaderTranslationCache::Version() { return WASMNX_SHADER_TRANSLATOR_
 
 void ShaderTranslationCache::Load(std::span<const u8> entries) {
     std::lock_guard lock(mutex_);
-    loaded_.assign(entries.begin(), entries.end());
-    index_.clear();
-    size_t pos = 0;
-    while (loaded_.size() - pos >= sizeof(EntryHeader)) {
+    while (entries.size() >= sizeof(EntryHeader)) {
         EntryHeader h;
-        std::memcpy(&h, loaded_.data() + pos, sizeof(h));
+        std::memcpy(&h, entries.data(), sizeof(h));
         const u64 size = EntrySize(h);
-        if (size > loaded_.size() - pos) break;
-        index_[h.key] = Slice{pos, static_cast<size_t>(size)};
-        pos += static_cast<size_t>(size);
+        if (size > entries.size()) break;
+        const auto entry = entries.first(static_cast<size_t>(size));
+        loaded_[h.key].assign(entry.begin(), entry.end());
+        total_bytes_ += entry.size();
+        entries = entries.subspan(entry.size());
     }
 }
 
-std::optional<CompiledWgslShader> ShaderTranslationCache::Find(const ShaderKey& key, GpuShaderStage stage) const {
-    std::lock_guard lock(mutex_);
-    const auto it = index_.find(key);
-    if (it == index_.end()) return std::nullopt;
+std::optional<CompiledWgslShader> ShaderTranslationCache::Take(const ShaderKey& key, GpuShaderStage stage) {
+    std::vector<u8> entry;
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = loaded_.find(key);
+        if (it == loaded_.end()) return std::nullopt;
+        entry = std::move(it->second);
+        loaded_.erase(it);
+    }
 
-    const u8* src = loaded_.data() + it->second.offset;
+    const u8* src = entry.data();
     EntryHeader h;
     std::memcpy(&h, src, sizeof(h));
     src += sizeof(h);
@@ -149,11 +154,15 @@ void ShaderTranslationCache::Add(const ShaderKey& key, const CompiledWgslShader&
     const auto size = static_cast<size_t>(EntrySize(h));
 
     std::lock_guard lock(mutex_);
-    if (loaded_.size() + added_bytes_ + size > kMaxCacheBytes) return;
-    added_bytes_ += size;
-    const size_t base = pending_.size();
-    pending_.resize(base + size);
-    u8* dst = pending_.data() + base;
+    if (total_bytes_ + size > kMaxCacheBytes) return;
+    total_bytes_ += size;
+    if (pending_.empty() || pending_.back().size() + size > kPendingPartBytes) {
+        pending_.emplace_back().reserve(std::max(size, kPendingPartBytes));
+    }
+    std::vector<u8>& part = pending_.back();
+    const size_t base = part.size();
+    part.resize(base + size);
+    u8* dst = part.data() + base;
     std::memcpy(dst, &h, sizeof(h));
     dst += sizeof(h);
     for (const TextureBindingInfo& tex : shader.textures) {
@@ -165,7 +174,10 @@ void ShaderTranslationCache::Add(const ShaderKey& key, const CompiledWgslShader&
 
 std::vector<u8> ShaderTranslationCache::TakePending() {
     std::lock_guard lock(mutex_);
-    return std::exchange(pending_, {});
+    if (pending_.empty()) return {};
+    std::vector<u8> part = std::move(pending_.front());
+    pending_.pop_front();
+    return part;
 }
 
 void ShaderDump::Add(u32 id, const ShaderCompileOptions& options, std::span<const u8> code,
