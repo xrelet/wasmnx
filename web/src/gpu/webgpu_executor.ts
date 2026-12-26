@@ -970,6 +970,8 @@ interface TextureEntry {
   height: number;
   depth: number;
   levels: number;
+  /** Guest levels before the first one kept here. */
+  skippedLevels: number;
   highestUploadedMip: number;
   layers: number;
   guestFormat: GpuFormat;
@@ -1779,6 +1781,26 @@ const STAGE_ONLY: Partial<Record<GpuShaderStage, readonly GpuShaderStage[]>> = {
   [GpuShaderStage.Compute]: [GpuShaderStage.Compute],
 };
 
+const MAX_UNSUBMITTED_UPLOAD_BYTES = 16 << 20;
+
+const MIN_REDUCED_TEXTURE_SIZE = 512;
+const MIN_REDUCED_TEXTURE_LEVELS = 4;
+
+/** Only block-compressed textures qualify: games can't render to them, so their size stays unseen. */
+function canSkipLargestLevel(
+  format: GpuFormat,
+  target: GpuTextureTarget,
+  width: number,
+  height: number,
+  levels: number,
+): boolean {
+  if (target !== GpuTextureTarget.Tex2D && target !== GpuTextureTarget.Tex2DArray) return false;
+  if (levels < MIN_REDUCED_TEXTURE_LEVELS || Math.max(width, height) < MIN_REDUCED_TEXTURE_SIZE) return false;
+  const { blockWidth, blockHeight } = getGpuFormatInfo(format);
+  const halvesToWholeBlocks = width % (blockWidth * 2) === 0 && height % (blockHeight * 2) === 0;
+  return blockWidth > 1 && halvesToWholeBlocks;
+}
+
 /** Games rebuild positions from depth, which takes more than 16 bits. */
 const DEPTH_COPY_FORMAT = 'r32float';
 
@@ -1865,6 +1887,9 @@ export class WebGpuExecutor implements GpuExecutor {
   #astcRecompressMode: AstcRecompressMode = 'bc7';
   #bcnEncoder: BcnEncodeFn | null = null;
   #bcTranscoder: BcTranscodeFn | null = null;
+  #reducedTextures = false;
+  #deswizzleScratch = new Uint8Array(0);
+  #unsubmittedUploadBytes = 0;
 
   #pools = new Map<number, PoolEntry>();
   #textures = new Map<number, TextureEntry>();
@@ -2738,6 +2763,10 @@ export class WebGpuExecutor implements GpuExecutor {
   setOverlaySlot(slotId: string | null, visible: boolean): void {
     this.#overlaySlotId = slotId;
     this.#overlayVisible = visible && slotId !== null;
+  }
+
+  setReducedTextures(reduced: boolean): void {
+    this.#reducedTextures = reduced;
   }
 
   setBcTranscoder(transcode: BcTranscodeFn | null): void {
@@ -3732,13 +3761,18 @@ export class WebGpuExecutor implements GpuExecutor {
       case GpuCmdOp.CreateTexture: {
         const o = GPU_CMD_OFFSETS.CreateTexture;
         const texId = view.getUint32(base + o.texId, true);
-        const width = Math.max(1, view.getUint32(base + o.width, true));
-        const height = Math.max(1, view.getUint32(base + o.height, true));
+        const guestWidth = Math.max(1, view.getUint32(base + o.width, true));
+        const guestHeight = Math.max(1, view.getUint32(base + o.height, true));
         const depth = Math.max(1, view.getUint32(base + o.depth, true));
-        const levels = Math.max(1, view.getUint32(base + o.levels, true));
+        const guestLevels = Math.max(1, view.getUint32(base + o.levels, true));
         const layers = Math.max(1, view.getUint32(base + o.layers, true));
         const guestFormat = view.getUint32(base + o.format, true) as GpuFormat;
         const target = view.getUint32(base + o.target, true) as GpuTextureTarget;
+        const skippedLevels =
+          this.#reducedTextures && canSkipLargestLevel(guestFormat, target, guestWidth, guestHeight, guestLevels) ? 1 : 0;
+        const width = guestWidth >> skippedLevels;
+        const height = guestHeight >> skippedLevels;
+        const levels = guestLevels - skippedLevels;
         const texFlags = view.getUint32(base + o.flags, true);
         const swizzle = unpackNvnSwizzle(texFlags);
 
@@ -4067,6 +4101,7 @@ export class WebGpuExecutor implements GpuExecutor {
           height: texHeight,
           depth: target === GpuTextureTarget.Tex3D ? depthOrArrayLayers : depth,
           levels: clampedLevels,
+          skippedLevels,
           highestUploadedMip: 0,
           layers: depthOrArrayLayers,
           guestFormat,
@@ -4136,7 +4171,7 @@ export class WebGpuExecutor implements GpuExecutor {
         this.#flushEncoderBeforeQueueWrite(device);
         const o = GPU_CMD_OFFSETS.UploadTexture;
         const texId = view.getUint32(base + o.texId, true);
-        const mipLevel = view.getUint32(base + o.mipLevel, true);
+        const guestMip = view.getUint32(base + o.mipLevel, true);
         const arrayLayer = view.getUint32(base + o.arrayLayer, true);
         const isBlockLinear = view.getUint32(base + o.isBlockLinear, true) !== 0;
         const gobHeightLog2 = view.getUint32(base + o.gobHeightLog2, true);
@@ -4145,11 +4180,13 @@ export class WebGpuExecutor implements GpuExecutor {
         const byteSize = readU64(view, base + o.byteSize);
 
         const tex = this.#textures.get(texId);
+        const mipLevel = guestMip - (tex?.skippedLevels ?? 0);
         if (
           !tex ||
           tex.isDepth ||
           tex.isStencil ||
           tex.isFallbackCompressed ||
+          mipLevel < 0 ||
           mipLevel >= tex.levels ||
           arrayLayer >= tex.layers ||
           byteSize <= 0 ||
@@ -4174,12 +4211,17 @@ export class WebGpuExecutor implements GpuExecutor {
         let bytesPerRow = rowStride > 0 ? rowStride : blocksX * fmtInfo.bytesPerBlock;
 
         if (isBlockLinear) {
+          const linearBytes = blocksX * blocksY * fmtInfo.bytesPerBlock;
+          if (this.#deswizzleScratch.byteLength < linearBytes) {
+            this.#deswizzleScratch = new Uint8Array(linearBytes);
+          }
           data = deswizzleTegraBlockLinear(
             data,
             blocksX,
             blocksY,
             fmtInfo.bytesPerBlock,
             gobHeightLog2,
+            this.#deswizzleScratch,
           );
           bytesPerRow = blocksX * fmtInfo.bytesPerBlock;
         }
@@ -4356,6 +4398,12 @@ export class WebGpuExecutor implements GpuExecutor {
           { width: copyW, height: copyH, depthOrArrayLayers: 1 },
         );
         this.#recordMipPopulated(tex, mipLevel);
+        // Browsers keep a copy of every upload until the next submit, and a level loads hundreds.
+        this.#unsubmittedUploadBytes += needBytes;
+        if (this.#unsubmittedUploadBytes >= MAX_UNSUBMITTED_UPLOAD_BYTES) {
+          this.#unsubmittedUploadBytes = 0;
+          device.queue.submit([]);
+        }
         return;
       }
 
@@ -4643,9 +4691,9 @@ export class WebGpuExecutor implements GpuExecutor {
         const w = view.getUint32(base + o.w, true);
         const h = view.getUint32(base + o.h, true);
         const d = Math.max(1, view.getUint32(base + o.d, true));
-        const mip = view.getUint32(base + o.mip, true);
+        const mip = view.getUint32(base + o.mip, true) - dstTex.skippedLevels;
         const layer = view.getUint32(base + o.layer, true);
-        if (w === 0 || h === 0 || mip >= dstTex.levels || z + layer >= dstTex.layers) {
+        if (w === 0 || h === 0 || mip < 0 || mip >= dstTex.levels || z + layer >= dstTex.layers) {
           return;
         }
 
@@ -4890,7 +4938,9 @@ export class WebGpuExecutor implements GpuExecutor {
         if (!srcTex || !dstTex || !this.#activeEncoder) {
           return;
         }
-        const dstMip = view.getUint32(base + o.dstMip, true);
+        const srcMip = view.getUint32(base + o.srcMip, true) - srcTex.skippedLevels;
+        const dstMip = view.getUint32(base + o.dstMip, true) - dstTex.skippedLevels;
+        if (srcMip < 0 || dstMip < 0) return;
         if (
           (pkt.flags & GPU_COPY_FLAG_APPLY_DST_SWIZZLE) !== 0 &&
           dstTex.swizzle !== null &&
@@ -4898,7 +4948,7 @@ export class WebGpuExecutor implements GpuExecutor {
             device,
             srcTex,
             dstTex,
-            view.getUint32(base + o.srcMip, true),
+            srcMip,
             view.getUint32(base + o.srcLayer, true),
             dstMip,
             view.getUint32(base + o.dstLayer, true),
@@ -4909,7 +4959,7 @@ export class WebGpuExecutor implements GpuExecutor {
         }
         const src = {
           texture: srcTex.texture,
-          mip: view.getUint32(base + o.srcMip, true),
+          mip: srcMip,
           layer: view.getUint32(base + o.srcZ, true) + view.getUint32(base + o.srcLayer, true),
           x: view.getUint32(base + o.srcX, true),
           y: view.getUint32(base + o.srcY, true),

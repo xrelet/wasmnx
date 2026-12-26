@@ -1446,8 +1446,8 @@ export class EmulatorHost {
     }
   }
 
-  /** Phones close the page when it uses too much memory, so they only keep the code a game uses. */
-  #shouldSaveCodeMemory(): boolean {
+  /** Phones close the page when it uses too much memory. They keep less code and smaller textures. */
+  #shouldSaveMemory(): boolean {
     const { browser, touch } = this.#capabilities.platform;
     return touch || browser === 'ios-webkit' || this.#settingsStore.getSnapshot().resolved.lowEndMode;
   }
@@ -5453,6 +5453,7 @@ export class EmulatorHost {
     this.#gpu.setAstcRecompression(mode, (targetFmt, rgba, width, height) =>
       this.#encodeRgba8ToBcn(targetFmt, rgba, width, height),
     );
+    this.#gpu.setReducedTextures?.(this.#shouldSaveMemory());
     this.#gpu.setBcTranscoder?.((storage, data, rowBytes, blocksX, blocksY, swizzle) =>
       this.#transcodeBc(storage, data, rowBytes, blocksX, blocksY, swizzle),
     );
@@ -7084,7 +7085,7 @@ export class EmulatorHost {
 
       const singleCore = gameOverrides.get(slot.titleIdHex).singleCore === true;
       const canUseMultiCore = slotId === 'game' && !singleCore && isMultiCoreSupported(emu);
-      const keepCodeInStorage = canUseMultiCore && this.#shouldSaveCodeMemory();
+      const keepCodeInStorage = canUseMultiCore && this.#shouldSaveMemory();
 
       const compiledSlots: Array<CompiledMod | undefined> = new Array(tasks.length);
       const workers = silent

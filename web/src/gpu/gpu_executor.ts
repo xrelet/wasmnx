@@ -79,6 +79,8 @@ export interface GpuExecutor {
   setOverlaySlot(slotId: string | null, visible: boolean): void;
   setAstcRecompression(mode: AstcRecompressMode, encoder: BcnEncodeFn | null): void;
   setBcTranscoder?(transcode: BcTranscodeFn | null): void;
+  /** Leaves the largest level out of big compressed textures created from now on. */
+  setReducedTextures?(reduced: boolean): void;
   attachPipelineCache?(slotId: string, cache: PipelineCache): Promise<number>;
   resetSlot(slotId: string): void;
   compositeNow(): void;

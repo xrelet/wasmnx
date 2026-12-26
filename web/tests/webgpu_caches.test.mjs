@@ -39,6 +39,8 @@ const FS = `
 function createHarness() {
   const counts = { dispatch: 0, renderPass: 0, sampler: 0, bindGroup: 0, pipeline: 0, stagingCopy: 0, failNextSubmit: false, invalidPipelines: false };
   const draws = [];
+  const textures = [];
+  const textureWrites = [];
   const destroyed = new Set();
   const makePass = () => {
     const vertexBuffers = [];
@@ -78,13 +80,16 @@ function createHarness() {
       };
       return buffer;
     },
-    createTexture: (desc) => ({
-      ...desc,
-      width: desc.size.width,
-      height: desc.size.height,
-      createView: (view) => ({ label: desc.label, ...view }),
-      destroy() {},
-    }),
+    createTexture: (desc) => {
+      textures.push(desc);
+      return {
+        ...desc,
+        width: desc.size.width,
+        height: desc.size.height,
+        createView: (view) => ({ label: desc.label, ...view }),
+        destroy() {},
+      };
+    },
     createSampler: (desc) => {
       counts.sampler += 1;
       return { ...desc };
@@ -112,7 +117,7 @@ function createHarness() {
     }),
     queue: {
       writeBuffer() {},
-      writeTexture() {},
+      writeTexture(dst, data, layout, size) { textureWrites.push({ mip: dst.mipLevel, ...size }); },
       submit() {
         if (!counts.failNextSubmit) return;
         counts.failNextSubmit = false;
@@ -135,7 +140,7 @@ function createHarness() {
     const stream = builder.finish();
     executor.executeStream(stream.buffer, ram, stream.byteOffset, stream.byteLength);
   };
-  return { counts, draws, destroyed, executor, run };
+  return { counts, draws, destroyed, textures, textureWrites, executor, run };
 }
 
 /** One triangle whose vertices start at an odd offset, so every draw needs converted vertices. */
@@ -402,4 +407,29 @@ test('VertexRepackCache evicts least recently used buffers within its byte budge
   assert.deepEqual(retired, ['b', 'c', 'a']);
   assert.equal(cache.byteSize, 0);
   assert.equal(fill('huge', 101, 1), null);
+});
+
+test('reduced textures leave out the largest level and shift the others', () => {
+  const load = (reduced, size, format) => {
+    const { executor, textures, textureWrites, run } = createHarness();
+    executor.setReducedTextures(reduced);
+    run((b) => {
+      b.createTexture({
+        texId: 1, poolId: 0, poolOffset: 0n, width: size, height: size, depth: 1, levels: 5, layers: 1,
+        format, target: GpuTextureTarget.Tex2D, flags: 0,
+      });
+      for (const mipLevel of [2, 1, 0]) {
+        b.uploadTexture({
+          texId: 1, mipLevel, arrayLayer: 0, isBlockLinear: false, gobHeightLog2: 0, rowStride: 0,
+          guestRamOffset: 0n, byteSize: BigInt(((size >> mipLevel) / 4) ** 2 * 8),
+        });
+      }
+    });
+    const { size: created, mipLevelCount } = textures.find((t) => t.label === 'game:tex-1' || t.label?.endsWith('tex-1'));
+    return { width: created.width, mipLevelCount, writes: textureWrites.filter((w) => w.mip !== undefined).map((w) => `${w.mip}:${w.width}`) };
+  };
+  assert.deepEqual(load(false, 512, GpuFormat.BC1RgbaUnorm), { width: 512, mipLevelCount: 5, writes: ['2:128', '1:256', '0:512'] });
+  assert.deepEqual(load(true, 512, GpuFormat.BC1RgbaUnorm), { width: 256, mipLevelCount: 4, writes: ['1:128', '0:256'] });
+  assert.equal(load(true, 256, GpuFormat.BC1RgbaUnorm).width, 256);
+  assert.equal(load(true, 512, GpuFormat.RGBA8Unorm).width, 512);
 });

@@ -4,15 +4,20 @@ const GOB_WIDTH_BYTES = 64;
 const GOB_HEIGHT_ROWS = 8;
 const GOB_SIZE_BYTES = GOB_WIDTH_BYTES * GOB_HEIGHT_ROWS;
 
+/** Writes to `target` if it has room, which spares a large allocation per texture. */
 export function deswizzleTegraBlockLinear(
   src: Uint8Array,
   widthBlocks: number,
   heightBlocks: number,
   bytesPerBlock: number,
   gobHeightLog2: number,
+  target?: Uint8Array,
 ): Uint8Array {
   const rowBytes = widthBlocks * bytesPerBlock;
-  const out = new Uint8Array(rowBytes * heightBlocks);
+  const outBytes = rowBytes * heightBlocks;
+  const reused = target !== undefined && target.byteLength >= outBytes;
+  const out = reused ? target.subarray(0, outBytes) : new Uint8Array(outBytes);
+  if (reused) out.fill(0);
 
   const clampedGobLog2 = Math.min(Math.max(gobHeightLog2, 0), 5);
   let blockHeightGobs = 1 << clampedGobLog2;
