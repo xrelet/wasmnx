@@ -11,6 +11,8 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       'Game settings show every version found in your Game Folder and let you pick which one starts.',
       'A game and its update can be saved as one smaller file, right in the browser.',
       'You are told when an update is missing its game.',
+      'Cave Story+ shows its graphics in WebGL2 mode.',
+      'Games no longer get stuck while playing videos.',
     ],
   },
   {

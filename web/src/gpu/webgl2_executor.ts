@@ -119,7 +119,6 @@ const MAX_UNIFORM_BINDING_BYTES = 65536;
 const MAX_BUFFER_ALLOC_BYTES = 256 * 1024 * 1024;
 const MAX_UNIFORM_STAGING_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_TEXTURE_BYTES = 128 * 1024 * 1024;
-const MAX_POOL_SHADOW_BYTES = 64 * 1024 * 1024;
 const SSBO_TEX_WIDTH = 1024;
 const SSBO_ROW_BYTES = SSBO_TEX_WIDTH * 4;
 const MAX_SSBO_TEX_ROWS = 4096;
@@ -1694,12 +1693,10 @@ export class WebGl2Executor implements GpuExecutor {
           'buf',
         );
         gl.bufferSubData(gl.COPY_WRITE_BUFFER, 0, slice);
-        if (allocSize <= MAX_POOL_SHADOW_BYTES) {
-          if (!pool.cpuShadow || pool.cpuShadow.byteLength < allocSize) {
-            pool.cpuShadow = new Uint8Array(allocSize);
-          }
-          pool.cpuShadow.set(slice, 0);
+        if (!pool.cpuShadow || pool.cpuShadow.byteLength < allocSize) {
+          pool.cpuShadow = new Uint8Array(allocSize);
         }
+        pool.cpuShadow.set(slice, 0);
       }
     }
     gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
@@ -2582,12 +2579,10 @@ export class WebGl2Executor implements GpuExecutor {
           guestRam.subarray(ramOffset, ramOffset + copyLen),
           'buf',
         );
-        if (pool.allocatedSize <= MAX_POOL_SHADOW_BYTES) {
-          if (!pool.cpuShadow || pool.cpuShadow.byteLength < pool.allocatedSize) {
-            pool.cpuShadow = new Uint8Array(pool.allocatedSize);
-          }
-          pool.cpuShadow.set(slice, poolOffset);
+        if (!pool.cpuShadow || pool.cpuShadow.byteLength < pool.allocatedSize) {
+          pool.cpuShadow = new Uint8Array(pool.allocatedSize);
         }
+        pool.cpuShadow.set(slice, poolOffset);
         gl.bindBuffer(gl.COPY_WRITE_BUFFER, buf);
         gl.bufferSubData(gl.COPY_WRITE_BUFFER, poolOffset, slice);
         gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
@@ -3647,7 +3642,7 @@ export class WebGl2Executor implements GpuExecutor {
           gl.bindBuffer(gl.COPY_READ_BUFFER, null);
           gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
         }
-        if (srcPool.cpuShadow && dstPool.allocatedSize <= MAX_POOL_SHADOW_BYTES) {
+        if (srcPool.cpuShadow) {
           if (!dstPool.cpuShadow || dstPool.cpuShadow.byteLength < dstPool.allocatedSize) {
             dstPool.cpuShadow = new Uint8Array(dstPool.allocatedSize);
           }

@@ -1385,3 +1385,40 @@ test('WebGl2Executor attaches cubemap faces and mip levels in SetRenderTargets',
 
   executor.destroy();
 });
+
+test('WebGl2Executor draws indexed geometry from pools larger than the guest data it is given', () => {
+  const { gl, calls } = createMockWebGl2Context();
+  const executor = new WebGl2Executor({ width: 1280, height: 720 });
+  executor.initializeWithContext(gl, 'Mock WebGL2');
+  const indexOffset = 70n * 1024n * 1024n;
+  const stream = new GpuCmdStreamBuilder(4096, true)
+    .createBufferPool(1, 0n, 80n * 1024n * 1024n, 0)
+    .uploadBufferData(1, indexOffset, 12n, 0n)
+    .createTexture({
+      texId: 1,
+      poolId: 1,
+      poolOffset: 0n,
+      width: 64,
+      height: 64,
+      format: GpuFormat.RGBA8Unorm,
+      target: GpuTextureTarget.Tex2D,
+    })
+    .createShaderModule(
+      1,
+      GpuShaderStage.Vertex,
+      '@vertex\nfn main(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {\n  return pos;\n}\n',
+    )
+    .createShaderModule(
+      2,
+      GpuShaderStage.Fragment,
+      '@fragment\nfn main() -> @location(0) vec4<f32> {\n  return vec4<f32>(1.0);\n}\n',
+    )
+    .setRenderTargets([1], 0, 64, 64)
+    .setViewport(0, 0, 64, 64, 0, 1)
+    .setPipelineState({ vsId: 1, fsId: 2, topology: GpuTopology.TriangleList })
+    .bindBuffer(GpuCmdOp.BindIndexBuffer, 0, 0, 1, indexOffset, 12n, GpuIndexType.Uint16)
+    .drawElements(GpuTopology.TriangleList, GpuIndexType.Uint16, 6, 0n, 0, 0, 1)
+    .finish();
+  executor.executeStream(stream.buffer, new Uint8Array(4096), stream.byteOffset, stream.byteLength);
+  assert.equal(calls.drawElements.length, 1);
+});
