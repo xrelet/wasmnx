@@ -17,7 +17,7 @@ function tryGit(args) {
   }
 }
 
-function readPackageVersion() {
+export function readPackageVersion() {
   try {
     const raw = fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8');
     const pkg = JSON.parse(raw);

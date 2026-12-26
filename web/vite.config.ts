@@ -1,5 +1,5 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
-import { resolveBuildInfo } from './build_info.mjs';
+import { readPackageVersion, resolveBuildInfo } from './build_info.mjs';
 import { loadOrCreateDevHttpsOptions } from './dev_https.mjs';
 import { createDevLdnSignalPlugin } from './dev_ldn_signal.mjs';
 import { createDevNsoCapturePlugin } from './dev_nso_capture.mjs';
@@ -49,6 +49,7 @@ export default defineConfig(({ command, mode }) => {
 
   return {
     define: {
+      __WASMNX_VERSION__: JSON.stringify(readPackageVersion()),
       __WASMNX_BUILD_LABEL__: JSON.stringify(buildInfo.label),
       __WASMNX_BUILD_TITLE__: JSON.stringify(buildInfo.title),
     },

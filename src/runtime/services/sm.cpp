@@ -2081,6 +2081,8 @@ bool HorizonServices::ApplySystemSettingsJson(std::string_view json) {
                 if (!parser.ParseString(val)) return false;
                 if (val.size() > 0x7F) val.resize(0x7F);
                 updated.nickname = std::move(val);
+            } else if (key == "appVersion") {
+                if (!parser.ParseString(updated.app_version)) return false;
             } else if (key == "timezone") {
                 std::string val;
                 if (!parser.ParseString(val)) return false;

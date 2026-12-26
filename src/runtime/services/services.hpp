@@ -282,6 +282,7 @@ struct SystemSettingsState {
     u32 color_set_id = 1;               // 0 = BasicWhite (Light), 1 = BasicBlack (Dark)
     i32 region_code = 1;                // 0=Japan, 1=USA, 2=Europe, 3=Australia, 4=HTK, 5=Taiwan
     std::string nickname = "WasmNX";    // up to 0x7F bytes
+    std::string app_version;            // shown next to the firmware version
     std::string timezone_name = "UTC";  // IANA location name, up to 0x23 bytes
     i32 utc_offset_seconds = 0;         // local timezone UTC offset in seconds (e.g. +3600 = UTC+1)
     i64 rtc_offset_seconds = 0;         // signed offset added to host std::time(nullptr)

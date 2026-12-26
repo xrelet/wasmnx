@@ -1547,6 +1547,7 @@ void TestSystemAppletServices() {
         std::memcpy(custom_fw.data() + 0x68, "23.6.0-custom", 13);
         std::memcpy(custom_fw.data() + 0x80, "Nintendo Switch Firmware 23.6.0 Test", 36);
         services.AttachSystemVersion(custom_fw);
+        CHECK(services.ApplySystemSettingsJson("{\"appVersion\":\"1.2.3\"}"));
 
         Handle setsys_h = GetService(kernel, ctx, sm_h, "set:sys");
         ParsedIpcResponse resp{};
@@ -1559,7 +1560,7 @@ void TestSystemAppletServices() {
         CHECK(mem.ReadBytes(fw1_va, got_fw1.data(), got_fw1.size()));
         CHECK(got_fw1[0] == 23 && got_fw1[1] == 6 && got_fw1[4] == 2 && got_fw1[5] == 0);
         // Atmosphere setsys_mitm-style branding is appended for qlaunch (0x0100000000001000), clamped to 23 chars + NUL.
-        CHECK(std::strcmp(reinterpret_cast<const char*>(got_fw1.data() + 0x68), "23.6.0-custom|WasmNX 0.") == 0);
+        CHECK(std::strcmp(reinterpret_cast<const char*>(got_fw1.data() + 0x68), "23.6.0-custom|WasmNX 1.") == 0);
 
         CHECK(SendIpc(kernel, ctx, setsys_h, IpcRequestBuilder().SetCommand(4).AddRecvStatic(fw2_va, 0x100), resp));
         CHECK(resp.result.IsSuccess());
@@ -1567,7 +1568,7 @@ void TestSystemAppletServices() {
         CHECK(mem.ReadBytes(fw2_va, got_fw2.data(), got_fw2.size()));
         auto expected_fw2 = custom_fw;
         std::memset(expected_fw2.data() + 0x68, 0, 0x18);
-        std::memcpy(expected_fw2.data() + 0x68, "23.6.0-custom|WasmNX 0.", 23);
+        std::memcpy(expected_fw2.data() + 0x68, "23.6.0-custom|WasmNX 1.", 23);
         CHECK(got_fw2 == expected_fw2);
 
         VAddr nick_va = abi::kHeapRegionBase + 0x23400;

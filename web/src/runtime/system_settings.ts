@@ -783,6 +783,7 @@ export class SystemSettingsStore {
     const resolved = this.getSnapshot().resolved;
     return JSON.stringify({
       ...resolved,
+      appVersion: typeof __WASMNX_VERSION__ === 'string' ? __WASMNX_VERSION__ : '',
       operationMode: resolved.operationMode === 'docked' ? 1 : 0,
       activeUserUid: resolved.activeAccountUid,
       accounts: resolved.accounts.map((a) => ({

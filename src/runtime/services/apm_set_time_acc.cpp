@@ -952,7 +952,11 @@ public:
                     base_ver[0x18] = '\0';
                     std::string ver(base_ver);
                     if (ver.find("|WasmNX") == std::string::npos) {
-                        std::string formatted = ver + "|WasmNX 0.1";
+                        std::string formatted = ver + "|WasmNX";
+                        const std::string app_version = services_.SnapshotSystemSettings().app_version;
+                        if (!app_version.empty()) {
+                            formatted += " " + app_version;
+                        }
                         if (formatted.size() > 0x17) {
                             formatted.resize(0x17);
                         }
