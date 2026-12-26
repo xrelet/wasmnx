@@ -6,7 +6,7 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    title: 'Next version',
+    title: '0.3.3',
     changes: [
       'Phones only keep the parts of a game that it uses in memory. The second start of a game needs the least.',
       'System Settings in the Home Menu shows the right WasmNX version.',
