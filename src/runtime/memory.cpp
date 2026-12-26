@@ -1189,14 +1189,10 @@ bool GuestMemory::TranslateWritable(VAddr va, PAddr& out_pa) {
     if (Translate(va, out_pa, abi::kPteValid | abi::kPteWrite)) {
         return true;
     }
-    if (va < abi::kVaSize && (ReadPte(va) & kPteDemandZero) != 0) {
-        std::lock_guard lock(mutex_);
-        if (MaterializeDemandZeroLocked(va) &&
-            Translate(va, out_pa, abi::kPteValid | abi::kPteWrite)) {
-            return true;
-        }
-    }
-    return false;
+    if (va >= abi::kVaSize) return false;
+    // Another thread may have just given the page its memory, so only the lock tells for sure
+    std::lock_guard lock(mutex_);
+    return MaterializeDemandZeroLocked(va) && Translate(va, out_pa, abi::kPteValid | abi::kPteWrite);
 }
 
 bool GuestMemory::AtomicLoadU32(VAddr va, u32& out) const {
@@ -1320,14 +1316,8 @@ bool GuestMemory::WriteBytes(VAddr va, const void* src, u64 size) {
                     remaining -= chunk;
                     continue;
                 }
-                std::lock_guard lock(mutex_);
-                if (!MaterializeDemandZeroLocked(cur) ||
-                    !Translate(cur, pa, abi::kPteValid | abi::kPteWrite)) {
-                    return false;
-                }
-            } else {
-                return false;
             }
+            if (!TranslateWritable(cur, pa)) return false;
         }
         u64 page_rem = abi::kPageSize - (cur & abi::kPageMask);
         u64 chunk = std::min(remaining, page_rem);
@@ -1355,7 +1345,7 @@ bool GuestMemory::ZeroBytes(VAddr va, u64 size) {
                 remaining -= chunk;
                 continue;
             }
-            return false;
+            if (!TranslateWritable(cur, pa)) return false;
         }
         std::memset(ram_ + pa, 0, static_cast<std::size_t>(chunk));
         cur += chunk;

@@ -5677,6 +5677,44 @@ static void TestZeroWritesStayUnbacked() {
     CHECK(!mem.WriteBytes(locked, zeros.data(), 8));
 }
 
+static void TestThreadsShareUntouchedPages() {
+    std::printf("[TEST] Threads writing to the same untouched pages...\n");
+    constexpr u64 kSize = 256ULL << 20;
+    constexpr u64 kPages = kSize / abi::kPageSize;
+    GuestMemory mem(320ULL << 20);
+    VAddr heap = 0;
+    CHECK(mem.SetHeapSize(kSize, heap).IsSuccess());
+
+    constexpr u32 kThreads = 4;
+    std::atomic<u64> round{0};
+    std::atomic<u32> arrived{0};
+    std::atomic<u32> failures{0};
+    std::vector<std::thread> threads;
+    for (u32 t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (u64 page = 0; page < kPages; ++page) {
+                // Meet at every page
+                if (arrived.fetch_add(1) + 1 == kThreads) {
+                    arrived = 0;
+                    round = page + 1;
+                }
+                for (u32 spins = 0; round.load() <= page; ++spins) {
+                    if (spins > 10000) std::this_thread::yield();
+                }
+                // Arrive at different moments while another thread gives the page its memory
+                for (volatile u64 wait = page * (t * 37 + 1) % 512; wait > 0; wait = wait - 1) {}
+                const VAddr va = heap + page * abi::kPageSize + t * 8;
+                const u32 value = t + 1;
+                const bool ok = t % 2 == 0 ? mem.WriteBytes(va, &value, sizeof(value)) : mem.AtomicStoreU32(va, value);
+                u32 stored = 0;
+                if (!ok || !mem.ReadBytes(va, &stored, sizeof(stored)) || stored != value) ++failures;
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    CHECK(failures == 0);
+}
+
 void TestPadStatePublishing() {
     std::printf("[Test 19] Pad state hand-off and HID ring samples under concurrent readers...\n");
     static_assert(offsetof(HostPadState, buttons) == 0x00);
@@ -5912,6 +5950,7 @@ int main() {
     TestGuestMemoryAndAliasing();
     TestGuestMemoryGrows();
     TestZeroWritesStayUnbacked();
+    TestThreadsShareUntouchedPages();
     TestMotionAndVibration();
     TestHostHelpers();
     TestKernelAndServices();
