@@ -6,14 +6,22 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    title: 'Next',
+    title: '0.3.0',
     changes: [
       'Game settings show every version found in your Game Folder and let you pick which one starts.',
       'A game and its update can be saved as one smaller file, right in the browser.',
       'You are told when an update is missing its game.',
-      'Splatoon 3 lights its characters and world correctly.',
+      'Aim with the mouse by clicking the running game. Splatoon 2 and 3 have a ready-made mouse and keyboard layout.',
+      'Each controller is reported to games as what it is, and a pair of Joy-Con can be split between two players.',
+      'Phone motion controls point the right way in every browser.',
+      'Splatoon 3 shows its ink, missing objects, and button text, and lights its characters and world correctly.',
+      'Mario Kart 8 Deluxe and other demanding games run faster on processors with six or more cores.',
+      'Games and firmware use less memory.',
+      'Games no longer get stuck on videos or while loading.',
       'Cave Story+ shows its graphics in WebGL2 mode.',
-      'Games no longer get stuck while playing videos.',
+      'Touch controls can be dragged where you want them, separately for portrait and landscape.',
+      'The top bar, library and game picture fit phone screens better.',
+      'The iPhone and iPad home screen icon has proper spacing.',
     ],
   },
   {
