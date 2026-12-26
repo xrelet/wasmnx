@@ -19,6 +19,36 @@ export interface VgcTitleRecord {
   status: VgcStatus; // 'inserted' = NSP readable in mounted folder/session; 'ejected' = cached locally, NSP unavailable
   lastSeenMs: number;
   lastPlayedMs?: number;
+  files?: TitleFile[]; // every game and update file found, kept so that they are only examined once
+}
+
+/** A game or update file as it was last examined. */
+export interface TitleFile {
+  fileName: string;
+  size: number;
+  modifiedMs: number;
+  isUpdate: boolean;
+  version: number;
+  displayVersion: string;
+}
+
+/** A version of a game that the files in the folder can run. */
+export interface TitleVersion {
+  version: number;
+  displayVersion: string;
+  fileName: string;
+  updateFileName: string | null;
+  /** The file was made by combining a game with its update. */
+  isCombined: boolean;
+}
+
+/** An update that no file in the folder can use. */
+export interface UnusedUpdate {
+  titleId: string;
+  name: string;
+  fileName: string;
+  /** Only a combined file is there, and updates need the original game. */
+  needsOriginal: boolean;
 }
 
 export interface ExtractedTitleMeta {
@@ -43,6 +73,7 @@ export interface InspectedNspFile {
   isDlc: boolean;
   version: number;
   nameHint: string;
+  isCombined: boolean;
 }
 
 export type NspMetadataExtractor = (
@@ -135,10 +166,15 @@ interface DiscoveredNspCandidate {
   isUpdate: boolean;
   isDlc: boolean;
   version: number;
+  displayVersion: string;
+  isCombined: boolean;
   nameHint: string;
   rawCnmtBytes: Uint8Array | null;
   extractedMeta: ExtractedTitleMeta | null;
 }
+
+/** Name of the entry that marks a file made by combining a game with its update. */
+export const COMBINED_MARKER = 'combined.txt';
 
 const TITLE_LIBRARY_IDB_NAME = 'wasmnx-title-library-v1';
 const TITLE_LIBRARY_IDB_VERSION = 1;
@@ -557,7 +593,62 @@ function formatVersionFallback(version: number): string {
   return major > 0 ? `v${major}` : `v${version}`;
 }
 
+interface VersionOption {
+  version: number;
+  base: DiscoveredNspCandidate;
+  update: DiscoveredNspCandidate | null;
+}
+
+interface MountedTitle {
+  options: VersionOption[]; // newest first
+  files: TitleFile[];
+}
+
+/**
+ * Lists the versions that a set of files can run, newest first. Updates only fit the original game,
+ * which is the oldest base file that was not combined.
+ */
+function listVersionOptions(candidates: readonly DiscoveredNspCandidate[]): VersionOption[] {
+  const bases = candidates
+    .filter((candidate) => !candidate.isUpdate)
+    .sort((a, b) => a.version - b.version || b.file.size - a.file.size);
+  const original = bases.find((base) => !base.isCombined) ?? null;
+
+  const options = new Map<number, VersionOption>();
+  if (original) {
+    for (const update of candidates) {
+      if (update.isUpdate) options.set(update.version, { version: update.version, base: original, update });
+    }
+  }
+  for (const base of bases) {
+    const existing = options.get(base.version);
+    // One file is simpler than two, but an update of unknown version must not hide behind the game
+    if (existing && (!existing.update || base.version === original?.version)) continue;
+    options.set(base.version, { version: base.version, base, update: null });
+  }
+  return Array.from(options.values()).sort((a, b) => b.version - a.version);
+}
+
+function toTitleFile(candidate: DiscoveredNspCandidate): TitleFile {
+  return {
+    fileName: candidate.source.name,
+    size: candidate.file.size,
+    modifiedMs: candidate.file.lastModified,
+    isUpdate: candidate.isUpdate,
+    version: candidate.version,
+    displayVersion: candidate.displayVersion,
+  };
+}
+
+function toMountedSources({ base, update }: VersionOption): MountedTitleSources {
+  return { base: base.source, update: update?.source ?? null };
+}
+
 export class TitleLibrary {
+  #chosenVersion: (titleId: string) => number | undefined;
+  #mountedTitles = new Map<string, MountedTitle>();
+  #unusedUpdates: UnusedUpdate[] = [];
+  #mountedFiles: File[] = [];
   #db: IDBDatabase | null = null;
   #initPromise: Promise<void> | null = null;
   #hydrated = false;
@@ -570,6 +661,11 @@ export class TitleLibrary {
   #savedDirHandle: BrowserDirectoryHandle | null = null;
   #savedFolderName: string | null = null;
   #mountedFolderName: string | null = null;
+
+  /** `chosenVersion` returns the version the user picked for a game, or undefined for the newest. */
+  constructor(chosenVersion: (titleId: string) => number | undefined = () => undefined) {
+    this.#chosenVersion = chosenVersion;
+  }
 
   async init(
     extractor?: NspMetadataExtractor,
@@ -641,6 +737,54 @@ export class TitleLibrary {
     if (!norm) return null;
     const rec = this.#records.get(norm);
     return rec ? { ...rec } : null;
+  }
+
+  /** The versions of a game that can be started, newest first. */
+  getVersions(titleId: string): TitleVersion[] {
+    const mounted = this.#mountedTitles.get(normalizeTitleId(titleId) ?? '');
+    if (!mounted) return [];
+    return mounted.options.map(({ version, base, update }) => ({
+      version,
+      displayVersion: (update ?? base).displayVersion || formatVersionFallback(version),
+      fileName: base.source.name,
+      updateFileName: update?.source.name ?? null,
+      isCombined: base.isCombined,
+    }));
+  }
+
+  /** The file that updates of a game can be added to. */
+  async readOriginalFile(titleId: string): Promise<File | null> {
+    const options = this.#mountedTitles.get(normalizeTitleId(titleId) ?? '')?.options ?? [];
+    const original = options.find((option) => !option.base.isCombined);
+    try {
+      return original ? await this.#resolveSourceFile(original.base.source) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getUnusedUpdates(): UnusedUpdate[] {
+    return this.#unusedUpdates;
+  }
+
+  /** The folder the games are in, when the browser gives access to it. */
+  getMountedDirectory(): BrowserDirectoryHandle | null {
+    return this.#mountedDirHandle;
+  }
+
+  /** Switches every mounted game whose chosen version changed. Returns whether any did. */
+  async applyChosenVersions(extractor?: NspMetadataExtractor): Promise<boolean> {
+    let changed = false;
+    for (const titleId of this.#mountedTitles.keys()) {
+      const option = this.#activeOption(titleId);
+      const record = this.#records.get(titleId);
+      if (!option || !record) continue;
+      const updateName = option.update?.source.name ?? null;
+      if (record.fileName === option.base.source.name && record.updateFileName === updateName) continue;
+      await this.#activateTitle(titleId, extractor);
+      changed = true;
+    }
+    return changed;
   }
 
   async selectDirectory(
@@ -718,12 +862,7 @@ export class TitleLibrary {
     }
     if (this.#mountedFolderName) {
       // FileList-mounted session: re-run extraction on already-mounted session files.
-      const files: File[] = [];
-      for (const pair of this.#mountedTitleSources.values()) {
-        if (pair.base && pair.base.kind === 'file') files.push(pair.base.file);
-        if (pair.update && pair.update.kind === 'file') files.push(pair.update.file);
-      }
-      return this.mountFileList(files, this.#mountedFolderName, extractor, onProgress);
+      return this.mountFileList(this.#mountedFiles, this.#mountedFolderName, extractor, onProgress);
     }
     if (this.#savedDirHandle) {
       return this.remountSavedDirectory(extractor, onProgress);
@@ -740,6 +879,7 @@ export class TitleLibrary {
     const sources: MountedFileSource[] = [];
     await this.#collectNspHandles(dirHandle, sources, 0);
     this.#mountedDirHandle = dirHandle;
+    this.#mountedFiles = [];
     this.#savedDirHandle = dirHandle;
     this.#savedFolderName = dirHandle.name;
     return this.#reconcileMountedSources(dirHandle.name, sources, extractor, onProgress);
@@ -761,6 +901,7 @@ export class TitleLibrary {
       name: file.name,
     }));
     this.#mountedDirHandle = null;
+    this.#mountedFiles = nspFiles;
     return this.#reconcileMountedSources(resolvedName, sources, extractor, onProgress);
   }
 
@@ -768,7 +909,7 @@ export class TitleLibrary {
     await this.#ensureInit();
     this.#mountedDirHandle = null;
     this.#mountedFolderName = null;
-    this.#mountedTitleSources.clear();
+    this.#forgetMountedTitles();
 
     for (const [titleId, rec] of this.#records.entries()) {
       if (rec.status !== 'ejected') {
@@ -793,6 +934,7 @@ export class TitleLibrary {
       isDlc: candidate.isDlc,
       version: candidate.version,
       nameHint: candidate.nameHint,
+      isCombined: candidate.isCombined,
     };
   }
 
@@ -817,6 +959,7 @@ export class TitleLibrary {
           name: updateFile.name,
         })
       : null;
+    if (updateCandidate) updateCandidate.isUpdate = true;
 
     let extracted: ExtractedTitleMeta | null = null;
     if (extractor) {
@@ -841,6 +984,8 @@ export class TitleLibrary {
     if (updateCandidate && extractor) {
       updateExtracted = await this.#extractFromCandidate(updateCandidate, extractor);
     }
+    this.#adoptExtractedVersion(baseCandidate, extracted);
+    if (updateCandidate) this.#adoptExtractedVersion(updateCandidate, updateExtracted);
 
     const prev = this.#records.get(baseTitleId) ?? null;
     const record = this.#mergeTitleRecord(
@@ -908,7 +1053,7 @@ export class TitleLibrary {
   async clear(): Promise<void> {
     await this.#ensureInit();
     this.#records.clear();
-    this.#mountedTitleSources.clear();
+    this.#forgetMountedTitles();
     this.#mountedDirHandle = null;
     this.#savedDirHandle = null;
     this.#savedFolderName = null;
@@ -926,6 +1071,13 @@ export class TitleLibrary {
     }
     this.#memTitles.clear();
     this.#memHandles.clear();
+  }
+
+  #forgetMountedTitles(): void {
+    this.#mountedFiles = [];
+    this.#mountedTitleSources.clear();
+    this.#mountedTitles.clear();
+    this.#unusedUpdates = [];
   }
 
   async #reconcileMountedSources(
@@ -950,11 +1102,7 @@ export class TitleLibrary {
       }
     }
 
-    // Group Base and Update NSPs by baseTitleId.
-    const groups = new Map<
-      string,
-      { base: DiscoveredNspCandidate | null; update: DiscoveredNspCandidate | null }
-    >();
+    const groups = new Map<string, DiscoveredNspCandidate[]>();
 
     for (const candidate of candidates) {
       if (candidate.isDlc) {
@@ -984,88 +1132,36 @@ export class TitleLibrary {
         continue;
       }
 
-      let group = groups.get(titleId);
-      if (!group) {
-        group = { base: null, update: null };
-        groups.set(titleId, group);
-      }
-
-      if (candidate.isUpdate) {
-        if (!group.update || candidate.version >= group.update.version) {
-          group.update = candidate;
-        }
-      } else if (!group.base || candidate.file.size >= group.base.file.size) {
-        group.base = candidate;
-      }
+      const group = groups.get(titleId);
+      if (group) group.push(candidate);
+      else groups.set(titleId, [candidate]);
     }
 
     this.#mountedTitleSources.clear();
+    this.#mountedTitles.clear();
+    this.#unusedUpdates = [];
     const insertedTitleIds = new Set<string>();
     const groupEntries = Array.from(groups.entries());
 
     for (let i = 0; i < groupEntries.length; i += 1) {
       const [baseTitleId, group] = groupEntries[i]!;
-      if (!group.base) {
-        // Update NSP without a matching Base NSP cannot be launched as an inserted VGC.
-        continue;
-      }
+      onProgress?.({
+        scanned: i + 1,
+        total: groupEntries.length,
+        currentFileName: group[0]!.source.name,
+      });
+      const known = this.#records.get(baseTitleId)?.files ?? [];
+      for (const candidate of group) await this.#examineCandidate(candidate, known, extractor);
+
+      const files = group.filter((candidate) => !candidate.isDlc);
+      const options = listVersionOptions(files);
+      const usesUpdates = options.some((option) => option.update);
+      if (!usesUpdates) this.#reportUnusedUpdates(baseTitleId, files, options);
+      if (options.length === 0) continue;
 
       insertedTitleIds.add(baseTitleId);
-      this.#mountedTitleSources.set(baseTitleId, {
-        base: group.base.source,
-        update: group.update?.source ?? null,
-      });
-
-      const prev = this.#records.get(baseTitleId) ?? null;
-      const prevHasCorruptName = Boolean(
-        prev &&
-          prev.nacpBase64 &&
-          (!prev.name || /[\x00-\x1f\x7f\ufffd]/.test(prev.name)),
-      );
-      const needsExtract =
-        Boolean(extractor) &&
-        (!prev ||
-          prevHasCorruptName ||
-          (!prev.nacpBase64 && !prev.iconBase64) ||
-          prev.fileName !== group.base.source.name ||
-          (group.update !== null && prev.updateFileName !== group.update.source.name));
-
-      let baseExtracted: ExtractedTitleMeta | null = group.base.extractedMeta;
-      let updateExtracted: ExtractedTitleMeta | null = group.update?.extractedMeta ?? null;
-
-      if (needsExtract && extractor) {
-        onProgress?.({
-          scanned: i + 1,
-          total: groupEntries.length,
-          currentFileName: group.base.source.name,
-        });
-        if (!baseExtracted) {
-          baseExtracted = await this.#extractFromCandidate(group.base, extractor);
-        }
-        // Guard against an update/DLC NSP whose filename lacked [UPD]/[...800] tags
-        // and whose encrypted .cnmt.nca revealed it is actually a Patch or AddOnContent.
-        if (baseExtracted?.isUpdate || baseExtracted?.isDlc) {
-          insertedTitleIds.delete(baseTitleId);
-          this.#mountedTitleSources.delete(baseTitleId);
-          continue;
-        }
-        if (group.update && !updateExtracted) {
-          updateExtracted = await this.#extractFromCandidate(group.update, extractor);
-        }
-      }
-
-      const record = this.#mergeTitleRecord(
-        baseTitleId,
-        prev,
-        group.base,
-        group.update,
-        baseExtracted,
-        updateExtracted,
-        'inserted',
-      );
-
-      this.#records.set(baseTitleId, record);
-      await this.#putTitle(record);
+      this.#mountedTitles.set(baseTitleId, { options, files: files.map(toTitleFile) });
+      await this.#activateTitle(baseTitleId, extractor);
     }
 
     // Any previously cached title missing from the mounted folder transitions to 'ejected'
@@ -1096,6 +1192,99 @@ export class TitleLibrary {
       ejectedCount: this.#countByStatus('ejected'),
       titles: this.getTitles(),
     };
+  }
+
+  /** Finds out what a file holds, from what is already known about it if it did not change. */
+  async #examineCandidate(
+    candidate: DiscoveredNspCandidate,
+    known: readonly TitleFile[],
+    extractor?: NspMetadataExtractor,
+  ): Promise<void> {
+    const same = known.find(
+      (file) =>
+        file.fileName === candidate.source.name &&
+        file.size === candidate.file.size &&
+        file.modifiedMs === candidate.file.lastModified,
+    );
+    if (same) {
+      candidate.isUpdate = same.isUpdate;
+      candidate.version = same.version;
+      candidate.displayVersion = same.displayVersion;
+      return;
+    }
+    if (!extractor) return;
+    candidate.extractedMeta ??= await this.#extractFromCandidate(candidate, extractor);
+    const meta = candidate.extractedMeta;
+    if (!meta) return;
+    // File names can lack the tags that tell an update or add-on from the game itself.
+    if (meta.isUpdate) candidate.isUpdate = true;
+    if (meta.isDlc) candidate.isDlc = true;
+    this.#adoptExtractedVersion(candidate, meta);
+  }
+
+  #adoptExtractedVersion(candidate: DiscoveredNspCandidate, meta: ExtractedTitleMeta | null): void {
+    candidate.version = Math.max(candidate.version, meta?.version ?? 0);
+    candidate.displayVersion = meta?.displayVersion?.trim() ?? '';
+  }
+
+  #reportUnusedUpdates(
+    titleId: string,
+    files: readonly DiscoveredNspCandidate[],
+    options: readonly VersionOption[],
+  ): void {
+    const newest = options[0]?.version ?? -1;
+    for (const file of files) {
+      // Updates that a combined file already contains are no loss.
+      if (!file.isUpdate || file.version <= newest) continue;
+      this.#unusedUpdates.push({
+        titleId,
+        name: file.extractedMeta?.name?.trim() || this.#records.get(titleId)?.name || file.nameHint,
+        fileName: file.source.name,
+        needsOriginal: options.length > 0,
+      });
+    }
+  }
+
+  #activeOption(titleId: string): VersionOption | null {
+    const options = this.#mountedTitles.get(titleId)?.options ?? [];
+    const chosen = this.#chosenVersion(titleId);
+    return options.find((option) => option.version === chosen) ?? options[0] ?? null;
+  }
+
+  /** Makes the chosen version of a mounted game the one that starts and is shown. */
+  async #activateTitle(titleId: string, extractor?: NspMetadataExtractor): Promise<void> {
+    const option = this.#activeOption(titleId);
+    if (!option) return;
+    const { base, update } = option;
+    this.#mountedTitleSources.set(titleId, toMountedSources(option));
+
+    const prev = this.#records.get(titleId) ?? null;
+    const prevHasCorruptName = Boolean(
+      prev?.nacpBase64 && (!prev.name || /[\x00-\x1f\x7f\ufffd]/.test(prev.name)),
+    );
+    const needsExtract =
+      !prev ||
+      prevHasCorruptName ||
+      (!prev.nacpBase64 && !prev.iconBase64) ||
+      prev.fileName !== base.source.name ||
+      prev.updateFileName !== (update?.source.name ?? null);
+    if (needsExtract && extractor) {
+      base.extractedMeta ??= await this.#extractFromCandidate(base, extractor);
+      if (update) update.extractedMeta ??= await this.#extractFromCandidate(update, extractor);
+    }
+
+    const record = this.#mergeTitleRecord(
+      titleId,
+      prev,
+      base,
+      update,
+      base.extractedMeta,
+      update?.extractedMeta ?? null,
+      'inserted',
+    );
+    record.files = this.#mountedTitles.get(titleId)?.files ?? [];
+    this.#records.set(titleId, record);
+    await this.#putTitle(record);
   }
 
   async #inspectNspSource(source: MountedFileSource): Promise<DiscoveredNspCandidate> {
@@ -1173,6 +1362,13 @@ export class TitleLibrary {
       }
     }
 
+    const isCombined = header?.entries.some((entry) => entry.name === COMBINED_MARKER) ?? false;
+    if (isCombined) {
+      // Its ticket still carries the ID of the update that went into it
+      rawTitleId = baseTitleId;
+      isUpdate = false;
+    }
+
     return {
       source,
       file,
@@ -1182,6 +1378,8 @@ export class TitleLibrary {
       isUpdate,
       isDlc,
       version,
+      displayVersion: '',
+      isCombined,
       nameHint: hint.name,
       rawCnmtBytes,
       extractedMeta: null,
@@ -1226,13 +1424,10 @@ export class TitleLibrary {
     const nacpBytes = updateExtracted?.nacpBytes ?? baseExtracted?.nacpBytes ?? null;
     const iconBytes = updateExtracted?.iconBytes ?? baseExtracted?.iconBytes ?? null;
 
-    const version = Math.max(
-      updateExtracted?.version ?? 0,
-      update?.version ?? 0,
-      baseExtracted?.version ?? 0,
-      base.version,
-      prev?.version ?? 0,
-    );
+    const active = update ?? base;
+    const sameFiles = prev?.fileName === base.source.name && prev.updateFileName === (update?.source.name ?? null);
+    const known = sameFiles ? prev : null;
+    const version = active.version || known?.version || 0;
 
     const name =
       updateExtracted?.name?.trim() ||
@@ -1248,10 +1443,7 @@ export class TitleLibrary {
       '';
 
     const displayVersion =
-      updateExtracted?.displayVersion?.trim() ||
-      baseExtracted?.displayVersion?.trim() ||
-      prev?.displayVersion ||
-      formatVersionFallback(version);
+      active.displayVersion || known?.displayVersion || formatVersionFallback(version);
 
     const cnmtBase64 = cnmtBytes && cnmtBytes.byteLength > 0
       ? bytesToBase64(cnmtBytes)
@@ -1277,6 +1469,7 @@ export class TitleLibrary {
       status,
       lastSeenMs: Date.now(),
       lastPlayedMs: prev?.lastPlayedMs ?? 0,
+      files: prev?.files,
     };
   }
 

@@ -79,3 +79,12 @@ test('a game with its own controls leaves the shared ones alone', () => {
   assert.equal(reloaded.source, 'auto');
   assert.equal(reloaded.rumble, 0.5);
 });
+
+test('a chosen game version is kept, including the one without updates', () => {
+  const storage = memoryStorage();
+  const store = new GameOverrideStore(storage);
+  store.update('0100AAAA00000000', { version: 0 });
+  assert.equal(new GameOverrideStore(storage).get('0100AAAA00000000').version, 0);
+  store.update('0100AAAA00000000', { version: undefined });
+  assert.deepEqual(store.snapshot().games, {});
+});

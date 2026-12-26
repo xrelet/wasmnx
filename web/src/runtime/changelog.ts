@@ -6,6 +6,14 @@ export interface ChangelogEntry {
 // Newest first. Rename the first entry to its version when that version is released.
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    title: 'Next',
+    changes: [
+      'Game settings show every version found in your Game Folder and let you pick which one starts.',
+      'A game and its update can be saved as one smaller file, right in the browser.',
+      'You are told when an update is missing its game.',
+    ],
+  },
+  {
     title: '0.2.1',
     changes: [
       'Room connections recover on their own when you switch between Wi-Fi and mobile data.',

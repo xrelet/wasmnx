@@ -3542,6 +3542,24 @@ html.is-playing .error-toast {
   flex-wrap: wrap;
 }
 
+.combine-row .progress-track {
+  margin-top: 8px;
+}
+
+.combine-result {
+  margin-top: 6px;
+  color: var(--text-primary);
+}
+
+.combine-result.is-error {
+  color: var(--status-error);
+}
+
+.game-version-files {
+  overflow-wrap: anywhere;
+  opacity: 0.8;
+}
+
 .sys-banner {
   padding: 8px 12px;
   border-radius: var(--radius-sm);

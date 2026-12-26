@@ -23,11 +23,11 @@ export const COMPAT_LIST = {
 
   // Playable with graphical glitches
   glitches: [
+    "0100C2500FC20000", // Splatoon 3
   ],
 
   // Broken or does not reach gameplay
   broken: [
-    "0100C2500FC20000", // Splatoon 3
     "0100F43008C44000", // Pokemon Legends: Z-A
   ],
 };

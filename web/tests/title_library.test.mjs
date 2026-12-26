@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { base64ToBytes, bytesToBase64 } from '../src/runtime/base64.ts';
+import { combinedFileName } from '../src/runtime/game_combiner.ts';
 import {
+  COMBINED_MARKER,
   TitleLibrary,
   buildMetadataPfs0Slice,
   parseNspFileNameHint,
@@ -555,4 +557,131 @@ test('TitleLibrary orders titles by most recently launched first', async () => {
   await lib.recordTitlePlayed(tidC, 1000);
   await lib.recordTitlePlayed(tidB, 2000);
   assert.deepEqual(lib.getTitles().map((t) => t.titleId), [tidB, tidC, tidA]);
+});
+
+function gameFile(name, entries = []) {
+  return new File([buildSyntheticPfs0([{ name: 'a.nca', data: new Uint8Array(16) }, ...entries]).bytes], name);
+}
+
+function versionedLibrary(files, choices = new Map()) {
+  let extractions = 0;
+  const extractor = async (_bytes, fileName) => {
+    extractions += 1;
+    const { version, isUpdate } = parseNspFileNameHint(fileName);
+    return { version, isUpdate, name: 'Game', displayVersion: `1.${version >> 16}.0`, nacpBytes: new Uint8Array([version >> 16]) };
+  };
+  const library = new TitleLibrary((titleId) => choices.get(titleId));
+  return {
+    library,
+    choices,
+    extractor,
+    mount: () => library.mountFileList(files, 'Games', extractor),
+    extractions: () => extractions,
+  };
+}
+
+const GAME = '0100AAAA00000000';
+const UPDATE = '0100AAAA00000800';
+const originalGame = gameFile(`Game [${GAME}][v0].nsp`);
+const firstUpdate = gameFile(`Game [${UPDATE}][v65536].nsp`);
+const secondUpdate = gameFile(`Game [${UPDATE}][v131072].nsp`);
+const combinedGame = gameFile(`Game [${GAME}][v131072][Combined].nsp`, [
+  { name: COMBINED_MARKER, data: new Uint8Array(4) },
+]);
+
+test('every version in the folder is listed and the newest one starts', async () => {
+  const { library, mount } = versionedLibrary([secondUpdate, originalGame, firstUpdate]);
+  await mount();
+  assert.deepEqual(
+    library.getVersions(GAME).map(({ version, displayVersion, updateFileName }) => [version, displayVersion, updateFileName]),
+    [
+      [131072, '1.2.0', secondUpdate.name],
+      [65536, '1.1.0', firstUpdate.name],
+      [0, '1.0.0', null],
+    ],
+  );
+  assert.equal(library.getTitle(GAME).displayVersion, '1.2.0');
+  assert.equal((await library.readMountedNspPair(GAME)).updateFile.name, secondUpdate.name);
+});
+
+test('a chosen version replaces the newest one until it is gone', async () => {
+  const { library, mount, choices, extractor } = versionedLibrary([originalGame, firstUpdate, secondUpdate]);
+  await mount();
+  choices.set(GAME, 65536);
+  assert.equal(await library.applyChosenVersions(extractor), true);
+  assert.equal(await library.applyChosenVersions(extractor), false);
+  assert.equal(library.getTitle(GAME).displayVersion, '1.1.0');
+  assert.equal(library.getTitle(GAME).version, 65536);
+  assert.equal((await library.readMountedNspPair(GAME)).updateFile.name, firstUpdate.name);
+
+  choices.set(GAME, 0);
+  await library.applyChosenVersions(extractor);
+  assert.equal(library.getTitle(GAME).displayVersion, '1.0.0');
+  assert.equal((await library.readMountedNspPair(GAME)).updateFile, null);
+
+  choices.set(GAME, 999);
+  await library.applyChosenVersions(extractor);
+  assert.equal(library.getTitle(GAME).version, 131072);
+});
+
+test('files are examined again only when they change', async () => {
+  const { library, mount, extractions } = versionedLibrary([originalGame, firstUpdate, secondUpdate]);
+  await mount();
+  const first = extractions();
+  await mount();
+  await library.rescanMountedDirectory();
+  assert.equal(extractions(), first);
+  assert.equal(library.getVersions(GAME).length, 3);
+});
+
+test('a combined file is preferred, but updates only go on the original game', async () => {
+  const thirdUpdate = gameFile(`Game [${UPDATE}][v196608].nsp`);
+  const { library, mount } = versionedLibrary([originalGame, secondUpdate, combinedGame]);
+  await mount();
+  const [newest, oldest] = library.getVersions(GAME);
+  assert.equal(newest.isCombined, true);
+  assert.equal(newest.updateFileName, null);
+  assert.equal(oldest.fileName, originalGame.name);
+  assert.equal((await library.readOriginalFile(GAME)).name, originalGame.name);
+
+  const alone = versionedLibrary([combinedGame, secondUpdate, thirdUpdate]);
+  await alone.mount();
+  assert.equal(alone.library.getVersions(GAME).length, 1);
+  assert.equal(await alone.library.readOriginalFile(GAME), null);
+  assert.deepEqual(
+    alone.library.getUnusedUpdates().map(({ fileName, needsOriginal }) => [fileName, needsOriginal]),
+    [[thirdUpdate.name, true]],
+  );
+});
+
+test('an update without its game is reported', async () => {
+  const { library, mount } = versionedLibrary([firstUpdate]);
+  const { insertedCount } = await mount();
+  assert.equal(insertedCount, 0);
+  assert.deepEqual(library.getUnusedUpdates(), [
+    { titleId: GAME, name: 'Game', fileName: firstUpdate.name, needsOriginal: false },
+  ]);
+  await library.unmountFolder();
+  assert.deepEqual(library.getUnusedUpdates(), []);
+});
+
+test('the suggested name of a combined file says what it holds', () => {
+  const name = combinedFileName('Game: Part 1/2', GAME, 131072);
+  assert.equal(name, `Game Part 1 2 [${GAME}][v131072][Combined].nsp`);
+  const hint = parseNspFileNameHint(name);
+  assert.equal(hint.rawTitleId, GAME);
+  assert.equal(hint.version, 131072);
+  assert.equal(hint.isUpdate, false);
+});
+
+test('a combined file is recognized as a game after it was renamed', async () => {
+  const ticket = `${UPDATE.toLowerCase()}0000000000000004.tik`;
+  const renamed = gameFile('my game.nsp', [
+    { name: ticket, data: new Uint8Array(4) },
+    { name: COMBINED_MARKER, data: new Uint8Array(4) },
+  ]);
+  const info = await new TitleLibrary().inspectSingleNspFile(renamed);
+  assert.equal(info.isUpdate, false);
+  assert.equal(info.rawTitleId, GAME);
+  assert.equal(info.isCombined, true);
 });

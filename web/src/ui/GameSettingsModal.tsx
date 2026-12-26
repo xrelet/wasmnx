@@ -1,6 +1,9 @@
 import { useEffect } from 'preact/hooks';
 import { controllerSettings, pickGameControls } from '../input/controller_settings';
 import { gameOverrides, type GameOperationMode, type GameRef } from '../runtime/game_overrides';
+import type { TitleVersion } from '../runtime/title_library';
+import { CombineFilesRow } from './CombineFilesRow';
+import { GameVersionRow } from './GameVersionRow';
 import { IconClose } from './Icons';
 import { useGameOverrides } from './useGameOverrides';
 
@@ -17,13 +20,23 @@ const MODE_CHOICES: ReadonlyArray<{ id: string; label: string; mode: GameOperati
 
 export interface GameSettingsModalProps {
   game: GameRef;
+  /** Versions found in the Game Folder, newest first. Empty when the game is not inserted. */
+  versions: readonly TitleVersion[];
+  onCombineFiles: () => void;
   onEditControls: () => void;
   onClose: () => void;
 }
 
-export function GameSettingsModal({ game, onEditControls, onClose }: GameSettingsModalProps) {
+export function GameSettingsModal({
+  game,
+  versions,
+  onCombineFiles,
+  onEditControls,
+  onClose,
+}: GameSettingsModalProps) {
   const { games, running } = useGameOverrides();
   const overrides = games[game.titleId] ?? {};
+  const active = versions.find(({ version }) => version === overrides.version) ?? versions[0];
   const otherGameRunning = running !== null && running.titleId !== game.titleId;
 
   useEffect(() => {
@@ -68,6 +81,7 @@ export function GameSettingsModal({ game, onEditControls, onClose }: GameSetting
         <div class="saveimport-body">
           <p class="sys-meta">These settings apply to this game only.</p>
           <div class="sys-field-list">
+            {active && <GameVersionRow titleId={game.titleId} versions={versions} active={active} />}
             <div class="sys-field-row">
               <div class="sys-toggle-copy">
                 <span class="sys-field-label">CPU Cores</span>
@@ -139,6 +153,10 @@ export function GameSettingsModal({ game, onEditControls, onClose }: GameSetting
                 {overrides.controls ? 'Edit Controls' : 'Customize Controls'}
               </button>
             </div>
+
+            {active && (
+              <CombineFilesRow titleId={game.titleId} version={active} onCombine={onCombineFiles} />
+            )}
           </div>
         </div>
 

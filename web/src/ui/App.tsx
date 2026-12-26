@@ -232,6 +232,8 @@ export function App() {
     onRescanFolder: () => void host.rescanMountedFolder(),
     onClearLibrary: () => void host.clearCachedLibrary(),
     onBootVgcTitle: (titleId: string) => void host.bootVgcTitle(titleId),
+    getGameVersions: (titleId: string) => host.getGameVersions(titleId),
+    onCombineGameFiles: (titleId: string) => void host.combineGameFiles(titleId),
     onBootApplet: (programId: bigint, label: string) => void host.bootFirmwareApplet(programId, label),
     onAddKeys: files.openKeys,
     onForgetKeys: () => void host.forgetKeys(),

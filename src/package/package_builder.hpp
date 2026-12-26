@@ -61,6 +61,7 @@ private:
                                std::shared_ptr<runtime::fs::IStorage> data);
     void PlanMeta();
     void PlanTickets();
+    void PlanFile(const std::string& name, std::vector<u8> bytes);
     void FinishNca(NcaBuild& build, const std::string& suffix);
     void WriteContainerHeader();
 

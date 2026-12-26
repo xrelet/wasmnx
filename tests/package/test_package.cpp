@@ -282,6 +282,7 @@ int main() {
 
         int contents = 0;
         for (const auto& entry : package.Container().Entries()) {
+            if (!entry.name.ends_with(".nca")) continue;
             Nca nca;
             CHECK(nca.Open(package.Container().OpenFile(entry), keys));
             CHECK(nca.ContentSize() == entry.size);
@@ -321,6 +322,7 @@ int main() {
     check_package(alone.file, old_code, base_romfs, 0);
     CHECK(alone.file.size() < base.size());
 
+    CHECK(!Combine(keys, combined.file, &update).ok);
     CHECK(!Combine(keys, update, nullptr).ok);
     CHECK(!Combine(keys, base, &base).ok);
     const auto other = MakePackage(keys, 0x81, kTitle + 0x10800, 1, {{0x21, 1, program_patch}});

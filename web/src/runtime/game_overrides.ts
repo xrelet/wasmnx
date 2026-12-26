@@ -15,6 +15,8 @@ export interface GameOverrides {
   readonly singleCore?: boolean;
   readonly operationMode?: GameOperationMode;
   readonly controls?: GameControls;
+  /** The game version to start. The newest one when unset. */
+  readonly version?: number;
 }
 
 export interface GameRef {
@@ -36,11 +38,12 @@ const NO_OVERRIDES: GameOverrides = {};
 type OverrideStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
 function parseOverrides(raw: Record<string, unknown>): GameOverrides {
-  const { singleCore, operationMode, controls } = raw;
+  const { singleCore, operationMode, controls, version } = raw;
   return {
     ...(singleCore === true ? { singleCore } : {}),
     ...(operationMode === 'docked' || operationMode === 'handheld' ? { operationMode } : {}),
     ...(isRecord(controls) ? { controls: pickGameControls(parseControllerSettings(controls)) } : {}),
+    ...(typeof version === 'number' && Number.isInteger(version) && version >= 0 ? { version } : {}),
   };
 }
 

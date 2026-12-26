@@ -3,6 +3,7 @@ import type { GpuBackendKind, GpuExecutor, GpuExecutorStats } from '../gpu/gpu_e
 import { WebGl2Executor } from '../gpu/webgl2_executor';
 import { WebGpuExecutor } from '../gpu/webgpu_executor';
 import { controllerSettings } from '../input/controller_settings';
+import { gameCombiner } from './game_combiner';
 import { gameOverrides, type GameOverridesSnapshot } from './game_overrides';
 import { HidDriver, type HidInputSnapshot, type InputTarget, type VirtualPadState } from '../input/hid_driver';
 import { NvdecWebCodecsBridge } from '../video/nvdec_webcodecs';
@@ -41,6 +42,8 @@ import {
   type ExtractedTitleMeta,
   type LibraryScanProgress,
   type NspMetadataExtractor,
+  type TitleVersion,
+  type UnusedUpdate,
   type VgcStatus,
   type VgcTitleRecord,
 } from './title_library';
@@ -233,6 +236,7 @@ export interface LibrarySnapshot {
   scanning: boolean;
   scanDetail: string | null;
   titles: readonly VgcTitleRecord[];
+  unusedUpdates: readonly UnusedUpdate[];
 }
 
 export interface PlatformCapabilities {
@@ -1047,7 +1051,7 @@ export class EmulatorHost {
   #aotCache = new AotCache();
   #shaderCacheStore = new ShaderCacheStore();
   #vault = new KeyVault();
-  #titleLibrary = new TitleLibrary();
+  #titleLibrary = new TitleLibrary((titleId) => gameOverrides.get(titleId).version);
   #saveStore = new SaveDataStore();
   #saveSummaries: SavedTitleSummary[] = [];
   #settingsStore = new SystemSettingsStore();
@@ -1181,6 +1185,30 @@ export class EmulatorHost {
     });
     const mode = running ? games[running.titleId]?.operationMode : undefined;
     this.#settingsStore.setGameOperationMode(mode ?? null);
+    void this.#applyChosenVersions();
+  }
+
+  async #applyChosenVersions(): Promise<void> {
+    const changed = await this.#withScanExtractor((extractor) => this.#titleLibrary.applyChosenVersions(extractor));
+    if (changed) this.#emitTelemetry();
+  }
+
+  getGameVersions(titleId: string): TitleVersion[] {
+    return this.#titleLibrary.getVersions(titleId);
+  }
+
+  /** Saves the version of a game that would start now as one smaller file. */
+  async combineGameFiles(titleId: string): Promise<void> {
+    const record = this.#titleLibrary.getTitle(titleId);
+    const files = await this.#titleLibrary.readMountedNspPair(titleId);
+    if (!record || !files) return;
+    const { name, version } = record;
+    const saved = await gameCombiner.combine(
+      { titleId: record.titleId, name, version, base: files.baseFile, update: files.updateFile },
+      { prodKeys: this.#prodKeysText, titleKeys: this.#titleKeysText },
+      this.#titleLibrary.getMountedDirectory(),
+    );
+    if (saved && this.#titleLibrary.getMountedDirectory()) await this.rescanMountedFolder();
   }
 
   #getForegroundSlot(): GuestProcessSlot | null {
@@ -2177,6 +2205,7 @@ export class EmulatorHost {
         scanning: this.#libraryScanning,
         scanDetail: this.#libraryScanDetail,
         titles: this.#titleLibrary.getTitles(),
+        unusedUpdates: this.#titleLibrary.getUnusedUpdates(),
       },
       saves: this.#saveSummaries,
       processes: {
@@ -4229,15 +4258,11 @@ export class EmulatorHost {
       }
       // 2. Otherwise check if the mounted Game Folder contains the matching base game
       if (!baseFile && updBaseTid) {
-        const mountedPair = await this.#titleLibrary.readMountedNspPair(updBaseTid);
-        if (mountedPair?.baseFile) {
-          baseFile = mountedPair.baseFile;
-          updateFile = upd.file;
-        }
+        baseFile = await this.#titleLibrary.readOriginalFile(updBaseTid);
+        if (baseFile) updateFile = upd.file;
       }
       if (!baseFile) {
-        const tidSuffix = updBaseTid ? ` (title ${updBaseTid})` : '';
-        this.#errorMessage = `Cannot boot update-only NSP "${upd.file.name}"${tidSuffix} without its base game. Select both the base game NSP and this update together, or mount a Game Folder containing the base game.`;
+        this.#errorMessage = `"${upd.file.name}" is an update and needs its game. Put both files in your Game Folder, or open them together.`;
         this.#appendLog('SYS', 'error', this.#errorMessage);
         this.#emitTelemetry();
         return;
@@ -4262,6 +4287,13 @@ export class EmulatorHost {
       ? (inspected.find((item) => item.file === updateFile)?.info ??
         (await this.#titleLibrary.inspectSingleNspFile(updateFile)))
       : null;
+
+    if (updateFile && baseInspected.isCombined) {
+      this.#errorMessage = `"${baseFile.name}" already contains an update. To add a different one, open the original game file with it.`;
+      this.#appendLog('SYS', 'error', this.#errorMessage);
+      this.#emitTelemetry();
+      return;
+    }
 
     const gen = ++this.#bootGeneration;
     const startedAtMs = performance.now();

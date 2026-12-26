@@ -37,6 +37,8 @@ import type { StoragePersistenceInfo } from '../runtime/storage_persistence';
 import { firmwareLabel } from '../runtime/key_vault';
 import { formatByteSize } from './BootOverlay';
 import { ControllerSettings } from './ControllerSettings';
+import type { TitleVersion } from '../runtime/title_library';
+import { useCombineState } from './CombineFilesRow';
 import { GameSettingsModal } from './GameSettingsModal';
 import {
   HomeMenuCoverArt,
@@ -199,6 +201,8 @@ export interface ConsoleWorkspaceProps {
   onRescanFolder: () => void;
   onClearLibrary: () => void;
   onBootVgcTitle: (titleId: string) => void;
+  getGameVersions: (titleId: string) => readonly TitleVersion[];
+  onCombineGameFiles: (titleId: string) => void;
   onBootApplet: (programId: bigint, label: string) => void;
   onAddKeys: () => void;
   onForgetKeys: () => void;
@@ -319,6 +323,8 @@ export function ConsoleWorkspace({
   onSelectFolder,
   onRemountFolder,
   onRescanFolder,
+  getGameVersions,
+  onCombineGameFiles,
   onClearLibrary,
   onBootVgcTitle,
   onBootApplet,
@@ -356,6 +362,7 @@ export function ConsoleWorkspace({
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState<string>('');
   const gameSettings = useGameOverrides();
+  const combining = useCombineState();
   const [settingsGame, setSettingsGame] = useState<GameRef | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
 
@@ -751,6 +758,20 @@ export function ConsoleWorkspace({
                 </div>
               )}
 
+              {combining?.status === 'running' && !settingsGame && (
+                <div class="sys-banner" role="status">
+                  Saving {combining.name} as one file: {Math.floor(combining.progress * 100)}%
+                </div>
+              )}
+
+              {library.unusedUpdates.map((update) => (
+                <div key={update.fileName} class="sys-banner" role="status">
+                  {update.needsOriginal
+                    ? `An update for ${update.name} was found, but it only fits the original game file. Add that file to your Game Folder too.`
+                    : `An update for ${update.name} was found, but not the game itself. Add the game file to your Game Folder too.`}
+                </div>
+              ))}
+
               {library.titles.length >= 6 && (
                 <div class="library-filter-row">
                   <input
@@ -772,7 +793,7 @@ export function ConsoleWorkspace({
                   <div class="sys-empty-copy">
                     <h2 class="sys-empty-title">No Switch games in your library yet</h2>
                     <p class="sys-empty-desc">
-                      Select a Game Folder containing NSP or XCI files to show cover art and track recently played games, or open a single file directly.
+                      Select a Game Folder containing NSP or XCI files to show cover art and track recently played games, or open a single file directly. Put updates in the same folder and they are used automatically.
                     </p>
                   </div>
                   <div class="sys-actions">
@@ -914,7 +935,7 @@ export function ConsoleWorkspace({
                       <div class="sys-empty-copy">
                         <h2 class="sys-empty-title">Add Switch games to your library</h2>
                         <p class="sys-empty-desc">
-                          Select a Game Folder containing NSP or XCI files to show cover art and track recently played titles, or open a single file directly.
+                          Select a Game Folder containing NSP or XCI files to show cover art and track recently played titles, or open a single file directly. Put updates in the same folder and they are used automatically.
                         </p>
                       </div>
                       <div class="sys-actions">
@@ -940,6 +961,8 @@ export function ConsoleWorkspace({
               {settingsGame && (
                 <GameSettingsModal
                   game={settingsGame}
+                  versions={getGameVersions(settingsGame.titleId)}
+                  onCombineFiles={() => onCombineGameFiles(settingsGame.titleId)}
                   onEditControls={() => {
                     gameOverrides.setEdited(settingsGame);
                     setSettingsGame(null);

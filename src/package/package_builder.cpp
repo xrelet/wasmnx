@@ -32,6 +32,11 @@ constexpr std::size_t kCompressionEntrySize = 0x18;
 constexpr std::size_t kEntriesPerNode = (kBucketNodeSize - kBucketNodeHeaderSize) / kCompressionEntrySize;
 constexpr std::size_t kOffsetsPerNode = (kBucketNodeSize - kBucketNodeHeaderSize) / sizeof(u64);
 
+// Updates only fit the original game, so files made here are marked
+constexpr std::string_view kMarkerName = "combined.txt";
+constexpr std::string_view kMarkerText =
+    "This file was made by WasmNX. Later updates need the original game file.\n";
+
 constexpr u64 kStepBytes = 4ULL << 20;
 
 constexpr u8 kMetaApplication = 0x80;
@@ -304,6 +309,9 @@ bool PackageBuilder::Begin(std::shared_ptr<IStorage> base, std::shared_ptr<IStor
     if (!keys_.HasHeaderKey()) return Fail("Add prod.keys first.");
     base_ = std::make_unique<Source>();
     if (!OpenSource(*base_, base)) return false;
+    if (base_->container.FindEntry(kMarkerName)) {
+        return Fail("This file is already combined. Use the original game file to add an update.");
+    }
     update_ = std::make_unique<Source>();
     if (!OpenSource(*update_, update ? update : base)) {
         if (update) return false;
@@ -333,6 +341,7 @@ bool PackageBuilder::Plan() {
         if (!PlanContent(*content, replaced)) return false;
     }
     PlanMeta();
+    PlanFile(std::string(kMarkerName), std::vector<u8>(kMarkerText.begin(), kMarkerText.end()));
 
     // Every name has a known length, so the space for the header can be set aside now
     std::size_t names = 0;
@@ -665,19 +674,22 @@ void PackageBuilder::PlanTickets() {
                 return content->nca.HasRightsId() && Hex(content->nca.RightsId().data(), 16) == rights_id;
             });
             if (!used) continue;
-            const std::size_t index = files_.size();
-            files_.push_back({entry.name});
-            jobs_.push_back([this, index, storage = source->container.OpenFile(entry)] {
-                auto bytes = storage->ReadAll();
-                cursor_ = AlignUp(cursor_, kSectorSize);
-                files_[index].offset = cursor_;
-                files_[index].size = bytes.size();
-                cursor_ += bytes.size();
-                Emit(files_[index].offset, std::move(bytes));
-                return true;
-            });
+            PlanFile(entry.name, source->container.OpenFile(entry)->ReadAll());
         }
     }
+}
+
+void PackageBuilder::PlanFile(const std::string& name, std::vector<u8> bytes) {
+    const std::size_t index = files_.size();
+    files_.push_back({name});
+    jobs_.push_back([this, index, bytes = std::move(bytes)] {
+        cursor_ = AlignUp(cursor_, kSectorSize);
+        files_[index].offset = cursor_;
+        files_[index].size = bytes.size();
+        cursor_ += bytes.size();
+        Emit(files_[index].offset, bytes);
+        return true;
+    });
 }
 
 void PackageBuilder::PlanMeta() {
